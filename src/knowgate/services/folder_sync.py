@@ -1,0 +1,425 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from knowgate.domain.models import (
+    DocumentCreateRequest,
+    DocumentPatchRequest,
+    DocumentStatus,
+    KnowledgeTier,
+)
+from knowgate.services.jev_classifier import (
+    DocumentClassificationRecommendation,
+    KnowGateJevClassifier,
+)
+from knowgate.services.knowledge_service import KnowledgeService
+
+DEFAULT_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".obsidian",
+        ".trash",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----")
+_H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
+
+
+class SyncFileResult(BaseModel):
+    path: str
+    action: str  # created | updated | unchanged | archived | skipped_ignored | skipped_security | skipped_outside_root
+    title: str | None = None
+    tier: str | None = None
+    chunk_count: int = 0
+    reason: str | None = None
+    recommendation: DocumentClassificationRecommendation | None = None
+
+
+class FolderSyncReport(BaseModel):
+    root_dir: str
+    tenant_id: str
+    workspace_id: str
+    dry_run: bool
+    created: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    archived: int = 0
+    skipped: int = 0
+    files: list[SyncFileResult] = Field(default_factory=list)
+
+
+class FrontmatterParseError(ValueError):
+    """YAML frontmatter 파싱 실패 시 Fail-Closed로 문서를 건너뛰기 위한 예외."""
+
+
+def parse_markdown_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
+    """Obsidian/Markdown YAML frontmatter(--- ... ---) 표준 `yaml.safe_load` 파서."""
+    normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not re.match(r"^---[ \t]*\n", normalized):
+        return {}, normalized
+
+    first_nl = normalized.index("\n")
+    rest = normalized[first_nl + 1 :]
+    end_match = re.search(r"(?m)^---[ \t]*$", rest)
+    if not end_match:
+        raise FrontmatterParseError("Unterminated YAML frontmatter (missing closing '---')")
+
+    fm_block = rest[: end_match.start()]
+    after_end = end_match.end()
+    body = rest[after_end + 1 :] if after_end < len(rest) and rest[after_end] == "\n" else rest[after_end:]
+
+    try:
+        loaded = yaml.safe_load(fm_block)
+    except yaml.YAMLError as exc:
+        raise FrontmatterParseError(f"Invalid YAML frontmatter: {exc}") from exc
+
+    if loaded is None:
+        return {}, body
+    if not isinstance(loaded, dict):
+        raise FrontmatterParseError("YAML frontmatter root must be a mapping")
+    return loaded, body
+
+
+def _extract_title(meta: dict[str, Any], body: str, rel_path: Path) -> str:
+    if isinstance(meta.get("title"), str) and meta["title"].strip():
+        return meta["title"].strip()
+    m = _H1_RE.search(body)
+    if m and m.group(1).strip():
+        return m.group(1).strip()
+    return rel_path.stem
+
+
+def _extract_scope_labels(meta: dict[str, Any], default_scope: dict[str, str]) -> dict[str, str]:
+    merged = dict(default_scope)
+    if "scope_labels" in meta and meta["scope_labels"] is not None:
+        raw_scope = meta["scope_labels"]
+        if not isinstance(raw_scope, dict):
+            raise FrontmatterParseError("scope_labels must be a YAML mapping")
+        for k, v in raw_scope.items():
+            if not isinstance(k, str) or not k.strip() or isinstance(v, (dict, list)) or v is None:
+                raise FrontmatterParseError(f"Invalid scope_labels entry: {k!r}")
+            val_str = str(v).strip()
+            if val_str:
+                merged[k.strip()] = val_str
+    raw_domain = meta.get("domain")
+    if isinstance(raw_domain, str) and raw_domain.strip() and "domain" not in merged:
+        merged["domain"] = raw_domain.strip()
+    return merged
+
+
+def _compute_sync_sha(
+    *,
+    title: str,
+    tier: KnowledgeTier,
+    owner_id: str,
+    allowed_roles: list[str],
+    scope_labels: dict[str, str],
+    status: DocumentStatus,
+    doc_version: str,
+    body: str,
+) -> str:
+    payload = json.dumps(
+        {
+            "title": title,
+            "tier": tier.value,
+            "owner_id": owner_id,
+            "allowed_roles": sorted(allowed_roles),
+            "scope_labels": dict(sorted(scope_labels.items())),
+            "status": status.value,
+            "doc_version": doc_version,
+            "body": body,
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return f"sync-sha256:{digest}"
+
+
+def sync_markdown_folder(
+    knowledge_service: KnowledgeService,
+    root_dir: str | Path,
+    *,
+    owner_id: str = "dev_minsu",
+    default_tier: KnowledgeTier = KnowledgeTier.PERSONAL,
+    default_roles: list[str] | None = None,
+    default_scope_labels: dict[str, str] | None = None,
+    tenant_id: str = "default",
+    workspace_id: str = "eng-ops",
+    allow_frontmatter_tier: bool = False,
+    prune: bool = False,
+    dry_run: bool = False,
+    recommend: bool = False,
+    jev_classifier: KnowGateJevClassifier | None = None,
+) -> FolderSyncReport:
+    """로컬 폴더 / Obsidian Vault의 Markdown(.md) 문서를 KnowGate에 멱등 동기화한다.
+
+    Fail-Closed 불변식:
+    - 기본 계층은 `personal`이며 `allow_frontmatter_tier=True`가 아니면 frontmatter로 공용 계층 승격 불가
+    - 루트 폴더 밖을 가리키는 심볼릭 링크와 PEM 개인키가 포함된 파일은 자동 제외
+    - `--prune`은 해당 `root_dir`(`source_type == "local_sync"`, `linked_repo == str(root_resolved)`)가 만든 문서만 아카이브
+    """
+    root_path = Path(root_dir).expanduser().resolve()
+    if not root_path.exists() or not root_path.is_dir():
+        raise FileNotFoundError(f"Sync directory not found: {root_path}")
+
+    root_key = str(root_path)
+    base_roles = [r.strip() for r in (default_roles or []) if r.strip()]
+    base_scope = dict(default_scope_labels or {})
+
+    existing_docs = [
+        d
+        for d in knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
+        if d.source_type == "local_sync" and d.linked_repo == root_key and d.status == DocumentStatus.ACTIVE
+    ]
+    existing_by_path: dict[str, list[Any]] = {}
+    for d in existing_docs:
+        existing_by_path.setdefault(d.source_filename, []).append(d)
+
+    report = FolderSyncReport(
+        root_dir=root_key,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        dry_run=dry_run,
+    )
+    seen_active_paths: set[str] = set()
+
+    candidates: list[Path] = []
+    for path in sorted(root_path.rglob("*")):
+        rel_parts = path.relative_to(root_path).parts
+        if any(part in DEFAULT_SKIP_DIRS or part.startswith(".") for part in rel_parts[:-1]):
+            continue
+        if path.name.startswith("."):
+            continue
+        if path.suffix.lower() not in MARKDOWN_SUFFIXES:
+            continue
+        if not path.is_file():
+            continue
+        candidates.append(path)
+
+    for file_path in candidates:
+        rel_path = file_path.relative_to(root_path)
+        rel_posix = rel_path.as_posix()
+
+        try:
+            resolved_file = file_path.resolve(strict=True)
+            if not resolved_file.is_relative_to(root_path):
+                report.skipped += 1
+                report.files.append(
+                    SyncFileResult(
+                        path=rel_posix,
+                        action="skipped_outside_root",
+                        reason="Symlink points outside sync root",
+                    )
+                )
+                continue
+        except OSError:
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(path=rel_posix, action="skipped_outside_root", reason="Unreadable path")
+            )
+            continue
+
+        raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+        if _PRIVATE_KEY_RE.search(raw_text):
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_security",
+                    reason="Contains PEM private key block",
+                )
+            )
+            continue
+
+        try:
+            meta, body = parse_markdown_frontmatter(raw_text)
+        except FrontmatterParseError as exc:
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_invalid_frontmatter",
+                    reason=str(exc),
+                )
+            )
+            continue
+
+        if meta.get("knowgate_ignore") is True or not body.strip():
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_ignored",
+                    reason="knowgate_ignore=true or empty body",
+                )
+            )
+            continue
+
+        title = _extract_title(meta, body, rel_path)
+        tier = default_tier
+        if allow_frontmatter_tier and isinstance(meta.get("tier"), str):
+            try:
+                tier = KnowledgeTier(meta["tier"].strip().lower())
+            except ValueError:
+                tier = default_tier
+
+        raw_roles = meta.get("allowed_roles")
+        if isinstance(raw_roles, list) and all(isinstance(r, str) for r in raw_roles):
+            roles = [r.strip() for r in raw_roles if r.strip()]
+        else:
+            roles = list(base_roles)
+
+        try:
+            scope_labels = _extract_scope_labels(meta, base_scope)
+        except FrontmatterParseError as exc:
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_invalid_frontmatter",
+                    title=title,
+                    tier=tier.value,
+                    reason=str(exc),
+                )
+            )
+            continue
+        doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
+
+        status = DocumentStatus.ACTIVE
+        if isinstance(meta.get("status"), str):
+            try:
+                status = DocumentStatus(meta["status"].strip().lower())
+            except ValueError:
+                status = DocumentStatus.ACTIVE
+
+        if status != DocumentStatus.ACTIVE:
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_ignored",
+                    title=title,
+                    tier=tier.value,
+                    reason=f"frontmatter status={status.value}",
+                )
+            )
+            continue
+
+        seen_active_paths.add(rel_posix)
+        sync_sha = _compute_sync_sha(
+            title=title,
+            tier=tier,
+            owner_id=owner_id,
+            allowed_roles=roles,
+            scope_labels=scope_labels,
+            status=status,
+            doc_version=doc_version,
+            body=body,
+        )
+
+        prev_docs = existing_by_path.get(rel_posix, [])
+        if len(prev_docs) == 1 and prev_docs[0].verified_commit_sha == sync_sha:
+            report.unchanged += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="unchanged",
+                    title=title,
+                    tier=tier.value,
+                )
+            )
+            continue
+
+        action = "updated" if prev_docs else "created"
+        recommendation: DocumentClassificationRecommendation | None = None
+        if recommend and jev_classifier is not None:
+            try:
+                recommendation = jev_classifier.recommend_document_classification(
+                    title=title,
+                    excerpt=body,
+                    source_hint=rel_posix,
+                )
+            except Exception:
+                recommendation = DocumentClassificationRecommendation(source="fallback:classifier_error")
+
+        chunk_count = 0
+        if not dry_run:
+            req = DocumentCreateRequest(
+                title=title,
+                content=body,
+                tier=tier,
+                owner_id=owner_id,
+                allowed_roles=roles,
+                scope_labels=scope_labels,
+                status=status,
+                doc_version=doc_version,
+                workspace_id=workspace_id,
+                tenant_id=tenant_id,
+                source_type="local_sync",
+                source_filename=rel_posix,
+                linked_repo=root_key,
+                linked_paths=[rel_posix],
+                verified_commit_sha=sync_sha,
+            )
+            # 새 버전 색인이 성공한 뒤에만 이전 버전을 아카이브해 임베딩 실패 시 기존 문서 유실 방지
+            _, chunk_count = knowledge_service.ingest_document(req)
+            for old_doc in prev_docs:
+                knowledge_service.patch_document(
+                    old_doc.id,
+                    DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                )
+
+        if action == "created":
+            report.created += 1
+        else:
+            report.updated += 1
+
+        report.files.append(
+            SyncFileResult(
+                path=rel_posix,
+                action=action,
+                title=title,
+                tier=tier.value,
+                chunk_count=chunk_count,
+                recommendation=recommendation,
+            )
+        )
+
+    if prune:
+        for rel_posix, prev_docs in sorted(existing_by_path.items()):
+            if rel_posix in seen_active_paths:
+                continue
+            for old_doc in prev_docs:
+                if not dry_run:
+                    knowledge_service.patch_document(
+                        old_doc.id,
+                        DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                    )
+                report.archived += 1
+                report.files.append(
+                    SyncFileResult(
+                        path=rel_posix,
+                        action="archived",
+                        title=old_doc.title,
+                        tier=old_doc.tier.value,
+                        reason="Removed or ignored on disk (--prune)",
+                    )
+                )
+
+    return report
