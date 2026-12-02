@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     agy_cli_bin: str = "agy"
     agy_cli_model: str = ""
 
+    # Pure TypeSafe Jev System One API (OMP·커스텀 분류 프리셋 비의존)
+    jev_api_key: str = ""
+    typesafe_api_key: str = ""  # JEV_API_KEY 미설정 시 TYPESAFE_API_KEY 폴백 지원
+    jev_api_url: str = "https://api.typesafe.ai/v1/systemone"
+    jev_model: str = "jev-latest"
+    jev_timeout: float = 5.0
+
     knowgate_rerank_threshold: float = 0.28
     knowgate_top_k: int = 5
     knowgate_auto_seed: bool = True

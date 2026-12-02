@@ -6,10 +6,21 @@ from knowgate.adapters.ai.deterministic import (
     DeterministicRerankerAdapter,
 )
 from knowgate.adapters.ai.gemini import GeminiChatAdapter, GeminiEmbeddingAdapter
+from knowgate.adapters.ai.jev_client import JevSystemOneClient
 from knowgate.adapters.ai.local_cli import AntigravityCLIChatAdapter, ClaudeCLIChatAdapter
 from knowgate.adapters.ai.openai_compat import OpenAICompatibleChatAdapter
 from knowgate.config import Settings
 from knowgate.domain.ports import ChatModelPort, EmbeddingPort, RerankerPort
+
+
+def build_jev_client(cfg: Settings) -> JevSystemOneClient:
+    """순수 TypeSafe Jev System One API 클라이언트 조립."""
+    return JevSystemOneClient(
+        api_key=cfg.jev_api_key or cfg.typesafe_api_key,
+        api_url=cfg.jev_api_url,
+        model=cfg.jev_model,
+        timeout=cfg.jev_timeout,
+    )
 
 
 def build_ai_ports(cfg: Settings) -> tuple[EmbeddingPort, RerankerPort, ChatModelPort]:
