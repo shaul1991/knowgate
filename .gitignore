@@ -8,3 +8,6 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+# 인스턴스 프로필(.env.personal 등)에는 개인·조직 식별 값이 들어가므로 커밋하지 않는다
+.env.*
+!.env.example

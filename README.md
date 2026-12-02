@@ -28,6 +28,25 @@ cp .env.example .env
 docker compose up --build
 ```
 
+## 인스턴스 프로필 (개인용·회사용 분리)
+
+한 코드로 여러 인스턴스를 띄울 때는 DB와 신원 기본값을 인스턴스 프로필 파일에 둡니다. 프로필 파일(`.env.*`)은 git에서 무시됩니다.
+
+```bash
+# .env.personal (예시 값)
+KNOWGATE_STORAGE_BACKEND=postgres
+KNOWGATE_DATABASE_URL=postgresql://knowgate_app:knowgate_app@localhost:5439/knowgate_personal
+KNOWGATE_DEFAULT_TENANT=personal
+KNOWGATE_DEFAULT_WORKSPACE=main
+KNOWGATE_DEFAULT_USER=alice
+
+# CLI: --owner/--workspace/--tenant를 생략하면 프로필 값을 사용
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync ~/notes --prune
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate status
+```
+
+stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 도구 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
+
 ## 핵심 API 엔드포인트
 - `POST /api/v1/ask` — 질의 실행 (`X-Demo-User`, `X-Demo-Roles` 헤더로 역할 전환)
 - `POST /api/v1/documents` — 문서 등록 및 Contextual 청킹·인덱싱

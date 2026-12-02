@@ -1,17 +1,46 @@
 from __future__ import annotations
 
+import copy
 import json
 import sys
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from knowgate.domain.models import KnowledgeTier, Principal
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 
+if TYPE_CHECKING:
+    from knowgate.config import Settings
+
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
-TOOLS_SPEC = [
+
+@dataclass(frozen=True)
+class IdentityDefaults:
+    """도구 인자를 생략했을 때 쓰는 인스턴스 신원 기본값.
+
+    - 인자로 명시한 값이 이 기본값보다 우선한다.
+    - token 모드/HTTP 경계에서 주입되는 caller_user·caller_roles·caller_tenant는 인자와 기본값보다 항상 우선한다.
+    - 기본 생성값은 데모 시드(eng_ops) 시나리오와 같다.
+    """
+
+    tenant_id: str = "default"
+    workspace_id: str = "eng-ops"
+    user_id: str = "dev_minsu"
+    roles: tuple[str, ...] = ("dev_general",)
+
+    @classmethod
+    def from_settings(cls, cfg: Settings) -> IdentityDefaults:
+        return cls(
+            tenant_id=cfg.knowgate_default_tenant,
+            workspace_id=cfg.knowgate_default_workspace,
+            user_id=cfg.knowgate_default_user,
+            roles=tuple(cfg.default_roles_list()),
+        )
+
+_BASE_TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "ask_knowgate",
         "description": "Query KnowGate internal Work AI with ABAC role permissions and AND scope_labels context matching. Returns grounded answer, citations, drift warnings, or neutral abstention.",
@@ -61,12 +90,37 @@ TOOLS_SPEC = [
 ]
 
 
+def build_tools_spec(defaults: IdentityDefaults) -> list[dict[str, Any]]:
+    """tools/list 스키마의 신원 기본값을 인스턴스 설정에 맞춘다(원본 스키마는 변경하지 않음)."""
+    spec = copy.deepcopy(_BASE_TOOLS_SPEC)
+    for tool in spec:
+        props = tool["inputSchema"].get("properties", {})
+        if "user_id" in props:
+            props["user_id"]["default"] = defaults.user_id
+        if "roles" in props:
+            props["roles"]["default"] = list(defaults.roles)
+        if "workspace_id" in props:
+            props["workspace_id"]["default"] = defaults.workspace_id
+    return spec
+
+
+# 하위 호환: 데모 기본값 기준 스키마
+TOOLS_SPEC = build_tools_spec(IdentityDefaults())
+
+
 class KnowGateMCPAdapter:
     """얇은 MCP Delivery Adapter: 비즈니스 로직 없이 AskService/KnowledgeService에 위임."""
 
-    def __init__(self, ask_service: AskService, knowledge_service: KnowledgeService) -> None:
+    def __init__(
+        self,
+        ask_service: AskService,
+        knowledge_service: KnowledgeService,
+        defaults: IdentityDefaults | None = None,
+    ) -> None:
         self.ask_service = ask_service
         self.knowledge_service = knowledge_service
+        self.defaults = defaults or IdentityDefaults()
+        self._tools_spec = build_tools_spec(self.defaults)
 
     def handle_jsonrpc(
         self,
@@ -118,7 +172,7 @@ class KnowGateMCPAdapter:
             )
 
         if method == "tools/list":
-            return self._ok(req_id, {"tools": TOOLS_SPEC})
+            return self._ok(req_id, {"tools": self._tools_spec})
 
         if method == "tools/call":
             if not isinstance(params, dict):
@@ -173,7 +227,8 @@ class KnowGateMCPAdapter:
         }
 
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        tenant_id = str(args.get("tenant_id", "default"))
+        d = self.defaults
+        tenant_id = str(args.get("tenant_id", d.tenant_id))
 
         if name == "ask_knowgate":
             query = args.get("query")
@@ -184,22 +239,22 @@ class KnowGateMCPAdapter:
                 isinstance(k, str) and isinstance(v, str) for k, v in context.items()
             ):
                 raise ValueError("context must be an object of string key-values")
-            roles = args.get("roles", ["dev_general"])
+            roles = args.get("roles", list(d.roles))
             if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
                 raise ValueError("roles must be a list of strings")
             principal = Principal(
-                user_id=str(args.get("user_id", "dev_minsu")),
+                user_id=str(args.get("user_id", d.user_id)),
                 roles=roles,
                 tenant_id=tenant_id,
-                workspace_id=str(args.get("workspace_id", "eng-ops")),
+                workspace_id=str(args.get("workspace_id", d.workspace_id)),
                 context=context,
             )
             res = self.ask_service.ask(principal, query)
             return res.model_dump(mode="json")
 
         if name == "list_knowgate_documents":
-            user_id = str(args.get("user_id", "dev_minsu"))
-            roles = args.get("roles", ["dev_general"])
+            user_id = str(args.get("user_id", d.user_id))
+            roles = args.get("roles", list(d.roles))
             if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
                 raise ValueError("roles must be a list of strings")
             context = args.get("context", {})
@@ -209,7 +264,7 @@ class KnowGateMCPAdapter:
                 raise ValueError("context must be an object of string key-values")
             docs = self.knowledge_service.list_documents(
                 tenant_id=tenant_id,
-                workspace_id=str(args.get("workspace_id", "eng-ops")),
+                workspace_id=str(args.get("workspace_id", d.workspace_id)),
             )
             visible = []
             for d in docs:
@@ -224,8 +279,8 @@ class KnowGateMCPAdapter:
             return {"documents": [d.model_dump(mode="json") for d in visible]}
 
         if name == "verify_knowgate_document":
-            user_id = str(args.get("user_id", "dev_minsu"))
-            roles = args.get("roles", ["dev_general"])
+            user_id = str(args.get("user_id", d.user_id))
+            roles = args.get("roles", list(d.roles))
             if not isinstance(roles, list) or "sec_admin" not in roles:
                 raise PermissionError("Admin role (sec_admin) required to verify documents")
             doc_id_raw = args.get("document_id")
@@ -258,7 +313,11 @@ def run_stdio() -> None:
 
     cfg = get_settings()
     app = create_app(cfg)
-    adapter = KnowGateMCPAdapter(app.state.ask_service, app.state.knowledge_service)
+    adapter = KnowGateMCPAdapter(
+        app.state.ask_service,
+        app.state.knowledge_service,
+        defaults=IdentityDefaults.from_settings(cfg),
+    )
 
     caller_user: str | None = None
     caller_roles: list[str] | None = None
