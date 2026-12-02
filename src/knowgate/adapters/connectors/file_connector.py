@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from knowgate.domain.models import ChunkRecord, DocumentRecord
-from knowgate.domain.ports import EmbeddingPort
+from knowgate.domain.ports import EmbeddingPort, embed_for_document
 
 HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
 
@@ -58,7 +58,7 @@ class MarkdownFileConnector:
                     page_number=idx + 1,
                     raw_text=raw_text,
                     contextual_text=contextual_text,
-                    embedding=embedder.embed(contextual_text),
+                    embedding=embed_for_document(embedder, contextual_text),
                     embedding_model=embedder.model_id,
                     tier=doc.tier,
                     owner_id=doc.owner_id,

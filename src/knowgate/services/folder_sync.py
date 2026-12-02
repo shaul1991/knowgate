@@ -132,9 +132,12 @@ def _compute_sync_sha(
     status: DocumentStatus,
     doc_version: str,
     body: str,
+    embedding_model: str = "",
 ) -> str:
+    # 임베딩 모델(공간)이 바뀌면 내용이 같아도 다시 임베딩하도록 판정 해시에 포함한다.
     payload = json.dumps(
         {
+            "embedding_model": embedding_model,
             "title": title,
             "tier": tier.value,
             "owner_id": owner_id,
@@ -181,6 +184,8 @@ def sync_markdown_folder(
     root_key = str(root_path)
     base_roles = [r.strip() for r in (default_roles or []) if r.strip()]
     base_scope = dict(default_scope_labels or {})
+    # 임베딩 공간 식별자(모델·taskType 포함). 바뀌면 내용이 같아도 재임베딩 대상이 된다.
+    embedding_model_id = str(getattr(getattr(knowledge_service, "embedder", None), "model_id", "") or "")
 
     existing_docs = [
         d
@@ -323,6 +328,7 @@ def sync_markdown_folder(
 
         seen_active_paths.add(rel_posix)
         sync_sha = _compute_sync_sha(
+            embedding_model=embedding_model_id,
             title=title,
             tier=tier,
             owner_id=owner_id,

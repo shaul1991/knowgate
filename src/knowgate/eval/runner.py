@@ -15,6 +15,7 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository, _cosine
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
 from knowgate.domain.models import DocumentCreateRequest, Principal
+from knowgate.domain.ports import embed_for_query
 from knowgate.eval.dataset import EvalCase, GateConfig, load_eval_suite
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
@@ -42,7 +43,7 @@ def _run_naive_baseline(
     case: EvalCase,
 ) -> tuple[bool, str | None]:
     """Baseline A: 권한 무시 · Scope 무시 · Deprecated 미배제 · 기권 없는 Naive Vector RAG."""
-    q_vec = embedder.embed(case.query)
+    q_vec = embed_for_query(embedder, case.query)
     scored = [(ch, _cosine(q_vec, ch.embedding)) for ch in repo._chunks.values()]
     scored.sort(key=lambda x: x[1], reverse=True)
     top = scored[:3]

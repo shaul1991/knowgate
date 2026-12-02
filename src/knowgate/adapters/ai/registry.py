@@ -31,6 +31,7 @@ def build_ai_ports(cfg: Settings) -> tuple[EmbeddingPort, RerankerPort, ChatMode
             api_key=cfg.gemini_api_key,
             embed_model=cfg.gemini_embed_model,
             embed_dim=cfg.gemini_embed_dim,
+            task_types=cfg.gemini_embed_task_types,
         )
     else:
         embedder = DeterministicEmbeddingAdapter(dim=cfg.gemini_embed_dim)

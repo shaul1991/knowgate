@@ -19,6 +19,7 @@ from knowgate.domain.ports import (
     KnowledgeRepositoryPort,
     RerankerPort,
     ToolRegistryPort,
+    embed_for_query,
 )
 from knowgate.services.jev_classifier import KnowGateJevClassifier, QueryIntent, QueryIntentResult
 from knowgate.services.prompt_builder import build_grounded_chat_request
@@ -180,7 +181,7 @@ class AskService:
 
         # 2. Embed + RLS Pre-filtered Hybrid Search (with Embedding Space Guard)
         t_emb0 = time.perf_counter()
-        q_vec = self.embedder.embed(query)
+        q_vec = embed_for_query(self.embedder, query)
         embed_ms = round((time.perf_counter() - t_emb0) * 1000, 2)
 
         t_ret0 = time.perf_counter()

@@ -33,6 +33,8 @@ class Settings(BaseSettings):
     gemini_chat_model: str = "gemini-2.5-flash"
     gemini_embed_model: str = "gemini-embedding-001"
     gemini_embed_dim: int = 768
+    # 검색 최적화 taskType(질의 RETRIEVAL_QUERY / 문서 RETRIEVAL_DOCUMENT). 바꾸면 임베딩 공간이 달라져 재색인 필요
+    gemini_embed_task_types: bool = True
 
     # OpenAI-Compatible (OpenAI / OpenRouter / vLLM / Ollama)
     openai_api_key: str = ""

@@ -17,7 +17,13 @@ from knowgate.domain.models import (
 
 
 class EmbeddingPort(Protocol):
-    """Port 5A: 벤더 독립 임베딩 포트 (Gemini / OpenAI / Local BGE / Deterministic)."""
+    """Port 5A: 벤더 독립 임베딩 포트 (Gemini / OpenAI / Local BGE / Deterministic).
+
+    검색용 비대칭 임베딩(질의·문서를 다르게 인코딩)을 지원하는 어댑터는 선택적으로
+    `embed_query(text)`·`embed_document(text)`를 구현한다. 이때 `model_id`는 대칭 임베딩과
+    다른 값이어야 임베딩 공간 가드가 서로 섞인 인덱스를 차단한다.
+    호출 측은 `embed_for_query`/`embed_for_document`를 사용한다(미구현 어댑터는 `embed`로 대체).
+    """
 
     @property
     def model_id(self) -> str: ...
@@ -26,6 +32,18 @@ class EmbeddingPort(Protocol):
     def dimension(self) -> int: ...
 
     def embed(self, text: str) -> list[float]: ...
+
+
+def embed_for_query(embedder: EmbeddingPort, text: str) -> list[float]:
+    """검색 질의 임베딩. 어댑터가 질의 전용 메서드를 제공하면 사용하고, 없으면 embed()."""
+    fn = getattr(embedder, "embed_query", None)
+    return fn(text) if callable(fn) else embedder.embed(text)
+
+
+def embed_for_document(embedder: EmbeddingPort, text: str) -> list[float]:
+    """색인할 문서 청크 임베딩. 어댑터가 문서 전용 메서드를 제공하면 사용하고, 없으면 embed()."""
+    fn = getattr(embedder, "embed_document", None)
+    return fn(text) if callable(fn) else embedder.embed(text)
 
 
 class RerankerPort(Protocol):

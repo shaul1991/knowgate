@@ -6,6 +6,9 @@ from knowgate.domain.models import ChatRequest, ChatResponse
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
+# taskType 사용 시 임베딩 공간 식별자 접미사 (taskType 없는 기존 벡터와 섞이지 않도록 가드가 구분)
+RETRIEVAL_TASK_SUFFIX = "+retrieval-task"
+
 
 class GeminiEmbeddingAdapter:
     """Port 5A 구현체: Google Gemini Embedding API (순수 임베딩 호출만 담당)."""
@@ -16,6 +19,7 @@ class GeminiEmbeddingAdapter:
         embed_model: str = "gemini-embedding-001",
         embed_dim: int = 768,
         timeout: float = 30.0,
+        task_types: bool = True,
     ) -> None:
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiEmbeddingAdapter")
@@ -23,23 +27,38 @@ class GeminiEmbeddingAdapter:
         self._model_id = embed_model
         self._dim = embed_dim
         self.timeout = timeout
+        # 검색 최적화 taskType: 질의 RETRIEVAL_QUERY, 문서 RETRIEVAL_DOCUMENT
+        self._task_types = task_types
 
     @property
     def model_id(self) -> str:
-        return self._model_id
+        """임베딩 공간 식별자. taskType 사용 여부가 다르면 다른 공간으로 본다."""
+        return f"{self._model_id}{RETRIEVAL_TASK_SUFFIX}" if self._task_types else self._model_id
 
     @property
     def dimension(self) -> int:
         return self._dim
 
     def embed(self, text: str) -> list[float]:
+        """방향을 지정하지 않은 호출. taskType 사용 시 문서 임베딩과 같은 공간을 쓴다."""
+        return self._embed(text, "RETRIEVAL_DOCUMENT" if self._task_types else None)
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._embed(text, "RETRIEVAL_QUERY" if self._task_types else None)
+
+    def embed_document(self, text: str) -> list[float]:
+        return self._embed(text, "RETRIEVAL_DOCUMENT" if self._task_types else None)
+
+    def _embed(self, text: str, task_type: str | None) -> list[float]:
         url = f"{GEMINI_BASE_URL}/models/{self._model_id}:embedContent"
         headers = {"x-goog-api-key": self.api_key, "Content-Type": "application/json"}
-        payload = {
+        payload: dict = {
             "model": f"models/{self._model_id}",
             "content": {"parts": [{"text": text}]},
             "outputDimensionality": self._dim,
         }
+        if task_type:
+            payload["taskType"] = task_type
         with httpx.Client(timeout=self.timeout) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
