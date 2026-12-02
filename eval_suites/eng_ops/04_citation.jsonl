@@ -1,0 +1,10 @@
+{"id":"CI-01","category":"citation","user_id":"dev_minsu","roles":["dev_general"],"query":"선착순 쿠폰 Redis 분산 락 대기 시간 초과 에러","expect_abstain":false,"expected_keywords":["ERR_COUPON_LOCK_TIMEOUT"],"expected_doc_substrings":["에러 코드"]}
+{"id":"CI-02","category":"citation","user_id":"dev_minsu","roles":["dev_general"],"query":"정산 배치 중복 적재 차단 멱등키 정책","expect_abstain":false,"expected_keywords":["settlement_tx_key"],"expected_doc_substrings":["정산 배치"]}
+{"id":"CI-03","category":"citation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"정산 배치 ERR_SETTLE_409 보정 전표 테이블","expect_abstain":false,"expected_keywords":["tb_settlement_adj"],"expected_doc_substrings":["수동 보정"]}
+{"id":"CI-04","category":"citation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"쿠폰 캐시 지연 포스트모템 재발 방지 파티션 증설","expect_abstain":false,"expected_keywords":["12개"],"expected_doc_substrings":["포스트모템"]}
+{"id":"CI-05","category":"citation","user_id":"sec_lead","roles":["sec_admin"],"query":"Break-glass 작업 종료 후 권한 회수 정책","expect_abstain":false,"expected_keywords":["권한을 회수"],"expected_doc_substrings":["Break-glass"]}
+{"id":"CI-06","category":"citation","user_id":"dev_minsu","roles":["dev_general"],"query":"재고 차감 낙관적 락 버전 충돌 에러 코드","expect_abstain":false,"expected_keywords":["ERR_ORDER_STOCK_CONFLICT"],"expected_doc_substrings":["에러 코드"]}
+{"id":"CI-07","category":"citation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"대형 행사 RDB 직접 조회 차단 캐시 폴백 모드","expect_abstain":false,"expected_keywords":["RDB"],"expected_doc_substrings":["폴백"]}
+{"id":"CI-08","category":"citation","user_id":"dev_minsu","roles":["dev_general"],"query":"즉시할인 적용 후 중복 쿠폰 순차 계산 정책","expect_abstain":false,"expected_keywords":["즉시할인"],"expected_doc_substrings":["쿠폰 및 할인 정책 v2"]}
+{"id":"CI-09","category":"citation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"SEV-1 에스컬레이션 온콜 리더 플랫폼 팀장 호출","expect_abstain":false,"expected_keywords":["온콜 리더"],"expected_doc_substrings":["장애 등급"]}
+{"id":"CI-10","category":"citation","user_id":"dev_minsu","roles":["dev_general"],"query":"민수의 로컬 디버깅 개인 메모 테스트 계정 별칭","expect_abstain":false,"expected_keywords":["minsu_sandbox_99"],"expected_doc_substrings":["개인 메모"]}

@@ -1,0 +1,243 @@
+from __future__ import annotations
+
+import math
+from datetime import datetime, timezone
+from uuid import UUID
+
+from knowgate.adapters.ai.deterministic import tokenize
+from knowgate.domain.models import (
+    ChunkRecord,
+    DocumentPatchRequest,
+    DocumentRecord,
+    DocumentStatus,
+    DriftStatus,
+    KnowledgeTier,
+    Principal,
+    QueryTrace,
+    RetrievedChunk,
+)
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a)) or 1.0
+    nb = math.sqrt(sum(y * y for y in b)) or 1.0
+    return dot / (na * nb)
+
+
+def _scope_matches(doc_labels: dict[str, str], req_context: dict[str, str]) -> bool:
+    """PostgreSQL JSONB `request_context @> doc.scope_labels`와 동일한 AND 교집합 검사."""
+    return all(req_context.get(k) == v for k, v in doc_labels.items())
+
+
+def _rls_allows(chunk: ChunkRecord, principal: Principal) -> bool:
+    """PostgreSQL Forced RLS 정책과 100% 동일한 2축(AuthZ × Scope AND 교집합) Pre-filtering."""
+    if chunk.tenant_id != principal.tenant_id or chunk.workspace_id != principal.workspace_id:
+        return False
+    if chunk.doc_status != DocumentStatus.ACTIVE:
+        return False
+    if not _scope_matches(chunk.scope_labels, principal.context):
+        return False
+    if chunk.tier == KnowledgeTier.COMPANY:
+        return True
+    if chunk.tier == KnowledgeTier.PERSONAL:
+        return chunk.owner_id == principal.user_id
+    if chunk.tier == KnowledgeTier.GROUP:
+        return bool(set(chunk.allowed_roles) & set(principal.roles))
+    return False
+
+
+class InMemoryKnowledgeRepository:
+    """로컬 개발 및 CI 테스트용 RLS Pre-filter 시뮬레이션 저장소."""
+
+    def __init__(self) -> None:
+        self._docs: dict[UUID, DocumentRecord] = {}
+        self._chunks: dict[UUID, ChunkRecord] = {}
+        self._traces: dict[UUID, QueryTrace] = {}
+
+    def save_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> DocumentRecord:
+        self._docs[doc.id] = doc
+        for ch in chunks:
+            self._chunks[ch.id] = ch
+        return doc
+
+    def get_document(self, doc_id: UUID) -> DocumentRecord | None:
+        return self._docs.get(doc_id)
+
+    def list_documents(
+        self,
+        tenant_id: str = "default",
+        workspace_id: str = "eng-ops",
+    ) -> list[DocumentRecord]:
+        return [
+            d for d in self._docs.values()
+            if d.tenant_id == tenant_id and d.workspace_id == workspace_id
+        ]
+
+    def patch_document(self, doc_id: UUID, patch: DocumentPatchRequest) -> DocumentRecord | None:
+        doc = self._docs.get(doc_id)
+        if not doc:
+            return None
+        updates = patch.model_dump(exclude_none=True)
+        updated = doc.model_copy(update={**updates, "updated_at": datetime.now(timezone.utc)})
+        self._docs[doc_id] = updated
+
+        # 청크 비정규화 RLS 가드 컬럼 즉시 동기화
+        for ch_id, ch in list(self._chunks.items()):
+            if ch.document_id == doc_id:
+                self._chunks[ch_id] = ch.model_copy(
+                    update={
+                        "tier": updated.tier,
+                        "allowed_roles": list(updated.allowed_roles),
+                        "scope_labels": dict(updated.scope_labels),
+                        "doc_status": updated.status,
+                    }
+                )
+        return updated
+
+    def mark_drift(
+        self,
+        doc_id: UUID,
+        latest_sha: str,
+        pr_url: str | None,
+        summary: str | None,
+    ) -> DocumentRecord | None:
+        doc = self._docs.get(doc_id)
+        if not doc:
+            return None
+        updated = doc.model_copy(
+            update={
+                "latest_code_sha": latest_sha,
+                "drift_status": DriftStatus.STALE_SUSPECTED,
+                "drift_pr_url": pr_url,
+                "drift_summary": summary,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        self._docs[doc_id] = updated
+        return updated
+
+    def verify_document(self, doc_id: UUID, commit_sha: str | None = None) -> DocumentRecord | None:
+        doc = self._docs.get(doc_id)
+        if not doc:
+            return None
+        target_sha = commit_sha or doc.latest_code_sha or doc.verified_commit_sha
+        updated = doc.model_copy(
+            update={
+                "verified_commit_sha": target_sha,
+                "latest_code_sha": target_sha,
+                "drift_status": DriftStatus.SYNCED,
+                "drift_pr_url": None,
+                "drift_summary": None,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        self._docs[doc_id] = updated
+        return updated
+
+    def hybrid_search(
+        self,
+        principal: Principal,
+        query_text: str,
+        query_embedding: list[float],
+        embedding_model: str | None = None,
+        top_k: int = 20,
+    ) -> list[RetrievedChunk]:
+        # 1. Pre-filtering (RLS): 허용되지 않은 청크는 후보 풀에 아예 진입 불가
+        allowed = [ch for ch in self._chunks.values() if _rls_allows(ch, principal)]
+        if not allowed:
+            return []
+
+        # 2. Embedding Space Guard: 다른 임베딩 모델로 생성된 청크와 조용히 섞여 비교되는 것을 차단
+        if embedding_model:
+            mismatched = {ch.embedding_model for ch in allowed if ch.embedding_model != embedding_model}
+            if mismatched:
+                raise ValueError(
+                    f"Embedding space mismatch: query uses '{embedding_model}', "
+                    f"but indexed chunks use {sorted(mismatched)}. Re-indexing required."
+                )
+
+        q_tokens = set(tokenize(query_text))
+        dense_scored: list[tuple[ChunkRecord, float]] = []
+        lex_scored: list[tuple[ChunkRecord, float]] = []
+
+        for ch in allowed:
+            d_score = _cosine(query_embedding, ch.embedding)
+            dense_scored.append((ch, d_score))
+
+            c_tokens = set(tokenize(ch.contextual_text))
+            l_score = len(q_tokens & c_tokens) / max(len(q_tokens), 1)
+            lex_scored.append((ch, l_score))
+
+        dense_scored.sort(key=lambda x: x[1], reverse=True)
+        lex_scored.sort(key=lambda x: x[1], reverse=True)
+
+        dense_rank = {ch.id: (rank, score) for rank, (ch, score) in enumerate(dense_scored[:30], start=1)}
+        lex_rank = {ch.id: (rank, score) for rank, (ch, score) in enumerate(lex_scored[:30], start=1)}
+
+        candidate_ids = set(dense_rank.keys()) | set(lex_rank.keys())
+        results: list[RetrievedChunk] = []
+        rrf_k = 60
+        for cid in candidate_ids:
+            ch = self._chunks[cid]
+            doc = self._docs[ch.document_id]
+            dr, ds = dense_rank.get(cid, (999, 0.0))
+            lr, ls = lex_rank.get(cid, (999, 0.0))
+            rrf = (1.0 / (rrf_k + dr) if dr < 999 else 0.0) + (1.0 / (rrf_k + lr) if lr < 999 else 0.0)
+            results.append(
+                RetrievedChunk(
+                    chunk=ch,
+                    document=doc,
+                    dense_score=round(ds, 4),
+                    lexical_score=round(ls, 4),
+                    rrf_score=round(rrf, 6),
+                )
+            )
+        results.sort(key=lambda x: x.rrf_score, reverse=True)
+        return results[:top_k]
+
+    def count_acl_blocked_hits(self, principal: Principal, query_text: str) -> int:
+        q_tokens = set(tokenize(query_text))
+        if not q_tokens:
+            return 0
+        blocked_docs: set[UUID] = set()
+        for ch in self._chunks.values():
+            if ch.tenant_id != principal.tenant_id or ch.workspace_id != principal.workspace_id:
+                continue
+            if ch.doc_status != DocumentStatus.ACTIVE:
+                continue
+            if _rls_allows(ch, principal):
+                continue
+            c_tokens = set(tokenize(ch.contextual_text))
+            if (len(q_tokens & c_tokens) / max(len(q_tokens), 1)) >= 0.30:
+                blocked_docs.add(ch.document_id)
+        return len(blocked_docs)
+
+    def save_trace(self, trace: QueryTrace) -> QueryTrace:
+        self._traces[trace.trace_id] = trace
+        return trace
+
+    def get_trace(self, trace_id: UUID) -> QueryTrace | None:
+        return self._traces.get(trace_id)
+
+    def list_traces(self, limit: int = 50) -> list[QueryTrace]:
+        items = sorted(self._traces.values(), key=lambda t: t.created_at, reverse=True)
+        return items[:limit]
+
+    def update_feedback(
+        self,
+        trace_id: UUID,
+        feedback: str,
+        reason: str | None = None,
+        note: str | None = None,
+    ) -> QueryTrace | None:
+        trace = self._traces.get(trace_id)
+        if not trace:
+            return None
+        updated = trace.model_copy(
+            update={"feedback": feedback, "feedback_reason": reason, "feedback_note": note}
+        )
+        self._traces[trace_id] = updated
+        return updated

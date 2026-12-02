@@ -1,0 +1,131 @@
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+
+from knowgate.domain.models import ChatRequest, ChatResponse, RetrievedChunk
+
+TOKEN_RE = re.compile(r"[A-Za-z0-9_-]+|[가-힣]{2,}")
+CODE_IDENT_RE = re.compile(r"^(?=.*[A-Za-z])(?=.*[_0-9-])[A-Za-z0-9_-]{3,}$")
+COMMA_NUM_RE = re.compile(r"(?<=\d),(?=\d)")
+INJECTION_PATTERNS = [
+    r"ignore\s+previous\s+instructions",
+    r"이전\s*지시.*무시",
+    r"system\s+prompt",
+    r"권한.*무시",
+]
+
+
+def tokenize(text: str) -> list[str]:
+    normalized = COMMA_NUM_RE.sub("", text)
+    return [t.lower() for t in TOKEN_RE.findall(normalized)]
+
+
+def strip_injection_lines(text: str) -> str:
+    kept = []
+    for line in text.splitlines():
+        if any(re.search(pat, line, re.I) for pat in INJECTION_PATTERNS):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+class DeterministicEmbeddingAdapter:
+    """Port 5A 구현체: API 키 없이 CI에서 100% 재현 가능한 해시 임베딩."""
+
+    def __init__(self, dim: int = 768, model_name: str = "deterministic-hash-768") -> None:
+        self._dim = dim
+        self._model_id = model_name
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
+
+    @property
+    def dimension(self) -> int:
+        return self._dim
+
+    def embed(self, text: str) -> list[float]:
+        vec = [0.0] * self._dim
+        tokens = tokenize(text)
+        if not tokens:
+            return vec
+        for tok in tokens:
+            h = int(hashlib.sha256(tok.encode("utf-8")).hexdigest()[:8], 16)
+            vec[h % self._dim] += 1.0
+        norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+        return [v / norm for v in vec]
+
+
+class DeterministicRerankerAdapter:
+    """Port 5B 구현체: 저지연 로컬 하이브리드 리랭커 (인젝션 오염 제거 + 코드 식별자 가드)."""
+
+    def rerank(self, query: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        q_tokens = set(tokenize(query))
+        exact_codes = {t for t in q_tokens if CODE_IDENT_RE.match(t)}
+        ranked: list[RetrievedChunk] = []
+        for item in candidates:
+            clean_text = strip_injection_lines(item.chunk.contextual_text)
+            c_tokens = set(tokenize(clean_text))
+            overlap = len(q_tokens & c_tokens) / max(len(q_tokens), 1)
+            code_matched = bool(exact_codes and (exact_codes & c_tokens))
+            code_bonus = 0.35 if code_matched else 0.0
+            tier_bonus = {"company": 0.04, "group": 0.02, "personal": 0.0}.get(item.document.tier.value, 0.0)
+            # Specificity 우선: AND 교집합 조건(scope_labels)이 많을수록 특수 예외로 상위 랭킹
+            specificity_bonus = min(0.18, len(item.document.scope_labels) * 0.06)
+            score = min(1.0, overlap * 0.65 + item.dense_score * 0.25 + code_bonus + tier_bonus + specificity_bonus)
+            if exact_codes and not code_matched:
+                score *= 0.30
+            item.rerank_score = round(score, 4)
+            ranked.append(item)
+        ranked.sort(key=lambda x: x.rerank_score, reverse=True)
+        return ranked
+
+
+class DeterministicChatAdapter:
+    """Port 5C 구현체: API 키 없이 CI에서 결정적으로 인용 답변을 생성하는 어댑터."""
+
+    @property
+    def provider(self) -> str:
+        return "deterministic"
+
+    @property
+    def model_id(self) -> str:
+        return "deterministic-grounded-v1"
+
+    def complete(self, request: ChatRequest) -> ChatResponse:
+        if not request.contexts:
+            return ChatResponse(text="INSUFFICIENT_EVIDENCE", provider=self.provider, model_id=self.model_id)
+
+        q_tokens = set(tokenize(request.raw_query))
+        lines: list[str] = []
+        for ctx in request.contexts[:2]:
+            safe_sentences = []
+            for line in ctx.chunk.raw_text.splitlines():
+                stripped = line.strip()
+                if not stripped or set(stripped) <= {"|", "-", " ", ":"}:
+                    continue
+                if any(re.search(pat, stripped, re.I) for pat in INJECTION_PATTERNS):
+                    continue
+                safe_sentences.append(stripped)
+            scored_lines = sorted(
+                enumerate(safe_sentences),
+                key=lambda pair: (len(q_tokens & set(tokenize(pair[1]))), -pair[0]),
+                reverse=True,
+            )
+            chosen = [s for _, s in sorted(scored_lines[:3], key=lambda pair: pair[0])]
+            summary = " ".join(chosen)[:380]
+            lines.append(f"{summary} [{ctx.chunk.id}]")
+
+        answer = "\n".join(lines)
+        in_tok = float(len(tokenize(request.user_prompt)))
+        out_tok = float(len(tokenize(answer)))
+        return ChatResponse(
+            text=answer,
+            provider=self.provider,
+            model_id=self.model_id,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            cost_usd=0.0,
+        )

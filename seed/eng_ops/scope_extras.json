@@ -1,0 +1,22 @@
+[
+  {
+    "file": "11_staging_test_exception.md",
+    "title": "스테이징 테스트 전용 부분취소 예외",
+    "tier": "company",
+    "owner_id": "qa-team",
+    "allowed_roles": [],
+    "scope_labels": {"env": "staging", "domain": "payment"},
+    "status": "active",
+    "doc_version": "staging-test"
+  },
+  {
+    "file": "12_bigsmile_prod_exception.md",
+    "title": "빅스마일 2026 프로덕션 결제 예외 정책",
+    "tier": "company",
+    "owner_id": "pricing-team",
+    "allowed_roles": [],
+    "scope_labels": {"env": "prod", "project": "bigsmile-2026", "domain": "payment"},
+    "status": "active",
+    "doc_version": "bigsmile-2026"
+  }
+]

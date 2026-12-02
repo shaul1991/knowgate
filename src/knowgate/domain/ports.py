@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+from typing import Protocol
+from uuid import UUID
+
+from knowgate.domain.models import (
+    ChatRequest,
+    ChatResponse,
+    ChunkRecord,
+    DocumentPatchRequest,
+    DocumentRecord,
+    GitSyncSignal,
+    Principal,
+    QueryTrace,
+    RetrievedChunk,
+)
+
+
+class EmbeddingPort(Protocol):
+    """Port 5A: 벤더 독립 임베딩 포트 (Gemini / OpenAI / Local BGE / Deterministic)."""
+
+    @property
+    def model_id(self) -> str: ...
+
+    @property
+    def dimension(self) -> int: ...
+
+    def embed(self, text: str) -> list[float]: ...
+
+
+class RerankerPort(Protocol):
+    """Port 5B: 벤더 독립 리랭커 포트 (Local Hybrid / Cross-Encoder / Cohere / Jina)."""
+
+    def rerank(self, query: str, candidates: list[RetrievedChunk]) -> list[RetrievedChunk]: ...
+
+
+class ChatModelPort(Protocol):
+    """Port 5C: 벤더 독립 생성 LLM 포트 (Gemini / OpenAI-Compatible / Anthropic / Deterministic)."""
+
+    @property
+    def provider(self) -> str: ...
+
+    @property
+    def model_id(self) -> str: ...
+
+    def complete(self, request: ChatRequest) -> ChatResponse: ...
+
+
+class ConnectorPort(Protocol):
+    """Port 2: 문서 수집·파싱·Contextual 청킹 커넥터 (Upload / Notion / Confluence / Slack)."""
+
+    def parse_and_chunk(
+        self,
+        doc: DocumentRecord,
+        raw_content: str,
+        embedder: EmbeddingPort,
+    ) -> list[ChunkRecord]: ...
+
+
+class FreshnessSignalPort(Protocol):
+    """Port 3: 문서 신선도 / Code-Doc Drift 감지 포트 (Git CI / Notion / 만료일)."""
+
+    def match_affected_documents(
+        self,
+        signal: GitSyncSignal,
+        documents: list[DocumentRecord],
+    ) -> list[DocumentRecord]: ...
+
+
+class ToolRegistryPort(Protocol):
+    """Port 4: L4_LIVE 실시간 도구 / MCP 레지스트리 (1차 MVP는 0개 등록)."""
+
+    def is_live_query(self, query: str) -> bool: ...
+
+    def available_tools(self) -> list[str]: ...
+
+
+class KnowledgeRepositoryPort(Protocol):
+    """Port 1(AuthorizationPort 포함): RLS Pre-filtering 기반 지식 저장소."""
+
+    def save_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> DocumentRecord: ...
+
+    def get_document(self, doc_id: UUID) -> DocumentRecord | None: ...
+
+    def list_documents(
+        self,
+        tenant_id: str = "default",
+        workspace_id: str = "eng-ops",
+    ) -> list[DocumentRecord]: ...
+
+    def patch_document(self, doc_id: UUID, patch: DocumentPatchRequest) -> DocumentRecord | None: ...
+
+    def mark_drift(
+        self,
+        doc_id: UUID,
+        latest_sha: str,
+        pr_url: str | None,
+        summary: str | None,
+    ) -> DocumentRecord | None: ...
+
+    def verify_document(self, doc_id: UUID, commit_sha: str | None = None) -> DocumentRecord | None: ...
+
+    def hybrid_search(
+        self,
+        principal: Principal,
+        query_text: str,
+        query_embedding: list[float],
+        embedding_model: str | None = None,
+        top_k: int = 20,
+    ) -> list[RetrievedChunk]: ...
+
+    def count_acl_blocked_hits(self, principal: Principal, query_text: str) -> int: ...
+
+    def save_trace(self, trace: QueryTrace) -> QueryTrace: ...
+
+    def get_trace(self, trace_id: UUID) -> QueryTrace | None: ...
+
+    def list_traces(self, limit: int = 50) -> list[QueryTrace]: ...
+
+    def update_feedback(
+        self,
+        trace_id: UUID,
+        feedback: str,
+        reason: str | None = None,
+        note: str | None = None,
+    ) -> QueryTrace | None: ...

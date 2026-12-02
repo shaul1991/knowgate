@@ -1,0 +1,107 @@
+[
+  {
+    "file": "01_coupon_policy_v1_2024.md",
+    "title": "쿠폰 및 할인 정책 v1 (2024 구버전)",
+    "tier": "company",
+    "owner_id": "pricing-team",
+    "allowed_roles": [],
+    "status": "deprecated",
+    "doc_version": "v1-2024",
+    "linked_repo": "org/pricing-api",
+    "linked_paths": ["src/coupon/**"],
+    "verified_commit_sha": "old0001"
+  },
+  {
+    "file": "02_coupon_policy_v2_2026.md",
+    "title": "쿠폰 및 할인 정책 v2 (2026 현행)",
+    "tier": "company",
+    "owner_id": "pricing-team",
+    "allowed_roles": [],
+    "status": "active",
+    "doc_version": "v2-2026",
+    "linked_repo": "org/pricing-api",
+    "linked_paths": ["src/coupon/**", "src/refund/**"],
+    "verified_commit_sha": "abc1234"
+  },
+  {
+    "file": "03_order_error_codes.md",
+    "title": "주문·결제 에러 코드 사전",
+    "tier": "group",
+    "owner_id": "order-team",
+    "allowed_roles": ["dev_general", "ops_oncall", "sec_admin"],
+    "status": "active",
+    "doc_version": "v2",
+    "linked_repo": "org/order-api",
+    "linked_paths": ["src/errors/**"],
+    "verified_commit_sha": "ord2026"
+  },
+  {
+    "file": "04_settlement_architecture.md",
+    "title": "정산 배치 아키텍처 및 테이블 명세",
+    "tier": "group",
+    "owner_id": "settlement-team",
+    "allowed_roles": ["dev_general", "ops_oncall", "sec_admin"],
+    "status": "active",
+    "doc_version": "v2",
+    "linked_repo": "org/settlement-batch",
+    "linked_paths": ["src/batch/**"],
+    "verified_commit_sha": "set1001"
+  },
+  {
+    "file": "05_sev_escalation_matrix.md",
+    "title": "장애 등급(SEV) SLA 및 에스컬레이션 매트릭스",
+    "tier": "group",
+    "owner_id": "sre-team",
+    "allowed_roles": ["ops_oncall", "sec_admin"],
+    "status": "active",
+    "doc_version": "v3"
+  },
+  {
+    "file": "06_settlement_manual_recovery_runbook.md",
+    "title": "정산 배치 수동 보정 및 재처리 런북",
+    "tier": "group",
+    "owner_id": "sre-team",
+    "allowed_roles": ["ops_oncall", "sec_admin"],
+    "status": "active",
+    "doc_version": "v2",
+    "linked_repo": "org/settlement-batch",
+    "linked_paths": ["src/recovery/**"],
+    "verified_commit_sha": "rec9001"
+  },
+  {
+    "file": "07_big_event_traffic_fallback.md",
+    "title": "대형 행사 트래픽 폴백 및 서킷브레이커 가이드",
+    "tier": "group",
+    "owner_id": "sre-team",
+    "allowed_roles": ["ops_oncall", "sec_admin"],
+    "status": "active",
+    "doc_version": "v2"
+  },
+  {
+    "file": "08_prod_breakglass_policy.md",
+    "title": "프로덕션 DB 긴급 쓰기(Break-glass) 승인 기준",
+    "tier": "group",
+    "owner_id": "security-team",
+    "allowed_roles": ["sec_admin"],
+    "status": "active",
+    "doc_version": "v4"
+  },
+  {
+    "file": "09_postmortem_cache_incident.md",
+    "title": "2026-08 쿠폰 캐시 지연 장애 포스트모템",
+    "tier": "group",
+    "owner_id": "sre-team",
+    "allowed_roles": ["ops_oncall", "sec_admin"],
+    "status": "active",
+    "doc_version": "v1"
+  },
+  {
+    "file": "10_memo_minsu_local_tips.md",
+    "title": "민수의 로컬 디버깅 개인 메모",
+    "tier": "personal",
+    "owner_id": "dev_minsu",
+    "allowed_roles": [],
+    "status": "active",
+    "doc_version": "personal"
+  }
+]

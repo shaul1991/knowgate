@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+import re
+import time
+from uuid import UUID
+
+from knowgate.domain.models import (
+    AbstainReason,
+    AskResponse,
+    Citation,
+    DriftStatus,
+    Principal,
+    QueryTrace,
+    RetrievedChunk,
+)
+from knowgate.domain.ports import (
+    ChatModelPort,
+    EmbeddingPort,
+    KnowledgeRepositoryPort,
+    RerankerPort,
+    ToolRegistryPort,
+)
+from knowgate.services.prompt_builder import build_grounded_chat_request
+
+UUID_CITE_RE = re.compile(
+    r"\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]"
+)
+NEUTRAL_ABSTAIN_MSG = (
+    "현재 접근 가능한 사내 문서에서 충분한 근거를 찾을 수 없습니다. "
+    "담당 부서 또는 운영 채널에 확인해 주세요."
+)
+OUT_OF_SCOPE_LIVE_MSG = (
+    "KnowGate 1차 MVP는 사내 정적 문서(정책·런북·스펙) 기반 검색만 지원하며, "
+    "실시간 모니터링·라이브 지표 조회(L4_LIVE)는 아직 연결되어 있지 않습니다. "
+    "실시간 상태는 Grafana/Datadog 등 모니터링 대시보드를 확인해 주세요."
+)
+
+
+class AskService:
+    """질의 오케스트레이션: Scope Gate → RLS Pre-filter → Hybrid+RRF → Rerank Gate → Grounded 생성 + Citation Verifier."""
+
+    def __init__(
+        self,
+        repo: KnowledgeRepositoryPort,
+        embedder: EmbeddingPort,
+        reranker: RerankerPort,
+        chat_model: ChatModelPort,
+        tools: ToolRegistryPort,
+        rerank_threshold: float = 0.28,
+        top_k: int = 5,
+    ) -> None:
+        self.repo = repo
+        self.embedder = embedder
+        self.reranker = reranker
+        self.chat_model = chat_model
+        self.tools = tools
+        self.rerank_threshold = rerank_threshold
+        self.top_k = top_k
+
+    def ask(self, principal: Principal, query: str) -> AskResponse:
+        t0 = time.perf_counter()
+
+        # 1. L4_LIVE Scope Gate
+        if self.tools.is_live_query(query) and not self.tools.available_tools():
+            trace = self.repo.save_trace(
+                QueryTrace(
+                    tenant_id=principal.tenant_id,
+                    workspace_id=principal.workspace_id,
+                    user_id=principal.user_id,
+                    user_roles=principal.roles,
+                    query_text=query,
+                    abstained=True,
+                    abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                    latency_breakdown={"total_ms": round((time.perf_counter() - t0) * 1000, 2)},
+                    token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                )
+            )
+            return AskResponse(
+                trace_id=trace.trace_id,
+                answer=OUT_OF_SCOPE_LIVE_MSG,
+                abstained=True,
+                abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                latency_ms=trace.latency_breakdown,
+                cost_usd=0.0,
+            )
+
+        # 2. Embed + RLS Pre-filtered Hybrid Search (with Embedding Space Guard)
+        t_emb0 = time.perf_counter()
+        q_vec = self.embedder.embed(query)
+        embed_ms = round((time.perf_counter() - t_emb0) * 1000, 2)
+
+        t_ret0 = time.perf_counter()
+        candidates = self.repo.hybrid_search(
+            principal,
+            query,
+            q_vec,
+            embedding_model=self.embedder.model_id,
+            top_k=20,
+        )
+        retrieve_ms = round((time.perf_counter() - t_ret0) * 1000, 2)
+
+        # 3. Rerank + 1차 기권 게이트 (LLM 호출 전 차단)
+        t_rr0 = time.perf_counter()
+        ranked = self.reranker.rerank(query, candidates)[: self.top_k]
+        rerank_ms = round((time.perf_counter() - t_rr0) * 1000, 2)
+        top_score = ranked[0].rerank_score if ranked else 0.0
+
+        if not ranked or top_score < self.rerank_threshold:
+            # 내부 감사 로그에만 DENIED_ACL 구분 기록 (사용자에겐 Existence Leakage 방지를 위해 동일 중립 응답)
+            blocked_cnt = self.repo.count_acl_blocked_hits(principal, query)
+            internal_reason = (
+                AbstainReason.DENIED_ACL.value if blocked_cnt > 0 else AbstainReason.LOW_RELEVANCE.value
+            )
+            latency = {
+                "embed_ms": embed_ms,
+                "retrieve_ms": retrieve_ms,
+                "rerank_ms": rerank_ms,
+                "generate_ms": 0.0,
+                "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+            trace = self.repo.save_trace(
+                QueryTrace(
+                    tenant_id=principal.tenant_id,
+                    workspace_id=principal.workspace_id,
+                    user_id=principal.user_id,
+                    user_roles=principal.roles,
+                    query_text=query,
+                    abstained=True,
+                    abstain_reason=internal_reason,
+                    retrieved_chunk_ids=[r.chunk.id for r in ranked],
+                    acl_blocked_count=blocked_cnt,
+                    rerank_top_score=top_score,
+                    latency_breakdown=latency,
+                    token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                )
+            )
+            # 사용자 응답의 abstain_reason도 존재 노출 방지를 위해 LOW_RELEVANCE로 통일
+            return AskResponse(
+                trace_id=trace.trace_id,
+                answer=NEUTRAL_ABSTAIN_MSG,
+                abstained=True,
+                abstain_reason=AbstainReason.LOW_RELEVANCE.value,
+                latency_ms=latency,
+                cost_usd=0.0,
+            )
+
+        # 4. Grounded Generation (중앙 프롬프트 계약 사용 — 벤더 독립)
+        t_gen0 = time.perf_counter()
+        chat_req = build_grounded_chat_request(query, ranked)
+        chat_res = self.chat_model.complete(chat_req)
+        raw_answer = chat_res.text
+        usage = {
+            "provider": chat_res.provider,
+            "model_id": chat_res.model_id,
+            "input_tokens": chat_res.input_tokens,
+            "output_tokens": chat_res.output_tokens,
+            "cost_usd": chat_res.cost_usd,
+        }
+        generate_ms = round((time.perf_counter() - t_gen0) * 1000, 2)
+
+        # 5. Deterministic Citation Verifier (허위 chunk_id 0% 강제)
+        allowed_map: dict[UUID, RetrievedChunk] = {item.chunk.id: item for item in ranked}
+        cited_ids: list[UUID] = []
+        has_hallucinated_cite = False
+        for m in UUID_CITE_RE.finditer(raw_answer):
+            cid = UUID(m.group(1))
+            if cid in allowed_map:
+                if cid not in cited_ids:
+                    cited_ids.append(cid)
+            else:
+                has_hallucinated_cite = True
+
+        latency = {
+            "embed_ms": embed_ms,
+            "retrieve_ms": retrieve_ms,
+            "rerank_ms": rerank_ms,
+            "generate_ms": generate_ms,
+            "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+
+        if (
+            "INSUFFICIENT_EVIDENCE" in raw_answer
+            or not cited_ids
+            or has_hallucinated_cite
+        ):
+            trace = self.repo.save_trace(
+                QueryTrace(
+                    tenant_id=principal.tenant_id,
+                    workspace_id=principal.workspace_id,
+                    user_id=principal.user_id,
+                    user_roles=principal.roles,
+                    query_text=query,
+                    abstained=True,
+                    abstain_reason=AbstainReason.UNSUPPORTED_CLAIM.value,
+                    retrieved_chunk_ids=[r.chunk.id for r in ranked],
+                    rerank_top_score=top_score,
+                    latency_breakdown=latency,
+                    token_usage=usage,
+                )
+            )
+            return AskResponse(
+                trace_id=trace.trace_id,
+                answer=NEUTRAL_ABSTAIN_MSG,
+                abstained=True,
+                abstain_reason=AbstainReason.UNSUPPORTED_CLAIM.value,
+                latency_ms=latency,
+                cost_usd=float(usage.get("cost_usd", 0.0)),
+            )
+
+        # 6. Build Citations + Drift Warnings
+        citations: list[Citation] = []
+        drift_warnings: list[str] = []
+        layers_used: list[str] = []
+        for cid in cited_ids:
+            item = allowed_map[cid]
+            doc = item.document
+            layer_label = f"L3_{doc.tier.value.upper()}" if doc.tier.value == "company" else (
+                f"L2_{doc.tier.value.upper()}" if doc.tier.value == "group" else "L1_PERSONAL"
+            )
+            if layer_label not in layers_used:
+                layers_used.append(layer_label)
+            citations.append(
+                Citation(
+                    chunk_id=cid,
+                    document_id=doc.id,
+                    document_title=doc.title,
+                    tier=doc.tier,
+                    section_path=item.chunk.section_path,
+                    page_number=item.chunk.page_number,
+                    snippet=item.chunk.raw_text[:240],
+                    drift_status=doc.drift_status,
+                    drift_summary=doc.drift_summary,
+                    drift_pr_url=doc.drift_pr_url,
+                )
+            )
+            if doc.drift_status != DriftStatus.SYNCED:
+                msg = f"[{doc.title}] 코드 변경 감지({doc.drift_summary or doc.drift_status.value}) — 최신 코드와 다를 수 있습니다."
+                if msg not in drift_warnings:
+                    drift_warnings.append(msg)
+
+        trace = self.repo.save_trace(
+            QueryTrace(
+                tenant_id=principal.tenant_id,
+                workspace_id=principal.workspace_id,
+                user_id=principal.user_id,
+                user_roles=principal.roles,
+                query_text=query,
+                abstained=False,
+                retrieved_chunk_ids=[r.chunk.id for r in ranked],
+                cited_chunk_ids=cited_ids,
+                rerank_top_score=top_score,
+                latency_breakdown=latency,
+                token_usage=usage,
+            )
+        )
+        return AskResponse(
+            trace_id=trace.trace_id,
+            answer=raw_answer,
+            abstained=False,
+            knowledge_layers_used=layers_used,
+            citations=citations,
+            drift_warnings=drift_warnings,
+            latency_ms=latency,
+            cost_usd=float(usage.get("cost_usd", 0.0)),
+        )

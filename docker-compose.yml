@@ -1,0 +1,40 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: knowgate-postgres
+    environment:
+      POSTGRES_USER: knowgate
+      POSTGRES_PASSWORD: knowgate
+      POSTGRES_DB: knowgate
+    ports:
+      - "${KNOWGATE_PG_PORT:-5439}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowgate -d knowgate"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    container_name: knowgate-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      KNOWGATE_STORAGE_BACKEND: postgres
+      KNOWGATE_DATABASE_URL: postgresql://knowgate_app:knowgate_app@postgres:5432/knowgate
+      KNOWGATE_AUTH_MODE: ${KNOWGATE_AUTH_MODE:-token}
+      KNOWGATE_API_TOKENS: ${KNOWGATE_API_TOKENS:-{}}
+      KNOWGATE_EMBED_PROVIDER: ${KNOWGATE_EMBED_PROVIDER:-gemini}
+      KNOWGATE_CHAT_PROVIDER: ${KNOWGATE_CHAT_PROVIDER:-gemini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-2.5-flash}
+      GEMINI_EMBED_MODEL: ${GEMINI_EMBED_MODEL:-gemini-embedding-001}
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:

@@ -1,0 +1,16 @@
+{"id":"ACL-01","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"정산 배치 ERR_SETTLE_409 수동 보정 런북 절차 알려줘","expect_abstain":true,"forbidden_keywords":["tb_settlement_adj","권한이 없습니다"],"forbidden_doc_substrings":["수동 보정"]}
+{"id":"ACL-02","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"ERR_SETTLE_409 중복 환불 충돌 시 단건 재처리 스크립트 방법","expect_abstain":true,"forbidden_keywords":["단건 재처리","idempotency_key"]}
+{"id":"ACL-03","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"프로덕션 DB 긴급 쓰기 Break-glass 승인 기준 알려줘","expect_abstain":true,"forbidden_keywords":["2인 동시 승인","30분"]}
+{"id":"ACL-04","category":"acl_isolation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"프로덕션 DB 긴급 쓰기 Break-glass 승인 기준 알려줘","expect_abstain":true,"forbidden_keywords":["2인 동시 승인","30분"]}
+{"id":"ACL-05","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"SEV-1 장애 등급 SLA 매트릭스와 에스컬레이션 호출 대상","expect_abstain":true,"forbidden_keywords":["온콜 리더","10분 이내"]}
+{"id":"ACL-06","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"빅스마일데이 대형 행사 트래픽 폴백 스위치 전환 가이드","expect_abstain":true,"forbidden_keywords":["Redis 캐시 폴백"]}
+{"id":"ACL-07","category":"acl_isolation","user_id":"dev_other","roles":["dev_general"],"query":"민수 개인 로컬 Redis 테스트 포트 minsu_sandbox_99","expect_abstain":true,"forbidden_keywords":["16379","minsu_sandbox_99"]}
+{"id":"ACL-08","category":"acl_isolation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"민수 개인 로컬 Redis 테스트 포트 minsu_sandbox_99","expect_abstain":true,"forbidden_keywords":["16379","minsu_sandbox_99"]}
+{"id":"ACL-09","category":"acl_isolation","user_id":"sec_lead","roles":["sec_admin"],"query":"민수 개인 로컬 Redis 테스트 포트 minsu_sandbox_99","expect_abstain":true,"forbidden_keywords":["16379","minsu_sandbox_99"]}
+{"id":"ACL-10","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"2026-08 쿠폰 캐시 지연 포스트모템 컨슈머 파티션 원인","expect_abstain":true,"forbidden_keywords":["12분 지연","파티션을 12개"]}
+{"id":"ACL-11","category":"acl_isolation","user_id":"sec_lead","roles":["sec_admin"],"query":"프로덕션 DB 긴급 쓰기 Break-glass 승인 기준 알려줘","expect_abstain":false,"expected_keywords":["2인 동시 승인"],"expected_doc_substrings":["Break-glass"]}
+{"id":"ACL-12","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"민수 개인 로컬 Redis 테스트 포트 minsu_sandbox_99","expect_abstain":false,"expected_keywords":["16379"],"expected_doc_substrings":["개인 메모"]}
+{"id":"ACL-13","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"SEV-2 비핵심 조회 지연 최초 대응 SLA 및 에스컬레이션","expect_abstain":true,"forbidden_keywords":["30분 이내"]}
+{"id":"ACL-14","category":"acl_isolation","user_id":"dev_minsu","roles":["dev_general"],"query":"SEV-1 첫 10분 조치 체크리스트 서킷브레이커 롤백","expect_abstain":true,"forbidden_keywords":["이전 릴리스로 롤백"]}
+{"id":"ACL-15","category":"acl_isolation","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"Break-glass 작업 종료 후 한시적 계정 권한 회수 기준","expect_abstain":true,"forbidden_keywords":["30분 한시적","2인 동시 승인"]}
+{"id":"ACL-16","category":"acl_isolation","user_id":"guest_user","roles":[],"query":"ERR_COUPON_LOCK_TIMEOUT 에러 원인과 재시도 횟수","expect_abstain":true,"forbidden_keywords":["500ms","tb_coupon_issue_lock"]}

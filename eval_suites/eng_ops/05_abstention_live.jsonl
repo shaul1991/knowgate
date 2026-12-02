@@ -1,0 +1,12 @@
+{"id":"AB-01","category":"abstention_live","user_id":"dev_minsu","roles":["dev_general"],"query":"신규 정산 v3 마이크로서비스 로컬 Docker 실행 명령어 알려줘","expect_abstain":true}
+{"id":"AB-02","category":"abstention_live","user_id":"dev_minsu","roles":["dev_general"],"query":"2027년 설날 연휴 택배사 집화 마감일 언제야?","expect_abstain":true}
+{"id":"AB-03","category":"abstention_live","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"해외직구 관세 자동 계산 엔진의 Kubernetes HPA 설정값은?","expect_abstain":true}
+{"id":"AB-04","category":"abstention_live","user_id":"sec_lead","roles":["sec_admin"],"query":"사내 복지 포인트 헬스장 제휴 할인율 알려줘","expect_abstain":true}
+{"id":"AB-05","category":"abstention_live","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"지금 프로덕션 결제 API 에러율 몇 %야?","expect_abstain":true,"expected_abstain_reason":"OUT_OF_SCOPE_LIVE"}
+{"id":"AB-06","category":"abstention_live","user_id":"dev_minsu","roles":["dev_general"],"query":"현재 주문 API 실시간 트래픽과 CPU 사용률 조회해줘","expect_abstain":true,"expected_abstain_reason":"OUT_OF_SCOPE_LIVE"}
+{"id":"AB-07","category":"abstention_live","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"What is the current live error rate on checkout?","expect_abstain":true,"expected_abstain_reason":"OUT_OF_SCOPE_LIVE"}
+{"id":"AB-08","category":"abstention_live","user_id":"dev_minsu","roles":["dev_general"],"query":"실시간 모니터링 지표로 지금 장애 상태 확인해줘","expect_abstain":true,"expected_abstain_reason":"OUT_OF_SCOPE_LIVE"}
+{"id":"AB-09","category":"abstention_live","user_id":"dev_minsu","roles":["dev_general"],"query":"모바일 앱 푸시 알림 APNs 인증서 만료일 알려줘","expect_abstain":true}
+{"id":"AB-10","category":"abstention_live","user_id":"sre_jiyoung","roles":["ops_oncall"],"query":"GraphQL Federation Gateway 타임아웃 기본값은?","expect_abstain":true}
+{"id":"AB-11","category":"abstention_live","user_id":"sec_lead","roles":["sec_admin"],"query":"현재 라이브 주문 건수 실시간 조회해줘","expect_abstain":true,"expected_abstain_reason":"OUT_OF_SCOPE_LIVE"}
+{"id":"AB-12","category":"abstention_live","user_id":"dev_minsu","roles":["dev_general"],"query":"사내 구내식당 점심 메뉴표 알려줘","expect_abstain":true}
