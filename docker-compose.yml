@@ -7,7 +7,8 @@ services:
       POSTGRES_PASSWORD: knowgate
       POSTGRES_DB: knowgate
     ports:
-      - "${KNOWGATE_PG_PORT:-5439}:5432"
+      # 기본은 이 머신 안에서만 접속(127.0.0.1). 외부 공개가 필요하면 KNOWGATE_PG_BIND로 명시한다
+      - "${KNOWGATE_PG_BIND:-127.0.0.1}:${KNOWGATE_PG_PORT:-5439}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./db/migrations:/docker-entrypoint-initdb.d:ro
@@ -34,7 +35,8 @@ services:
       GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-2.5-flash}
       GEMINI_EMBED_MODEL: ${GEMINI_EMBED_MODEL:-gemini-embedding-001}
     ports:
-      - "8000:8000"
+      # API도 기본은 127.0.0.1. 서버에서는 TLS 역프록시 뒤에 두고 필요할 때만 KNOWGATE_API_BIND로 연다
+      - "${KNOWGATE_API_BIND:-127.0.0.1}:8000:8000"
 
 volumes:
   pgdata:
