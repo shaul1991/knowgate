@@ -7,7 +7,7 @@ from fastapi import FastAPI, File, Form, Header, HTTPException, Response, Upload
 from pydantic import BaseModel
 import json
 
-from knowgate.adapters.ai.registry import build_ai_ports
+from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
@@ -28,6 +28,11 @@ from knowgate.domain.models import (
 )
 from knowgate.mcp.server import KnowGateMCPAdapter
 from knowgate.services.ask_service import AskService
+from knowgate.services.jev_classifier import (
+    DocumentClassificationRecommendation,
+    KnowGateJevClassifier,
+    QueryIntentResult,
+)
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.seed_loader import load_seed_pack
 
@@ -41,6 +46,16 @@ class AskRequest(BaseModel):
 
 class VerifyRequest(BaseModel):
     commit_sha: str | None = None
+
+
+class QueryIntentRequest(BaseModel):
+    query: str
+
+
+class DocRecommendRequest(BaseModel):
+    title: str
+    excerpt: str
+    source_hint: str = ""
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -73,6 +88,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         load_seed_pack(knowledge_svc, seed_dir)
 
     mcp_adapter = KnowGateMCPAdapter(ask_service=ask_svc, knowledge_service=knowledge_svc)
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
 
     app = FastAPI(
         title="KnowGate API",
@@ -83,6 +99,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.knowledge_service = knowledge_svc
     app.state.ask_service = ask_svc
     app.state.mcp_adapter = mcp_adapter
+    app.state.jev_classifier = jev_classifier
 
     @app.post("/mcp", response_model=None)
     def mcp_endpoint(
@@ -198,6 +215,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             context=req.context,
         )
         return ask_svc.ask(principal, req.query)
+
+    @app.post("/api/v1/classify/query-intent", response_model=QueryIntentResult)
+    def classify_query_intent_endpoint(
+        req: QueryIntentRequest,
+        authorization: str | None = Header(default=None),
+        x_demo_user: str = Header(default="dev_minsu"),
+        x_demo_roles: str = Header(default="dev_general"),
+        x_demo_tenant: str = Header(default="default"),
+    ) -> QueryIntentResult:
+        _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        return jev_classifier.classify_query_intent(req.query)
+
+    @app.post("/api/v1/classify/document-recommendation", response_model=DocumentClassificationRecommendation)
+    def recommend_document_classification_endpoint(
+        req: DocRecommendRequest,
+        authorization: str | None = Header(default=None),
+        x_demo_user: str = Header(default="dev_minsu"),
+        x_demo_roles: str = Header(default="dev_general"),
+        x_demo_tenant: str = Header(default="default"),
+    ) -> DocumentClassificationRecommendation:
+        _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        return jev_classifier.recommend_document_classification(
+            title=req.title,
+            excerpt=req.excerpt,
+            source_hint=req.source_hint,
+        )
 
     @app.post("/api/v1/documents")
     def create_document(

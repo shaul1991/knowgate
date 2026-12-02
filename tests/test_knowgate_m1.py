@@ -280,6 +280,7 @@ def test_token_mode_blocks_header_role_and_user_forgery() -> None:
     })
     app = create_app(
         Settings(
+            _env_file=None,
             knowgate_storage_backend="memory",
             knowgate_embed_provider="deterministic",
             knowgate_chat_provider="deterministic",

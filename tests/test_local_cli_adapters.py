@@ -66,8 +66,8 @@ def test_agy_cli_adapter_command_and_complete() -> None:
 
 
 def test_registry_selects_local_cli_providers() -> None:
-    _, _, chat_claude = build_ai_ports(Settings(knowgate_chat_provider="claude_cli"))
+    _, _, chat_claude = build_ai_ports(Settings(_env_file=None, knowgate_chat_provider="claude_cli"))
     assert chat_claude.provider == "claude_cli"
 
-    _, _, chat_agy = build_ai_ports(Settings(knowgate_chat_provider="agy_cli"))
+    _, _, chat_agy = build_ai_ports(Settings(_env_file=None, knowgate_chat_provider="agy_cli"))
     assert chat_agy.provider == "agy_cli"
