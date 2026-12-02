@@ -20,6 +20,7 @@ from knowgate.domain.ports import (
     RerankerPort,
     ToolRegistryPort,
 )
+from knowgate.services.jev_classifier import KnowGateJevClassifier, QueryIntent, QueryIntentResult
 from knowgate.services.prompt_builder import build_grounded_chat_request
 
 UUID_CITE_RE = re.compile(
@@ -34,10 +35,14 @@ OUT_OF_SCOPE_LIVE_MSG = (
     "실시간 모니터링·라이브 지표 조회(L4_LIVE)는 아직 연결되어 있지 않습니다. "
     "실시간 상태는 Grafana/Datadog 등 모니터링 대시보드를 확인해 주세요."
 )
+OUT_OF_SCOPE_MSG = (
+    "KnowGate는 사내 기술·운영 문서(정책·런북·아키텍처·에러 코드) 기반 질의응답 전용입니다. "
+    "사내 업무·시스템과 관련된 질문을 입력해 주세요."
+)
 
 
 class AskService:
-    """질의 오케스트레이션: Scope Gate → RLS Pre-filter → Hybrid+RRF → Rerank Gate → Grounded 생성 + Citation Verifier."""
+    """질의 오케스트레이션: Scope/Intent Gate → RLS Pre-filter → Hybrid+RRF → Rerank Gate → Grounded 생성 + Citation Verifier."""
 
     def __init__(
         self,
@@ -48,6 +53,7 @@ class AskService:
         tools: ToolRegistryPort,
         rerank_threshold: float = 0.28,
         top_k: int = 5,
+        jev_classifier: KnowGateJevClassifier | None = None,
     ) -> None:
         self.repo = repo
         self.embedder = embedder
@@ -56,11 +62,12 @@ class AskService:
         self.tools = tools
         self.rerank_threshold = rerank_threshold
         self.top_k = top_k
+        self.jev_classifier = jev_classifier
 
     def ask(self, principal: Principal, query: str) -> AskResponse:
         t0 = time.perf_counter()
 
-        # 1. L4_LIVE Scope Gate
+        # 1a. Fast Deterministic L4_LIVE Scope Gate (zero-cost regex guard)
         if self.tools.is_live_query(query) and not self.tools.available_tools():
             trace = self.repo.save_trace(
                 QueryTrace(
@@ -80,9 +87,96 @@ class AskService:
                 answer=OUT_OF_SCOPE_LIVE_MSG,
                 abstained=True,
                 abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                query_intent=QueryIntent.LIVE_METRICS.value,
+                query_intent_source="rule:live_query",
                 latency_ms=trace.latency_breakdown,
                 cost_usd=0.0,
             )
+
+        # 1b. Optional Jev System One Query Intent Gate (Fail-Safe: 오류/미설정 시 일반 RAG 계속 진행)
+        intent_res: QueryIntentResult | None = None
+        intent_ms: float | None = None
+        if self.jev_classifier is not None:
+            t_intent0 = time.perf_counter()
+            try:
+                intent_res = self.jev_classifier.classify_query_intent(query)
+            except Exception:
+                intent_res = QueryIntentResult(
+                    intent=QueryIntent.UNKNOWN,
+                    confidence=None,
+                    source="fallback:classifier_error",
+                )
+            intent_ms = round((time.perf_counter() - t_intent0) * 1000, 2)
+
+            if intent_res.intent == QueryIntent.LIVE_METRICS and not self.tools.available_tools():
+                latency = {
+                    "intent_ms": intent_ms,
+                    "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+                }
+                trace = self.repo.save_trace(
+                    QueryTrace(
+                        tenant_id=principal.tenant_id,
+                        workspace_id=principal.workspace_id,
+                        user_id=principal.user_id,
+                        user_roles=principal.roles,
+                        query_text=query,
+                        abstained=True,
+                        abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                        latency_breakdown=latency,
+                        token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                    )
+                )
+                return AskResponse(
+                    trace_id=trace.trace_id,
+                    answer=OUT_OF_SCOPE_LIVE_MSG,
+                    abstained=True,
+                    abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                    query_intent=intent_res.intent.value,
+                    query_intent_confidence=intent_res.confidence,
+                    query_intent_source=intent_res.source,
+                    latency_ms=latency,
+                    cost_usd=0.0,
+                )
+
+            if intent_res.intent == QueryIntent.OUT_OF_SCOPE:
+                latency = {
+                    "intent_ms": intent_ms,
+                    "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+                }
+                trace = self.repo.save_trace(
+                    QueryTrace(
+                        tenant_id=principal.tenant_id,
+                        workspace_id=principal.workspace_id,
+                        user_id=principal.user_id,
+                        user_roles=principal.roles,
+                        query_text=query,
+                        abstained=True,
+                        abstain_reason=AbstainReason.OUT_OF_SCOPE.value,
+                        latency_breakdown=latency,
+                        token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                    )
+                )
+                return AskResponse(
+                    trace_id=trace.trace_id,
+                    answer=OUT_OF_SCOPE_MSG,
+                    abstained=True,
+                    abstain_reason=AbstainReason.OUT_OF_SCOPE.value,
+                    query_intent=intent_res.intent.value,
+                    query_intent_confidence=intent_res.confidence,
+                    query_intent_source=intent_res.source,
+                    latency_ms=latency,
+                    cost_usd=0.0,
+                )
+
+        intent_kwargs = (
+            {
+                "query_intent": intent_res.intent.value,
+                "query_intent_confidence": intent_res.confidence,
+                "query_intent_source": intent_res.source,
+            }
+            if intent_res is not None
+            else {}
+        )
 
         # 2. Embed + RLS Pre-filtered Hybrid Search (with Embedding Space Guard)
         t_emb0 = time.perf_counter()
@@ -112,6 +206,7 @@ class AskService:
                 AbstainReason.DENIED_ACL.value if blocked_cnt > 0 else AbstainReason.LOW_RELEVANCE.value
             )
             latency = {
+                **({"intent_ms": intent_ms} if intent_ms is not None else {}),
                 "embed_ms": embed_ms,
                 "retrieve_ms": retrieve_ms,
                 "rerank_ms": rerank_ms,
@@ -140,6 +235,7 @@ class AskService:
                 answer=NEUTRAL_ABSTAIN_MSG,
                 abstained=True,
                 abstain_reason=AbstainReason.LOW_RELEVANCE.value,
+                **intent_kwargs,
                 latency_ms=latency,
                 cost_usd=0.0,
             )
@@ -171,6 +267,7 @@ class AskService:
                 has_hallucinated_cite = True
 
         latency = {
+            **({"intent_ms": intent_ms} if intent_ms is not None else {}),
             "embed_ms": embed_ms,
             "retrieve_ms": retrieve_ms,
             "rerank_ms": rerank_ms,
@@ -203,6 +300,7 @@ class AskService:
                 answer=NEUTRAL_ABSTAIN_MSG,
                 abstained=True,
                 abstain_reason=AbstainReason.UNSUPPORTED_CLAIM.value,
+                **intent_kwargs,
                 latency_ms=latency,
                 cost_usd=float(usage.get("cost_usd", 0.0)),
             )
@@ -257,6 +355,7 @@ class AskService:
             trace_id=trace.trace_id,
             answer=raw_answer,
             abstained=False,
+            **intent_kwargs,
             knowledge_layers_used=layers_used,
             citations=citations,
             drift_warnings=drift_warnings,

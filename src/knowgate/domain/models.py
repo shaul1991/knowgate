@@ -30,6 +30,7 @@ class AbstainReason(StrEnum):
     LOW_RELEVANCE = "LOW_RELEVANCE"
     DENIED_ACL = "DENIED_ACL"
     OUT_OF_SCOPE_LIVE = "OUT_OF_SCOPE_LIVE"
+    OUT_OF_SCOPE = "OUT_OF_SCOPE"
     UNSUPPORTED_CLAIM = "UNSUPPORTED_CLAIM"
     PROMPT_INJECTION_BLOCKED = "PROMPT_INJECTION_BLOCKED"
 
@@ -131,6 +132,9 @@ class AskResponse(BaseModel):
     answer: str
     abstained: bool
     abstain_reason: str | None = None
+    query_intent: str | None = None
+    query_intent_confidence: float | None = None
+    query_intent_source: str | None = None
     knowledge_layers_used: list[str] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     drift_warnings: list[str] = Field(default_factory=list)

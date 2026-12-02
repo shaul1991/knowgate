@@ -132,3 +132,102 @@ def test_classify_api_endpoints_require_auth_and_fallback_when_no_key() -> None:
     body = r_doc.json()
     assert body["recommended_tier"] == "personal"
     assert body["requires_human_approval"] is True
+
+
+def test_ask_pipeline_wires_jev_intent_early_gating_and_failsafe() -> None:
+    app = create_app(
+        Settings(
+            _env_file=None,
+            knowgate_storage_backend="memory",
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auth_mode="demo",
+            knowgate_auto_seed=True,
+            jev_api_key="ts_test_key",
+        )
+    )
+    client = TestClient(app)
+    real_cls = httpx.Client
+    headers = {"X-Demo-User": "dev_minsu", "X-Demo-Roles": "dev_general"}
+
+    # 1. OUT_OF_SCOPE -> early abstain before embed/retrieve/LLM
+    t_oos = _mock_transport('{"answers":{"query_intent":{"choice":"OUT_OF_SCOPE","confidence":0.95}}}')
+    with patch("knowgate.adapters.ai.jev_client.httpx.Client", side_effect=lambda **kw: real_cls(transport=t_oos, **kw)):
+        r_oos = client.post("/api/v1/ask", json={"query": "오늘 점심 메뉴 추천해줘"}, headers=headers).json()
+    assert r_oos["abstained"] is True
+    assert r_oos["abstain_reason"] == "OUT_OF_SCOPE"
+    assert r_oos["query_intent"] == "OUT_OF_SCOPE"
+    assert "embed_ms" not in r_oos["latency_ms"]
+    assert "intent_ms" in r_oos["latency_ms"]
+
+    # 2. LIVE_METRICS (phrasing not matched by regex) -> early abstain OUT_OF_SCOPE_LIVE
+    t_live = _mock_transport('{"answers":{"query_intent":{"choice":"LIVE_METRICS","confidence":0.94}}}')
+    with patch("knowgate.adapters.ai.jev_client.httpx.Client", side_effect=lambda **kw: real_cls(transport=t_live, **kw)):
+        r_live = client.post("/api/v1/ask", json={"query": "결제 서비스 방금 응답 지연 어때?"}, headers=headers).json()
+    assert r_live["abstained"] is True
+    assert r_live["abstain_reason"] == "OUT_OF_SCOPE_LIVE"
+    assert r_live["query_intent"] == "LIVE_METRICS"
+    assert "embed_ms" not in r_live["latency_ms"]
+
+    # 3. FACT_LOOKUP -> proceeds to normal RAG and attaches intent metadata
+    t_fact = _mock_transport('{"answers":{"query_intent":{"choice":"FACT_LOOKUP","confidence":0.96}}}')
+    with patch("knowgate.adapters.ai.jev_client.httpx.Client", side_effect=lambda **kw: real_cls(transport=t_fact, **kw)):
+        r_fact = client.post("/api/v1/ask", json={"query": "쿠폰 중복 할인 소수점 처리 규칙"}, headers=headers).json()
+    assert r_fact["abstained"] is False
+    assert r_fact["query_intent"] == "FACT_LOOKUP"
+    assert r_fact["query_intent_source"] == "jev"
+    assert "intent_ms" in r_fact["latency_ms"]
+    assert "embed_ms" in r_fact["latency_ms"]
+
+    # 4. Classifier raises unexpected error -> Fail-Safe fallback continues to normal RAG
+    with patch.object(app.state.jev_classifier, "classify_query_intent", side_effect=RuntimeError("boom")):
+        r_err = client.post("/api/v1/ask", json={"query": "쿠폰 중복 할인 소수점 처리 규칙"}, headers=headers).json()
+    assert r_err["abstained"] is False
+    assert r_err["query_intent"] == "UNKNOWN"
+    assert r_err["query_intent_source"] == "fallback:classifier_error"
+
+
+def test_upload_endpoint_returns_fail_closed_jev_recommendation_without_mutating_tier() -> None:
+    app = create_app(
+        Settings(
+            _env_file=None,
+            knowgate_storage_backend="memory",
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auth_mode="demo",
+            knowgate_auto_seed=False,
+            jev_api_key="ts_test_key",
+        )
+    )
+    client = TestClient(app)
+    real_cls = httpx.Client
+
+    # Non-admin uploads personal draft; Jev recommends company -> document MUST stay personal, recommendation Fail-Closed
+    t_rec = _mock_transport(
+        '{"answers":{"tier":{"choice":"company","confidence":0.97},"domain":{"choice":"payment","confidence":0.95}}}'
+    )
+    with patch("knowgate.adapters.ai.jev_client.httpx.Client", side_effect=lambda **kw: real_cls(transport=t_rec, **kw)):
+        r_up = client.post(
+            "/api/v1/documents/upload",
+            files={"file": ("coupon_draft.md", b"# Coupon Draft\nFLOOR rounding", "text/markdown")},
+            data={"title": "쿠폰 초안", "tier": "personal"},
+            headers={"X-Demo-User": "dev_minsu", "X-Demo-Roles": "dev_general"},
+        )
+    assert r_up.status_code == 200
+    body = r_up.json()
+    assert body["document"]["tier"] == "personal"
+    assert body["document"]["owner_id"] == "dev_minsu"
+    rec = body["classification_recommendation"]
+    assert rec["recommended_tier"] == "company"
+    assert rec["recommended_scope_labels"] == {"domain": "payment"}
+    assert rec["requires_human_approval"] is True
+
+    # Opt-out flag recommend_classification=false -> None
+    r_optout = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("memo.md", b"local tip", "text/markdown")},
+        data={"title": "로컬 메모", "tier": "personal", "recommend_classification": "false"},
+        headers={"X-Demo-User": "dev_minsu", "X-Demo-Roles": "dev_general"},
+    )
+    assert r_optout.status_code == 200
+    assert r_optout.json()["classification_recommendation"] is None

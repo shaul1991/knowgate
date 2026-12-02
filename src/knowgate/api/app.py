@@ -72,6 +72,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     freshness = GitHashFreshnessAdapter()
     tools = EmptyToolRegistry()
 
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
     knowledge_svc = KnowledgeService(repo=repo, connector=connector, embedder=embedder, freshness=freshness)
     ask_svc = AskService(
         repo=repo,
@@ -81,6 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tools=tools,
         rerank_threshold=cfg.knowgate_rerank_threshold,
         top_k=cfg.knowgate_top_k,
+        jev_classifier=jev_classifier,
     )
 
     if cfg.knowgate_auto_seed and cfg.knowgate_storage_backend == "memory":
@@ -88,7 +90,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         load_seed_pack(knowledge_svc, seed_dir)
 
     mcp_adapter = KnowGateMCPAdapter(ask_service=ask_svc, knowledge_service=knowledge_svc)
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
 
     app = FastAPI(
         title="KnowGate API",
@@ -271,6 +272,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         scope_labels: str = Form(default="{}"),
         doc_version: str = Form(default="v1"),
         workspace_id: str = Form(default="eng-ops"),
+        recommend_classification: bool = Form(default=True),
         authorization: str | None = Header(default=None),
         x_demo_user: str = Header(default="dev_minsu"),
         x_demo_roles: str = Header(default="dev_general"),
@@ -312,7 +314,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             source_filename=file.filename or "upload.md",
         )
         doc, chunk_count = knowledge_svc.ingest_document(req)
-        return {"document": doc, "chunk_count": chunk_count}
+        recommendation: DocumentClassificationRecommendation | None = None
+        if recommend_classification:
+            try:
+                recommendation = jev_classifier.recommend_document_classification(
+                    title=title,
+                    excerpt=content,
+                    source_hint=file.filename or "",
+                )
+            except Exception:
+                recommendation = DocumentClassificationRecommendation(
+                    source="fallback:classifier_error",
+                )
+        return {
+            "document": doc,
+            "chunk_count": chunk_count,
+            "classification_recommendation": recommendation,
+        }
 
     @app.get("/api/v1/evals/run")
     def run_eval_endpoint(
