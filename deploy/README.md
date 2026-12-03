@@ -187,8 +187,8 @@ deploy/compose.sh up -d --build
 deploy/compose.sh ps                 # api가 healthy, caddy가 running
 deploy/compose.sh logs -f caddy      # "certificate obtained successfully" 확인 후 Ctrl-C
 
-curl -fsS https://<도메인>/health
-# 토큰 없이 /mcp를 부르면 401이어야 한다
+curl -fsS https://<도메인>/health   # 서버 모드는 {"status":"ok"}만 돌려준다(구성 정보 비공개)
+# 토큰 없이 /mcp를 부르면 401이어야 한다(본문 형식이 틀려도 인증 실패가 먼저다)
 curl -s -o /dev/null -w '%{http_code}\n' -X POST https://<도메인>/mcp \
   -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 # 이메일 로그인을 켰다면 로그인 페이지가 200이어야 한다(끄면 404)
@@ -196,6 +196,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<도메인>/login
 ```
 
 - `docker-compose.server.yml`은 `KNOWGATE_DEPLOYMENT=server`, `KNOWGATE_AUTH_MODE=token`, `KNOWGATE_STORAGE_BACKEND=postgres`를 고정합니다. `.env.server`에 다른 값을 써도 무시됩니다.
+- 컨테이너 권한: api는 권한 없는 사용자(uid 10001)·읽기 전용 루트 파일시스템(`/tmp`만 메모리 tmpfs)·권한(capability) 전부 제거로, caddy는 80·443 바인딩 권한(`NET_BIND_SERVICE`)만 남기고 실행합니다. 둘 다 `no-new-privileges`와 메모리·프로세스 수 상한(api 768MB·256개, caddy 256MB·128개)이 있습니다. 메모리가 더 큰 서버에서 큰 문서를 많이 올리면 `mem_limit`을 늘립니다.
 - api는 외부 포트가 없습니다. 서버 안에서 직접 확인하려면 `deploy/compose.sh exec api python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/health').read().decode())"`.
 - 코드 업데이트: `git fetch && git checkout <새-커밋>` → (새 마이그레이션이 있으면 5장) → `deploy/compose.sh up -d --build`.
 
@@ -293,7 +294,7 @@ deploy/compose.sh run --rm --no-deps -T -v /srv/knowgate/docs:/docs:ro api \
 - `--tier` 기본값은 `personal`(Fail-Closed)입니다. 팀 전체 공개 문서는 `company`, 역할 제한 문서는 `--tier group --roles <역할>`로 따로 동기화합니다.
 - `--prune`은 같은 출처 경로(컨테이너 안 경로, 위 예시는 `/docs`)로 올린 문서만 보관 처리합니다. **같은 폴더는 항상 같은 마운트 경로로** 동기화하고, 폴더가 여러 개면 `/sources/<이름>`처럼 서로 다른 경로에 마운트합니다.
 - 바뀐 문서만 다시 임베딩하므로(Gemini 비용) 주기를 너무 짧게 잡을 필요는 없습니다.
-- api 컨테이너는 권한(capability)을 모두 뺀 root로 실행되므로 문서 파일이 다른 사용자도 읽을 수 있어야 합니다(기본 `git clone`이면 문제없음).
+- api 컨테이너는 권한 없는 사용자(uid 10001)로 실행되므로 문서 파일·폴더를 다른 사용자도 읽을 수 있어야 합니다(기본 `git clone`이면 문제없음).
 
 cron 예시(`/etc/cron.d/knowgate-sync`, 매시 15분, 서버 사용자 `<배포-사용자>`):
 

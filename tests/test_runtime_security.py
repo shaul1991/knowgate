@@ -480,6 +480,89 @@ def test_api_docs_are_disabled_in_server_mode(deployment: str) -> None:
     assert client.get("/health").status_code == 200
 
 
+@pytest.mark.parametrize("deployment", ["local", "server"])
+def test_health_hides_configuration_in_server_mode(deployment: str) -> None:
+    from fastapi.testclient import TestClient
+
+    cfg = _server_pg() if deployment == "server" else _pg(f"postgresql://knowgate_app:{_STRONG_PW}@postgres:5432/knowgate")
+    with patch("knowgate.api.app._build_postgres_repo", return_value=_StartupRepo()):
+        app = create_app(cfg)
+    resp = TestClient(app).get("/health")
+    assert resp.status_code == 200
+    if deployment == "server":
+        assert resp.json() == {"status": "ok"}
+    else:
+        assert {"status", "storage", "embed_model", "chat_provider", "chat_model"} <= set(resp.json())
+
+
+def _server_client():  # type: ignore[no-untyped-def]
+    from fastapi.testclient import TestClient
+
+    with patch("knowgate.api.app._build_postgres_repo", return_value=_StartupRepo()):
+        app = create_app(_server_pg())
+    return TestClient(app)  # 기동 훅 없이 경로만 확인
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("post", "/mcp", "[]"),
+        ("post", "/mcp", "{not json"),
+        ("post", "/api/v1/ask", "{}"),
+        ("post", "/api/v1/ask", '{"query": 1, "context": "x"}'),
+        ("post", "/api/v1/documents", "{}"),
+        ("post", "/api/v1/classify/document-recommendation", "{}"),
+        ("patch", "/api/v1/documents/not-a-uuid", "{}"),
+        ("post", "/api/v1/traces/not-a-uuid/feedback", "[]"),
+    ],
+)
+@pytest.mark.parametrize("token", [None, _TOK_X])
+def test_unauthenticated_invalid_request_gets_401_not_schema(
+    method: str, path: str, body: str, token: str | None
+) -> None:
+    client = _server_client()
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    resp = client.request(method.upper(), path, content=body, headers=headers)
+    assert resp.status_code == 401, (path, resp.status_code)
+    www = resp.headers.get("www-authenticate", "")
+    assert www.startswith("Bearer ")
+    assert ('error="invalid_token"' in www) is (token is not None)
+    # 검증 오류 상세(필드 위치·허용 값)가 응답에 없어야 한다
+    text = resp.text
+    assert '"loc"' not in text and "query" not in text and "Field required" not in text
+
+
+def test_authenticated_invalid_request_keeps_validation_detail() -> None:
+    client = _server_client()
+    resp = client.post(
+        "/api/v1/ask",
+        content="{}",
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {_TOK_ALICE}"},
+    )
+    assert resp.status_code == 422
+    assert any(err.get("loc") == ["body", "query"] for err in resp.json()["detail"])
+
+
+def test_unauthenticated_401_has_www_authenticate() -> None:
+    client = _server_client()
+    missing = client.get("/api/v1/documents")
+    assert missing.status_code == 401
+    assert missing.headers["www-authenticate"] == 'Bearer realm="knowgate"'
+    wrong = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers={"Authorization": f"Bearer {_TOK_X}"})
+    assert wrong.status_code == 401
+    assert wrong.headers["www-authenticate"] == 'Bearer realm="knowgate", error="invalid_token"'
+
+
+def test_demo_mode_validation_errors_are_unchanged() -> None:
+    from fastapi.testclient import TestClient
+
+    client = TestClient(create_app(_settings(knowgate_auth_mode="demo")))
+    resp = client.post("/api/v1/ask", content="{}", headers={"Content-Type": "application/json"})
+    assert resp.status_code == 422
+
+
 def test_storage_backend_is_normalized_and_validated() -> None:
     assert Settings(_env_file=None, knowgate_storage_backend=" Postgres ").knowgate_storage_backend == "postgres"
     assert Settings(_env_file=None, knowgate_storage_backend="MEMORY").knowgate_storage_backend == "memory"

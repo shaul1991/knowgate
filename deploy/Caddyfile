@@ -28,7 +28,9 @@
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
+		# 삭제 항목이 있으면 응답을 쓰기 직전에 적용되므로 reverse_proxy가 붙이는 Via도 지워진다
 		-Server
+		-Via
 	}
 
 	reverse_proxy api:8000 {

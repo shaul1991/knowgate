@@ -10,6 +10,8 @@ from uuid import UUID
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import json
@@ -67,6 +69,11 @@ class DocRecommendRequest(BaseModel):
     title: str
     excerpt: str
     source_hint: str = ""
+
+
+# 401 응답의 WWW-Authenticate(RFC 6750). OAuth 메타데이터는 제공하지 않으므로 resource_metadata는 넣지 않는다.
+_WWW_AUTH_REQUIRED = 'Bearer realm="knowgate"'
+_WWW_AUTH_INVALID = 'Bearer realm="knowgate", error="invalid_token"'
 
 
 def _mcp_http_error(status_code: int, message: str) -> JSONResponse:
@@ -277,6 +284,10 @@ def create_app(
 
     @app.get("/health")
     def health() -> dict[str, str]:
+        # server 모드의 /health는 인증 없이 외부에 열리므로 상태만 알린다(저장소·모델 구성은 정찰 정보가 된다).
+        # 컨테이너 healthcheck는 HTTP 200만 본다.
+        if cfg.knowgate_deployment == "server":
+            return {"status": "ok"}
         return {
             "status": "ok",
             "storage": cfg.knowgate_storage_backend,
@@ -309,14 +320,22 @@ def create_app(
         """
         if auth_mode != "demo":
             if not authorization or not authorization.startswith("Bearer "):
-                raise HTTPException(status_code=401, detail="Valid Bearer token required")
+                raise HTTPException(
+                    status_code=401,
+                    detail="Valid Bearer token required",
+                    headers={"WWW-Authenticate": _WWW_AUTH_REQUIRED},
+                )
             raw_tok = authorization[len("Bearer "):].strip()
             bound = token_registry.get(raw_tok) if raw_tok else None
             if not isinstance(bound, dict) or not bound.get("user_id"):
                 # 정적 토큰에 없으면 이메일 인증으로 발급한 개인 토큰을 확인한다(회수·만료면 None)
                 identity = auth_service.resolve_token(raw_tok) if auth_service is not None and raw_tok else None
                 if identity is None:
-                    raise HTTPException(status_code=401, detail="Invalid Bearer token")
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Invalid Bearer token",
+                        headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
+                    )
                 return identity.user_id, list(identity.roles), identity.tenant_id
             return (
                 str(bound["user_id"]),
@@ -325,6 +344,26 @@ def create_app(
                 str(bound.get("tenant_id") or default_tenant),
             )
         return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_after_auth(request: Request, exc: RequestValidationError) -> Response:
+        """인증이 필요한 경로는 본문·쿼리 검증 오류(422)보다 인증 실패(401)를 먼저 알린다.
+
+        FastAPI는 엔드포인트 본문을 실행하기 전에 요청을 검증하므로, 토큰이 없거나 틀린 요청도 422와 함께
+        요청 스키마(필드 이름·허용 값)를 받게 된다. 인증 경계 밖에는 스키마를 드러내지 않는다.
+        """
+        if auth_mode != "demo":
+            path = _route_path(request.scope).rstrip("/")
+            if path == "/mcp" or path.startswith("/api/v1/"):
+                try:
+                    await run_in_threadpool(_resolve_identity, request.headers.get("authorization"), "", "", "")
+                except HTTPException as auth_exc:
+                    return JSONResponse(
+                        status_code=auth_exc.status_code,
+                        content={"detail": auth_exc.detail},
+                        headers=auth_exc.headers,
+                    )
+        return await request_validation_exception_handler(request, exc)
 
     def _require_admin(
         authorization: str | None,

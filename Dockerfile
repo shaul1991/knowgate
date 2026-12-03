@@ -1,11 +1,20 @@
 FROM python:3.12-slim
 
+# 실행 중에는 바이트코드를 쓰지 않는다(아래에서 빌드 때 미리 컴파일). 읽기 전용 루트 파일시스템에서도 동작한다.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
 WORKDIR /app
 COPY pyproject.toml ./
 COPY src ./src
 COPY seed ./seed
 
-RUN pip install --no-cache-dir -e .
+# 코드는 root 소유(읽기 전용)로 두고, 실행은 권한 없는 사용자(uid 10001)로 한다.
+RUN pip install --no-cache-dir -e . \
+    && python -m compileall -q /app/src \
+    && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin knowgate
+
+USER 10001:10001
 
 EXPOSE 8000
 CMD ["uvicorn", "knowgate.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
