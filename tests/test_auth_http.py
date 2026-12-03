@@ -527,6 +527,38 @@ def test_stdio_rechecks_issued_token_on_every_request(monkeypatch: pytest.Monkey
     assert token not in out.getvalue()
 
 
+def test_stdio_survives_transient_token_check_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 요청별 토큰 재확인 중 DB 순단이 나면 그 요청만 거부하고 세션은 계속된다(이전 신원 재사용 없음)
+    from knowgate.mcp.server import run_stdio
+
+    env = _Env()
+    env.clock.now = utc_now()
+    token = env.login("alice@example.com")["token"]
+    monkeypatch.setenv("KNOWGATE_STDIO_TOKEN", token)
+
+    real_get = env.store.get_token_by_hash
+    calls = {"n": 0}
+
+    def flaky_get(token_hash: str):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] == 3:  # 1: 기동 확인, 2: id=1, 3: id=2(실패), 4: id=3
+            raise RuntimeError("PostgreSQL에 접속하지 못했습니다")
+        return real_get(token_hash)
+
+    monkeypatch.setattr(env.store, "get_token_by_hash", flaky_get)
+    lines = "".join(json.dumps(dict(_list_docs_rpc(), id=i)) + "\n" for i in (1, 2, 3))
+    out = io.StringIO()
+    with patch("knowgate.config.get_settings", return_value=env.cfg), patch(
+        "knowgate.auth.factory.build_auth_store", return_value=env.store
+    ), patch("sys.stdin", io.StringIO(lines)), patch("sys.stdout", out):
+        run_stdio()
+    responses = [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+    assert [r["id"] for r in responses] == [1, 2, 3]
+    assert "result" in responses[0] and "result" in responses[2]
+    assert responses[1]["error"]["code"] == -32603 and "result" not in responses[1]
+    assert token not in out.getvalue()
+
+
 def test_stdio_ignores_issued_tokens_when_email_auth_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     from knowgate.mcp.server import run_stdio
 

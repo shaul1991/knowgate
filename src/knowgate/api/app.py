@@ -203,8 +203,14 @@ def create_app(
             await run_in_threadpool(verify_repository_on_startup, repo)
         yield
 
+    # server 모드는 인증 없이 열리는 API 문서(/docs·/redoc·/openapi.json)를 끈다.
+    # 스키마의 헤더 기본값에 인스턴스 신원 기본값(사용자·테넌트·워크스페이스)이 드러나기 때문이다.
+    docs_enabled = cfg.knowgate_deployment != "server"
     app = FastAPI(
         lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
         title="KnowGate API",
         version="0.1.0",
         description="Production RAG Support Assistant (Work AI) with Knowledge Tiers, Forced RLS, Citations, Abstention, Git Hash Drift, and MCP Delivery",

@@ -343,12 +343,13 @@ deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c "select current
 deploy/apply-migrations.sh --env-file /etc/knowgate/restore.env --skip-app-password
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" -t documents <"$DUMP"
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" \
-  -t document_chunks -t query_traces -t eval_runs <"$DUMP"
+  -t document_chunks -t query_traces -t eval_runs -t auth_api_tokens <"$DUMP"
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c \
   "select (select count(*) from documents) docs, (select count(*) from document_chunks) chunks"
 exit
 ```
 
+- 발급 토큰(`auth_api_tokens`)도 복원하므로 팀원은 다시 로그인하지 않아도 됩니다. 로그인 코드(`auth_login_codes`)와 횟수 제한 기록(`auth_rate_events`)은 잠깐 쓰는 값이라 복원하지 않습니다. 복원한 DB에 붙는 서버의 pepper(`KNOWGATE_AUTH_PEPPER`)가 원래 서버와 같아야 토큰이 유효합니다.
 - `pg-client.sh`로 `pg_restore`를 DB에 복원할 때는 `-d <DB이름>`을 반드시 주어야 하고, 그 값이 `--env-file` URL의 DB 이름과 다르면 접속하기 전에 거부합니다. `-d`를 빠뜨린 명령이 URL의 DB를 바로 바꾸거나, URL과 다른 DB(예: 옛 문서의 `-d postgres`)에 복원하는 실수를 막기 위해서입니다. 내용만 보려면 `-l`(목차)이나 `-f -`(SQL 출력)를 씁니다.
 - 실제 복구로 복원한 DB를 운영에 쓸 때는 `--skip-app-password` 없이 `apply-migrations.sh`를 다시 실행해 앱 비밀번호를 설정합니다.
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import sys
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -406,7 +407,19 @@ def run_stdio() -> None:
             sys.stdout.flush()
             continue
         if issued_auth is not None:
-            identity = issued_auth.resolve_token(issued_token)
+            try:
+                identity = issued_auth.resolve_token(issued_token)
+            except Exception as exc:  # noqa: BLE001 - DB 순단 등: 이 요청만 거부하고(이전 신원 재사용 없음) 세션은 유지
+                logging.getLogger(__name__).warning("발급 토큰 확인 실패(%s), 요청을 거부한다", type(exc).__name__)
+                if isinstance(req, dict) and req.get("id") is not None:
+                    unavailable = {
+                        "jsonrpc": "2.0",
+                        "id": req.get("id"),
+                        "error": {"code": -32603, "message": "Internal error: token verification unavailable"},
+                    }
+                    sys.stdout.write(json.dumps(unavailable, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                continue
             if identity is None:
                 # 회수·만료된 토큰: 요청을 처리하지 않는다(알림처럼 id가 없는 요청에는 응답하지 않음)
                 if isinstance(req, dict) and req.get("id") is not None:

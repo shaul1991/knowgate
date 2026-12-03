@@ -466,6 +466,27 @@ def test_server_stdio_refuses_privileged_db_role(monkeypatch: pytest.MonkeyPatch
     assert stub.open_calls == 1 and out.getvalue() == ""
 
 
+@pytest.mark.parametrize("deployment", ["local", "server"])
+def test_api_docs_are_disabled_in_server_mode(deployment: str) -> None:
+    from fastapi.testclient import TestClient
+
+    cfg = _server_pg() if deployment == "server" else _pg(f"postgresql://knowgate_app:{_STRONG_PW}@postgres:5432/knowgate")
+    with patch("knowgate.api.app._build_postgres_repo", return_value=_StartupRepo()):
+        app = create_app(cfg)
+    client = TestClient(app)  # 기동 훅 없이 경로만 확인
+    expected = 404 if deployment == "server" else 200
+    for path in ("/docs", "/redoc", "/openapi.json"):
+        assert client.get(path).status_code == expected, path
+    assert client.get("/health").status_code == 200
+
+
+def test_storage_backend_is_normalized_and_validated() -> None:
+    assert Settings(_env_file=None, knowgate_storage_backend=" Postgres ").knowgate_storage_backend == "postgres"
+    assert Settings(_env_file=None, knowgate_storage_backend="MEMORY").knowgate_storage_backend == "memory"
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, knowgate_storage_backend="postgress")
+
+
 def test_run_stdio_refuses_server_demo_without_output() -> None:
     from knowgate.mcp.server import run_stdio
 

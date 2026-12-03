@@ -24,7 +24,8 @@ class Settings(BaseSettings):
     # server 모드는 기동 시 knowgate.security.validate_runtime_settings가 token 인증·DB 보안 설정을 강제한다.
     knowgate_deployment: Literal["local", "server"] = "local"
 
-    knowgate_storage_backend: str = "memory"  # memory | postgres
+    # 저장소: 대소문자·공백은 정규화하고 그 밖의 값은 거부한다(오타가 조용히 메모리 저장소로 바뀌지 않게)
+    knowgate_storage_backend: Literal["memory", "postgres"] = "memory"
     knowgate_database_url: str = "postgresql://knowgate_app:knowgate_app@localhost:5439/knowgate"
     # PostgreSQL 연결 풀 최대 크기 (Supabase 무료 플랜 등 연결 수 제한 대비)
     knowgate_db_pool_max: int = Field(default=5, ge=1)
@@ -117,7 +118,9 @@ class Settings(BaseSettings):
     knowgate_smtp_from_name: str = "KnowGate"
     knowgate_smtp_timeout: float = Field(default=20.0, gt=0, le=120)
 
-    @field_validator("knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", mode="before")
+    @field_validator(
+        "knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", "knowgate_storage_backend", mode="before"
+    )
     @classmethod
     def _normalize_modes(cls, v: object) -> object:
         if isinstance(v, str):

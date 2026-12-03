@@ -85,6 +85,10 @@ services:
       KNOWGATE_AUTH_MODE: token
       KNOWGATE_STORAGE_BACKEND: postgres
       KNOWGATE_DATABASE_URL: postgresql://knowgate_app:${KNOWGATE_APP_DB_PASSWORD:?}@postgres:5432/knowgate
+      # env_file(.env.selfhost)로 들어오는 DB 비밀번호를 api 환경에서 지운다. 슈퍼유저 비밀번호는 migrate만 쓰고,
+      # 앱 롤 비밀번호는 위 KNOWGATE_DATABASE_URL에만 둔다(api가 탈취돼도 RLS를 우회하는 슈퍼유저로 접속하지 못하게).
+      POSTGRES_PASSWORD: ""
+      KNOWGATE_APP_DB_PASSWORD: ""
     expose:
       - "8000"
     networks:
