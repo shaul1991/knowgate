@@ -1,0 +1,608 @@
+"""실제 PostgreSQL 검증: 마이그레이션 멱등성, Supabase 하드닝, 앱 롤 RLS, 권한 가드, 보관 문서 정리, 풀 컨텍스트 누출.
+
+KNOWGATE_LIVE_PG_ADMIN_URL을 설정했을 때만 실행한다. 값은 버려도 되는 임시 PostgreSQL(pgvector) 클러스터의
+superuser URL이어야 한다(운영·개발 DB 금지). 테스트는 임시 DB 2개와 롤(knowgate_app, anon, authenticated,
+service_role, BYPASSRLS 확인용 롤과 그 멤버 롤)을 만들고, 끝나면 자기가 만든 DB·롤만 지운다.
+클러스터에 knowgate_app 롤이 이미 있으면 그 비밀번호를 바꾸지 않도록 전체를 건너뛴다.
+
+예) docker run --rm -d --name kgtest -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=<임의값> pgvector/pgvector:pg16
+    KNOWGATE_LIVE_PG_ADMIN_URL=postgresql://postgres:<임의값>@127.0.0.1:55432/postgres pytest tests/test_live_pg_hardening.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
+import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+
+from knowgate.adapters.ai.deterministic import DeterministicEmbeddingAdapter
+from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
+from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.cli import main as cli_main
+from knowgate.config import Settings
+from knowgate.domain.models import (
+    DocumentCreateRequest,
+    DocumentPatchRequest,
+    DocumentStatus,
+    KnowledgeTier,
+    Principal,
+)
+from knowgate.services.knowledge_service import KnowledgeService
+
+ADMIN_URL = os.getenv("KNOWGATE_LIVE_PG_ADMIN_URL", "")
+
+pytestmark = pytest.mark.skipif(
+    not ADMIN_URL,
+    reason="Set KNOWGATE_LIVE_PG_ADMIN_URL (임시 클러스터 superuser URL) to run live PostgreSQL hardening checks",
+)
+
+MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrations"
+API_ROLES = ("anon", "authenticated", "service_role")
+KG_TABLES = ("documents", "document_chunks", "query_traces", "eval_runs")
+SUPABASE_SEARCH_PATH = '"$user", public, extensions'
+ALL_TABLE_PRIVS = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
+
+
+def _admin(dbname: str | None = None) -> psycopg.Connection[dict[str, Any]]:
+    info = make_conninfo(ADMIN_URL, dbname=dbname) if dbname else ADMIN_URL
+    return psycopg.connect(info, autocommit=True, row_factory=dict_row)
+
+
+def _apply(conn: psycopg.Connection[Any], name: str) -> None:
+    conn.execute((MIGRATIONS / name).read_text(encoding="utf-8"))
+
+
+def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
+    for name in ("001_init.sql", "002_supabase_hardening.sql", "001_init.sql", "002_supabase_hardening.sql"):
+        _apply(conn, name)
+
+
+@dataclass
+class LiveEnv:
+    plain_db: str
+    supa_db: str
+    bypass_role: str
+    member_role: str
+    app_password: str = field(repr=False)
+    bypass_password: str = field(repr=False)
+    member_password: str = field(repr=False)
+    api_roles_absent_for_plain: bool = False
+    app_password_null_after_init: bool | None = None
+    supa_anon_select_before_002: bool | None = None
+
+    def admin_url(self, db: str) -> str:
+        return make_conninfo(ADMIN_URL, dbname=db)
+
+    def app_url(self, db: str, **extra: str) -> str:
+        return make_conninfo(ADMIN_URL, dbname=db, user="knowgate_app", password=self.app_password, **extra)
+
+    def member_url(self, db: str) -> str:
+        return make_conninfo(ADMIN_URL, dbname=db, user=self.member_role, password=self.member_password)
+
+    def bypass_url(self, db: str) -> str:
+        return make_conninfo(ADMIN_URL, dbname=db, user=self.bypass_role, password=self.bypass_password)
+
+    def db(self, kind: str) -> str:
+        return self.plain_db if kind == "plain" else self.supa_db
+
+
+@pytest.fixture(scope="module")
+def live() -> Iterator[LiveEnv]:
+    suffix = uuid4().hex[:8]
+    env = LiveEnv(
+        plain_db=f"kg_live_plain_{suffix}",
+        supa_db=f"kg_live_supa_{suffix}",
+        bypass_role=f"kg_live_bypass_{suffix}",
+        member_role=f"kg_live_member_{suffix}",
+        app_password=secrets.token_urlsafe(18),
+        bypass_password=secrets.token_urlsafe(18),
+        member_password=secrets.token_urlsafe(18),
+    )
+    created_roles: list[str] = []
+    created_dbs: list[str] = []
+
+    with _admin() as c:
+        existing = {
+            r["rolname"]
+            for r in c.execute(
+                "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)", (["knowgate_app", *API_ROLES],)
+            ).fetchall()
+        }
+    if "knowgate_app" in existing:
+        pytest.skip("클러스터에 knowgate_app 롤이 이미 있다. 임시 클러스터에서만 실행한다")
+    env.api_roles_absent_for_plain = not (existing & set(API_ROLES))
+
+    try:
+        with _admin() as c:
+            for db in (env.plain_db, env.supa_db):
+                c.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(db)))
+                created_dbs.append(db)
+
+        # 1) 순정 PostgreSQL: Supabase API 롤이 없는 상태에서 001→002를 두 번씩
+        with _admin(env.plain_db) as c:
+            _apply(c, "001_init.sql")
+            created_roles.append("knowgate_app")
+            env.app_password_null_after_init = c.execute(
+                "SELECT rolpassword IS NULL AS n FROM pg_authid WHERE rolname = 'knowgate_app'"
+            ).fetchone()["n"]
+            for name in ("002_supabase_hardening.sql", "001_init.sql", "002_supabase_hardening.sql"):
+                _apply(c, name)
+
+        # 2) Supabase 흉내: API 롤 + public 기본 권한 + extensions 스키마의 vector
+        with _admin() as c:
+            for role in API_ROLES:
+                if role not in existing:
+                    attrs = "NOLOGIN BYPASSRLS" if role == "service_role" else "NOLOGIN"
+                    c.execute(sql.SQL("CREATE ROLE {} " + attrs).format(sql.Identifier(role)))
+                    created_roles.append(role)
+            c.execute(
+                sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER BYPASSRLS PASSWORD {}").format(
+                    sql.Identifier(env.bypass_role), sql.Literal(env.bypass_password)
+                )
+            )
+            created_roles.append(env.bypass_role)
+            # 롤 자체는 NOBYPASSRLS지만 BYPASSRLS 롤의 멤버라 SET ROLE로 권한을 올릴 수 있는 롤
+            c.execute(
+                sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
+                    sql.Identifier(env.member_role), sql.Literal(env.member_password)
+                )
+            )
+            created_roles.append(env.member_role)
+            c.execute(sql.SQL("GRANT {} TO {}").format(sql.Identifier(env.bypass_role), sql.Identifier(env.member_role)))
+
+        with _admin(env.supa_db) as c:
+            c.execute(
+                """
+                CREATE SCHEMA IF NOT EXISTS extensions;
+                CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA extensions;
+                GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+                GRANT USAGE ON SCHEMA extensions TO anon, authenticated, service_role;
+                ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role;
+                ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO anon, authenticated, service_role;
+                ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated, service_role;
+                CREATE SEQUENCE public.kg_live_probe_seq;
+                """
+            )
+            c.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+            _apply(c, "001_init.sql")
+            # 흉내가 실제로 권한을 열어 두었는지(회수 전) 기록
+            env.supa_anon_select_before_002 = c.execute(
+                "SELECT has_table_privilege('anon', 'public.documents', 'SELECT') AS p"
+            ).fetchone()["p"]
+            for name in ("002_supabase_hardening.sql", "001_init.sql", "002_supabase_hardening.sql"):
+                _apply(c, name)
+
+        # 3) 앱 롤 비밀번호는 마이그레이션 밖에서 비밀값으로 설정
+        with _admin() as c:
+            c.execute(sql.SQL("ALTER ROLE knowgate_app PASSWORD {}").format(sql.Literal(env.app_password)))
+
+        yield env
+    finally:
+        with _admin() as c:
+            for db in created_dbs:
+                c.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(db)))
+            for role in reversed(created_roles):
+                c.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+
+
+def _svc(repo: PostgresKnowledgeRepository) -> KnowledgeService:
+    return KnowledgeService(
+        repo=repo,
+        connector=MarkdownFileConnector(),
+        embedder=DeterministicEmbeddingAdapter(dim=768),
+        freshness=GitHashFreshnessAdapter(),
+    )
+
+
+def _ingest(
+    svc: KnowledgeService,
+    title: str,
+    body: str,
+    *,
+    workspace: str,
+    tier: KnowledgeTier = KnowledgeTier.COMPANY,
+    owner: str = "system",
+) -> UUID:
+    doc, n = svc.ingest_document(
+        DocumentCreateRequest(
+            title=title,
+            content=f"# {title}\n{body}\n\n## 부록\n{body} 추가 설명",
+            tier=tier,
+            owner_id=owner,
+            workspace_id=workspace,
+            tenant_id="default",
+            source_filename=f"{title}.md",
+        )
+    )
+    assert n >= 1
+    return doc.id
+
+
+def _search(svc: KnowledgeService, user: str, workspace: str, query: str) -> list[Any]:
+    principal = Principal(user_id=user, roles=["dev_general"], tenant_id="default", workspace_id=workspace)
+    emb = svc.embedder.embed(query)
+    return svc.repo.hybrid_search(principal, query, emb, embedding_model=svc.embedder.model_id, top_k=20)
+
+
+def _chunk_count(admin_url: str, doc_id: UUID) -> int:
+    with psycopg.connect(admin_url, row_factory=dict_row) as c:
+        return c.execute("SELECT count(*) AS n FROM document_chunks WHERE document_id = %s", (doc_id,)).fetchone()["n"]
+
+
+# ---------------------------------------------------------------------------
+# 6·7. 마이그레이션
+# ---------------------------------------------------------------------------
+
+
+def test_migrations_are_idempotent_and_app_role_is_unprivileged(live: LiveEnv) -> None:
+    # 픽스처에서 이미 001→002→001→002를 적용했다. 한 번 더 두 번씩 적용해도 오류가 없어야 한다.
+    with _admin(live.plain_db) as c:
+        _apply_all_twice(c)
+    with _admin(live.supa_db) as c:
+        c.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+        _apply_all_twice(c)
+
+    with _admin(live.plain_db) as c:
+        role = c.execute(
+            "SELECT rolcanlogin, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb "
+            "FROM pg_roles WHERE rolname = 'knowgate_app'"
+        ).fetchone()
+        assert role == {
+            "rolcanlogin": True,
+            "rolsuper": False,
+            "rolbypassrls": False,
+            "rolcreaterole": False,
+            "rolcreatedb": False,
+        }
+        settings = c.execute(
+            "SELECT s.setconfig FROM pg_db_role_setting s JOIN pg_roles r ON r.oid = s.setrole "
+            "WHERE r.rolname = 'knowgate_app' AND s.setdatabase = 0"
+        ).fetchone()
+        assert "search_path=public, extensions" in settings["setconfig"]
+        policies = {
+            r["polname"]
+            for r in c.execute(
+                "SELECT polname FROM pg_policy WHERE polrelid = 'public.document_chunks'::regclass"
+            ).fetchall()
+        }
+        assert policies == {"chunk_select_policy", "chunk_write_policy", "chunk_update_policy", "chunk_delete_policy"}
+        rls = c.execute(
+            "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = 'public.document_chunks'::regclass"
+        ).fetchone()
+        assert rls == {"relrowsecurity": True, "relforcerowsecurity": True}
+
+    # 001은 비밀번호 없이 앱 롤을 만든다(비밀번호는 별도 비밀값으로 설정)
+    assert live.app_password_null_after_init is True
+
+
+def test_002_runs_on_plain_postgres_without_supabase_roles(live: LiveEnv) -> None:
+    if not live.api_roles_absent_for_plain:
+        pytest.skip("클러스터에 Supabase API 롤이 이미 있어 '롤 없음' 경우를 확인할 수 없다")
+    # 픽스처 1단계에서 API 롤·extensions 스키마 없이 002를 두 번 적용했고 오류가 없었다.
+    with _admin(live.plain_db) as c:
+        assert c.execute("SELECT count(*) AS n FROM pg_namespace WHERE nspname = 'extensions'").fetchone()["n"] == 0
+        ext_schema = c.execute(
+            "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+            "WHERE e.extname = 'vector'"
+        ).fetchone()["nspname"]
+        assert ext_schema == "public"
+
+
+def test_supabase_api_roles_lose_access_to_knowgate_tables(live: LiveEnv) -> None:
+    assert live.supa_anon_select_before_002 is True  # 흉내 환경이 회수 전에는 권한을 열어 두었다
+
+    with _admin(live.supa_db) as c:
+        for role in API_ROLES:
+            for table in KG_TABLES:
+                has = c.execute(
+                    "SELECT has_table_privilege(%s, %s, %s) AS p", (role, f"public.{table}", ALL_TABLE_PRIVS)
+                ).fetchone()["p"]
+                assert has is False, f"{role} still has privileges on {table}"
+            seq = c.execute(
+                "SELECT has_sequence_privilege(%s, 'public.kg_live_probe_seq', 'USAGE, SELECT, UPDATE') AS p",
+                (role,),
+            ).fetchone()["p"]
+            assert seq is False, f"{role} still has privileges on public sequences"
+
+        # 실제 조회도 거부된다(anon은 공개 키, service_role은 BYPASSRLS)
+        for role, table in (("anon", "documents"), ("authenticated", "documents"), ("service_role", "document_chunks")):
+            c.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(role)))
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                c.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(table)))
+            c.execute("RESET ROLE")
+
+        # 이후 마이그레이션 실행 롤이 만드는 테이블에도 기본 권한이 붙지 않는다
+        c.execute("CREATE TABLE public.kg_live_after_002 (id int)")
+        try:
+            for role in API_ROLES:
+                has = c.execute(
+                    "SELECT has_table_privilege(%s, 'public.kg_live_after_002', %s) AS p", (role, ALL_TABLE_PRIVS)
+                ).fetchone()["p"]
+                assert has is False
+        finally:
+            c.execute("DROP TABLE public.kg_live_after_002")
+
+        # vector는 extensions 스키마에 있고, 앱 롤은 그 스키마를 쓸 수 있다
+        ext_schema = c.execute(
+            "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+            "WHERE e.extname = 'vector'"
+        ).fetchone()["nspname"]
+        assert ext_schema == "extensions"
+        assert c.execute("SELECT has_schema_privilege('knowgate_app', 'extensions', 'USAGE') AS p").fetchone()["p"]
+
+
+# ---------------------------------------------------------------------------
+# 앱 롤로 접속했을 때 RLS가 여전히 동작
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["plain", "supa"])
+def test_app_role_rls_blocks_other_users_personal_documents(live: LiveEnv, kind: str) -> None:
+    ws = f"ws-rls-{uuid4().hex[:8]}"
+    with PostgresKnowledgeRepository(live.app_url(live.db(kind)), pool_max_size=2) as repo:
+        svc = _svc(repo)
+        alice_doc = _ingest(svc, "alice-memo", "ZEBRAALPHA 앨리스 개인 메모", workspace=ws,
+                            tier=KnowledgeTier.PERSONAL, owner="alice")
+        bob_doc = _ingest(svc, "bob-memo", "ZEBRAALPHA 밥 개인 메모", workspace=ws,
+                          tier=KnowledgeTier.PERSONAL, owner="bob")
+        company_doc = _ingest(svc, "company", "ZEBRAALPHA 전사 공지", workspace=ws)
+
+        bob_hits = {h.document.id for h in _search(svc, "bob", ws, "ZEBRAALPHA 개인 메모")}
+        assert alice_doc not in bob_hits
+        assert {bob_doc, company_doc} <= bob_hits
+
+        alice_hits = {h.document.id for h in _search(svc, "alice", ws, "ZEBRAALPHA 개인 메모")}
+        assert alice_doc in alice_hits
+        assert bob_doc not in alice_hits
+
+
+# ---------------------------------------------------------------------------
+# 1. 풀 재사용 시 RLS 컨텍스트 누출 없음
+# ---------------------------------------------------------------------------
+
+
+def test_pool_reuse_does_not_leak_rls_context(live: LiveEnv) -> None:
+    ws = f"ws-pool-{uuid4().hex[:8]}"
+    with PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1) as repo:
+        svc = _svc(repo)
+        alice_doc = _ingest(svc, "alice-secret", "QUOKKA 앨리스 전용", workspace=ws,
+                            tier=KnowledgeTier.PERSONAL, owner="alice")
+
+        with repo._connect() as conn:  # noqa: SLF001
+            pid_before = conn.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+
+        assert alice_doc in {h.document.id for h in _search(svc, "alice", ws, "QUOKKA 전용")}
+
+        with repo._connect() as conn:  # noqa: SLF001 - 같은 물리 연결을 다시 빌린다(max_size=1)
+            assert conn.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"] == pid_before
+            leaked = conn.execute(
+                "SELECT current_setting('app.tenant_id', true) AS tenant_id, "
+                "current_setting('app.workspace_id', true) AS workspace_id, "
+                "current_setting('app.user_id', true) AS user_id, "
+                "current_setting('app.user_roles', true) AS user_roles, "
+                "current_setting('app.request_context', true) AS request_context, "
+                "current_setting('app.admin_sync', true) AS admin_sync"
+            ).fetchone()
+            assert all(v in (None, "") for v in leaked.values()), leaked
+
+            # 워크스페이스만 지정하고 사용자는 지정하지 않으면 alice 개인 청크가 보이면 안 된다
+            conn.execute("SELECT set_config('app.workspace_id', %s, true)", (ws,))
+            visible = conn.execute(
+                "SELECT count(*) AS n FROM document_chunks WHERE document_id = %s", (alice_doc,)
+            ).fetchone()["n"]
+            assert visible == 0
+            # 대조: 같은 트랜잭션에서 alice로 지정하면 보인다(위 0이 우연이 아님)
+            conn.execute("SELECT set_config('app.user_id', 'alice', true)")
+            assert conn.execute(
+                "SELECT count(*) AS n FROM document_chunks WHERE document_id = %s", (alice_doc,)
+            ).fetchone()["n"] > 0
+
+        # purge(admin_sync=on) 뒤에도 관리자 플래그가 다음 사용자에게 새지 않는다
+        repo.purge_archived_documents("default", ws, dry_run=True)
+        repo.purge_archived_documents("default", ws)
+        with repo._connect() as conn:  # noqa: SLF001
+            assert conn.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"] == pid_before
+            assert conn.execute("SELECT current_setting('app.admin_sync', true) AS v").fetchone()["v"] in (None, "")
+
+        bob_hits = {h.document.id for h in _search(svc, "bob", ws, "QUOKKA 전용")}
+        assert alice_doc not in bob_hits
+
+
+# ---------------------------------------------------------------------------
+# 4. 권한 가드
+# ---------------------------------------------------------------------------
+
+
+def test_privileged_role_guard_rejects_superuser_and_bypassrls(live: LiveEnv) -> None:
+    with pytest.raises(RuntimeError, match=r"SUPERUSER"):
+        PostgresKnowledgeRepository(live.admin_url(live.plain_db)).open()
+    with pytest.raises(RuntimeError, match=r"BYPASSRLS"):
+        PostgresKnowledgeRepository(live.bypass_url(live.plain_db)).open()
+    # 첫 사용(open을 부르지 않은 경우)에도 가드가 먼저 실행된다
+    with pytest.raises(RuntimeError, match=r"SUPERUSER"):
+        PostgresKnowledgeRepository(live.admin_url(live.plain_db)).list_documents("default", "x")
+    # superuser 접속에 연결 옵션으로 SET ROLE을 걸어도 세션 롤로 거부된다
+    with pytest.raises(RuntimeError, match=r"SUPERUSER"):
+        PostgresKnowledgeRepository(make_conninfo(live.admin_url(live.plain_db), options="-c role=knowgate_app")).open()
+    # 자신은 NOBYPASSRLS여도 BYPASSRLS 롤의 멤버면 거부된다(SET ROLE로 권한 상승 가능)
+    with pytest.raises(RuntimeError, match=r"멤버") as excinfo:
+        PostgresKnowledgeRepository(live.member_url(live.plain_db)).open()
+    assert f"{live.bypass_role}(BYPASSRLS)" in str(excinfo.value)
+
+    # 관리 도구용 명시 허용
+    admin_repo = PostgresKnowledgeRepository(live.admin_url(live.plain_db), allow_privileged_role=True)
+    admin_repo.open()
+    admin_repo.close()
+    with PostgresKnowledgeRepository(live.app_url(live.plain_db)) as repo:
+        repo.list_documents("default", "x")
+
+    # CLI도 superuser URL이면 실행을 거부한다
+    cfg = Settings(
+        _env_file=None,
+        knowgate_storage_backend="postgres",
+        knowgate_database_url=live.admin_url(live.plain_db),
+        knowgate_embed_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+    )
+    assert cli_main(["status", "--json"], settings=cfg) == 2
+
+
+def test_server_http_startup_refuses_privileged_role(live: LiveEnv) -> None:
+    """server 모드 HTTP 기동은 요청을 받기 전에 접속 롤을 확인하고, 특권 롤이면 기동을 거부한다."""
+    from fastapi.testclient import TestClient
+
+    from knowgate.adapters.storage.postgres_repo import PrivilegedDatabaseRoleError
+    from knowgate.api.app import create_app
+
+    def _cfg(url: str) -> Settings:
+        token = secrets.token_urlsafe(32)
+        return Settings(
+            _env_file=None,
+            knowgate_deployment="server",
+            knowgate_auth_mode="token",
+            knowgate_api_tokens=json.dumps({token: {"user_id": "alice", "roles": [], "tenant_id": "default"}}),
+            knowgate_storage_backend="postgres",
+            knowgate_database_url=url,
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auto_seed=False,
+            gemini_api_key="",
+            jev_api_key="",
+            typesafe_api_key="",
+        )
+
+    # BYPASSRLS 롤 자체, BYPASSRLS 롤의 멤버 모두 기동 단계에서 거부된다(첫 요청까지 미루지 않는다)
+    for url, needle in ((live.bypass_url(live.plain_db), "BYPASSRLS"), (live.member_url(live.plain_db), "멤버")):
+        app = create_app(_cfg(url))
+        with pytest.raises(PrivilegedDatabaseRoleError, match=needle):
+            with TestClient(app):
+                pass
+
+    # 앱 롤이면 정상 기동하고 요청을 받는다
+    app = create_app(_cfg(live.app_url(live.plain_db)))
+    try:
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+    finally:
+        app.state.repo.close()
+
+
+def _backend_count(app_name: str, expected: int, timeout: float = 3.0) -> int:
+    """application_name이 같은 서버 연결 수를 센다(연결 종료가 반영될 때까지 잠시 기다린다)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with _admin() as c:
+            n = c.execute(
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE application_name = %s", (app_name,)
+            ).fetchone()["n"]
+        if n == expected or time.monotonic() >= deadline:
+            return n
+        time.sleep(0.05)
+
+
+def test_repository_connects_lazily_and_leaves_no_probe_connection(live: LiveEnv) -> None:
+    app_name = f"kg_live_lazy_{uuid4().hex[:8]}"
+    repo = PostgresKnowledgeRepository(live.app_url(live.plain_db, application_name=app_name), pool_max_size=3)
+    try:
+        assert _backend_count(app_name, 0) == 0  # 생성만으로는 접속하지 않는다
+        repo.list_documents("default", "x")  # 첫 사용 때 가드 확인 후 풀을 연다
+        assert _backend_count(app_name, 1) == 1  # 확인용 단일 연결은 닫히고 풀 최소 연결 1개만 남는다
+    finally:
+        repo.close()
+    assert _backend_count(app_name, 0) == 0
+
+
+def test_connection_failure_is_fast_and_hides_password(live: LiveEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    wrong = secrets.token_urlsafe(18)
+    url = make_conninfo(ADMIN_URL, dbname=live.plain_db, user="knowgate_app", password=wrong)
+    started = time.monotonic()
+    with pytest.raises(RuntimeError) as excinfo:
+        PostgresKnowledgeRepository(url).open()
+    assert time.monotonic() - started < 5.0  # 풀 대기 시간(10초)을 기다리지 않는다
+    assert "password authentication failed" in str(excinfo.value)
+    assert wrong not in str(excinfo.value)
+
+    cfg = Settings(
+        _env_file=None,
+        knowgate_storage_backend="postgres",
+        knowgate_database_url=url,
+        knowgate_embed_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+    )
+    assert cli_main(["status"], settings=cfg) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("ERROR: ") and "password authentication failed" in err
+    assert wrong not in err
+
+
+# ---------------------------------------------------------------------------
+# 5. 보관 문서 정리
+# ---------------------------------------------------------------------------
+
+
+def test_purge_removes_only_archived_documents(live: LiveEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    ws = f"ws-purge-{uuid4().hex[:8]}"
+    admin = live.admin_url(live.plain_db)
+    with PostgresKnowledgeRepository(live.app_url(live.plain_db)) as repo:
+        svc = _svc(repo)
+        active = _ingest(svc, "active", "유지 문서", workspace=ws)
+        deprecated = _ingest(svc, "deprecated", "폐기 예정 문서", workspace=ws)
+        archived = _ingest(svc, "archived", "보관 문서", workspace=ws)
+        svc.patch_document(deprecated, DocumentPatchRequest(status=DocumentStatus.DEPRECATED))
+        svc.patch_document(archived, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+        n_archived = _chunk_count(admin, archived)
+        assert n_archived > 0
+
+        assert repo.purge_archived_documents("default", ws, dry_run=True) == {"documents": 1, "chunks": n_archived}
+        assert _chunk_count(admin, archived) == n_archived
+        assert repo.get_document(archived) is not None
+
+        # 방금 보관한 문서는 7일 기준에 걸리지 않는다
+        assert repo.purge_archived_documents("default", ws, older_than_days=7) == {"documents": 0, "chunks": 0}
+
+        with psycopg.connect(admin) as c:
+            c.execute("UPDATE documents SET updated_at = now() - interval '10 days' WHERE id = %s", (archived,))
+
+        assert repo.purge_archived_documents("default", ws, older_than_days=7) == {
+            "documents": 1,
+            "chunks": n_archived,
+        }
+        assert repo.get_document(archived) is None
+        assert _chunk_count(admin, archived) == 0
+        for doc_id in (active, deprecated):
+            assert repo.get_document(doc_id) is not None
+            assert _chunk_count(admin, doc_id) > 0
+
+        # CLI 경로(앱 롤 URL)로도 동일하게 동작
+        svc.patch_document(deprecated, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+        n_dep = _chunk_count(admin, deprecated)
+
+    cfg = Settings(
+        _env_file=None,
+        knowgate_storage_backend="postgres",
+        knowgate_database_url=live.app_url(live.plain_db),
+        knowgate_embed_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+        knowgate_default_tenant="default",
+        knowgate_default_workspace=ws,
+    )
+    assert cli_main(["purge-archived", "--dry-run", "--json"], settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["chunks"] == n_dep
+    assert cli_main(["purge-archived", "--json"], settings=cfg) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert (out["documents"], out["chunks"], out["dry_run"]) == (1, n_dep, False)
+    assert _chunk_count(admin, deprecated) == 0
+    assert _chunk_count(admin, active) > 0

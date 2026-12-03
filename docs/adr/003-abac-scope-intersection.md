@@ -1,7 +1,7 @@
 # ADR-003: 일직선 계층 대신 ABAC(AuthZ) × Scope AND 교집합 + Specificity 모델 채택
 
 - 상태: 승인됨 (2026-12-02)
-- 결정자: 프로젝트 오너 (김지훈)
+- 결정자: 프로젝트 오너
 
 ## 맥락
 `Project > Company > Group > Personal` 같은 일직선 계층은 환경(`env=staging/prod`), 실험(`experiment=canary`), 프로젝트(`project=bigsmile-2026`), 고객사, 개별 예외가 동시에 겹칠 때 계층이 폭발하며 깨진다.

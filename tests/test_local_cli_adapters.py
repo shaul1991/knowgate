@@ -53,7 +53,7 @@ def test_agy_cli_adapter_command_and_complete() -> None:
     assert "SYS_RULES" in cmd[-1] and "USER_Q" in cmd[-1]
 
     fake_proc = subprocess.CompletedProcess(cmd, 0, stdout="답변 완료 [id]", stderr="")
-    with patch("shutil.which", return_value="/Users/atms/.local/bin/agy"), patch(
+    with patch("shutil.which", return_value="/usr/local/bin/agy"), patch(
         "subprocess.run", return_value=fake_proc
     ) as mock_run, patch.dict("os.environ", {"GEMINI_API_KEY": "secret-key", "KNOWGATE_DATABASE_URL": "pg://secret"}):
         res = adapter.complete(req)

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
+import threading
+import weakref
+from typing import Any
 from uuid import UUID
 
 import psycopg
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool, PoolTimeout
 
 from knowgate.domain.models import (
     ChunkRecord,
@@ -23,14 +29,216 @@ def _vec_literal(embedding: list[float]) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in embedding) + "]"
 
 
-class PostgresKnowledgeRepository:
-    """PostgreSQL 16 + pgvector + FTS + Forced RLS 기반 프로덕션 저장소."""
+# 보관 문서 정리 기간 상한(일). 100년을 넘는 값은 운영상 의미가 없고, 정수·interval 범위를 넘으면 DB 오류가 난다.
+MAX_PURGE_OLDER_THAN_DAYS = 36500
 
-    def __init__(self, database_url: str) -> None:
+# 접속 롤 권한 가드: SUPERUSER·BYPASSRLS 롤은 Forced RLS를 우회하므로 앱 연결로 쓰면 안 된다.
+# - 연결 옵션으로 SET ROLE을 건 경우도 막기 위해 세션 롤(session_user)까지 함께 본다.
+# - 그런 롤의 멤버(직접·간접, INHERIT 여부 무관)도 SET ROLE로 권한을 올릴 수 있으므로 거부한다.
+#   via_membership=false는 접속 롤 자체가 그 권한을 가진 경우다.
+_ROLE_GUARD_SQL = """
+    SELECT r.rolname,
+           r.rolsuper,
+           r.rolbypassrls,
+           r.rolname NOT IN (current_user, session_user) AS via_membership
+    FROM pg_roles r
+    WHERE (r.rolsuper OR r.rolbypassrls)
+      AND (pg_has_role(current_user, r.oid, 'MEMBER') OR pg_has_role(session_user, r.oid, 'MEMBER'))
+    ORDER BY via_membership, r.rolname
+"""
+
+# Forced RLS 세션 컨텍스트 5개를 한 번의 왕복으로 설정한다.
+# is_local=true: 현재 트랜잭션에서만 유효하므로 풀에 반환된 연결의 다음 사용자에게 새지 않는다.
+_SET_RLS_CONTEXT_SQL = """
+    SELECT set_config('app.tenant_id', %s, true),
+           set_config('app.workspace_id', %s, true),
+           set_config('app.user_id', %s, true),
+           set_config('app.user_roles', %s, true),
+           set_config('app.request_context', %s, true)
+"""
+
+_CONNECT_HINT = "KNOWGATE_DATABASE_URL의 주소·롤·비밀번호와 DB 상태를 확인하세요."
+
+
+class PrivilegedDatabaseRoleError(RuntimeError):
+    """접속 롤(또는 그 롤이 속한 롤)이 SUPERUSER·BYPASSRLS라 앱 연결로 쓸 수 없다.
+
+    접속 실패 같은 일시적 오류와 구분해, server 모드 기동 검사가 이 경우에만 기동을 거부할 수 있게 한다.
+    """
+
+
+def _open_probe_connection(conninfo: str, **kwargs: Any) -> psycopg.Connection[Any]:
+    """풀을 열기 전 권한 확인·접속 진단용 단일 연결(테스트에서 대역으로 바꾼다)."""
+    return psycopg.connect(conninfo, **kwargs)
+
+
+def _redact(text: str, database_url: str) -> str:
+    """오류 문구에서 비밀번호를 지우고 한 줄로 만든다."""
+    try:
+        password = conninfo_to_dict(database_url).get("password")
+    except psycopg.Error:
+        password = None
+    if password:
+        text = text.replace(str(password), "***")
+    return " ".join(text.split())
+
+
+class PostgresKnowledgeRepository:
+    """PostgreSQL 16 + pgvector + FTS + Forced RLS 기반 프로덕션 저장소.
+
+    연결은 psycopg_pool.ConnectionPool로 재사용한다. autocommit을 켜지 않으므로 모든 작업은
+    트랜잭션 안에서 실행되고, RLS 컨텍스트(set_config(..., true))는 그 트랜잭션이 끝나면 사라진다.
+
+    풀은 생성 시점이 아니라 open()(첫 DB 사용 또는 명시 호출) 때 연다. 모듈 import·앱 객체 생성만으로
+    DB에 접속하지 않게 하기 위해서다. 권한 가드는 풀을 여는 단계에서 항상 먼저 실행되므로, 가드를 통과하지
+    못한 URL로는 어떤 쿼리도 실행되지 않는다. 시작 시점에 바로 실패하려면 open()을 명시적으로 부른다.
+    """
+
+    def __init__(
+        self,
+        database_url: str,
+        *,
+        pool_max_size: int = 5,
+        pool_timeout: float = 10.0,
+        allow_privileged_role: bool = False,
+    ) -> None:
+        """설정만 저장한다(DB 접속 없음). 실제 접속과 권한 확인은 open()에서 한다.
+
+        - pool_max_size: 풀 최대 연결 수(KNOWGATE_DB_POOL_MAX). 최소 연결은 1개.
+        - pool_timeout: 접속·풀 초기화·연결 대기 한도(초).
+        - allow_privileged_role: SUPERUSER/BYPASSRLS 롤 접속 허용. 마이그레이션·감사 같은 관리 도구 전용이며
+          앱 서버·CLI·MCP는 기본값(거부)을 유지한다.
+        """
+        if pool_max_size < 1:
+            raise ValueError(f"pool_max_size must be >= 1 (got {pool_max_size})")
         self.database_url = database_url
+        self._pool_max_size = pool_max_size
+        self._pool_timeout = pool_timeout
+        self._allow_privileged_role = allow_privileged_role
+        self._pool: ConnectionPool | None = None
+        self._finalizer: weakref.finalize | None = None
+        self._closed = False
+        self._lock = threading.Lock()
+
+    def open(self) -> None:
+        """접속 롤 권한을 확인하고 풀을 연다. 이미 열려 있으면 아무것도 하지 않는다.
+
+        실패(접속 불가, SUPERUSER/BYPASSRLS 롤 등)하면 RuntimeError를 내고 연결을 남기지 않는다.
+        실패 뒤 다시 부르면 처음부터 다시 시도한다. close() 뒤에는 열 수 없다.
+        """
+        self._ensure_pool()
+
+    def _ensure_pool(self) -> ConnectionPool:
+        pool = self._pool
+        if pool is not None:
+            return pool
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("이미 닫힌 PostgreSQL 저장소입니다.")
+            if self._pool is not None:
+                return self._pool
+            # 1) 단일 연결로 접속·권한을 먼저 확인한다: 실패 원인을 바로(풀 대기 없이) 알리고,
+            #    가드를 통과하지 못하면 풀을 아예 만들지 않는다. 풀도 같은 접속 정보를 쓴다.
+            self._ensure_unprivileged_role()
+            # 2) 풀 생성
+            pool = ConnectionPool(
+                conninfo=self.database_url,
+                # prepare_threshold=None: 서버 측 prepared statement를 만들지 않는다(Supabase transaction 풀러 호환)
+                kwargs={"row_factory": dict_row, "prepare_threshold": None},
+                min_size=1,
+                max_size=self._pool_max_size,
+                # 빌려줄 때마다 연결 생존을 확인해 풀러·네트워크가 끊은 연결을 교체한다
+                check=ConnectionPool.check_connection,
+                timeout=self._pool_timeout,
+                open=False,
+                name="knowgate",
+            )
+            try:
+                pool.open(wait=True, timeout=self._pool_timeout)
+            except PoolTimeout as exc:
+                pool.close()
+                raise RuntimeError(
+                    f"PostgreSQL 연결 풀을 {self._pool_timeout:g}초 안에 열지 못했습니다. {_CONNECT_HINT}"
+                ) from exc
+            except BaseException:
+                pool.close()
+                raise
+            # close()를 부르지 않아도 프로세스 종료(또는 객체 수거) 시 풀을 닫는다
+            self._finalizer = weakref.finalize(self, pool.close)
+            self._pool = pool
+            return pool
+
+    def close(self) -> None:
+        """풀의 모든 연결을 닫는다. 열기 전이어도, 여러 번 불러도 안전하다."""
+        with self._lock:
+            self._closed = True
+            self._pool = None
+            finalizer = self._finalizer
+        if finalizer is not None:
+            finalizer()
+
+    def __enter__(self) -> PostgresKnowledgeRepository:
+        self.open()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     def _connect(self):
-        return psycopg.connect(self.database_url, row_factory=dict_row)
+        """풀에서 연결을 빌리는 컨텍스트. 블록이 끝나면 커밋(예외 시 롤백)한 뒤 풀로 돌려준다.
+
+        풀이 아직 열리지 않았으면 여기서 연다(권한 가드 포함).
+        """
+        return self._ensure_pool().connection()
+
+    def _ensure_unprivileged_role(self) -> None:
+        connect_timeout = max(2, math.ceil(self._pool_timeout))  # libpq connect_timeout은 정수 초, 최소 2
+        try:
+            conn = _open_probe_connection(
+                self.database_url,
+                connect_timeout=connect_timeout,
+                prepare_threshold=None,
+                row_factory=dict_row,
+            )
+        except psycopg.ProgrammingError:
+            # 연결 문자열 형식 오류: libpq 오류 문구가 문자열 조각(비밀번호 포함 가능)을 그대로 담으므로 옮기지 않는다
+            raise RuntimeError(
+                "KNOWGATE_DATABASE_URL 연결 문자열 형식이 올바르지 않습니다. "
+                "postgresql://롤:비밀번호@호스트:포트/DB 형식인지 확인하세요."
+            ) from None
+        except psycopg.Error as exc:
+            raise RuntimeError(
+                f"PostgreSQL에 접속하지 못했습니다: {_redact(str(exc), self.database_url)} {_CONNECT_HINT}"
+            ) from None
+        try:
+            with conn.cursor() as cur:
+                cur.execute(_ROLE_GUARD_SQL)
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+
+        privileged = [r for r in rows if r["rolsuper"] or r["rolbypassrls"]]
+        if not privileged or self._allow_privileged_role:
+            return
+
+        def _label(r: dict[str, Any]) -> str:
+            flags = "/".join(
+                name for name, on in (("SUPERUSER", r["rolsuper"]), ("BYPASSRLS", r["rolbypassrls"])) if on
+            )
+            return f"{r['rolname']}({flags})"
+
+        direct = [r for r in privileged if not r.get("via_membership")]
+        if direct:
+            raise PrivilegedDatabaseRoleError(
+                f"KNOWGATE_DATABASE_URL 접속 롤 {', '.join(_label(r) for r in direct)}은(는) "
+                "Forced RLS를 우회하는 권한이 있어 앱 연결로 쓸 수 없습니다. "
+                "NOSUPERUSER NOBYPASSRLS 앱 롤(knowgate_app)로 접속하세요."
+            )
+        raise PrivilegedDatabaseRoleError(
+            f"KNOWGATE_DATABASE_URL 접속 롤이 {', '.join(_label(r) for r in privileged)} 롤의 멤버여서 "
+            "SET ROLE로 Forced RLS를 우회할 수 있으므로 앱 연결로 쓸 수 없습니다. "
+            "멤버십을 회수(REVOKE)하거나 권한 롤의 멤버가 아닌 앱 롤(knowgate_app)로 접속하세요."
+        )
 
     def save_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> DocumentRecord:
         with self._connect() as conn:
@@ -179,12 +387,17 @@ class PostgresKnowledgeRepository:
         vec = _vec_literal(query_embedding)
         roles_csv = ",".join(principal.roles)
         with self._connect() as conn, conn.cursor() as cur:
-            # Forced RLS 세션 컨텍스트 설정 (Pre-filtering)
-            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (principal.tenant_id,))
-            cur.execute("SELECT set_config('app.workspace_id', %s, true)", (principal.workspace_id,))
-            cur.execute("SELECT set_config('app.user_id', %s, true)", (principal.user_id,))
-            cur.execute("SELECT set_config('app.user_roles', %s, true)", (roles_csv,))
-            cur.execute("SELECT set_config('app.request_context', %s, true)", (json.dumps(principal.context),))
+            # Forced RLS 세션 컨텍스트 설정 (Pre-filtering, 트랜잭션 로컬)
+            cur.execute(
+                _SET_RLS_CONTEXT_SQL,
+                (
+                    principal.tenant_id,
+                    principal.workspace_id,
+                    principal.user_id,
+                    roles_csv,
+                    json.dumps(principal.context),
+                ),
+            )
 
             cur.execute(
                 """
@@ -224,17 +437,24 @@ class PostgresKnowledgeRepository:
             )
             rows = cur.fetchall()
 
-        if embedding_model:
-            mismatched = {r["embedding_model"] for r in rows if r["embedding_model"] != embedding_model}
-            if mismatched:
-                raise ValueError(
-                    f"Embedding space mismatch: query uses '{embedding_model}', "
-                    f"but indexed chunks use {sorted(mismatched)}. Re-indexing required."
-                )
+            if embedding_model:
+                mismatched = {r["embedding_model"] for r in rows if r["embedding_model"] != embedding_model}
+                if mismatched:
+                    raise ValueError(
+                        f"Embedding space mismatch: query uses '{embedding_model}', "
+                        f"but indexed chunks use {sorted(mismatched)}. Re-indexing required."
+                    )
+
+            # 결과 청크의 문서 메타데이터를 같은 연결에서 한 번에 읽는다(행마다 연결을 여는 N+1 제거)
+            doc_ids = list(dict.fromkeys(r["document_id"] for r in rows))
+            docs_by_id: dict[UUID, DocumentRecord] = {}
+            if doc_ids:
+                cur.execute("SELECT * FROM documents WHERE id = ANY(%s)", (doc_ids,))
+                docs_by_id = {d["id"]: DocumentRecord(**d) for d in cur.fetchall()}
 
         results: list[RetrievedChunk] = []
         for r in rows:
-            doc = self.get_document(r["document_id"])
+            doc = docs_by_id.get(r["document_id"])
             if not doc:
                 continue
             ch = ChunkRecord(
@@ -269,6 +489,69 @@ class PostgresKnowledgeRepository:
     def count_acl_blocked_hits(self, principal: Principal, query_text: str) -> int:
         # Forced RLS 환경에서는 관리자 감사 전용 뷰/롤을 통해서만 집계 (MVP 기본 0 반환)
         return 0
+
+    def purge_archived_documents(
+        self,
+        tenant_id: str,
+        workspace_id: str,
+        older_than_days: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """보관(archived) 문서와 그 청크를 영구 삭제하고 {"documents": n, "chunks": m}을 돌려준다.
+
+        - status='archived' 문서만 대상. older_than_days를 주면 updated_at이 그보다 오래된 문서만.
+        - dry_run이면 아무것도 지우지 않고 삭제 예정 수만 센다.
+        - FK ON DELETE CASCADE나 RLS 동작에 기대지 않고 청크를 먼저 명시적으로 지운 뒤 문서를 지운다.
+        """
+        if older_than_days is not None and not 0 <= older_than_days <= MAX_PURGE_OLDER_THAN_DAYS:
+            raise ValueError(
+                f"older_than_days must be between 0 and {MAX_PURGE_OLDER_THAN_DAYS} (got {older_than_days})"
+            )
+        where = "tenant_id = %s AND workspace_id = %s AND status = 'archived'"
+        params: list[object] = [tenant_id, workspace_id]
+        if older_than_days is not None:
+            where += " AND updated_at < now() - (%s::int * interval '1 day')"
+            params.append(older_than_days)
+
+        with self._connect() as conn, conn.cursor() as cur:
+            # 트랜잭션 로컬 관리자 플래그: SELECT RLS가 archived 청크를 숨겨 DELETE WHERE에서 빠지는 것을 막는다
+            cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
+            # 실제 삭제 시에는 대상 문서를 잠가 판정과 삭제 사이에 상태가 바뀌지 않게 한다
+            lock = "" if dry_run else " FOR UPDATE"
+            # where·lock은 코드에 고정된 문자열이고 값은 모두 바인딩 파라미터로 넘긴다
+            cur.execute(f"SELECT id FROM documents WHERE {where}{lock}", params)
+            doc_ids = [r["id"] for r in cur.fetchall()]
+            if not doc_ids:
+                return {"documents": 0, "chunks": 0}
+
+            if dry_run:
+                cur.execute(
+                    "SELECT count(*) AS n FROM document_chunks WHERE document_id = ANY(%s)",
+                    (doc_ids,),
+                )
+                chunk_count = int(cur.fetchone()["n"])
+                conn.rollback()
+                return {"documents": len(doc_ids), "chunks": chunk_count}
+
+            cur.execute("DELETE FROM document_chunks WHERE document_id = ANY(%s)", (doc_ids,))
+            chunk_count = cur.rowcount
+            cur.execute(
+                "SELECT count(*) AS n FROM document_chunks WHERE document_id = ANY(%s)",
+                (doc_ids,),
+            )
+            leftover = int(cur.fetchone()["n"])
+            if leftover:
+                # cascade로 몰래 지워지게 두지 않는다: 청크가 남았으면 전체 롤백
+                raise RuntimeError(
+                    f"보관 문서 청크 {leftover}건을 지우지 못해 정리를 중단했습니다(롤백). RLS 정책·권한을 확인하세요."
+                )
+            cur.execute(
+                "DELETE FROM documents WHERE id = ANY(%s) AND status = 'archived'",
+                (doc_ids,),
+            )
+            doc_count = cur.rowcount
+            conn.commit()
+        return {"documents": doc_count, "chunks": chunk_count}
 
     def save_trace(self, trace: QueryTrace) -> QueryTrace:
         with self._connect() as conn, conn.cursor() as cur:

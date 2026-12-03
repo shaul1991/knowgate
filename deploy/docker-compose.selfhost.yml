@@ -1,0 +1,119 @@
+# KnowGate 자체 호스팅 compose (서버 1대에 KnowGate + PostgreSQL을 함께 올리고, 이미 있는 리버스 프록시를 쓰는 경우).
+#
+# 실행(저장소 루트에서):
+#   docker compose --env-file deploy/.env.selfhost -f deploy/docker-compose.selfhost.yml up -d --build
+# - postgres: 호스트 포트를 열지 않는다. 같은 compose 내부 네트워크에서만 접근한다.
+# - migrate: 기동할 때마다 db/migrations/*.sql을 순서대로(파일별 한 트랜잭션) 적용하고 knowgate_app 비밀번호를 맞춘다.
+#   마이그레이션은 멱등이라 여러 번 실행해도 된다. 끝나면 종료한다.
+# - api: 외부 포트를 열지 않는다. 이미 있는 리버스 프록시의 도커 네트워크(KNOWGATE_PROXY_NETWORK)에
+#   별칭 knowgate-api로 참가한다. 프록시 설정 예: `<도메인> { reverse_proxy knowgate-api:8000 }`
+# - 비밀값은 deploy/.env.selfhost(git 무시)에만 둔다. 이 파일에는 값을 쓰지 않는다.
+# - DB 비밀번호는 URL에 그대로 들어가므로 영문·숫자만 쓴다.
+name: knowgate-selfhost
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: knowgate
+      POSTGRES_DB: knowgate
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?deploy/.env.selfhost에 POSTGRES_PASSWORD를 설정하세요}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowgate -d knowgate"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    logging: *default-logging
+
+  migrate:
+    image: pgvector/pgvector:pg16
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: knowgate
+      PGDATABASE: knowgate
+      PGPASSWORD: ${POSTGRES_PASSWORD:?}
+      KNOWGATE_APP_DB_PASSWORD: ${KNOWGATE_APP_DB_PASSWORD:?deploy/.env.selfhost에 KNOWGATE_APP_DB_PASSWORD를 설정하세요}
+    volumes:
+      - ../db/migrations:/migrations:ro
+    entrypoint: ["bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        for f in /migrations/*.sql; do
+          echo "migrate: $${f##*/}"
+          psql -v ON_ERROR_STOP=1 --no-psqlrc --quiet --single-transaction -f "$$f"
+        done
+        # 앱 롤 비밀번호는 \getenv로 읽어 명령줄·로그에 남기지 않는다
+        psql -v ON_ERROR_STOP=1 --no-psqlrc --quiet <<'SQL'
+        \getenv kg_app_password KNOWGATE_APP_DB_PASSWORD
+        ALTER ROLE knowgate_app WITH LOGIN PASSWORD :'kg_app_password';
+        SQL
+        echo "migrate: done"
+    networks:
+      - internal
+    restart: "no"
+    logging: *default-logging
+
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: knowgate-api:selfhost
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    env_file:
+      - path: ./.env.selfhost
+        required: true
+    environment:
+      # 자체 호스팅 고정값: .env.selfhost에 같은 키가 있어도 이 값이 우선한다
+      KNOWGATE_DEPLOYMENT: server
+      KNOWGATE_AUTH_MODE: token
+      KNOWGATE_STORAGE_BACKEND: postgres
+      KNOWGATE_DATABASE_URL: postgresql://knowgate_app:${KNOWGATE_APP_DB_PASSWORD:?}@postgres:5432/knowgate
+    expose:
+      - "8000"
+    networks:
+      internal: {}
+      proxy:
+        aliases:
+          - knowgate-api
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+networks:
+  internal: {}
+  proxy:
+    external: true
+    name: ${KNOWGATE_PROXY_NETWORK:?deploy/.env.selfhost에 기존 리버스 프록시의 도커 네트워크 이름(KNOWGATE_PROXY_NETWORK)을 설정하세요}
+
+volumes:
+  pgdata:

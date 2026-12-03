@@ -1,0 +1,46 @@
+# KnowGate 서버용 Caddy 설정 (deploy/docker-compose.server.yml에서 /etc/caddy/Caddyfile로 마운트)
+#
+# - {$KNOWGATE_DOMAIN}: deploy/.env.server의 도메인. Let's Encrypt 자동 TLS(80으로 HTTP-01 검증, 80→443 자동 리디렉트).
+# - api는 외부 포트가 없고 같은 도커 네트워크의 api:8000으로만 연결된다.
+# - Authorization 헤더는 Caddy 접근 로그에서 기본으로 가려진다(log_credentials 기본값 false).
+{
+	servers {
+		# 방화벽은 TCP 80·443만 연다. HTTP/3(UDP 443)를 광고하지 않도록 h1·h2만 쓴다.
+		protocols h1 h2
+		timeouts {
+			read_header 10s
+			read_body 60s
+			# 응답 전체 쓰기 제한: 아래 response_header_timeout(120s)보다 길어야 한다
+			write 150s
+			idle 2m
+		}
+	}
+}
+
+{$KNOWGATE_DOMAIN} {
+	request_body {
+		# 문서 업로드(/api/v1/documents/upload) 상한
+		max_size 25MB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	reverse_proxy api:8000 {
+		transport http {
+			dial_timeout 5s
+			# /ask·/mcp는 답변 생성이 끝난 뒤 한 번에 응답한다(스트리밍 아님). LLM 답변 최대 60초 + 여유
+			response_header_timeout 120s
+		}
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

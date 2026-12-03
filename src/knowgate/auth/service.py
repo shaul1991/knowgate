@@ -1,0 +1,380 @@
+"""이메일 인증 로그인 서비스: 6자리 코드 발송·검증 → 개인 API 토큰 발급·확인.
+
+보안 규칙
+- 허용 도메인이 아니거나 횟수 제한에 걸린 이메일에도 같은 결과를 돌려준다(계정 존재·허용 여부를 드러내지 않음).
+  IP별 한도 초과만 RateLimited로 구분한다.
+- 응답 전에 하는 DB 작업은 이메일과 상관없이 같다. 코드 요청은 IP 한도 기록 하나만 하고 이메일 판단·코드 저장·발송은
+  응답 뒤(defer)로 미룬다. 검증은 형식이 맞으면 허용 여부와 상관없이 같은 작업(실패 한도 기록 → 시도 차지)을 한다.
+- 코드 대입 방어: 코드당 시도 수, IP(IPv6는 /64)별·인스턴스 전체 시간당 검증 실패 상한(넘으면 429),
+  인스턴스 전체 시간당 코드 발급 상한, 발송 실패한 코드는 바로 무효화.
+- 횟수 제한은 저장소의 acquire_rate_slots로 집계와 기록을 한 번에 해 동시 요청으로도 넘지 못한다.
+- 코드·토큰은 HMAC-SHA256(pepper)으로만 저장한다. 원문은 메일 본문과 발급 응답에만 있고 로그·예외 메시지에 남기지 않는다.
+- 검증은 비교 전에 시도 횟수를 원자적으로 올리고(동시 대입 방지), 성공 시 코드 소모와 토큰 저장을 한 트랜잭션으로 한다(재사용 방지).
+"""
+
+from __future__ import annotations
+
+import functools
+import hashlib
+import hmac
+import logging
+import math
+import secrets
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
+
+from knowgate.auth.mailer import LOGIN_CODE_SUBJECT, EmailSender, login_code_body
+from knowgate.auth.policy import (
+    ADMIN_ROLE,
+    CODE_DIGITS,
+    TOKEN_BYTES,
+    TOKEN_PREFIX,
+    AuthPolicy,
+    client_rate_bucket,
+    is_allowed_email,
+    looks_like_issued_token,
+    normalize_code,
+    normalize_email,
+)
+from knowgate.auth.store import ApiTokenRecord, AuthStore, LoginCodeRecord, RateDecision, RateSlot
+
+logger = logging.getLogger("knowgate.auth")
+
+Clock = Callable[[], datetime]
+# 메일 발송을 응답 뒤로 미루는 함수(예: FastAPI BackgroundTasks.add_task). 없으면 바로 보낸다.
+Deferrer = Callable[[Callable[[], None]], None]
+
+INVALID_CODE_MESSAGE = "invalid or expired code"
+
+# 횟수 제한 칸(auth_rate_events.scope)
+SCOPE_REQUEST_IP = "request_ip"  # 코드 요청: IP별(허용 여부와 상관없이 모든 요청)
+SCOPE_CODE_EMAIL = "code_email"  # 코드 발급: 이메일별
+SCOPE_CODE_GLOBAL = "code_global"  # 코드 발급: 인스턴스 전체
+SCOPE_VERIFY_FAIL_IP = "verify_fail_ip"  # 검증 실패: IP별
+SCOPE_VERIFY_FAIL_GLOBAL = "verify_fail_global"  # 검증 실패: 인스턴스 전체
+GLOBAL_BUCKET = "*"
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class EmailAuthError(Exception):
+    """이메일 인증 오류(메시지에 이메일·코드·토큰을 넣지 않는다)."""
+
+
+class InvalidLoginCode(EmailAuthError):
+    def __init__(self) -> None:
+        super().__init__(INVALID_CODE_MESSAGE)
+
+
+class RateLimited(EmailAuthError):
+    def __init__(self, retry_after_seconds: int) -> None:
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        super().__init__("too many requests")
+
+
+@dataclass(frozen=True)
+class AuthIdentity:
+    """발급 토큰에 묶인 신원. user_id는 이메일이다."""
+
+    user_id: str
+    roles: tuple[str, ...]
+    tenant_id: str
+    token_id: UUID
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class IssuedToken:
+    token: str = field(repr=False)
+    record: ApiTokenRecord
+
+    @property
+    def email(self) -> str:
+        return self.record.email
+
+    @property
+    def expires_at(self) -> datetime:
+        return self.record.expires_at
+
+
+class EmailAuthService:
+    RATE_WINDOW = timedelta(hours=1)
+    # 코드 기록 보관 기간(감사·문제 확인용). 횟수 제한 기록은 창(1시간)이 지나면 지운다.
+    CODE_RETENTION = timedelta(hours=24)
+    CLEANUP_INTERVAL = timedelta(minutes=10)
+    # last_used_at 갱신 최소 간격(요청마다 쓰지 않는다)
+    TOUCH_INTERVAL = timedelta(minutes=5)
+
+    def __init__(
+        self,
+        *,
+        store: AuthStore,
+        sender: EmailSender,
+        policy: AuthPolicy,
+        pepper: str,
+        clock: Clock | None = None,
+    ) -> None:
+        if not pepper:
+            raise ValueError("KNOWGATE_AUTH_PEPPER is required for email auth")
+        self.store = store
+        self.sender = sender
+        self.policy = policy
+        self._pepper = pepper.encode("utf-8")
+        self._clock = clock or utc_now
+        self._last_cleanup: datetime | None = None
+        self._cleanup_lock = threading.Lock()
+
+    def __repr__(self) -> str:
+        return f"EmailAuthService(domains={sorted(self.policy.allowed_domains)!r})"
+
+    # ------------------------------------------------------------------
+    # 해시
+    # ------------------------------------------------------------------
+
+    def _hmac(self, purpose: str, *parts: str) -> str:
+        message = "\x00".join((purpose, *parts)).encode("utf-8")
+        return hmac.new(self._pepper, message, hashlib.sha256).hexdigest()
+
+    def code_hash(self, code_id: UUID, email: str, code: str) -> str:
+        # 코드 id·이메일을 함께 묶어 다른 기록의 해시와 바꿔 쓸 수 없게 한다
+        return self._hmac("knowgate-login-code", str(code_id), email, code)
+
+    def token_hash(self, raw_token: str) -> str:
+        return self._hmac("knowgate-api-token", raw_token)
+
+    def now(self) -> datetime:
+        now = self._clock()
+        if now.tzinfo is None:
+            raise ValueError("clock must return timezone-aware datetimes")
+        return now
+
+    # ------------------------------------------------------------------
+    # 코드 요청
+    # ------------------------------------------------------------------
+
+    def request_code(self, email: object, ip: str | None, *, defer: Deferrer | None = None) -> None:
+        """허용 도메인이면 코드를 만들어 메일로 보낸다. 그 밖의 경우도 같은 결과(None)를 돌려준다.
+
+        IP별 시간당 한도를 넘으면 RateLimited. 이메일별·인스턴스 전체 한도 초과, 형식 오류, 비허용 도메인은 조용히 보내지 않는다.
+        응답 전에는 IP 한도 기록만 하고(모든 요청이 같은 작업), 허용된 이메일의 코드 저장·발송은 defer로 응답 뒤에 한다.
+        """
+        now = self.now()
+        self._maybe_cleanup(now)
+        decision = self.store.acquire_rate_slots(
+            [RateSlot(SCOPE_REQUEST_IP, client_rate_bucket(ip), self.policy.rate_per_ip_hour)],
+            since=now - self.RATE_WINDOW,
+            now=now,
+        )
+        if not decision.allowed:
+            raise RateLimited(self._retry_after(decision, now))
+
+        normalized = normalize_email(email)
+        if normalized is None or not is_allowed_email(normalized, self.policy.allowed_domains):
+            return
+        task = functools.partial(self._issue_and_send, normalized, client_rate_bucket(ip))
+        if defer is None:
+            task()
+        else:
+            defer(task)
+
+    def _issue_and_send(self, email: str, ip_bucket: str) -> None:
+        """이메일별·인스턴스 전체 발급 한도 안에서 코드를 저장하고 보낸다. 발송에 실패하면 그 코드를 바로 무효화한다."""
+        now = self.now()
+        decision = self.store.acquire_rate_slots(
+            [
+                RateSlot(SCOPE_CODE_EMAIL, email, self.policy.rate_per_email_hour),
+                RateSlot(SCOPE_CODE_GLOBAL, GLOBAL_BUCKET, self.policy.global_codes_per_hour),
+            ],
+            since=now - self.RATE_WINDOW,
+            now=now,
+        )
+        if not decision.allowed:
+            if decision.exceeded_scope == SCOPE_CODE_GLOBAL:
+                logger.warning(
+                    "인스턴스 전체 시간당 로그인 코드 발급 상한(%d)에 도달해 발송하지 않음(대량 요청 의심)",
+                    self.policy.global_codes_per_hour,
+                )
+            return
+
+        code = f"{secrets.randbelow(10**CODE_DIGITS):0{CODE_DIGITS}d}"
+        code_id = uuid4()
+        self.store.insert_code(
+            LoginCodeRecord(
+                id=code_id,
+                email=email,
+                code_hash=self.code_hash(code_id, email, code),
+                request_ip=ip_bucket,
+                created_at=now,
+                expires_at=now + self.policy.code_ttl,
+            ),
+            invalidate_previous=True,
+            now=now,
+        )
+        if not self._deliver(email, code):
+            # 받지 못한 코드가 대입 대상으로 남지 않게 한다
+            try:
+                self.store.consume_code(code_id, self.now())
+            except Exception as exc:  # noqa: BLE001 - 무효화 실패도 응답에는 드러내지 않는다
+                logger.warning("발송 실패한 로그인 코드 무효화 실패: %s", type(exc).__name__)
+
+    def _deliver(self, email: str, code: str) -> bool:
+        ttl_minutes = max(1, int(self.policy.code_ttl.total_seconds() // 60))
+        try:
+            self.sender.send(email, LOGIN_CODE_SUBJECT, login_code_body(code, ttl_minutes))
+        except Exception as exc:  # noqa: BLE001 - 발송 실패는 응답에 드러내지 않고 기록만 한다
+            # 예외 문구에 수신자·서버 응답이 들어갈 수 있어 종류만 남긴다(코드는 절대 남기지 않음)
+            logger.warning("로그인 코드 메일 발송 실패: %s", type(exc).__name__)
+            return False
+        return True
+
+    def _retry_after(self, decision: RateDecision, now: datetime) -> int:
+        reset_at = (decision.oldest or now) + self.RATE_WINDOW
+        return math.ceil((reset_at - now).total_seconds())
+
+    def _maybe_cleanup(self, now: datetime) -> None:
+        with self._cleanup_lock:
+            if self._last_cleanup is not None and now - self._last_cleanup < self.CLEANUP_INTERVAL:
+                return
+            self._last_cleanup = now
+        self.store.purge(codes_before=now - self.CODE_RETENTION, events_before=now - self.RATE_WINDOW)
+
+    # ------------------------------------------------------------------
+    # 코드 검증 → 토큰 발급
+    # ------------------------------------------------------------------
+
+    def verify(self, email: object, code: object, ip: str | None = None) -> IssuedToken:
+        """코드를 확인하고 개인 토큰을 발급한다. 실패 사유와 무관하게 InvalidLoginCode 하나로 거부한다.
+
+        IP별·인스턴스 전체 시간당 검증 실패 상한을 넘으면 RateLimited(이메일과 무관한 판단이라 허용 여부가 드러나지 않음).
+        """
+        now = self.now()
+        normalized = normalize_email(email)
+        clean_code = normalize_code(code)
+        if normalized is None or clean_code is None:
+            # 형식이 틀린 입력은 비교하지 않는다(DB 작업 없음, 실패 한도도 쓰지 않음)
+            raise InvalidLoginCode()
+        # 실패로 먼저 기록하고(동시 대입도 한도를 넘지 못함) 성공하면 되돌린다
+        gate = self.store.acquire_rate_slots(
+            [
+                RateSlot(SCOPE_VERIFY_FAIL_IP, client_rate_bucket(ip), self.policy.verify_failures_per_ip_hour),
+                RateSlot(SCOPE_VERIFY_FAIL_GLOBAL, GLOBAL_BUCKET, self.policy.global_verify_failures_per_hour),
+            ],
+            since=now - self.RATE_WINDOW,
+            now=now,
+        )
+        if not gate.allowed:
+            if gate.exceeded_scope == SCOPE_VERIFY_FAIL_GLOBAL:
+                logger.warning(
+                    "인스턴스 전체 시간당 로그인 코드 검증 실패 상한(%d)에 도달해 검증을 잠시 거부함(코드 대입 의심)",
+                    self.policy.global_verify_failures_per_hour,
+                )
+            raise RateLimited(self._retry_after(gate, now))
+        # 허용 여부와 상관없이 같은 작업 한 번: 최신 유효 코드의 시도 횟수를 비교 전에 원자적으로 올린다
+        record = self.store.claim_attempt(normalized, max_attempts=self.policy.code_max_attempts, now=now)
+        if record is None or not is_allowed_email(normalized, self.policy.allowed_domains):
+            raise InvalidLoginCode()
+        expected = record.code_hash
+        actual = self.code_hash(record.id, normalized, clean_code)
+        if not hmac.compare_digest(expected.encode("ascii"), actual.encode("ascii")):
+            raise InvalidLoginCode()
+        raw, token_record = self._new_token(normalized, roles=None, ttl=None, label="email-login", now=now)
+        # 코드 소모와 토큰 저장을 한 트랜잭션으로(저장 실패 시 코드도 그대로, 동시 사용은 한쪽만 성공)
+        if not self.store.redeem_code(record.id, now=now, token=token_record):
+            raise InvalidLoginCode()
+        try:
+            self.store.release_rate_slots(gate.event_ids)  # 성공은 실패 횟수로 세지 않는다
+        except Exception as exc:  # noqa: BLE001 - 되돌리기 실패로 발급을 막지 않는다(실패 1건으로 남을 뿐)
+            logger.warning("검증 실패 기록 되돌리기 실패: %s", type(exc).__name__)
+        logger.info("이메일 로그인 토큰 발급 token_id=%s", token_record.id)
+        return IssuedToken(token=raw, record=token_record)
+
+    def _new_token(
+        self,
+        email: str,
+        *,
+        roles: tuple[str, ...] | list[str] | None,
+        ttl: timedelta | None,
+        label: str,
+        now: datetime,
+    ) -> tuple[str, ApiTokenRecord]:
+        lifetime = ttl if ttl is not None else self.policy.token_ttl
+        if lifetime <= timedelta(0):
+            raise ValueError("token ttl must be positive")
+        token_roles = tuple(roles) if roles is not None else tuple(self.policy.token_roles)
+        if ADMIN_ROLE in token_roles:
+            # 관리자 권한은 이메일로 발급하는 토큰에 주지 않는다(관리 API는 정적 KNOWGATE_API_TOKENS만)
+            raise ValueError(f"issued tokens cannot carry the {ADMIN_ROLE} role")
+        raw = TOKEN_PREFIX + secrets.token_urlsafe(TOKEN_BYTES)
+        record = ApiTokenRecord(
+            id=uuid4(),
+            token_hash=self.token_hash(raw),
+            email=email,
+            roles=token_roles,
+            tenant_id=self.policy.tenant_id,
+            label=label,
+            created_at=now,
+            expires_at=now + lifetime,
+        )
+        return raw, record
+
+    def issue_token(
+        self,
+        email: str,
+        *,
+        roles: tuple[str, ...] | list[str] | None = None,
+        ttl: timedelta | None = None,
+        label: str = "",
+    ) -> IssuedToken:
+        """개인 토큰을 직접 발급한다(관리자 CLI). 원문은 반환값에만 있다."""
+        normalized = normalize_email(email)
+        if normalized is None:
+            raise ValueError("invalid email address")
+        raw, record = self._new_token(normalized, roles=roles, ttl=ttl, label=label, now=self.now())
+        self.store.insert_token(record)
+        return IssuedToken(token=raw, record=record)
+
+    # ------------------------------------------------------------------
+    # 토큰 확인·회수
+    # ------------------------------------------------------------------
+
+    def resolve_token(self, raw: str | None) -> AuthIdentity | None:
+        """발급 토큰을 확인한다. 모르는 값·회수·만료·허용 목록에서 빠진 도메인이면 None."""
+        if not raw:
+            return None
+        raw = raw.strip()
+        if not looks_like_issued_token(raw):
+            return None
+        record = self.store.get_token_by_hash(self.token_hash(raw))
+        if record is None:
+            return None
+        now = self.now()
+        if record.status(now) != "active":
+            return None
+        if not is_allowed_email(record.email, self.policy.allowed_domains):
+            return None
+        if record.last_used_at is None or now - record.last_used_at >= self.TOUCH_INTERVAL:
+            try:
+                self.store.touch_token(record.id, now=now, min_interval=self.TOUCH_INTERVAL)
+            except Exception as exc:  # noqa: BLE001 - 사용 시각 기록 실패로 인증을 막지 않는다
+                logger.warning("토큰 사용 시각 갱신 실패: %s", type(exc).__name__)
+        return AuthIdentity(
+            user_id=record.email,
+            # 저장된 값에 관리자 역할이 있어도(이전 버전 발급·직접 수정) 발급 토큰으로는 관리자 권한을 주지 않는다
+            roles=tuple(r for r in record.roles if r != ADMIN_ROLE),
+            tenant_id=record.tenant_id,
+            token_id=record.id,
+            expires_at=record.expires_at,
+        )
+
+    def revoke(self, *, email: str | None = None, token_id: UUID | None = None) -> int:
+        normalized = None
+        if email is not None:
+            normalized = normalize_email(email)
+            if normalized is None:
+                raise ValueError("invalid email address")
+        return self.store.revoke_tokens(now=self.now(), email=normalized, token_id=token_id)

@@ -72,7 +72,7 @@ class GeminiChatAdapter:
     def __init__(
         self,
         api_key: str,
-        chat_model: str = "gemini-2.5-flash",
+        chat_model: str = "gemini-3.8-flash",
         timeout: float = 30.0,
     ) -> None:
         if not api_key:

@@ -93,3 +93,18 @@ class KnowledgeService:
 
     def verify_document(self, doc_id: UUID, commit_sha: str | None = None) -> DocumentRecord | None:
         return self.repo.verify_document(doc_id, commit_sha=commit_sha)
+
+    def purge_archived_documents(
+        self,
+        tenant_id: str = "default",
+        workspace_id: str = "eng-ops",
+        older_than_days: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """보관(archived) 문서와 그 청크를 영구 삭제한다. 활성·폐기 예정(deprecated) 문서는 대상이 아니다."""
+        return self.repo.purge_archived_documents(
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            older_than_days=older_than_days,
+            dry_run=dry_run,
+        )

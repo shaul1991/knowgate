@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from knowgate.adapters.ai.deterministic import tokenize
@@ -47,6 +47,10 @@ def _rls_allows(chunk: ChunkRecord, principal: Principal) -> bool:
     if chunk.tier == KnowledgeTier.GROUP:
         return bool(set(chunk.allowed_roles) & set(principal.roles))
     return False
+
+
+# 보관 문서 정리 기간 상한(일). PostgreSQL 저장소의 MAX_PURGE_OLDER_THAN_DAYS와 같은 값을 유지한다.
+MAX_PURGE_OLDER_THAN_DAYS = 36500
 
 
 class InMemoryKnowledgeRepository:
@@ -214,6 +218,40 @@ class InMemoryKnowledgeRepository:
             if (len(q_tokens & c_tokens) / max(len(q_tokens), 1)) >= 0.30:
                 blocked_docs.add(ch.document_id)
         return len(blocked_docs)
+
+    def purge_archived_documents(
+        self,
+        tenant_id: str,
+        workspace_id: str,
+        older_than_days: int | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, int]:
+        """PostgreSQL 저장소와 같은 규칙으로 보관(archived) 문서와 청크를 영구 삭제한다."""
+        if older_than_days is not None and not 0 <= older_than_days <= MAX_PURGE_OLDER_THAN_DAYS:
+            raise ValueError(
+                f"older_than_days must be between 0 and {MAX_PURGE_OLDER_THAN_DAYS} (got {older_than_days})"
+            )
+        cutoff = (
+            datetime.now(timezone.utc) - timedelta(days=older_than_days)
+            if older_than_days is not None
+            else None
+        )
+        doc_ids = {
+            d.id
+            for d in self._docs.values()
+            if d.tenant_id == tenant_id
+            and d.workspace_id == workspace_id
+            and d.status == DocumentStatus.ARCHIVED
+            and (cutoff is None or d.updated_at < cutoff)
+        }
+        chunk_ids = [cid for cid, ch in self._chunks.items() if ch.document_id in doc_ids]
+        if not dry_run:
+            # 청크를 먼저 지운 뒤 문서를 지운다(PostgreSQL 저장소와 같은 순서)
+            for cid in chunk_ids:
+                del self._chunks[cid]
+            for did in doc_ids:
+                del self._docs[did]
+        return {"documents": len(doc_ids), "chunks": len(chunk_ids)}
 
     def save_trace(self, trace: QueryTrace) -> QueryTrace:
         self._traces[trace.trace_id] = trace

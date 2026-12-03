@@ -4,12 +4,20 @@ import argparse
 import json
 import sys
 from collections import Counter
+from datetime import datetime, timedelta
+from typing import Any
+from uuid import UUID
+
+import psycopg
 
 from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
-from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.adapters.storage.postgres_repo import MAX_PURGE_OLDER_THAN_DAYS, PostgresKnowledgeRepository
+from knowgate.auth.policy import ADMIN_ROLE, is_allowed_email, normalize_email, parse_roles
+from knowgate.auth.service import utc_now
+from knowgate.auth.store import ApiTokenRecord, AuthStore
 from knowgate.config import Settings, get_settings
 from knowgate.domain.models import KnowledgeTier
 from knowgate.services.folder_sync import sync_markdown_folder
@@ -19,7 +27,10 @@ from knowgate.services.knowledge_service import KnowledgeService
 
 def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassifier]:
     if cfg.knowgate_storage_backend == "postgres":
-        repo = PostgresKnowledgeRepository(cfg.knowgate_database_url)
+        repo = PostgresKnowledgeRepository(
+            cfg.knowgate_database_url,
+            pool_max_size=getattr(cfg, "knowgate_db_pool_max", 5),
+        )
     else:
         repo = InMemoryKnowledgeRepository()
     embedder, _, _ = build_ai_ports(cfg)
@@ -31,6 +42,59 @@ def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassif
     )
     jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
     return knowledge_svc, jev_classifier
+
+
+def _open_services(knowledge_svc: KnowledgeService) -> None:
+    """저장소가 연결 풀을 가지고 있으면 명령 실행 전에 열어 접속·권한 문제를 바로 드러낸다.
+
+    PostgreSQL 저장소는 첫 사용 때 스스로 열리지만, CLI는 파일 스캔 같은 작업을 하기 전에 실패하는 편이 낫다.
+    """
+    open_ = getattr(getattr(knowledge_svc, "repo", None), "open", None)
+    if callable(open_):
+        open_()
+
+
+def _close_services(knowledge_svc: KnowledgeService) -> None:
+    """저장소가 연결 풀을 가지고 있으면 명령이 끝날 때 닫는다(메모리 저장소는 해당 없음)."""
+    close = getattr(getattr(knowledge_svc, "repo", None), "close", None)
+    if callable(close):
+        close()
+
+
+def _purge_days(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"정수가 아닙니다: {raw}") from exc
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"0 이상이어야 합니다: {raw}")
+    if value > MAX_PURGE_OLDER_THAN_DAYS:
+        raise argparse.ArgumentTypeError(f"{MAX_PURGE_OLDER_THAN_DAYS} 이하여야 합니다: {raw}")
+    return value
+
+
+def _ttl_days(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"정수가 아닙니다: {raw}") from exc
+    if not 1 <= value <= 365:
+        raise argparse.ArgumentTypeError(f"1~365 사이여야 합니다: {raw}")
+    return value
+
+
+def _uuid_arg(raw: str) -> UUID:
+    try:
+        return UUID(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"토큰 ID(UUID) 형식이 아닙니다: {raw}") from exc
+
+
+def _email_arg(raw: str) -> str:
+    email = normalize_email(raw)
+    if email is None:
+        raise argparse.ArgumentTypeError(f"이메일 주소 형식이 아닙니다: {raw}")
+    return email
 
 
 def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
@@ -89,7 +153,298 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_status.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
     p_status.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
+    p_purge = sub.add_parser(
+        "purge-archived",
+        help="보관(archived) 상태 문서와 그 청크를 영구 삭제 (활성·deprecated 문서는 대상 아님)",
+    )
+    p_purge.add_argument(
+        "--workspace", default=workspace, help=f"워크스페이스 ID (기본: {workspace_h}, KNOWGATE_DEFAULT_WORKSPACE)"
+    )
+    p_purge.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
+    p_purge.add_argument(
+        "--older-than-days",
+        type=_purge_days,
+        default=None,
+        metavar="N",
+        help=f"마지막 변경(updated_at)이 N일보다 오래된 보관 문서만 삭제 (0~{MAX_PURGE_OLDER_THAN_DAYS}, 기본: 기간 무관 전체)",
+    )
+    p_purge.add_argument("--dry-run", action="store_true", help="삭제하지 않고 대상 문서·청크 수만 출력")
+    p_purge.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    p_tokens = sub.add_parser(
+        "tokens",
+        help="이메일 인증으로 발급한 개인 API 토큰 조회·회수·비상 발급 (postgres 백엔드)",
+    )
+    tokens_sub = p_tokens.add_subparsers(dest="tokens_command", required=True)
+
+    p_tlist = tokens_sub.add_parser("list", help="발급 토큰 목록 (토큰 원문은 저장하지 않으므로 표시하지 않음)")
+    p_tlist.add_argument("--email", type=_email_arg, default=None, help="이 이메일의 토큰만")
+    p_tlist.add_argument("--include-revoked", action="store_true", help="회수한 토큰도 표시")
+    p_tlist.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    p_trevoke = tokens_sub.add_parser("revoke", help="토큰 회수 (이메일의 모든 토큰 또는 토큰 ID 하나)")
+    target = p_trevoke.add_mutually_exclusive_group(required=True)
+    target.add_argument("--email", type=_email_arg, default=None, help="이 이메일의 회수되지 않은 토큰 전부")
+    target.add_argument("--id", type=_uuid_arg, default=None, dest="token_id", help="토큰 ID(tokens list의 id)")
+    p_trevoke.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    p_tissue = tokens_sub.add_parser(
+        "issue",
+        help="비상·초기 설정용 토큰 직접 발급 (토큰은 이번에 한 번만 출력)",
+    )
+    p_tissue.add_argument("--email", type=_email_arg, required=True, help="토큰 소유자 이메일(허용 도메인)")
+    p_tissue.add_argument(
+        "--roles",
+        default=None,
+        help="역할(쉼표 구분, 기본: KNOWGATE_AUTH_TOKEN_ROLES 또는 KNOWGATE_DEFAULT_ROLES). sec_admin은 줄 수 없다",
+    )
+    p_tissue.add_argument(
+        "--ttl-days", type=_ttl_days, default=None, metavar="N", help="유효 기간(1~365일, 기본: KNOWGATE_AUTH_TOKEN_TTL_DAYS)"
+    )
+    p_tissue.add_argument("--label", default="cli-issued", help="토큰 메모 (기본: cli-issued)")
+    p_tissue.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력(토큰 포함)")
+
     return parser
+
+
+def _run_sync(
+    args: argparse.Namespace,
+    knowledge_svc: KnowledgeService,
+    jev_classifier: KnowGateJevClassifier | None,
+) -> int:
+    roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+    try:
+        report = sync_markdown_folder(
+            knowledge_svc,
+            args.directory,
+            owner_id=args.owner,
+            default_tier=KnowledgeTier(args.tier),
+            default_roles=roles,
+            tenant_id=args.tenant,
+            workspace_id=args.workspace,
+            allow_frontmatter_tier=args.allow_frontmatter_tier,
+            prune=args.prune,
+            dry_run=args.dry_run,
+            recommend=args.recommend,
+            jev_classifier=jev_classifier if args.recommend else None,
+        )
+    except FileNotFoundError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if args.as_json:
+        print(report.model_dump_json(indent=2))
+    else:
+        mode = "DRY-RUN" if report.dry_run else "SYNCED"
+        print(
+            f"[{mode}] {report.root_dir} "
+            f"(created={report.created}, updated={report.updated}, "
+            f"unchanged={report.unchanged}, archived={report.archived}, skipped={report.skipped})"
+        )
+        for item in report.files:
+            if item.action == "unchanged":
+                continue
+            extra = ""
+            if item.chunk_count:
+                extra += f" chunks={item.chunk_count}"
+            if item.reason:
+                extra += f" ({item.reason})"
+            if item.recommendation:
+                rec = item.recommendation
+                extra += (
+                    f" | jev_rec={rec.recommended_tier.value}"
+                    f" labels={rec.recommended_scope_labels}"
+                    f" approval={rec.requires_human_approval}"
+                )
+            print(f"  - [{item.action}] {item.path}{extra}")
+    return 0
+
+
+def _run_status(args: argparse.Namespace, cfg: Settings, knowledge_svc: KnowledgeService) -> int:
+    docs = knowledge_svc.list_documents(tenant_id=args.tenant, workspace_id=args.workspace)
+    by_status = Counter(d.status.value for d in docs)
+    by_source = Counter(d.source_type for d in docs if d.status.value == "active")
+    by_tier = Counter(d.tier.value for d in docs if d.status.value == "active")
+    summary = {
+        "storage": cfg.knowgate_storage_backend,
+        "embed_provider": cfg.knowgate_embed_provider,
+        "tenant_id": args.tenant,
+        "workspace_id": args.workspace,
+        "total_documents": len(docs),
+        "by_status": dict(by_status),
+        "active_by_source": dict(by_source),
+        "active_by_tier": dict(by_tier),
+    }
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"KnowGate Status ({summary['storage']} / embed={summary['embed_provider']}): "
+            f"total={summary['total_documents']} status={summary['by_status']} "
+            f"active_source={summary['active_by_source']} active_tier={summary['active_by_tier']}"
+        )
+    return 0
+
+
+def _run_purge_archived(args: argparse.Namespace, cfg: Settings, knowledge_svc: KnowledgeService) -> int:
+    result = knowledge_svc.purge_archived_documents(
+        tenant_id=args.tenant,
+        workspace_id=args.workspace,
+        older_than_days=args.older_than_days,
+        dry_run=args.dry_run,
+    )
+    summary = {
+        "storage": cfg.knowgate_storage_backend,
+        "tenant_id": args.tenant,
+        "workspace_id": args.workspace,
+        "older_than_days": args.older_than_days,
+        "dry_run": args.dry_run,
+        "documents": result["documents"],
+        "chunks": result["chunks"],
+    }
+    if args.as_json:
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+    else:
+        mode = "DRY-RUN" if args.dry_run else "PURGED"
+        verb = "삭제 예정" if args.dry_run else "삭제"
+        period = "전체" if args.older_than_days is None else f"{args.older_than_days}일 이전 변경분"
+        print(
+            f"[{mode}] 보관 문서 정리 (tenant={args.tenant}, workspace={args.workspace}, 기간={period}): "
+            f"문서 {summary['documents']}건 · 청크 {summary['chunks']}건 {verb}"
+        )
+    return 0
+
+
+class _CliError(RuntimeError):
+    """사용자에게 한 줄로 알리고 종료 코드 2로 끝낼 오류."""
+
+
+def _build_auth_store(cfg: Settings) -> AuthStore:
+    """tokens 명령용 저장소. memory 백엔드는 프로세스마다 비어 있어 의미가 없으므로 거부한다."""
+    if str(cfg.knowgate_storage_backend).strip().lower() != "postgres":
+        raise _CliError(
+            "tokens 명령은 postgres 백엔드(KNOWGATE_STORAGE_BACKEND=postgres)에서만 쓸 수 있습니다. "
+            "memory 백엔드의 토큰은 서버 프로세스 안에만 있습니다."
+        )
+    from knowgate.auth.postgres_store import PostgresAuthStore
+
+    return PostgresAuthStore(cfg.knowgate_database_url, pool_max_size=1)
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _token_summary(rec: ApiTokenRecord, now: datetime) -> dict[str, Any]:
+    return {
+        "id": str(rec.id),
+        "email": rec.email,
+        "roles": list(rec.roles),
+        "tenant_id": rec.tenant_id,
+        "label": rec.label,
+        "status": rec.status(now),
+        "created_at": _iso(rec.created_at),
+        "expires_at": _iso(rec.expires_at),
+        "last_used_at": _iso(rec.last_used_at),
+        "revoked_at": _iso(rec.revoked_at),
+    }
+
+
+def _run_tokens_list(args: argparse.Namespace, store: AuthStore) -> int:
+    now = utc_now()
+    rows = [_token_summary(r, now) for r in store.list_tokens(email=args.email, include_revoked=args.include_revoked)]
+    if args.as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return 0
+    if not rows:
+        print("발급 토큰 없음")
+        return 0
+    for r in rows:
+        print(
+            f"{r['id']}  {r['status']:<7}  {r['email']}  roles={','.join(r['roles']) or '-'}  "
+            f"tenant={r['tenant_id']}  label={r['label'] or '-'}  expires={r['expires_at']}  "
+            f"last_used={r['last_used_at'] or '-'}" + (f"  revoked={r['revoked_at']}" if r["revoked_at"] else "")
+        )
+    return 0
+
+
+def _run_tokens_revoke(args: argparse.Namespace, store: AuthStore) -> int:
+    count = store.revoke_tokens(now=utc_now(), email=args.email, token_id=args.token_id)
+    target = f"email={args.email}" if args.email else f"id={args.token_id}"
+    if args.as_json:
+        print(json.dumps({"revoked": count, "target": target}, ensure_ascii=False))
+    else:
+        print(f"[REVOKED] {count}건 ({target})")
+    return 0
+
+
+def _run_tokens_issue(args: argparse.Namespace, cfg: Settings, store: AuthStore) -> int:
+    from knowgate.auth.factory import build_email_auth_service
+
+    class _NoMail:
+        def send(self, to: str, subject: str, body: str) -> None:  # pragma: no cover - 호출되지 않음
+            raise RuntimeError("mail sending is not available in CLI")
+
+    service = build_email_auth_service(cfg, store=store, sender=_NoMail())
+    if not is_allowed_email(args.email, service.policy.allowed_domains):
+        raise _CliError(
+            "허용 도메인(KNOWGATE_AUTH_EMAIL_DOMAINS)이 아닌 이메일입니다. 서버가 확인하지 않는 토큰은 발급하지 않습니다."
+        )
+    if not cfg.knowgate_auth_email_enabled:
+        print(
+            "WARNING: KNOWGATE_AUTH_EMAIL_ENABLED=false — 서버가 이 설정으로 실행되면 발급 토큰을 확인하지 않습니다.",
+            file=sys.stderr,
+        )
+    roles = parse_roles(args.roles) if args.roles is not None else None
+    effective_roles = roles if roles is not None else list(service.policy.token_roles)
+    if ADMIN_ROLE in effective_roles:
+        raise _CliError(
+            f"발급 토큰에는 관리자 역할 {ADMIN_ROLE}을 줄 수 없습니다. "
+            "관리 API 권한은 KNOWGATE_API_TOKENS 고정 토큰으로만 줍니다."
+        )
+    ttl = timedelta(days=args.ttl_days) if args.ttl_days is not None else None
+    issued = service.issue_token(args.email, roles=roles, ttl=ttl, label=args.label)
+    summary = _token_summary(issued.record, service.now())
+    if args.as_json:
+        print(json.dumps({"token": issued.token, **summary}, ensure_ascii=False, indent=2))
+        return 0
+    # 토큰만 stdout에 써서 TOKEN=$(knowgate tokens issue ...)로 받을 수 있게 하고, 안내는 stderr로 보낸다
+    print(
+        f"[ISSUED] id={summary['id']} email={summary['email']} roles={','.join(summary['roles']) or '-'} "
+        f"tenant={summary['tenant_id']} expires={summary['expires_at']}\n"
+        "토큰은 다시 표시되지 않습니다. 안전한 경로로 본인에게만 전달하세요.",
+        file=sys.stderr,
+    )
+    print(issued.token)
+    return 0
+
+
+def _run_tokens(args: argparse.Namespace, cfg: Settings) -> int:
+    try:
+        store = _build_auth_store(cfg)
+    except _CliError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    try:
+        store.open()
+        if args.tokens_command == "list":
+            return _run_tokens_list(args, store)
+        if args.tokens_command == "revoke":
+            return _run_tokens_revoke(args, store)
+        if args.tokens_command == "issue":
+            return _run_tokens_issue(args, cfg, store)
+        return 1
+    except psycopg.errors.UndefinedTable:
+        print(
+            "ERROR: 인증 테이블이 없습니다. db/migrations/003_auth.sql을 관리자 계정으로 적용하세요.",
+            file=sys.stderr,
+        )
+        return 2
+    except (RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
 
 
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
@@ -104,82 +459,31 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
     parser = _build_parser(cfg)
     args = parser.parse_args(argv)
 
-    if args.command == "sync":
+    if args.command == "tokens":
+        # 지식 저장소·AI 포트 없이 인증 저장소만 연다
+        return _run_tokens(args, cfg)
+
+    try:
         knowledge_svc, jev_classifier = _build_services(cfg)
-        roles = [r.strip() for r in args.roles.split(",") if r.strip()]
-        try:
-            report = sync_markdown_folder(
-                knowledge_svc,
-                args.directory,
-                owner_id=args.owner,
-                default_tier=KnowledgeTier(args.tier),
-                default_roles=roles,
-                tenant_id=args.tenant,
-                workspace_id=args.workspace,
-                allow_frontmatter_tier=args.allow_frontmatter_tier,
-                prune=args.prune,
-                dry_run=args.dry_run,
-                recommend=args.recommend,
-                jev_classifier=jev_classifier if args.recommend else None,
-            )
-        except FileNotFoundError as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            return 2
-
-        if args.as_json:
-            print(report.model_dump_json(indent=2))
-        else:
-            mode = "DRY-RUN" if report.dry_run else "SYNCED"
-            print(
-                f"[{mode}] {report.root_dir} "
-                f"(created={report.created}, updated={report.updated}, "
-                f"unchanged={report.unchanged}, archived={report.archived}, skipped={report.skipped})"
-            )
-            for item in report.files:
-                if item.action == "unchanged":
-                    continue
-                extra = ""
-                if item.chunk_count:
-                    extra += f" chunks={item.chunk_count}"
-                if item.reason:
-                    extra += f" ({item.reason})"
-                if item.recommendation:
-                    rec = item.recommendation
-                    extra += (
-                        f" | jev_rec={rec.recommended_tier.value}"
-                        f" labels={rec.recommended_scope_labels}"
-                        f" approval={rec.requires_human_approval}"
-                    )
-                print(f"  - [{item.action}] {item.path}{extra}")
-        return 0
-
-    if args.command == "status":
-        knowledge_svc, _ = _build_services(cfg)
-        docs = knowledge_svc.list_documents(tenant_id=args.tenant, workspace_id=args.workspace)
-        by_status = Counter(d.status.value for d in docs)
-        by_source = Counter(d.source_type for d in docs if d.status.value == "active")
-        by_tier = Counter(d.tier.value for d in docs if d.status.value == "active")
-        summary = {
-            "storage": cfg.knowgate_storage_backend,
-            "embed_provider": cfg.knowgate_embed_provider,
-            "tenant_id": args.tenant,
-            "workspace_id": args.workspace,
-            "total_documents": len(docs),
-            "by_status": dict(by_status),
-            "active_by_source": dict(by_source),
-            "active_by_tier": dict(by_tier),
-        }
-        if args.as_json:
-            print(json.dumps(summary, ensure_ascii=False, indent=2))
-        else:
-            print(
-                f"KnowGate Status ({summary['storage']} / embed={summary['embed_provider']}): "
-                f"total={summary['total_documents']} status={summary['by_status']} "
-                f"active_source={summary['active_by_source']} active_tier={summary['active_by_tier']}"
-            )
-        return 0
-
-    return 1
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    try:
+        # 접속 실패·SUPERUSER/BYPASSRLS 롤 거부·실행 중 DB 오류(연결 끊김, 풀 대기 초과 등)는
+        # 트레이스백 대신 한 줄 오류와 종료 코드 2로 끝낸다. psycopg.Error는 PoolTimeout을 포함한다.
+        _open_services(knowledge_svc)
+        if args.command == "sync":
+            return _run_sync(args, knowledge_svc, jev_classifier)
+        if args.command == "status":
+            return _run_status(args, cfg, knowledge_svc)
+        if args.command == "purge-archived":
+            return _run_purge_archived(args, cfg, knowledge_svc)
+        return 1
+    except (RuntimeError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    finally:
+        _close_services(knowledge_svc)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,14 @@ CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- 비-superuser 애플리케이션 전용 롤 (BYPASSRLS 없음 → Forced RLS 100% 강제)
+-- 비밀번호는 이 파일에 두지 않는다. 환경별 비밀값으로 따로 설정한다:
+--   ALTER ROLE knowgate_app PASSWORD '<비밀값>';
+-- (로컬 docker-compose 개발 환경은 KNOWGATE_APP_DB_PASSWORD로 초기화 스크립트가 설정한다)
+-- 이미 있으면 건너뛰므로 기존 롤의 비밀번호·속성은 바꾸지 않는다.
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'knowgate_app') THEN
-        CREATE ROLE knowgate_app LOGIN PASSWORD 'knowgate_app' NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+        CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
     END IF;
 END
 $$;
@@ -72,9 +76,12 @@ CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON document_chunks (document_id);
 ALTER TABLE document_chunks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE document_chunks FORCE ROW LEVEL SECURITY;
 
+-- 정책 재생성 전 삭제: 이 파일 전체를 다시 실행해도 오류가 나지 않게 한다(멱등)
 DROP POLICY IF EXISTS chunk_access_policy ON document_chunks;
 DROP POLICY IF EXISTS chunk_select_policy ON document_chunks;
 DROP POLICY IF EXISTS chunk_write_policy ON document_chunks;
+DROP POLICY IF EXISTS chunk_update_policy ON document_chunks;
+DROP POLICY IF EXISTS chunk_delete_policy ON document_chunks;
 
 CREATE POLICY chunk_select_policy ON document_chunks
     FOR SELECT

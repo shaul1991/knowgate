@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import inspect
+import logging
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Response, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 import json
 
@@ -11,9 +18,10 @@ from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
-from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
-from knowgate.config import Settings, get_settings
+from knowgate.auth.service import EmailAuthService
+from knowgate.config import Settings, get_settings, normalize_origin
 from knowgate.domain.models import (
     AbstainReason,
     AskResponse,
@@ -26,7 +34,8 @@ from knowgate.domain.models import (
     Principal,
     QueryTrace,
 )
-from knowgate.mcp.server import KnowGateMCPAdapter
+from knowgate.mcp.server import SUPPORTED_PROTOCOL_VERSIONS, IdentityDefaults, KnowGateMCPAdapter
+from knowgate.security import validate_runtime_settings
 from knowgate.services.ask_service import AskService
 from knowgate.services.jev_classifier import (
     DocumentClassificationRecommendation,
@@ -39,8 +48,10 @@ from knowgate.services.seed_loader import load_seed_pack
 
 class AskRequest(BaseModel):
     query: str
-    workspace_id: str = "eng-ops"
-    tenant_id: str = "default"
+    # 생략하면 인스턴스 기본 워크스페이스(KNOWGATE_DEFAULT_WORKSPACE)
+    workspace_id: str | None = None
+    # 생략하면 인증된 신원의 tenant(토큰 바인딩·demo 헤더). 값을 주면 그 tenant와 같아야 한다(교차 테넌트 403)
+    tenant_id: str | None = None
     context: dict[str, str] = {}  # AND Scope 매칭 컨텍스트 (예: {"env":"prod","project":"bigsmile-2026"})
 
 
@@ -58,11 +69,97 @@ class DocRecommendRequest(BaseModel):
     source_hint: str = ""
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def _mcp_http_error(status_code: int, message: str) -> JSONResponse:
+    """/mcp 전송 계층 거부 응답(JSON-RPC 오류 형식, id 없음)."""
+    return JSONResponse(
+        status_code=status_code,
+        content={"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": message}},
+    )
+
+
+def _route_path(scope: Mapping[str, Any]) -> str:
+    """라우팅 기준 경로(root_path를 뗀 경로)를 돌려준다.
+
+    uvicorn --root-path나 리버스 프록시 설정에서는 scope["path"]에 root_path가 붙어 온다(예: /kg/mcp).
+    Starlette 라우터는 root_path를 떼고 /mcp 라우트에 연결하므로, /mcp 전송 검사도 같은 기준으로 경로를 비교해야
+    검사가 빠지지 않는다. Starlette 내부 함수(starlette._utils.get_route_path)와 같은 규칙이다.
+    """
+    path = str(scope.get("path", ""))
+    root_path = str(scope.get("root_path", "") or "")
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    if path[len(root_path)] == "/":
+        return path[len(root_path) :]
+    return path
+
+
+logger = logging.getLogger(__name__)
+
+
+def verify_repository_on_startup(repo: object) -> None:
+    """server 모드 HTTP 기동 때 DB 접속 롤을 미리 확인한다.
+
+    - 접속 롤(또는 그 롤이 속한 롤)이 SUPERUSER·BYPASSRLS면 PrivilegedDatabaseRoleError를 그대로 올려 기동을 거부한다.
+    - 접속 실패 같은 다른 오류는 경고만 남기고 기동을 계속한다(관리형 DB 일시 정지·네트워크 지연에 재시작이 반복되지 않게).
+      이때도 저장소는 첫 사용 때 같은 권한 검사를 다시 거치므로 특권 롤로 데이터에 접근하지 않는다.
+    """
+    open_repo = getattr(repo, "open", None)
+    if not callable(open_repo):
+        return
+    try:
+        open_repo()
+    except PrivilegedDatabaseRoleError:
+        raise
+    except RuntimeError as exc:
+        logger.warning("기동 시 DB 확인 실패, 첫 사용 때 다시 확인한다: %s", exc)
+
+
+def _build_postgres_repo(database_url: str, pool_max_size: int) -> PostgresKnowledgeRepository:
+    """PostgreSQL 저장소 생성. 풀 크기 인자(pool_max_size)를 받는 저장소 구현에만 넘긴다.
+
+    연결 풀 저장소(A 영역)와 이 변경이 어느 순서로 병합돼도 postgres 백엔드가 TypeError 없이 기동하도록 하는 호환 처리다.
+    풀 저장소가 병합된 뒤에는 항상 pool_max_size가 전달된다.
+    """
+    try:
+        params = inspect.signature(PostgresKnowledgeRepository).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_pool_size = "pool_max_size" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_pool_size:
+        return PostgresKnowledgeRepository(database_url, pool_max_size=pool_max_size)  # type: ignore[call-arg]
+    return PostgresKnowledgeRepository(database_url)
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    email_auth: EmailAuthService | None = None,
+    serve_http: bool = True,
+) -> FastAPI:
+    """API 앱을 만든다.
+
+    email_auth는 테스트용 주입 지점이다(없으면 설정이 켜졌을 때 설정으로 만든다).
+    serve_http=False는 서비스 객체만 쓰는 진입점(stdio)용이다. HTTP 전용 기동 검사와 로그인 경로·발급 토큰 확인을 건너뛴다.
+    """
     cfg = settings or get_settings()
+    # 요청을 받기 전에 보안 설정을 검사한다(위반 시 위반 목록을 담은 RuntimeError로 기동 거부)
+    validate_runtime_settings(cfg, http=serve_http)
+
+    # 인스턴스 신원 기본값: 요청이 tenant·workspace를 생략했을 때와 demo 헤더 기본값에 쓴다
+    identity_defaults = IdentityDefaults.from_settings(cfg)
+    default_tenant = cfg.knowgate_default_tenant
+    default_workspace = cfg.knowgate_default_workspace
+    demo_user_default = cfg.knowgate_default_user
+    demo_roles_default = cfg.knowgate_default_roles
+    demo_tenant_default = cfg.knowgate_default_tenant
+    mcp_allowed_origins = frozenset(cfg.mcp_allowed_origins_list())
 
     if cfg.knowgate_storage_backend == "postgres":
-        repo = PostgresKnowledgeRepository(cfg.knowgate_database_url)
+        repo = _build_postgres_repo(cfg.knowgate_database_url, cfg.knowgate_db_pool_max)
     else:
         repo = InMemoryKnowledgeRepository()
 
@@ -89,9 +186,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         seed_dir = Path(__file__).resolve().parents[3] / "seed" / "eng_ops"
         load_seed_pack(knowledge_svc, seed_dir)
 
-    mcp_adapter = KnowGateMCPAdapter(ask_service=ask_svc, knowledge_service=knowledge_svc)
+    mcp_adapter = KnowGateMCPAdapter(
+        ask_service=ask_svc,
+        knowledge_service=knowledge_svc,
+        defaults=identity_defaults,
+    )
+
+    # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)
+    verify_db_on_startup = (
+        serve_http and cfg.knowgate_deployment == "server" and cfg.knowgate_storage_backend == "postgres"
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if verify_db_on_startup:
+            await run_in_threadpool(verify_repository_on_startup, repo)
+        yield
 
     app = FastAPI(
+        lifespan=lifespan,
         title="KnowGate API",
         version="0.1.0",
         description="Production RAG Support Assistant (Work AI) with Knowledge Tiers, Forced RLS, Citations, Abstention, Git Hash Drift, and MCP Delivery",
@@ -102,13 +215,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.mcp_adapter = mcp_adapter
     app.state.jev_classifier = jev_classifier
 
+    # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED): 켜졌을 때만 로그인 경로와 발급 토큰 확인을 연결한다.
+    # postgres 백엔드는 지식 저장소의 연결 풀을 공유한다(DB 접속은 첫 사용 때).
+    auth_service: EmailAuthService | None = None
+    if cfg.knowgate_auth_email_enabled and serve_http:
+        from knowgate.auth.factory import build_email_auth_service
+        from knowgate.auth.web import register_email_auth_routes
+
+        auth_service = email_auth or build_email_auth_service(cfg, repository=repo)
+        register_email_auth_routes(app, auth_service, public_base_url=cfg.knowgate_public_base_url)
+    app.state.auth_service = auth_service
+
+    @app.middleware("http")
+    async def mcp_transport_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
+        """MCP Streamable HTTP 전송 규격 검사(라우팅·본문 해석 전, 모든 메서드).
+
+        - Origin 헤더가 있으면 KNOWGATE_MCP_ALLOWED_ORIGINS에 있어야 한다(DNS rebinding 방어, 없으면 403).
+          Origin을 보내지 않는 CLI·IDE 클라이언트는 그대로 통과한다.
+        - MCP-Protocol-Version 헤더가 있으면 지원 버전이어야 한다(아니면 400). 헤더가 없으면 검사하지 않는다.
+        """
+        # root_path(uvicorn --root-path·프록시 접두어)를 뗀 라우팅 경로로 비교해야 /kg/mcp 같은 요청도 검사된다
+        if _route_path(request.scope).rstrip("/") == "/mcp":
+            origin = request.headers.get("origin")
+            if origin is not None and normalize_origin(origin) not in mcp_allowed_origins:
+                return _mcp_http_error(403, "Forbidden: Origin not allowed")
+            version = request.headers.get("mcp-protocol-version")
+            if version is not None and version.strip() not in SUPPORTED_PROTOCOL_VERSIONS:
+                return _mcp_http_error(
+                    400,
+                    "Bad Request: Unsupported MCP-Protocol-Version (supported: "
+                    + ", ".join(SUPPORTED_PROTOCOL_VERSIONS)
+                    + ")",
+                )
+        return await call_next(request)
+
     @app.post("/mcp", response_model=None)
     def mcp_endpoint(
         payload: dict,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict | Response:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         resp = mcp_adapter.handle_jsonrpc(
@@ -135,7 +282,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     auth_mode = str(cfg.knowgate_auth_mode).strip().lower()
     token_registry: dict[str, dict] = {}
     if auth_mode != "demo":
-        parsed_tokens = json.loads(cfg.knowgate_api_tokens or "{}")
+        # 공백만 있는 값도 미설정으로 본다(server 모드는 이메일 인증만으로도 기동할 수 있다)
+        parsed_tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
         if isinstance(parsed_tokens, dict):
             token_registry = parsed_tokens
 
@@ -148,18 +296,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         x_demo_roles: str,
         x_demo_tenant: str,
     ) -> tuple[str, list[str], str]:
-        """단일 인증 경계(Fail-Closed): 명시적 demo 모드가 아닌 모든 경우 X-Demo-* 무시하고 서버 토큰 바인딩 신원만 신뢰."""
+        """단일 인증 경계(Fail-Closed): 명시적 demo 모드가 아닌 모든 경우 X-Demo-* 무시하고 서버 토큰 바인딩 신원만 신뢰.
+
+        Bearer 토큰은 정적 토큰(KNOWGATE_API_TOKENS)을 먼저 보고, 없으면(이메일 인증이 켜졌을 때만) 발급 토큰 저장소에서
+        (이메일, 역할, tenant)를 확인한다. 회수·만료된 발급 토큰은 401이다.
+        """
         if auth_mode != "demo":
             if not authorization or not authorization.startswith("Bearer "):
                 raise HTTPException(status_code=401, detail="Valid Bearer token required")
             raw_tok = authorization[len("Bearer "):].strip()
-            bound = token_registry.get(raw_tok)
+            bound = token_registry.get(raw_tok) if raw_tok else None
             if not isinstance(bound, dict) or not bound.get("user_id"):
-                raise HTTPException(status_code=401, detail="Invalid Bearer token")
+                # 정적 토큰에 없으면 이메일 인증으로 발급한 개인 토큰을 확인한다(회수·만료면 None)
+                identity = auth_service.resolve_token(raw_tok) if auth_service is not None and raw_tok else None
+                if identity is None:
+                    raise HTTPException(status_code=401, detail="Invalid Bearer token")
+                return identity.user_id, list(identity.roles), identity.tenant_id
             return (
                 str(bound["user_id"]),
                 [str(r) for r in bound.get("roles", [])],
-                str(bound.get("tenant_id", "default")),
+                # 토큰에 tenant가 없으면 인스턴스 기본 tenant
+                str(bound.get("tenant_id") or default_tenant),
             )
         return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant
 
@@ -201,18 +358,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def ask_endpoint(
         req: AskRequest,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> AskResponse:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        # tenant를 명시했을 때만 신원 tenant와 비교한다(생략하면 신원 tenant 사용)
         if req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
         principal = Principal(
             user_id=user_id,
             roles=roles,
             tenant_id=tenant_id,
-            workspace_id=req.workspace_id,
+            workspace_id=req.workspace_id or default_workspace,
             context=req.context,
         )
         return ask_svc.ask(principal, req.query)
@@ -221,9 +379,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def classify_query_intent_endpoint(
         req: QueryIntentRequest,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryIntentResult:
         _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         return jev_classifier.classify_query_intent(req.query)
@@ -232,9 +390,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def recommend_document_classification_endpoint(
         req: DocRecommendRequest,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> DocumentClassificationRecommendation:
         _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         return jev_classifier.recommend_document_classification(
@@ -247,14 +405,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def create_document(
         req: DocumentCreateRequest,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
-        if req.tenant_id and req.tenant_id != tenant_id:
+        # 본문에 tenant를 명시했을 때만 비교한다(모델 기본값 "default"는 비기본 tenant 인스턴스에서 오탐을 낸다)
+        if "tenant_id" in req.model_fields_set and req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant write denied")
-        req = req.model_copy(update={"tenant_id": tenant_id})
+        update: dict[str, str] = {"tenant_id": tenant_id}
+        if "workspace_id" not in req.model_fields_set:
+            update["workspace_id"] = default_workspace
+        req = req.model_copy(update=update)
         if req.tier == KnowledgeTier.PERSONAL:
             req = req.model_copy(update={"owner_id": user_id})
         elif "sec_admin" not in roles:
@@ -271,12 +433,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allowed_roles: str = Form(default="[]"),
         scope_labels: str = Form(default="{}"),
         doc_version: str = Form(default="v1"),
-        workspace_id: str = Form(default="eng-ops"),
+        workspace_id: str = Form(default=default_workspace),
         recommend_classification: bool = Form(default=True),
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         try:
@@ -336,9 +498,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def run_eval_endpoint(
         suite: str = "eng_ops",
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if not suite or "/" in suite or "\\" in suite or ".." in suite:
@@ -361,12 +523,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/v1/documents", response_model=list[DocumentRecord])
     def list_documents(
         tenant_id: str | None = None,
-        workspace_id: str = "eng-ops",
+        workspace_id: str = default_workspace,
         context: str = "{}",
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> list[DocumentRecord]:
         user_id, roles, caller_tenant = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if tenant_id and tenant_id != caller_tenant:
@@ -387,9 +549,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         doc_id: UUID,
         patch: DocumentPatchRequest,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> DocumentRecord:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         is_admin = "sec_admin" in roles
@@ -413,11 +575,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/signals/git-sync")
     def git_sync_signal(
         signal: GitSyncSignal,
-        workspace_id: str = "eng-ops",
+        workspace_id: str = default_workspace,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         _, _, tenant_id = _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         affected = knowledge_svc.handle_git_sync_signal(signal, tenant_id=tenant_id, workspace_id=workspace_id)
@@ -432,9 +594,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         doc_id: UUID,
         req: VerifyRequest | None = None,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> DocumentRecord:
         user_id, _, tenant_id = _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         existing = repo.get_document(doc_id)
@@ -451,9 +613,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def list_traces(
         limit: int = 50,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> list[QueryTrace]:
         _, _, tenant_id = _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         return [t for t in repo.list_traces(limit=limit) if t.tenant_id == tenant_id]
@@ -469,9 +631,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_trace(
         trace_id: UUID,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryTrace:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         trace = repo.get_trace(trace_id)
@@ -487,9 +649,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         trace_id: UUID,
         req: FeedbackRequest,
         authorization: str | None = Header(default=None),
-        x_demo_user: str = Header(default="dev_minsu"),
-        x_demo_roles: str = Header(default="dev_general"),
-        x_demo_tenant: str = Header(default="default"),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryTrace:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         trace = repo.get_trace(trace_id)
@@ -505,4 +667,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def __getattr__(name: str) -> FastAPI:
+    """`uvicorn knowgate.api.app:app`용 모듈 속성 app을 처음 접근할 때 만든다(PEP 562).
+
+    import만으로 환경 설정 기반 앱(DB 풀·보안 검사)을 만들지 않도록 지연한다.
+    create_app만 쓰는 stdio MCP·테스트가 환경 설정으로 앱을 한 번 더 만들거나 기동 검사에 걸리지 않는다.
+    """
+    global _default_app
+    if name == "app":
+        if _default_app is None:
+            _default_app = create_app()
+        return _default_app
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

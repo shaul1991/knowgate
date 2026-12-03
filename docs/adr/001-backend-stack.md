@@ -1,7 +1,7 @@
 # ADR-001: 단일 백엔드 API 스택으로 Python (FastAPI) 선택
 
 - 상태: 승인됨 (2026-12-02)
-- 결정자: 프로젝트 오너 (김지훈)
+- 결정자: 프로젝트 오너
 
 ## 맥락
 `knowgate`는 사내 지식 자산(정책·런북·스펙·보안 기준)을 지식 계층(`L0`~`L4`)과 권한(Pre-filtering RLS)으로 통제하고, 출처 인용·기권·Code–Doc Drift·평가 하네스를 제공하는 프로덕션 RAG Support Assistant이다.

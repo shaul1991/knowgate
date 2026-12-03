@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -20,8 +20,14 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
+    # 배포 모드: local(개발 PC·단일 사용자, 기존 동작) | server(팀 공유 서버).
+    # server 모드는 기동 시 knowgate.security.validate_runtime_settings가 token 인증·DB 보안 설정을 강제한다.
+    knowgate_deployment: Literal["local", "server"] = "local"
+
     knowgate_storage_backend: str = "memory"  # memory | postgres
     knowgate_database_url: str = "postgresql://knowgate_app:knowgate_app@localhost:5439/knowgate"
+    # PostgreSQL 연결 풀 최대 크기 (Supabase 무료 플랜 등 연결 수 제한 대비)
+    knowgate_db_pool_max: int = Field(default=5, ge=1)
 
     # 3개 AI 포트 독립 선택 (모델 교체 시 코드 변경 0)
     knowgate_embed_provider: str = "deterministic"   # deterministic | gemini
@@ -30,7 +36,7 @@ class Settings(BaseSettings):
 
     # Gemini API
     gemini_api_key: str = ""
-    gemini_chat_model: str = "gemini-2.5-flash"
+    gemini_chat_model: str = "gemini-3.8-flash"
     gemini_embed_model: str = "gemini-embedding-001"
     gemini_embed_dim: int = 768
     # 검색 최적화 taskType(질의 RETRIEVAL_QUERY / 문서 RETRIEVAL_DOCUMENT). 바꾸면 임베딩 공간이 달라져 재색인 필요
@@ -64,6 +70,11 @@ class Settings(BaseSettings):
     knowgate_auth_mode: Literal["token", "demo"] = "token"
     knowgate_api_tokens: str = "{}"  # JSON: {"<token>": {"user_id":"...","roles":[...],"tenant_id":"default"}}
 
+    # HTTP /mcp가 허용하는 브라우저 Origin 목록(쉼표 구분, 정확히 일치).
+    # Origin 헤더가 있는 요청은 이 목록에 있어야 하며(DNS rebinding 방어), 빈 값이면 Origin을 보낸 요청을 모두 거부한다.
+    # Origin을 보내지 않는 CLI·IDE MCP 클라이언트에는 영향이 없다.
+    knowgate_mcp_allowed_origins: str = ""
+
     # 인스턴스 신원 기본값 (CLI sync/status, stdio MCP에 적용)
     # - 개인 값은 코드에 두지 않고 인스턴스 프로필(KNOWGATE_ENV_FILE)이나 MCP env로 주입한다.
     # - 기본값은 데모 시드(eng_ops) 시나리오와 같다. 설정하지 않으면 기존 동작과 동일하다.
@@ -73,9 +84,42 @@ class Settings(BaseSettings):
     knowgate_default_user: str = "dev_minsu"  # sync 문서 소유자 = MCP 질의자
     knowgate_default_roles: str = "dev_general"  # MCP 질의자 역할 (쉼표 구분, 빈 값 허용)
 
-    @field_validator("knowgate_auth_mode", mode="before")
+    # 이메일 인증 로그인 (기본 꺼짐: 기존 정적 토큰 동작 그대로)
+    # 켜면 GET /login에서 허용 도메인 이메일로 6자리 코드를 받아 개인 API 토큰(kg_...)을 발급한다.
+    # 발급 토큰은 정적 토큰(KNOWGATE_API_TOKENS)과 같은 Authorization: Bearer 헤더로 쓴다.
+    knowgate_auth_email_enabled: bool = False
+    # 허용 도메인(쉼표 구분). 정확히 일치·대소문자 무시, 하위 도메인은 따로 적어야 허용된다.
+    knowgate_auth_email_domains: str = ""
+    knowgate_auth_token_ttl_days: int = Field(default=90, ge=1, le=365)
+    knowgate_auth_code_ttl_minutes: int = Field(default=10, ge=1, le=60)
+    knowgate_auth_code_max_attempts: int = Field(default=5, ge=1, le=20)
+    knowgate_auth_rate_per_email_hour: int = Field(default=5, ge=1, le=1000)
+    knowgate_auth_rate_per_ip_hour: int = Field(default=20, ge=1, le=100000)
+    # 코드 대입 방어. 검증 실패가 IP별·인스턴스 전체 시간당 상한을 넘으면 검증을 잠시 429로 거부한다.
+    # 인스턴스 전체 시간당 코드 발급(메일 발송) 상한을 넘으면 조용히 보내지 않는다(응답은 같은 202).
+    knowgate_auth_verify_failures_per_ip_hour: int = Field(default=20, ge=1, le=100000)
+    knowgate_auth_global_verify_failures_per_hour: int = Field(default=50, ge=1, le=100000)
+    knowgate_auth_global_codes_per_hour: int = Field(default=100, ge=1, le=100000)
+    # 발급 토큰 역할(쉼표 구분). 비우면 KNOWGATE_DEFAULT_ROLES. 토큰 tenant는 KNOWGATE_DEFAULT_TENANT.
+    knowgate_auth_token_roles: str = ""
+    # 코드·토큰 HMAC 서버 비밀값(server 모드 32자 이상). 바꾸면 이미 발급한 토큰과 진행 중 코드가 모두 무효가 된다.
+    knowgate_auth_pepper: SecretStr = SecretStr("")
+    # 로그인 화면의 MCP 연결 명령에 쓰는 외부 주소(예: https://knowgate.example.com). server 모드는 https 필수.
+    knowgate_public_base_url: str = ""
+
+    # 인증 코드 메일 발송 SMTP (TLS 필수: starttls 또는 ssl, 서버 인증서 검증)
+    knowgate_smtp_host: str = ""
+    knowgate_smtp_port: int = Field(default=587, ge=1, le=65535)
+    knowgate_smtp_security: Literal["starttls", "ssl"] = "starttls"
+    knowgate_smtp_username: str = ""
+    knowgate_smtp_password: SecretStr = SecretStr("")
+    knowgate_smtp_from: str = ""
+    knowgate_smtp_from_name: str = "KnowGate"
+    knowgate_smtp_timeout: float = Field(default=20.0, gt=0, le=120)
+
+    @field_validator("knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", mode="before")
     @classmethod
-    def _normalize_auth_mode(cls, v: object) -> object:
+    def _normalize_modes(cls, v: object) -> object:
         if isinstance(v, str):
             return v.strip().lower()
         return v
@@ -101,8 +145,28 @@ class Settings(BaseSettings):
             return ",".join(r.strip() for r in v.split(",") if r.strip())
         return v
 
+    @field_validator("knowgate_auth_token_roles", mode="before")
+    @classmethod
+    def _normalize_token_roles(cls, v: object) -> object:
+        if isinstance(v, str):
+            return ",".join(r.strip() for r in v.split(",") if r.strip())
+        return v
+
     def default_roles_list(self) -> list[str]:
         return [r for r in self.knowgate_default_roles.split(",") if r]
+
+    def auth_token_roles_list(self) -> list[str]:
+        """이메일 인증으로 발급하는 토큰의 역할(비어 있으면 KNOWGATE_DEFAULT_ROLES)."""
+        roles = [r for r in self.knowgate_auth_token_roles.split(",") if r]
+        return roles or self.default_roles_list()
+
+    def mcp_allowed_origins_list(self) -> list[str]:
+        return [o for o in (normalize_origin(x) for x in self.knowgate_mcp_allowed_origins.split(",")) if o]
+
+
+def normalize_origin(raw: str) -> str:
+    """Origin 비교용 정규화: 앞뒤 공백·끝 슬래시 제거, 소문자화(브라우저는 scheme·host를 소문자로 직렬화한다)."""
+    return raw.strip().rstrip("/").lower()
 
 
 def resolve_profile_env_file(raw: str) -> Path:

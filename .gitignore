@@ -11,3 +11,11 @@ build/
 # 인스턴스 프로필(.env.personal 등)에는 개인·조직 식별 값이 들어가므로 커밋하지 않는다
 .env.*
 !.env.example
+
+# 서버 배포 비밀값·인증서·백업 (deploy/README.md). deploy/.env.server는 위 '.env.*'에도 걸리지만 명시한다.
+# 예시 파일은 deploy/env.server.example(앞에 점 없음)이라 무시되지 않는다.
+deploy/.env.server
+deploy/certs/*
+!deploy/certs/README.md
+*.dump
+*.dump.partial

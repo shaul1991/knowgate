@@ -6,12 +6,20 @@ services:
       POSTGRES_USER: knowgate
       POSTGRES_PASSWORD: knowgate
       POSTGRES_DB: knowgate
+      # 앱 롤(knowgate_app) 비밀번호. 로컬 개발 전용 기본값이며 서버 배포에는 쓰지 않는다(deploy/README.md).
+      # 새 볼륨 초기화 때만 db/dev/zz_dev_app_password.sh가 적용한다. URL 예약 문자는 피한다(아래 api URL에 그대로 들어감).
+      KNOWGATE_APP_DB_PASSWORD: ${KNOWGATE_APP_DB_PASSWORD:-knowgate_app}
     ports:
       # 기본은 이 머신 안에서만 접속(127.0.0.1). 외부 공개가 필요하면 KNOWGATE_PG_BIND로 명시한다
       - "${KNOWGATE_PG_BIND:-127.0.0.1}:${KNOWGATE_PG_PORT:-5439}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+      # 새 볼륨 초기화 순서: 10_apply_migrations.sh(db/migrations/*.sql 순서대로) → zz_dev_app_password.sh
+      # /docker-entrypoint-initdb.d 전체를 읽기 전용 마운트하면 그 안에 파일을 추가 마운트할 수 없으므로
+      # 마이그레이션은 /knowgate/migrations에 따로 마운트한다.
+      - ./db/migrations:/knowgate/migrations:ro
+      - ./db/dev/10_apply_migrations.sh:/docker-entrypoint-initdb.d/10_apply_migrations.sh:ro
+      - ./db/dev/zz_dev_app_password.sh:/docker-entrypoint-initdb.d/zz_dev_app_password.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U knowgate -d knowgate"]
       interval: 5s
@@ -26,7 +34,7 @@ services:
         condition: service_healthy
     environment:
       KNOWGATE_STORAGE_BACKEND: postgres
-      KNOWGATE_DATABASE_URL: postgresql://knowgate_app:knowgate_app@postgres:5432/knowgate
+      KNOWGATE_DATABASE_URL: postgresql://knowgate_app:${KNOWGATE_APP_DB_PASSWORD:-knowgate_app}@postgres:5432/knowgate
       KNOWGATE_AUTH_MODE: ${KNOWGATE_AUTH_MODE:-token}
       KNOWGATE_API_TOKENS: ${KNOWGATE_API_TOKENS:-{}}
       KNOWGATE_EMBED_PROVIDER: ${KNOWGATE_EMBED_PROVIDER:-gemini}

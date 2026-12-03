@@ -1,0 +1,99 @@
+# KnowGate 서버 배포용 compose (GCP VM 등). DB는 외부 Supabase를 쓰므로 postgres 서비스가 없다.
+#
+# 실행: deploy/compose.sh up -d --build
+#   (= docker compose --env-file deploy/.env.server -f deploy/docker-compose.server.yml up -d --build)
+# - api: 외부 포트를 열지 않는다. 같은 도커 네트워크의 caddy만 api:8000으로 접근한다.
+# - caddy: 80·443만 공개, Let's Encrypt 자동 TLS. 인증서·상태는 caddy_data/caddy_config 볼륨에 보존한다.
+# - 비밀값은 deploy/.env.server(git 무시)에만 둔다. 이 파일에는 값을 쓰지 않는다.
+# - 개발용 docker-compose.yml(루트)과 프로젝트 이름이 겹치지 않게 knowgate-server로 고정한다.
+name: knowgate-server
+
+x-logging: &default-logging
+  # 디스크가 작은 VM에서 로그가 디스크를 채우지 않도록 크기를 제한한다
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: knowgate-api:server
+    env_file:
+      - path: ./.env.server
+        required: true
+    environment:
+      # 서버 배포 고정값: .env.server에 같은 키가 있어도 이 값이 우선한다
+      KNOWGATE_DEPLOYMENT: server
+      KNOWGATE_AUTH_MODE: token
+      KNOWGATE_STORAGE_BACKEND: postgres
+      # uvicorn이 X-Forwarded-For를 믿을 프록시 주소. 이 네트워크에는 caddy와 api만 있으므로 대역 전체를 믿는다.
+      # 이메일 로그인의 IP별 한도가 실제 클라이언트 IP로 동작하려면 필요하다(server 모드 이메일 인증에서 필수).
+      FORWARDED_ALLOW_IPS: ${KNOWGATE_NET_SUBNET:-172.30.240.0/24}
+    volumes:
+      # Supabase CA 인증서(KNOWGATE_DATABASE_URL의 sslrootcert=/certs/supabase-ca.crt).
+      # 파일이 없으면 빈 디렉터리를 만들지 않고 기동을 실패시킨다.
+      - type: bind
+        source: ./certs/supabase-ca.crt
+        target: /certs/supabase-ca.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    expose:
+      - "8000"
+    networks:
+      - knowgate
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      # 이미지에 curl이 없으므로 파이썬 표준 라이브러리로 /health를 확인한다
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging: *default-logging
+
+  caddy:
+    image: caddy:2
+    depends_on:
+      # api가 일시적으로 비정상이어도(예: Supabase 일시 정지) caddy는 떠 있어야 인증서 갱신이 끊기지 않는다
+      api:
+        condition: service_started
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      # caddy에는 도메인만 넘긴다(.env.server의 다른 비밀값은 넘기지 않는다)
+      KNOWGATE_DOMAIN: ${KNOWGATE_DOMAIN:?deploy/.env.server에 KNOWGATE_DOMAIN을 설정하고 deploy/compose.sh로 실행하세요}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - knowgate
+    restart: unless-stopped
+    logging: *default-logging
+
+networks:
+  # internal: true로 두면 api가 Supabase·Gemini로 나가는 연결까지 막히므로 일반 bridge를 쓴다.
+  # 외부에서 들어오는 경로는 caddy의 80·443뿐이다(api는 포트를 게시하지 않음).
+  # 대역을 고정해 api의 FORWARDED_ALLOW_IPS와 맞춘다. 서버의 다른 도커 네트워크와 겹치면
+  # .env.server에 KNOWGATE_NET_SUBNET=<다른 /24 대역>을 지정한다(바꾸면 compose down 후 up으로 네트워크를 다시 만든다).
+  knowgate:
+    ipam:
+      config:
+        - subnet: ${KNOWGATE_NET_SUBNET:-172.30.240.0/24}
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}

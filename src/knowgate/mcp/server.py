@@ -14,7 +14,18 @@ from knowgate.services.knowledge_service import KnowledgeService
 if TYPE_CHECKING:
     from knowgate.config import Settings
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+# 지원하는 MCP 프로토콜 버전(최신순). initialize는 요청 버전이 목록에 있으면 그대로, 없으면 최신 버전으로 응답한다.
+SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+# 하위 호환 별칭
+MCP_PROTOCOL_VERSION = LATEST_PROTOCOL_VERSION
+
+
+def negotiate_protocol_version(requested: object) -> str:
+    """MCP 버전 협상: 지원하는 버전이면 그대로, 아니면(누락·미지원·비문자열) 최신 지원 버전."""
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    return LATEST_PROTOCOL_VERSION
 
 
 @dataclass(frozen=True)
@@ -162,14 +173,19 @@ class KnowGateMCPAdapter:
             return None
 
         if method == "initialize":
+            requested = params.get("protocolVersion") if isinstance(params, dict) else None
             return self._ok(
                 req_id,
                 {
-                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "protocolVersion": negotiate_protocol_version(requested),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "knowgate-mcp", "version": "0.1.0"},
                 },
             )
+
+        if method == "ping":
+            # MCP 기본 유틸리티: 연결 확인 요청에는 빈 result로 즉시 응답
+            return self._ok(req_id, {})
 
         if method == "tools/list":
             return self._ok(req_id, {"tools": self._tools_spec})
@@ -308,29 +324,71 @@ class KnowGateMCPAdapter:
 def run_stdio() -> None:
     """IDE/Agent(Claude Code, Cursor, Codex 등)용 stdio MCP 서버 실행기."""
     import os
-    from knowgate.api.app import create_app
     from knowgate.config import get_settings
+    from knowgate.security import validate_runtime_settings
 
     cfg = get_settings()
-    app = create_app(cfg)
+    # 요청을 받기 전에 보안 설정 검사(위반 시 RuntimeError로 기동 거부). create_app도 같은 검사를 한다.
+    # stdio는 HTTP 요청을 받지 않으므로 HTTP 전용 검사(FORWARDED_ALLOW_IPS, local 모드 SMTP)는 하지 않는다.
+    validate_runtime_settings(cfg, http=False)
+
+    # 토큰 바인딩은 앱 생성(DB 풀 열기) 전에 확인한다. 잘못된 토큰이면 DB에 접속하지 않고 종료한다.
+    caller_user: str | None = None
+    caller_roles: list[str] | None = None
+    caller_tenant: str | None = None
+    issued_token: str | None = None  # 이메일 인증 발급 토큰이면 요청마다 다시 확인한다
+    if str(cfg.knowgate_auth_mode).strip().lower() != "demo":
+        tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
+        raw_tok = os.getenv("KNOWGATE_STDIO_TOKEN", "").strip()
+        bound = tokens.get(raw_tok) if raw_tok and isinstance(tokens, dict) else None
+        if isinstance(bound, dict) and bound.get("user_id"):
+            caller_user = str(bound["user_id"])
+            caller_roles = [str(r) for r in bound.get("roles", [])]
+            # 토큰에 tenant가 없으면 인스턴스 기본 tenant
+            caller_tenant = str(bound.get("tenant_id") or cfg.knowgate_default_tenant)
+        else:
+            # 정적 토큰에 없으면 이메일 인증으로 발급한 개인 토큰을 확인한다(HTTP와 같은 경로, 기동 시 1회)
+            identity = None
+            if raw_tok and cfg.knowgate_auth_email_enabled:
+                from knowgate.auth import factory as auth_factory
+
+                identity = auth_factory.resolve_token_once(cfg, raw_tok)
+            if identity is None:
+                raise PermissionError(
+                    "KNOWGATE_STDIO_TOKEN must match a valid entry in KNOWGATE_API_TOKENS "
+                    "or a valid issued token when auth_mode!=demo"
+                )
+            caller_user = identity.user_id
+            caller_roles = list(identity.roles)
+            caller_tenant = identity.tenant_id
+            issued_token = raw_tok
+
+    from knowgate.api.app import create_app
+
+    if cfg.knowgate_auth_email_enabled:
+        # HTTP 전용 구성(로그인 경로·SMTP 발송기·FORWARDED_ALLOW_IPS 검사)은 stdio에 필요 없다.
+        # 이메일 인증이 꺼져 있으면 두 경우가 같으므로 기존 호출 그대로 둔다.
+        app = create_app(cfg, serve_http=False)
+    else:
+        app = create_app(cfg)
+    if cfg.knowgate_deployment == "server" and cfg.knowgate_storage_backend == "postgres":
+        # server 모드는 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부, HTTP 기동과 같은 규칙)
+        from knowgate.api.app import verify_repository_on_startup
+
+        verify_repository_on_startup(app.state.repo)
+
     adapter = KnowGateMCPAdapter(
         app.state.ask_service,
         app.state.knowledge_service,
         defaults=IdentityDefaults.from_settings(cfg),
     )
 
-    caller_user: str | None = None
-    caller_roles: list[str] | None = None
-    caller_tenant: str | None = None
-    if str(cfg.knowgate_auth_mode).strip().lower() != "demo":
-        tokens = json.loads(cfg.knowgate_api_tokens or "{}")
-        raw_tok = os.getenv("KNOWGATE_STDIO_TOKEN", "").strip()
-        bound = tokens.get(raw_tok) if isinstance(tokens, dict) else None
-        if not isinstance(bound, dict) or not bound.get("user_id"):
-            raise PermissionError("KNOWGATE_STDIO_TOKEN must match a valid entry in KNOWGATE_API_TOKENS when auth_mode!=demo")
-        caller_user = str(bound["user_id"])
-        caller_roles = [str(r) for r in bound.get("roles", [])]
-        caller_tenant = str(bound.get("tenant_id", "default"))
+    # 발급 토큰은 기동 뒤에도 회수·만료될 수 있으므로 요청마다 앱 저장소(같은 DB 풀)로 다시 확인한다
+    issued_auth = None
+    if issued_token is not None:
+        from knowgate.auth import factory as auth_factory
+
+        issued_auth = auth_factory.build_token_resolver(cfg, repository=app.state.repo)
 
     for line in sys.stdin:
         line = line.strip()
@@ -347,6 +405,22 @@ def run_stdio() -> None:
             sys.stdout.write(json.dumps(err_resp, ensure_ascii=False) + "\n")
             sys.stdout.flush()
             continue
+        if issued_auth is not None:
+            identity = issued_auth.resolve_token(issued_token)
+            if identity is None:
+                # 회수·만료된 토큰: 요청을 처리하지 않는다(알림처럼 id가 없는 요청에는 응답하지 않음)
+                if isinstance(req, dict) and req.get("id") is not None:
+                    denied = {
+                        "jsonrpc": "2.0",
+                        "id": req.get("id"),
+                        "error": {"code": -32001, "message": "Unauthorized: issued token is revoked or expired"},
+                    }
+                    sys.stdout.write(json.dumps(denied, ensure_ascii=False) + "\n")
+                    sys.stdout.flush()
+                continue
+            caller_user = identity.user_id
+            caller_roles = list(identity.roles)
+            caller_tenant = identity.tenant_id
         resp = adapter.handle_jsonrpc(
             req,
             caller_user=caller_user,
