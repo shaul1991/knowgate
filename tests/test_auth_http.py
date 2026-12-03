@@ -163,6 +163,7 @@ def test_login_page_is_self_contained_with_csp() -> None:
     assert "<style" not in page and "style=" not in page and " on" + "click=" not in page
     assert re.findall(r"(?:src|href)=\"([^\"]+)\"", page) == ["login.css", "login.js"]
     assert f'data-base-url="{BASE_URL}"' in page
+    assert 'data-mcp-name="knowgate"' in page
     assert "평문" in page  # 토큰이 설정 파일에 평문 저장될 수 있다는 주의
 
     js = env.client.get("/login.js")
@@ -182,6 +183,13 @@ def test_login_page_is_self_contained_with_csp() -> None:
     assert "innerHTML" not in js.text  # 토큰·주소는 textContent로만 넣는다
     css = env.client.get("/login.css")
     assert css.status_code == 200 and css.headers["content-type"].startswith("text/css")
+
+
+def test_login_page_uses_mcp_server_name_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KNOWGATE_MCP_SERVER_NAME", "knowgate-company")
+    page = _Env().client.get("/login").text
+    assert 'data-mcp-name="knowgate-company"' in page
+    assert 'data-codex-env="KNOWGATE_TOKEN"' in page
 
 
 def test_login_page_escapes_public_base_url() -> None:

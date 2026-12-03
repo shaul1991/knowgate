@@ -107,6 +107,8 @@ class Settings(BaseSettings):
     knowgate_auth_pepper: SecretStr = SecretStr("")
     # 로그인 화면의 MCP 연결 명령에 쓰는 외부 주소(예: https://knowgate.example.com). server 모드는 https 필수.
     knowgate_public_base_url: str = ""
+    # 로그인 화면이 생성하는 MCP 클라이언트 등록 이름.
+    knowgate_mcp_server_name: str = Field(default="knowgate", pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
     # 인증 코드 메일 발송 SMTP (TLS 필수: starttls 또는 ssl, 서버 인증서 검증)
     knowgate_smtp_host: str = ""

@@ -236,7 +236,12 @@ def create_app(
         from knowgate.auth.web import register_email_auth_routes
 
         auth_service = email_auth or build_email_auth_service(cfg, repository=repo)
-        register_email_auth_routes(app, auth_service, public_base_url=cfg.knowgate_public_base_url)
+        register_email_auth_routes(
+            app,
+            auth_service,
+            public_base_url=cfg.knowgate_public_base_url,
+            mcp_server_name=cfg.knowgate_mcp_server_name,
+        )
     app.state.auth_service = auth_service
 
     @app.middleware("http")

@@ -49,7 +49,6 @@ SECURITY_HEADERS: dict[str, str] = {
     "Pragma": "no-cache",
 }
 SENT_IF_ALLOWED = {"status": "sent_if_allowed"}
-MCP_SERVER_NAME = "knowgate"
 CODEX_TOKEN_ENV = "KNOWGATE_TOKEN"
 # 로그인 요청 본문 상한(이메일·코드만 담는다). 넘으면 형식 오류와 같게 처리한다.
 MAX_BODY_BYTES = 4096
@@ -155,8 +154,11 @@ def _field(payload: dict[str, Any] | object, name: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def render_login_html(*, public_base_url: str, code_ttl_minutes: int, token_ttl_days: int, manage_minutes: int) -> str:
+def render_login_html(
+    *, public_base_url: str, mcp_server_name: str, code_ttl_minutes: int, token_ttl_days: int, manage_minutes: int
+) -> str:
     base = html.escape(public_base_url.rstrip("/"), quote=True)
+    name = html.escape(mcp_server_name, quote=True)
     return f"""<!doctype html>
 <html lang="ko">
 <head>
@@ -168,7 +170,7 @@ def render_login_html(*, public_base_url: str, code_ttl_minutes: int, token_ttl_
 <script src="login.js" defer></script>
 </head>
 <body>
-<main id="app" data-base-url="{base}" data-mcp-name="{MCP_SERVER_NAME}" data-codex-env="{CODEX_TOKEN_ENV}">
+<main id="app" data-base-url="{base}" data-mcp-name="{name}" data-codex-env="{CODEX_TOKEN_ENV}">
   <h1>KnowGate 로그인</h1>
   <p class="lead">팀 이메일로 인증하면 MCP 클라이언트에서 쓸 개인 API 토큰을 발급하거나, 내 토큰을 확인·회수할 수 있습니다.</p>
 
@@ -535,11 +537,13 @@ def register_email_auth_routes(
     service: EmailAuthService,
     *,
     public_base_url: str,
+    mcp_server_name: str,
 ) -> None:
     code_ttl_minutes = max(1, int(service.policy.code_ttl.total_seconds() // 60))
     token_ttl_days = max(1, service.policy.token_ttl.days)
     login_html = render_login_html(
         public_base_url=public_base_url.strip(),
+        mcp_server_name=mcp_server_name,
         code_ttl_minutes=code_ttl_minutes,
         token_ttl_days=token_ttl_days,
         manage_minutes=max(1, int(service.MANAGE_SESSION_TTL.total_seconds() // 60)),
