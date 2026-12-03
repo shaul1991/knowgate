@@ -14,9 +14,11 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
 import hmac
+import json
 import logging
 import math
 import secrets
@@ -89,6 +91,16 @@ class AuthIdentity:
 
 
 @dataclass(frozen=True)
+class ManageSession:
+    """본인 토큰 관리 세션(이메일 인증 직후 짧게 유효). MCP·API 인증에는 쓸 수 없다."""
+
+    session: str = field(repr=False)
+    email: str
+    tenant_id: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class IssuedToken:
     token: str = field(repr=False)
     record: ApiTokenRecord
@@ -109,6 +121,12 @@ class EmailAuthService:
     CLEANUP_INTERVAL = timedelta(minutes=10)
     # last_used_at 갱신 최소 간격(요청마다 쓰지 않는다)
     TOUCH_INTERVAL = timedelta(minutes=5)
+    # 본인 토큰 관리 세션 유효 시간. 서버에 저장하지 않는 서명 값이라 짧게 둔다.
+    MANAGE_SESSION_TTL = timedelta(minutes=15)
+    MANAGE_SESSION_PREFIX = "kgs_"
+    _MANAGE_SESSION_MAX_LEN = 1024
+    # 관리 화면에 보여 줄 본인 토큰 수(최근 순)
+    MANAGE_LIST_LIMIT = 50
 
     def __init__(
         self,
@@ -252,6 +270,34 @@ class EmailAuthService:
 
         IP별·인스턴스 전체 시간당 검증 실패 상한을 넘으면 RateLimited(이메일과 무관한 판단이라 허용 여부가 드러나지 않음).
         """
+        normalized, record, gate, now = self._claim_valid_code(email, code, ip)
+        raw, token_record = self._new_token(normalized, roles=None, ttl=None, label="email-login", now=now)
+        # 코드 소모와 토큰 저장을 한 트랜잭션으로(저장 실패 시 코드도 그대로, 동시 사용은 한쪽만 성공)
+        if not self.store.redeem_code(record.id, now=now, token=token_record):
+            raise InvalidLoginCode()
+        self._release_after_success(gate)
+        logger.info("이메일 로그인 토큰 발급 token_id=%s", token_record.id)
+        return IssuedToken(token=raw, record=token_record)
+
+    def verify_for_management(self, email: object, code: object, ip: str | None = None) -> ManageSession:
+        """코드를 확인하고 토큰은 발급하지 않은 채 본인 토큰 관리 세션만 연다(검증 규칙·한도는 verify와 같다)."""
+        normalized, record, gate, now = self._claim_valid_code(email, code, ip)
+        if not self.store.consume_code(record.id, now):
+            raise InvalidLoginCode()
+        self._release_after_success(gate)
+        logger.info("본인 토큰 관리 세션 시작(토큰 발급 없음)")
+        return self.open_manage_session(normalized, now=now)
+
+    def _release_after_success(self, gate: RateDecision) -> None:
+        try:
+            self.store.release_rate_slots(gate.event_ids)  # 성공은 실패 횟수로 세지 않는다
+        except Exception as exc:  # noqa: BLE001 - 되돌리기 실패로 발급을 막지 않는다(실패 1건으로 남을 뿐)
+            logger.warning("검증 실패 기록 되돌리기 실패: %s", type(exc).__name__)
+
+    def _claim_valid_code(
+        self, email: object, code: object, ip: str | None
+    ) -> tuple[str, LoginCodeRecord, RateDecision, datetime]:
+        """코드 검증 공통 단계. 맞으면 (이메일, 코드 기록, 실패 한도 기록, 시각), 아니면 InvalidLoginCode·RateLimited."""
         now = self.now()
         normalized = normalize_email(email)
         clean_code = normalize_code(code)
@@ -282,16 +328,7 @@ class EmailAuthService:
         actual = self.code_hash(record.id, normalized, clean_code)
         if not hmac.compare_digest(expected.encode("ascii"), actual.encode("ascii")):
             raise InvalidLoginCode()
-        raw, token_record = self._new_token(normalized, roles=None, ttl=None, label="email-login", now=now)
-        # 코드 소모와 토큰 저장을 한 트랜잭션으로(저장 실패 시 코드도 그대로, 동시 사용은 한쪽만 성공)
-        if not self.store.redeem_code(record.id, now=now, token=token_record):
-            raise InvalidLoginCode()
-        try:
-            self.store.release_rate_slots(gate.event_ids)  # 성공은 실패 횟수로 세지 않는다
-        except Exception as exc:  # noqa: BLE001 - 되돌리기 실패로 발급을 막지 않는다(실패 1건으로 남을 뿐)
-            logger.warning("검증 실패 기록 되돌리기 실패: %s", type(exc).__name__)
-        logger.info("이메일 로그인 토큰 발급 token_id=%s", token_record.id)
-        return IssuedToken(token=raw, record=token_record)
+        return normalized, record, gate, now
 
     def _new_token(
         self,
@@ -378,3 +415,73 @@ class EmailAuthService:
             if normalized is None:
                 raise ValueError("invalid email address")
         return self.store.revoke_tokens(now=self.now(), email=normalized, token_id=token_id)
+
+    # ------------------------------------------------------------------
+    # 본인 토큰 관리(이메일 인증 뒤 /login 화면)
+    # ------------------------------------------------------------------
+
+    def open_manage_session(self, email: str, *, now: datetime | None = None) -> ManageSession:
+        """관리 세션 값을 만든다: kgs_<base64url(JSON)>.<HMAC>. 서버에 저장하지 않고 서명과 만료로만 확인한다."""
+        now = now or self.now()
+        expires_at = now + self.MANAGE_SESSION_TTL
+        payload = json.dumps(
+            {"e": email, "t": self.policy.tenant_id, "x": int(expires_at.timestamp()), "n": secrets.token_urlsafe(8)},
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        body = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
+        session = f"{self.MANAGE_SESSION_PREFIX}{body}.{self._hmac('knowgate-manage-session', body)}"
+        return ManageSession(session=session, email=email, tenant_id=self.policy.tenant_id, expires_at=expires_at)
+
+    def resolve_manage_session(self, raw: str | None) -> ManageSession | None:
+        """관리 세션을 확인한다. 서명이 틀리거나 만료됐거나 다른 tenant·허용 목록 밖 이메일이면 None."""
+        if not raw:
+            return None
+        raw = raw.strip()
+        if len(raw) > self._MANAGE_SESSION_MAX_LEN or not raw.startswith(self.MANAGE_SESSION_PREFIX):
+            return None
+        body, sep, signature = raw[len(self.MANAGE_SESSION_PREFIX):].partition(".")
+        if not sep or not body or not signature:
+            return None
+        expected = self._hmac("knowgate-manage-session", body)
+        if not hmac.compare_digest(expected.encode("ascii"), signature.encode("ascii", errors="replace")):
+            return None
+        try:
+            data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+            email, tenant, expires_ts = str(data["e"]), str(data["t"]), int(data["x"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        expires_at = datetime.fromtimestamp(expires_ts, tz=timezone.utc)
+        if expires_at <= self.now() or tenant != self.policy.tenant_id:
+            return None
+        if not is_allowed_email(email, self.policy.allowed_domains):
+            return None
+        return ManageSession(session=raw, email=email, tenant_id=tenant, expires_at=expires_at)
+
+    def list_own_tokens(self, session: ManageSession) -> list[ApiTokenRecord]:
+        """세션 이메일의 토큰(회수·만료 포함, 최근 순, 상한 MANAGE_LIST_LIMIT)."""
+        rows = self.store.list_tokens(email=session.email, include_revoked=True)
+        return [t for t in rows if t.tenant_id == session.tenant_id][: self.MANAGE_LIST_LIMIT]
+
+    def revoke_own_token(self, session: ManageSession, token_id: UUID) -> int:
+        """세션 이메일의 토큰 하나를 회수한다. 다른 사람 토큰이거나 없으면 0."""
+        owned = any(
+            t.id == token_id and t.tenant_id == session.tenant_id
+            for t in self.store.list_tokens(email=session.email, include_revoked=False)
+        )
+        if not owned:
+            return 0
+        count = self.store.revoke_tokens(now=self.now(), token_id=token_id)
+        logger.info("본인 토큰 회수 token_id=%s", token_id)
+        return count
+
+    def revoke_all_own_tokens(self, session: ManageSession) -> int:
+        """세션 이메일의 회수되지 않은 토큰을 모두 회수한다."""
+        now = self.now()
+        count = 0
+        # 같은 이메일이라도 이 인스턴스 tenant의 토큰만 회수한다
+        for token in self.store.list_tokens(email=session.email, include_revoked=False):
+            if token.tenant_id == session.tenant_id:
+                count += self.store.revoke_tokens(now=now, token_id=token.id)
+        logger.info("본인 토큰 전체 회수 count=%d", count)
+        return count

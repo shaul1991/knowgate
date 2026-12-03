@@ -238,7 +238,8 @@ def test_verify_success_and_generic_failure() -> None:
     assert ok.status_code == 200
     _assert_security_headers(ok)
     body = ok.json()
-    assert set(body) == {"token", "expires_at", "email"}
+    assert set(body) == {"token", "token_id", "expires_at", "email", "session", "session_expires_at"}
+    assert body["session"].startswith("kgs_")
     assert body["token"].startswith("kg_")
     assert body["email"] == "alice@example.com"
     assert body["expires_at"] == (env.clock.now + timedelta(days=90)).isoformat()

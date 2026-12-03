@@ -210,6 +210,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<도메인>/login
 
 1. 팀원이 브라우저로 `https://<도메인>/login`을 열고 회사 메일 주소를 입력합니다.
 2. 메일로 받은 6자리 코드를 입력하면 개인 토큰이 **한 번만** 화면에 표시됩니다. 바로 8장대로 클라이언트에 등록합니다.
+   - 같은 화면의 '내 토큰'에서 본인 메일의 토큰 목록을 보고 하나씩 또는 전부 회수할 수 있습니다. 코드 입력 뒤 '토큰 관리만'을 누르면 새 토큰 없이 관리만 합니다. 이 관리 권한은 서버에 저장하지 않는 서명 값으로, 인증 뒤 15분 동안만 유효하고 MCP·API 호출에는 쓸 수 없습니다.
 3. 토큰의 신원은 `user_id`=메일 주소, `tenant_id`=`KNOWGATE_DEFAULT_TENANT`, 역할=`KNOWGATE_AUTH_TOKEN_ROLES`(비면 `KNOWGATE_DEFAULT_ROLES`), 유효 기간=`KNOWGATE_AUTH_TOKEN_TTL_DAYS`입니다. 만료되면 다시 로그인합니다. 역할·테넌트는 발급할 때 토큰에 기록되므로 설정을 바꾸면 그 뒤 발급한 토큰부터 적용됩니다(기존 토큰은 회수 후 재로그인).
 
 - 서버는 코드와 토큰 원문을 저장하지 않고 pepper로 만든 해시만 저장합니다. pepper를 바꾸면 발급한 토큰이 모두 무효가 됩니다.
@@ -255,18 +256,20 @@ openssl rand -hex 32     # 팀원 1명당 1개
 
 ## 8. 클라이언트 연결
 
-토큰은 아래 방식에 따라 **클라이언트 설정 파일에 평문으로 저장**됩니다(Claude Code는 `~/.claude.json`, agy는 자체 설정 파일). 개인 장비에서만 쓰고, 설정 파일을 저장소·백업 공유 폴더에 올리지 않습니다. 명령을 셸 기록에 남기지 않으려면 앞에 공백을 넣거나(`HISTCONTROL=ignorespace`) 토큰을 `read -rs`로 변수에 받아 씁니다.
+토큰은 아래 방식에 따라 **클라이언트 설정 파일에 평문으로 저장**됩니다(Claude Code는 `~/.claude.json`, agy는 자체 설정 파일). 개인 장비에서만 쓰고, 설정 파일을 저장소·백업 공유 폴더에 올리지 않습니다. 토큰 원문을 명령줄에 쓰지 않고 `read -rs`로 셸 변수에 받아 쓰면 화면과 셸 기록에 남지 않습니다(`/login` 화면의 예시도 같은 방식).
 
 ```bash
-# Claude Code (토큰이 ~/.claude.json에 평문 저장됨)
-claude mcp add --transport http knowgate-company https://<도메인>/mcp --header "Authorization: Bearer <토큰>"
+# 1. 토큰을 셸 변수로 받기: 실행 후 토큰을 붙여넣고 Enter(화면에 표시되지 않음)
+read -rs KNOWGATE_TOKEN && export KNOWGATE_TOKEN
 
-# Codex (설정에는 환경변수 이름만 저장, 토큰은 실행 환경의 KNOWGATE_TOKEN에서 읽음)
-export KNOWGATE_TOKEN=<토큰>     # 셸 프로필 또는 비밀 관리 도구로 주입
+# Claude Code (사용자 범위 -s user, 토큰이 ~/.claude.json에 평문 저장됨). 같은 이름이 있으면 먼저 claude mcp remove knowgate-company -s user
+claude mcp add --transport http -s user knowgate-company https://<도메인>/mcp --header "Authorization: Bearer $KNOWGATE_TOKEN"
+
+# Codex (설정에는 환경변수 이름만 저장, 실행할 때마다 KNOWGATE_TOKEN에서 읽음 — Codex를 여는 셸에 이 변수가 있어야 한다)
 codex mcp add knowgate-company --url https://<도메인>/mcp --bearer-token-env-var KNOWGATE_TOKEN
 
 # agy (토큰이 agy 설정 파일에 평문 저장됨)
-agy mcp add --type http --header "Authorization: Bearer <토큰>" knowgate-company https://<도메인>/mcp
+agy mcp add --type http --header "Authorization: Bearer $KNOWGATE_TOKEN" knowgate-company https://<도메인>/mcp
 ```
 
 연결 확인: `claude mcp list`, `codex mcp list`처럼 각 클라이언트의 목록 명령으로 연결 상태를 보고, `list_knowgate_documents` 도구를 한 번 호출해 봅니다. 워크스페이스가 여러 개면 질문할 때 워크스페이스를 명시하도록 팀원에게 안내합니다.

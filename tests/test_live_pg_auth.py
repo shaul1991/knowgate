@@ -739,3 +739,40 @@ def test_http_login_with_postgres_backend_shares_pool(live: LiveEnv) -> None:
         assert client.get("/api/v1/documents", headers=headers).status_code == 401
     finally:
         app.state.repo.close()
+
+
+def test_http_self_service_token_management_on_postgres(live: LiveEnv) -> None:
+    cfg = _settings(live.app_url(live.plain_db))
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    email = f"self-{uuid4().hex[:6]}@example.com"
+    other = f"other-{uuid4().hex[:6]}@example.com"
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_knowgate_documents", "arguments": {}}}
+    try:
+        client = TestClient(app)
+
+        def login(addr: str, purpose: str = "token") -> dict[str, Any]:
+            assert client.post("/auth/login/request", json={"email": addr}).status_code == 202
+            resp = client.post("/auth/login/verify", json={"email": addr, "code": last_code(sender), "purpose": purpose})
+            assert resp.status_code == 200, resp.text
+            return resp.json()
+
+        old = login(email)
+        other_tok = login(other)
+        managed = login(email, "manage")
+        assert "token" not in managed
+        auth = {"Authorization": f"Bearer {managed['session']}"}
+        listed = client.post("/auth/tokens/list", json={}, headers=auth).json()["tokens"]
+        assert [t["id"] for t in listed] == [old["token_id"]]
+        assert client.post("/auth/tokens/revoke", json={"id": other_tok["token_id"]}, headers=auth).json() == {"revoked": 0}
+        assert client.post("/auth/tokens/revoke", json={"all": True}, headers=auth).json() == {"revoked": 1}
+        assert client.post("/mcp", json=rpc, headers={"Authorization": f"Bearer {old['token']}"}).status_code == 401
+        assert client.post("/mcp", json=rpc, headers={"Authorization": f"Bearer {other_tok['token']}"}).status_code == 200
+        with _admin(live.plain_db) as c:
+            rows = c.execute(
+                "SELECT count(*) AS n FROM auth_api_tokens WHERE email = %s AND revoked_at IS NOT NULL", (email,)
+            ).fetchone()
+        assert rows["n"] == 1
+    finally:
+        app.state.repo.close()
