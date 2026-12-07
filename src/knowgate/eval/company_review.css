@@ -65,9 +65,3 @@ td:nth-child(2),td:nth-child(3) { font-variant-numeric:tabular-nums; }
 #member-list form{gap:12px;flex-wrap:wrap}
 #member-list label:has(input[type=checkbox]){display:flex;align-items:center;gap:5px}
 #member-list input[type=checkbox]{width:auto}
-
-.skill-selector, .skill-card, #skill-editor, #role-admin {margin-bottom: 16px}
-.skill-selector label:has(input[type=checkbox]) {display: inline-flex; align-items: center; gap: 6px}
-.skill-selector input[type=checkbox] {width: auto}
-.skill-card pre {white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0}
-#match-control {margin-top: 12px}
