@@ -32,12 +32,19 @@ class SkillTarget(BaseModel):
         return self
 
 
-class SkillChange(SkillTarget):
+class SkillIdentity(SkillTarget):
     skill_key: Slug
+
+
+class SkillChange(SkillIdentity):
     title: Name
     markdown: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8000)]
     revision: int = Field(ge=0, le=2_147_483_646, strict=True)
     action: Action = "draft"
+
+
+class SkillDelete(SkillIdentity):
+    revision: int = Field(ge=1, le=2_147_483_647, strict=True)
 
 
 class SkillRole(BaseModel):
