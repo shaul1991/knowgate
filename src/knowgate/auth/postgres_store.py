@@ -251,3 +251,151 @@ class PostgresAuthStore:
                 (now, value),
             )
             return cur.rowcount
+
+    # --- MembershipStore (same pool, no cached authorization state) ---
+
+    @staticmethod
+    def _membership(cur: Any, tenant_id: str, email: str):
+        from knowgate.auth.membership import MembershipSnapshot, RoleGrant
+
+        cur.execute(
+            "SELECT m.tenant_id, m.email, m.status, g.role, g.workspace_id "
+            "FROM auth_memberships m LEFT JOIN auth_role_grants g "
+            "ON (g.tenant_id, g.email) = (m.tenant_id, m.email) AND g.revoked_at IS NULL "
+            "WHERE m.tenant_id = %s AND m.email = %s ORDER BY g.role, g.workspace_id", (tenant_id, email))
+        rows = cur.fetchall()
+        if not rows:
+            return None
+        return MembershipSnapshot(tenant_id, email, rows[0]['status'],
+                                  tuple(RoleGrant(r['role'], r['workspace_id']) for r in rows if r['role']))
+
+    def get(self, tenant_id: str, email: str):
+        with self._connect() as conn, conn.cursor() as cur:
+            return self._membership(cur, tenant_id, email)
+
+    @staticmethod
+    def _lock_tenant(cur: Any, tenant_id: str) -> None:
+        # Covers absent bootstrap rows and prevents cross-member last-admin write skew/deadlocks.
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", ("membership:" + tenant_id,))
+
+    @staticmethod
+    def _policy_event(cur: Any, event: dict) -> None:
+        cur.execute(
+            "INSERT INTO auth_policy_events (tenant_id, actor, actor_kind, action, target_email, workspace_id, "
+            "roles_before, roles_after, reason, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            tuple(event[k] for k in ('tenant_id', 'actor', 'actor_kind', 'action', 'target_email', 'workspace_id',
+                                    'roles_before', 'roles_after', 'reason', 'created_at')))
+
+    def apply_change(self, change):
+        from knowgate.auth.membership import event_for, transition
+        from knowgate.auth.service import utc_now
+
+        c = change
+        with self._connect() as conn, conn.cursor() as cur:
+            self._lock_tenant(cur, c.tenant_id)
+            cur.execute("SELECT id FROM auth_memberships WHERE tenant_id=%s AND email=%s FOR UPDATE",
+                        (c.tenant_id, c.email))
+            before = self._membership(cur, c.tenant_id, c.email)
+            cur.execute("SELECT g.email FROM auth_role_grants g JOIN auth_memberships m "
+                        "ON (m.tenant_id,m.email)=(g.tenant_id,g.email) "
+                        "WHERE g.tenant_id=%s AND g.role='admin' AND g.revoked_at IS NULL "
+                        "AND m.status='active' ORDER BY g.email FOR UPDATE OF g, m", (c.tenant_id,))
+            admins = {r['email'] for r in cur.fetchall()}
+            after = transition(before, c, admins)
+            now = utc_now()
+            if before is None:
+                cur.execute("INSERT INTO auth_memberships (tenant_id,email,status) VALUES (%s,%s,%s)",
+                            (c.tenant_id, c.email, after.status))
+            elif before.status != after.status:
+                cur.execute("UPDATE auth_memberships SET status=%s, updated_at=%s WHERE tenant_id=%s AND email=%s",
+                            (after.status, now, c.tenant_id, c.email))
+            old_grants = set(before.grants) if before else set()
+            for g in set(after.grants) - old_grants:
+                cur.execute("INSERT INTO auth_role_grants (tenant_id,email,role,workspace_id,granted_by,granted_at) "
+                            "VALUES (%s,%s,%s,%s,%s,%s)", (c.tenant_id, c.email, g.role, g.workspace_id, c.actor, now))
+            for g in old_grants - set(after.grants):
+                cur.execute("UPDATE auth_role_grants SET revoked_by=%s, revoked_at=%s WHERE tenant_id=%s "
+                            "AND email=%s AND role=%s AND workspace_id=%s AND revoked_at IS NULL",
+                            (c.actor, now, c.tenant_id, c.email, g.role, g.workspace_id))
+            revoked = 0
+            if c.action == 'suspend':
+                cur.execute("UPDATE auth_api_tokens SET revoked_at=%s WHERE tenant_id=%s AND email=%s "
+                            "AND revoked_at IS NULL", (now, c.tenant_id, c.email))
+                revoked = cur.rowcount
+            self._policy_event(cur, event_for(c, before, after, now))
+        return dict(membership=after, revoked=revoked)
+
+    def list_members(self, tenant_id: str, *, email: str | None = None, limit: int = 1000) -> list:
+        from knowgate.auth.membership import MembershipSnapshot, RoleGrant
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT m.email,m.status,g.role,g.workspace_id FROM "
+                        "(SELECT email,status,tenant_id FROM auth_memberships WHERE tenant_id=%s "
+                        "AND (%s::text IS NULL OR email=%s) ORDER BY email LIMIT %s) m "
+                        "LEFT JOIN auth_role_grants g ON (g.tenant_id,g.email)=(m.tenant_id,m.email) "
+                        "AND g.revoked_at IS NULL ORDER BY m.email,g.role,g.workspace_id",
+                        (tenant_id, email, email, min(max(limit, 1), 1000)))
+            members = {}
+            for r in cur.fetchall():
+                entry = members.setdefault(r['email'], [r['status'], []])
+                if r['role']:
+                    entry[1].append(RoleGrant(r['role'], r['workspace_id']))
+        return [MembershipSnapshot(tenant_id, email, status, tuple(grants))
+                for email, (status, grants) in members.items()]
+
+    def list_events(self, tenant_id: str, *, email: str | None = None,
+                    since: datetime | None = None, limit: int = 1000) -> list:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id,tenant_id,actor,actor_kind,action,target_email,workspace_id,roles_before,roles_after,"
+                        "reason,created_at FROM auth_policy_events WHERE tenant_id=%s "
+                        "AND (%s::text IS NULL OR target_email=%s) AND (%s::timestamptz IS NULL OR created_at >= %s) "
+                        "ORDER BY created_at DESC,id DESC LIMIT %s",
+                        (tenant_id, email, email, since, since, min(max(limit, 1), 1000)))
+            return cur.fetchall()
+
+    def active_token_emails(self, tenant_id: str) -> list:
+        with self._connect() as conn, conn.cursor() as cur:
+            # Aggregate tokens and stored roles independently (empty role arrays must retain their token count).
+            cur.execute("SELECT email, count(*) AS count, ARRAY(SELECT DISTINCT unnest(t2.roles) "
+                        "FROM auth_api_tokens t2 WHERE t2.tenant_id=%s AND t2.email=t.email "
+                        "AND t2.revoked_at IS NULL AND t2.expires_at>now() ORDER BY 1) AS roles "
+                        "FROM auth_api_tokens t WHERE tenant_id=%s AND revoked_at IS NULL AND expires_at>now() "
+                        "GROUP BY email ORDER BY email LIMIT 1001", (tenant_id, tenant_id))
+            rows = cur.fetchall()
+            if len(rows) > 1000:
+                raise ValueError("preview exceeds 1000 emails; narrow the tenant before migration")
+            return rows
+
+    def revoke_tokens_of_non_members(self, tenant_id: str, *, actor: str, reason: str) -> int:
+        from knowgate.auth.membership import MembershipChange, event_for
+        from knowgate.auth.service import utc_now
+        with self._connect() as conn, conn.cursor() as cur:
+            self._lock_tenant(cur, tenant_id)
+            now = utc_now()
+            cur.execute("UPDATE auth_api_tokens t SET revoked_at=%s WHERE tenant_id=%s AND revoked_at IS NULL "
+                        "AND expires_at>%s AND NOT EXISTS (SELECT 1 FROM auth_memberships m "
+                        "WHERE (m.tenant_id,m.email)=(t.tenant_id,t.email) AND m.status='active') RETURNING email",
+                        (now, tenant_id, now))
+            rows = cur.fetchall()
+            for email in sorted({r['email'] for r in rows}):
+                snap = self._membership(cur, tenant_id, email)
+                self._policy_event(cur, event_for(MembershipChange(tenant_id, email, 'tokens_revoke', actor, reason),
+                                                 snap, snap, now))
+        return len(rows)
+
+
+    def insert_member_token(self, token: ApiTokenRecord) -> None:
+        with self._connect() as conn, conn.cursor() as cur:
+            self._lock_tenant(cur, token.tenant_id)
+            snap = self._membership(cur, token.tenant_id, token.email)
+            if snap is None or snap.status != "active":
+                raise ValueError("active membership required")
+            self._insert_token(cur, token)
+
+    def redeem_member_code(self, code_id: UUID, *, now: datetime, token: ApiTokenRecord) -> bool:
+        with self._connect() as conn, conn.cursor() as cur:
+            self._lock_tenant(cur, token.tenant_id)
+            snap = self._membership(cur, token.tenant_id, token.email)
+            if snap is None or snap.status != "active" or not self._consume(cur, code_id, now):
+                return False
+            self._insert_token(cur, token)
+        return True

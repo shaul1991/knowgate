@@ -6,7 +6,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
@@ -29,6 +29,9 @@ TOKEN_BYTES = 32
 _ISSUED_TOKEN_RE = re.compile(r"kg_[A-Za-z0-9_-]{43}")
 # 관리자 역할(이메일 로그인 토큰에는 server 모드에서 줄 수 없다)
 ADMIN_ROLE = "sec_admin"
+ACCESS_ROLES = frozenset({"dev", "design"})
+CAPABILITY_ROLES = frozenset({"manager", "admin"})
+AuthzMode = Literal["token_roles", "membership"]
 # 횟수 제한 집계에서 IPv6 주소를 묶는 단위(보통 한 가입자에게 /64 이상이 할당된다)
 IPV6_RATE_PREFIX = 64
 UNKNOWN_CLIENT = "unknown"
@@ -142,6 +145,7 @@ class AuthPolicy:
     allowed_domains: frozenset[str]
     token_roles: tuple[str, ...]
     tenant_id: str
+    authz_mode: AuthzMode = "token_roles"
     token_ttl: timedelta = timedelta(days=90)
     code_ttl: timedelta = timedelta(minutes=10)
     code_max_attempts: int = 5
@@ -156,7 +160,8 @@ class AuthPolicy:
     def from_settings(cls, cfg: Settings) -> AuthPolicy:
         return cls(
             allowed_domains=parse_domains(cfg.knowgate_auth_email_domains),
-            token_roles=tuple(cfg.auth_token_roles_list()),
+            token_roles=() if cfg.knowgate_authz_mode == "membership" else tuple(cfg.auth_token_roles_list()),
+            authz_mode=cfg.knowgate_authz_mode,
             tenant_id=cfg.knowgate_default_tenant,
             token_ttl=timedelta(days=cfg.knowgate_auth_token_ttl_days),
             code_ttl=timedelta(minutes=cfg.knowgate_auth_code_ttl_minutes),

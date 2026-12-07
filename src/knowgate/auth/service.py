@@ -41,6 +41,7 @@ from knowgate.auth.policy import (
     normalize_code,
     normalize_email,
 )
+from knowgate.auth.membership import MembershipSnapshot, MembershipStore, InMemoryMembershipStore, access_roles_for
 from knowgate.auth.store import ApiTokenRecord, AuthStore, LoginCodeRecord, RateDecision, RateSlot
 
 logger = logging.getLogger("knowgate.auth")
@@ -88,6 +89,7 @@ class AuthIdentity:
     tenant_id: str
     token_id: UUID
     expires_at: datetime
+    membership: MembershipSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -136,10 +138,14 @@ class EmailAuthService:
         policy: AuthPolicy,
         pepper: str,
         clock: Clock | None = None,
+        membership_store: MembershipStore | None = None,
     ) -> None:
         if not pepper:
             raise ValueError("KNOWGATE_AUTH_PEPPER is required for email auth")
         self.store = store
+        self.membership_store = membership_store
+        if policy.authz_mode == "membership" and self.membership_store is None:
+            self.membership_store = store if hasattr(store, "apply_change") else InMemoryMembershipStore(store)
         self.sender = sender
         self.policy = policy
         self._pepper = pepper.encode("utf-8")
@@ -202,6 +208,8 @@ class EmailAuthService:
 
     def _issue_and_send(self, email: str, ip_bucket: str) -> None:
         """이메일별·인스턴스 전체 발급 한도 안에서 코드를 저장하고 보낸다. 발송에 실패하면 그 코드를 바로 무효화한다."""
+        if not self._active_member(email):
+            return
         now = self.now()
         decision = self.store.acquire_rate_slots(
             [
@@ -273,7 +281,8 @@ class EmailAuthService:
         normalized, record, gate, now = self._claim_valid_code(email, code, ip)
         raw, token_record = self._new_token(normalized, roles=None, ttl=None, label="email-login", now=now)
         # 코드 소모와 토큰 저장을 한 트랜잭션으로(저장 실패 시 코드도 그대로, 동시 사용은 한쪽만 성공)
-        if not self.store.redeem_code(record.id, now=now, token=token_record):
+        redeem = self.membership_store.redeem_member_code if self.policy.authz_mode == "membership" else self.store.redeem_code
+        if not redeem(record.id, now=now, token=token_record):
             raise InvalidLoginCode()
         self._release_after_success(gate)
         logger.info("이메일 로그인 토큰 발급 token_id=%s", token_record.id)
@@ -322,7 +331,7 @@ class EmailAuthService:
             raise RateLimited(self._retry_after(gate, now))
         # 허용 여부와 상관없이 같은 작업 한 번: 최신 유효 코드의 시도 횟수를 비교 전에 원자적으로 올린다
         record = self.store.claim_attempt(normalized, max_attempts=self.policy.code_max_attempts, now=now)
-        if record is None or not is_allowed_email(normalized, self.policy.allowed_domains):
+        if record is None or not is_allowed_email(normalized, self.policy.allowed_domains) or not self._active_member(normalized):
             raise InvalidLoginCode()
         expected = record.code_hash
         actual = self.code_hash(record.id, normalized, clean_code)
@@ -346,6 +355,8 @@ class EmailAuthService:
         if ADMIN_ROLE in token_roles:
             # 관리자 권한은 이메일로 발급하는 토큰에 주지 않는다(관리 API는 정적 KNOWGATE_API_TOKENS만)
             raise ValueError(f"issued tokens cannot carry the {ADMIN_ROLE} role")
+        if self.policy.authz_mode == "membership":
+            token_roles = ()
         raw = TOKEN_PREFIX + secrets.token_urlsafe(TOKEN_BYTES)
         record = ApiTokenRecord(
             id=uuid4(),
@@ -372,12 +383,21 @@ class EmailAuthService:
         if normalized is None:
             raise ValueError("invalid email address")
         raw, record = self._new_token(normalized, roles=roles, ttl=ttl, label=label, now=self.now())
-        self.store.insert_token(record)
+        if self.policy.authz_mode == "membership":
+            self.membership_store.insert_member_token(record)
+        else:
+            self.store.insert_token(record)
         return IssuedToken(token=raw, record=record)
 
     # ------------------------------------------------------------------
     # 토큰 확인·회수
     # ------------------------------------------------------------------
+
+    def _active_member(self, email: str) -> bool:
+        if self.policy.authz_mode != "membership":
+            return True
+        snap = self.membership_store.get(self.policy.tenant_id, email)
+        return snap is not None and snap.status == "active"
 
     def resolve_token(self, raw: str | None) -> AuthIdentity | None:
         """발급 토큰을 확인한다. 모르는 값·회수·만료·허용 목록에서 빠진 도메인이면 None."""
@@ -394,6 +414,11 @@ class EmailAuthService:
             return None
         if not is_allowed_email(record.email, self.policy.allowed_domains):
             return None
+        membership = None
+        if self.policy.authz_mode == "membership":
+            membership = self.membership_store.get(record.tenant_id, record.email)
+            if membership is None or membership.status != "active":
+                return None
         if record.last_used_at is None or now - record.last_used_at >= self.TOUCH_INTERVAL:
             try:
                 self.store.touch_token(record.id, now=now, min_interval=self.TOUCH_INTERVAL)
@@ -402,7 +427,8 @@ class EmailAuthService:
         return AuthIdentity(
             user_id=record.email,
             # 저장된 값에 관리자 역할이 있어도(이전 버전 발급·직접 수정) 발급 토큰으로는 관리자 권한을 주지 않는다
-            roles=tuple(r for r in record.roles if r != ADMIN_ROLE),
+            roles=tuple(access_roles_for(membership, None)) if membership is not None else tuple(r for r in record.roles if r != ADMIN_ROLE),
+            membership=membership,
             tenant_id=record.tenant_id,
             token_id=record.id,
             expires_at=record.expires_at,
