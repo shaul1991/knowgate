@@ -28,6 +28,17 @@ cp .env.example .env
 docker compose up --build
 ```
 
+### 핵심 동작 테스트
+
+테스트를 추가할 때는 재현할 실패와 보호할 동작을 먼저 정합니다. 중요한 정책 경계는 관련 단위·통합 테스트로 검증하고, 여러 화면과 서버를 잇는 핵심 사용자 흐름은 E2E로 확인합니다. 기존 검증이 같은 실패를 잡으면 그 검증을 재사용합니다.
+
+브라우저 로그인 E2E는 새 탭에서 로그인 복원과 18시간 만료 후 이메일로 재인증해야 화면을 다시 열 수 있는지 검증합니다. `ego-browser`와 폐기 가능한 pgvector 클러스터를 준비한 뒤 아래 명령을 실행합니다. 메일과 시간은 테스트에서 제어하며 브라우저와 DB에는 실제 요청을 보냅니다.
+
+```bash
+export KNOWGATE_LIVE_PG_ADMIN_URL='postgresql://postgres:TEST_PASSWORD@127.0.0.1:55432/postgres'
+KNOWGATE_E2E=1 uv run --extra dev pytest -q tests/test_browser_session_e2e.py
+```
+
 ## 임베딩 공간과 재색인
 
 Gemini 임베딩은 검색용 taskType(질의 `RETRIEVAL_QUERY`, 문서 `RETRIEVAL_DOCUMENT`)을 기본으로 사용하며 임베딩 공간 이름은 `gemini-embedding-001+retrieval-task`입니다(`GEMINI_EMBED_TASK_TYPES=false`면 기존 `gemini-embedding-001`). 임베딩 모델이나 이 설정을 바꾸면 기존 색인과 섞이지 않도록 질의가 `Embedding space mismatch`로 차단되고, 다음 `knowgate sync`에서 폴더 문서가 자동으로 다시 임베딩됩니다. API로 업로드한 문서는 다시 업로드해야 합니다.

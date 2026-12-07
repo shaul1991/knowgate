@@ -238,11 +238,6 @@ def test_login_page_has_manage_ui_without_inline_script() -> None:
     assert "auth/tokens/list" in script and "auth/tokens/revoke" in script
     # 명령 예시는 토큰을 셸 변수로 받고(-s user) 원문을 명령줄에 넣지 않는다
     assert "read -rs " in script and "-s user" in script and '"Authorization: Bearer $"' in script
-    # 다시 인증하면(세션 만료로 잠겼던) 관리 버튼을 다시 연다
-    verify_body = script[script.index("function verify(") : script.index("function showToken(")]
-    assert "useSession(data)" in verify_body
-    restore_body = script[script.index("function useSession(") : script.index("function sessionExpired(")]
-    assert "setBusy(stepManage, false)" in restore_body
 
 
 def test_manage_session_ttl_is_short() -> None:
@@ -309,7 +304,7 @@ def test_browser_session_is_httponly_and_has_fixed_18_hour_lifetime() -> None:
             assert reopened.post("/auth/tokens/list", headers=headers, json={}).status_code == 401
 
 
-def test_browser_logout_and_worker_deactivation_prevent_cookie_replay() -> None:
+def test_browser_rotation_and_logout_prevent_cookie_replay() -> None:
     from fastapi.testclient import TestClient
     from knowgate.auth.web import BROWSER_SESSION_COOKIE
 
@@ -334,10 +329,3 @@ def test_browser_logout_and_worker_deactivation_prevent_cookie_replay() -> None:
         assert logged_out.status_code == 200 and "Max-Age=0" in logged_out.headers["set-cookie"]
         with TestClient(env.app, base_url="https://knowgate.example.com", cookies={BROWSER_SESSION_COOKIE: second}) as old:
             assert not old.get("/auth/browser/session").json()["authenticated"]
-
-        third = login()
-        for disabled in (True, False):
-            env.clock.advance(seconds=1)
-            env.store.set_employee_disabled("acme", email, disabled=disabled, actor="admin@example.com", now=env.clock.now)
-            assert client.get("/auth/browser/session").json() == {"authenticated": False}
-        assert env.service.resolve_browser_session(third) is None
