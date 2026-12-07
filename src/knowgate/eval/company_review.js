@@ -1,0 +1,175 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const labels = {pass: "통과", fail: "실패", needs_review: "판단 보류"};
+const verdicts = new Set(Object.keys(labels));
+const pageSize = 25;
+const timestamp = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeStyle: "short"});
+let session = "";
+let email = "";
+let offset = 0;
+let activeEmail = "";
+let draft = null;
+
+class RequestError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function request(path, payload, authenticated = false) {
+  const headers = {};
+  if (payload !== undefined) headers["Content-Type"] = "application/json";
+  if (authenticated) headers.Authorization = "Bearer " + session;
+  const response = await fetch(path, {
+    method: payload === undefined ? "GET" : "POST",
+    headers,
+    body: payload === undefined ? undefined : JSON.stringify(payload),
+    cache: "no-store",
+  });
+  if (!response.ok) throw new RequestError("요청을 처리하지 못했습니다. 다시 시도하세요.", response.status);
+  return response.json();
+}
+
+function signOut(message = "", preserveDraft = false) {
+  if (!preserveDraft) draft = null;
+  activeEmail = "";
+  session = "";
+  email = "";
+  offset = 0;
+  byId("email").value = "";
+  byId("code").value = "";
+  byId("verify").hidden = true;
+  byId("traces").replaceChildren();
+  byId("queue").hidden = true;
+  byId("logout").hidden = true;
+  byId("login").hidden = false;
+  byId("message").textContent = message;
+}
+
+function showError(error, destination = byId("message")) {
+  if (error.status === 401) signOut("인증이 만료됐습니다. 다시 인증해 주세요.", true);
+  else if (error.status === 429) destination.textContent = "인증 요청이 많습니다. 잠시 후 다시 시도하세요.";
+  else if (error.status === 400) destination.textContent = "입력한 인증 코드를 확인하세요.";
+  else destination.textContent = error.message;
+}
+
+function bindForm(id, handler) {
+  byId(id).addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = event.currentTarget.querySelector("button");
+    button.disabled = true;
+    try {
+      await handler();
+    } catch (error) {
+      showError(error);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+bindForm("send", async () => {
+  email = byId("email").value.trim();
+  await request("./auth/login/request", {email});
+  byId("verify").hidden = false;
+  byId("message").textContent = "등록 가능한 이메일이면 인증 코드가 발송됩니다.";
+  byId("code").focus();
+});
+
+bindForm("verify", async () => {
+  const result = await request("./auth/login/verify", {email, code: byId("code").value, purpose: "manage"});
+  session = result.session;
+  activeEmail = result.email;
+  if (draft && draft.email !== activeEmail) draft = null;
+  byId("code").value = "";
+  offset = 0;
+  await load();
+  byId("login").hidden = true;
+  byId("logout").hidden = false;
+  byId("queue").hidden = false;
+});
+
+async function load() {
+  const requestedOffset = offset;
+  const requestedSession = session;
+  const result = await request("./evaluation/traces?offset=" + requestedOffset, undefined, true);
+  if (session !== requestedSession || offset !== requestedOffset) return;
+  byId("scope").textContent = result.admin ? "회사 전체 질의" : "내 질의";
+  byId("traces").replaceChildren(...result.traces.map((trace) => renderTrace(trace, result.admin)));
+  if (!result.traces.length) byId("traces").textContent = "이 범위에 표시할 질의가 없습니다.";
+  byId("previous").disabled = offset === 0;
+  byId("next").disabled = !result.has_more;
+  byId("page-number").textContent = Math.floor(offset / pageSize) + 1 + "페이지";
+  byId("message").textContent = "";
+}
+
+function renderTrace(trace, admin) {
+  const node = byId("trace-template").content.cloneNode(true);
+  const field = (selector) => node.querySelector(selector);
+  const title = field(".trace-title");
+  const meta = field(".trace-meta");
+  const summary = trace.query_text.replace(/\s+/g, " ").trim();
+  title.textContent = summary.length > 110 ? summary.slice(0, 110) + "…" : summary || "(빈 질문)";
+  const renderMeta = (verdict) => {
+    const items = [trace.workspace_id, timestamp.format(new Date(trace.created_at))];
+    if (admin) items.unshift(trace.user_id);
+    items.push(labels[verdict] || "미평가");
+    meta.textContent = items.join(" · ");
+  };
+  renderMeta(trace.verdict);
+  field(".question").textContent = trace.query_text;
+  field(".answer").textContent = trace.mcp_answer ?? "보관된 MCP 답변이 없거나 현재 열람 권한이 없습니다.";
+  const sources = (trace.mcp_citations || []).map((citation) => citation.title).filter(Boolean);
+  field(".citation").textContent = sources.length ? "인용 · " + sources.join(", ") : "저장된 인용 없음";
+  field(".feedback").textContent = [
+    trace.abstained ? "답변 유보" : "",
+    trace.feedback === "down" ? "오답 신고" + (trace.feedback_reason ? " · " + trace.feedback_reason : "") : "",
+  ].filter(Boolean).join(" / ");
+  const form = field(".review-form");
+  if (verdicts.has(trace.verdict)) form.elements.verdict.value = trace.verdict;
+  form.elements.issue.value = trace.issue || "";
+  form.elements.note.value = trace.note || "";
+  const status = field(".save-message");
+  if (draft && draft.traceId === trace.trace_id && draft.email === activeEmail) {
+    form.elements.verdict.value = draft.data.verdict;
+    form.elements.issue.value = draft.data.issue;
+    form.elements.note.value = draft.data.note;
+    field("details").open = true;
+    status.textContent = "저장하지 못한 판정을 복원했습니다.";
+  }
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const button = form.querySelector("button");
+    button.disabled = true;
+    const data = Object.fromEntries(new FormData(form));
+    const attempt = {traceId: trace.trace_id, email: activeEmail, data};
+    try {
+      await request("./evaluation/traces/" + encodeURIComponent(trace.trace_id), data, true);
+      if (draft && draft.traceId === trace.trace_id && draft.email === attempt.email) draft = null;
+      renderMeta(data.verdict);
+      status.textContent = "판정을 저장했습니다.";
+    } catch (error) {
+      if (error.status === 401 && attempt.email === activeEmail) draft = attempt;
+      showError(error, status);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return node;
+}
+
+for (const [id, delta] of [["refresh", 0], ["previous", -pageSize], ["next", pageSize]]) {
+  byId(id).addEventListener("click", async () => {
+    const previousOffset = offset;
+    offset = delta === 0 ? 0 : Math.max(0, offset + delta);
+    try {
+      await load();
+    } catch (error) {
+      offset = previousOffset;
+      showError(error);
+    }
+  });
+}
+byId("logout").addEventListener("click", () => signOut());

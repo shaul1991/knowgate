@@ -22,10 +22,10 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains
 from knowgate.auth.service import EmailAuthService
 from knowgate.config import Settings, get_settings, normalize_origin
 from knowgate.domain.models import (
-    AbstainReason,
     AskResponse,
     DocumentCreateRequest,
     DocumentPatchRequest,
@@ -46,6 +46,8 @@ from knowgate.services.jev_classifier import (
 )
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.seed_loader import load_seed_pack
+from knowgate.services.trace_service import TraceService
+from knowgate.eval.company_store import CompanyEvaluationStore
 
 
 class AskRequest(BaseModel):
@@ -178,6 +180,7 @@ def create_app(
 
     jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
     knowledge_svc = KnowledgeService(repo=repo, connector=connector, embedder=embedder, freshness=freshness)
+    trace_svc = TraceService(repo)
     ask_svc = AskService(
         repo=repo,
         embedder=embedder,
@@ -193,10 +196,36 @@ def create_app(
         seed_dir = Path(__file__).resolve().parents[3] / "seed" / "eng_ops"
         load_seed_pack(knowledge_svc, seed_dir)
 
+    evaluation_store: CompanyEvaluationStore | None = None
+    evaluation_admins: frozenset[str] = frozenset()
+    if cfg.knowgate_evaluation_enabled:
+        if not isinstance(repo, PostgresKnowledgeRepository) or not cfg.knowgate_auth_email_enabled:
+            raise RuntimeError("평가 화면에는 PostgreSQL 및 이메일 인증이 필요합니다.")
+        admin_emails = {
+            normalize_email(email) for email in cfg.knowgate_evaluation_admin_emails.split(",") if email.strip()
+        }
+        if cfg.knowgate_auth_mode.strip().lower() != "token" or not admin_emails or None in admin_emails:
+            raise RuntimeError("평가 화면에는 토큰 모드와 유효한 평가 관리자 이메일 설정이 필요합니다.")
+        evaluation_admins = frozenset(email for email in admin_emails if email is not None)
+        allowed_domains = parse_domains(cfg.knowgate_auth_email_domains)
+        if any(not is_allowed_email(email, allowed_domains) for email in evaluation_admins):
+            raise RuntimeError("평가 관리자 이메일은 로그인 허용 도메인에 있어야 합니다.")
+        evaluation_store = CompanyEvaluationStore(repo)
+
+    def record_mcp_response(principal: Principal, response: AskResponse) -> None:
+        if evaluation_store is None:
+            return
+        try:
+            evaluation_store.capture(principal, response)
+        except Exception:
+            # Keep a successful answer available even if the optional review snapshot fails.
+            logging.getLogger(__name__).warning("MCP evaluation snapshot could not be saved")
+
     mcp_adapter = KnowGateMCPAdapter(
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
         defaults=identity_defaults,
+        capture_answer=record_mcp_response if evaluation_store is not None else None,
     )
 
     # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)
@@ -243,6 +272,13 @@ def create_app(
             mcp_server_name=cfg.knowgate_mcp_server_name,
         )
     app.state.auth_service = auth_service
+    if evaluation_store is not None and auth_service is not None:
+        from knowgate.eval.company_web import register_company_evaluation
+
+        register_company_evaluation(
+            app, auth_service, evaluation_store, tenant=default_tenant,
+            admins=evaluation_admins, public_url=cfg.knowgate_public_base_url,
+        )
 
     @app.middleware("http")
     async def mcp_transport_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -670,13 +706,6 @@ def create_app(
         _, _, tenant_id = _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         return [t for t in repo.list_traces(limit=limit) if t.tenant_id == tenant_id]
 
-    def _sanitize_trace(trace: QueryTrace, is_admin: bool) -> QueryTrace:
-        if not is_admin and trace.abstain_reason == AbstainReason.DENIED_ACL.value:
-            return trace.model_copy(
-                update={"abstain_reason": AbstainReason.LOW_RELEVANCE.value, "acl_blocked_count": 0}
-            )
-        return trace
-
     @app.get("/api/v1/traces/{trace_id}", response_model=QueryTrace)
     def get_trace(
         trace_id: UUID,
@@ -686,13 +715,13 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryTrace:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
-        trace = repo.get_trace(trace_id)
-        if not trace or trace.tenant_id != tenant_id:
-            raise HTTPException(status_code=404, detail="Trace not found")
-        is_admin = "sec_admin" in roles
-        if not is_admin and trace.user_id != user_id:
-            raise HTTPException(status_code=403, detail="Forbidden")
-        return _sanitize_trace(trace, is_admin)
+        principal = Principal(user_id=user_id, roles=roles, tenant_id=tenant_id)
+        try:
+            return trace_svc.get_trace(trace_id, principal)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Forbidden") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Trace not found") from exc
 
     @app.post("/api/v1/traces/{trace_id}/feedback", response_model=QueryTrace)
     def submit_feedback(
@@ -704,15 +733,13 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryTrace:
         user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
-        trace = repo.get_trace(trace_id)
-        if not trace or trace.tenant_id != tenant_id:
-            raise HTTPException(status_code=404, detail="Trace not found")
-        is_admin = "sec_admin" in roles
-        if not is_admin and trace.user_id != user_id:
-            raise HTTPException(status_code=403, detail="Forbidden")
-        updated = repo.update_feedback(trace_id, req.feedback, req.reason, req.note)
-        assert updated is not None
-        return _sanitize_trace(updated, is_admin)
+        principal = Principal(user_id=user_id, roles=roles, tenant_id=tenant_id)
+        try:
+            return trace_svc.submit_feedback(trace_id, req, principal)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Forbidden") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="Trace not found") from exc
 
     return app
 

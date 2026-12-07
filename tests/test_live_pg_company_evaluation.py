@@ -1,0 +1,183 @@
+"""Synthetic email logins and MCP review against the disposable PostgreSQL fixture."""
+
+import io
+import json
+from unittest.mock import patch
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+
+from auth_helpers import last_code
+from test_live_pg_auth import _apply, _settings, live  # noqa: F401 - pytest fixture
+
+from knowgate.api.app import create_app
+from knowgate.auth.mailer import MemoryEmailSender
+from knowgate.domain.models import AskResponse, Citation, DocumentCreateRequest, KnowledgeTier, Principal, QueryTrace
+from knowgate.eval.company_store import CompanyEvaluationStore
+from knowgate.mcp.server import run_stdio
+
+from test_live_pg_auth import ADMIN_URL
+
+pytestmark = pytest.mark.skipif(not ADMIN_URL, reason="Set KNOWGATE_LIVE_PG_ADMIN_URL to a disposable pgvector cluster")
+
+
+def _login(client, sender, email, purpose):
+    assert client.post("/auth/login/request", json={"email": email}).status_code == 202
+    result = client.post("/auth/login/verify", json={
+        "email": email, "code": last_code(sender), "purpose": purpose,
+    })
+    assert result.status_code == 200
+    return result.json()
+
+
+def test_company_admin_all_others_own_and_mcp_response_retained(live, monkeypatch):
+    with psycopg.connect(live.admin_url(live.plain_db), autocommit=True) as conn:
+        _apply(conn, "005_mcp_evaluation.sql")
+        _apply(conn, "005_mcp_evaluation.sql")
+    suffix = uuid4().hex[:8]
+    owner = f"owner-{suffix}@example.com"
+    peer = f"peer-{suffix}@example.com"
+    admin = f"admin-{suffix}@example.com"
+    cfg = _settings(
+        live.app_url(live.plain_db), knowgate_evaluation_enabled=True,
+        knowgate_evaluation_admin_emails=admin.upper(),
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    repo = app.state.repo
+    try:
+        old = repo.save_trace(QueryTrace(
+            user_id=peer, tenant_id=cfg.knowgate_default_tenant, query_text="Old synthetic record",
+            abstained=True, abstain_reason="DENIED_ACL",
+        ))
+        foreign = repo.save_trace(QueryTrace(
+            user_id=owner, tenant_id="different-tenant", query_text="Not in this company", abstained=True,
+        ))
+        with TestClient(app) as client:
+            page = client.get("/evaluation")
+            assert page.status_code == 200 and "질의 평가" in page.text
+            assert page.headers["cache-control"] == "no-store"
+            assert client.get("/evaluation/traces").status_code == 401
+            creds = _login(client, sender, owner, "")
+            api = {"Authorization": "Bearer " + creds["token"]}
+            owner_auth = {"Authorization": "Bearer " + creds["session"]}
+            peer_auth = {"Authorization": "Bearer " + _login(client, sender, peer, "manage")["session"]}
+            admin_auth = {"Authorization": "Bearer " + _login(client, sender, admin, "manage")["session"]}
+
+            call = client.post("/mcp", headers=api, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "ask_knowgate",
+                    "arguments": {"query": "Synthetic MCP question", "user_id": peer},
+                },
+            })
+            result = json.loads(call.json()["result"]["content"][0]["text"])
+            trace_id = result["trace_id"]
+            assert client.get("/evaluation/traces", headers=api).status_code == 401
+            first = client.get("/evaluation/traces", headers=owner_auth).json()
+            assert first["admin"] is False
+            assert [row["trace_id"] for row in first["traces"]] == [trace_id]
+            assert first["traces"][0]["mcp_answer"] == result["answer"]
+            assert first["traces"][0]["mcp_citations"] == []
+            second = client.get("/evaluation/traces", headers=peer_auth).json()
+            assert [row["trace_id"] for row in second["traces"]] == [str(old.trace_id)]
+            assert second["traces"][0]["mcp_answer"] is None
+            assert second["traces"][0]["abstain_reason"] == "LOW_RELEVANCE"
+
+            all_rows = client.get("/evaluation/traces", headers=admin_auth).json()
+            assert all_rows["admin"] is True
+            assert {trace_id, str(old.trace_id)} <= {row["trace_id"] for row in all_rows["traces"]}
+            assert str(foreign.trace_id) not in {row["trace_id"] for row in all_rows["traces"]}
+            path = f"/evaluation/traces/{trace_id}"
+            assert client.post(path, headers=peer_auth, json={"verdict": "fail"}).status_code == 404
+            assert client.post(path, headers=owner_auth, json={"verdict": "invalid"}).status_code == 422
+            assert client.post(path, headers=owner_auth, json={"verdict": "fail", "note": "Owner review"}).status_code == 200
+            assert client.post(path, headers=admin_auth, json={"verdict": "pass", "note": "Admin review"}).status_code == 200
+            for caller, expected in ((owner_auth, "fail"), (admin_auth, "pass")):
+                rows = client.get("/evaluation/traces", headers=caller).json()["traces"]
+                assert next(row for row in rows if row["trace_id"] == trace_id)["verdict"] == expected
+            assert client.post(f"/evaluation/traces/{foreign.trace_id}", headers=admin_auth,
+                               json={"verdict": "fail"}).status_code == 404
+
+
+            monkeypatch.setenv("KNOWGATE_STDIO_TOKEN", creds["token"])
+            rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "ask_knowgate", "arguments": {"query": "Synthetic stdio query"},
+            }}
+            stdout = io.StringIO()
+            stdio_app = create_app(cfg, serve_http=False)
+            try:
+                with patch("knowgate.config.get_settings", return_value=cfg), patch(
+                    "knowgate.api.app.create_app", return_value=stdio_app
+                ), patch("sys.stdin", io.StringIO(json.dumps(rpc) + "\n")), patch("sys.stdout", stdout):
+                    run_stdio()
+                response = json.loads(json.loads(stdout.getvalue())["result"]["content"][0]["text"])
+                rows = client.get("/evaluation/traces", headers=owner_auth).json()["traces"]
+                captured = next(row for row in rows if row["trace_id"] == response["trace_id"])
+                assert captured["mcp_answer"] == response["answer"]
+                assert captured["user_id"] == owner
+            finally:
+                stdio_app.state.repo.close()
+    finally:
+        repo.close()
+
+
+def test_admin_sees_trace_but_not_answer_from_unavailable_documents(live):
+    with psycopg.connect(live.admin_url(live.supa_db), autocommit=True) as conn:
+        _apply(conn, "005_mcp_evaluation.sql")
+    suffix = uuid4().hex[:8]
+    owner, admin = f"owner-{suffix}@example.com", f"admin-{suffix}@example.com"
+    cfg = _settings(
+        live.app_url(live.supa_db), knowgate_evaluation_enabled=True,
+        knowgate_evaluation_admin_emails=admin,
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    repo = app.state.repo
+    store = CompanyEvaluationStore(repo)
+    tenant = cfg.knowgate_default_tenant
+    workspace = cfg.knowgate_default_workspace
+    try:
+        for allowed_role in ("restricted-review-test", "dev_general"):
+            doc, _ = app.state.knowledge_service.ingest_document(DocumentCreateRequest(
+                title=f"Synthetic evidence {allowed_role}", content="Synthetic document for evaluation boundary.",
+                tenant_id=tenant, workspace_id=workspace, tier=KnowledgeTier.GROUP, owner_id=owner,
+                allowed_roles=[allowed_role],
+            ))
+            with repo._connect() as conn, conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
+                cur.execute("SELECT id FROM document_chunks WHERE document_id=%s", (doc.id,))
+                chunk_ids = [row["id"] for row in cur.fetchall()]
+                assert chunk_ids
+            trace = repo.save_trace(QueryTrace(
+                tenant_id=tenant, workspace_id=workspace, user_id=owner, query_text=allowed_role,
+                abstained=False, retrieved_chunk_ids=chunk_ids,
+            ))
+            citations = [Citation(
+                chunk_id=chunk_ids[0], document_id=doc.id, document_title=doc.title,
+                tier=KnowledgeTier.GROUP, section_path="Synthetic section", snippet="Do not store this excerpt.",
+            )] if allowed_role == "dev_general" else []
+            store.capture(
+                Principal(user_id=owner, tenant_id=tenant, workspace_id=workspace, roles=[allowed_role]),
+                AskResponse(
+                    trace_id=trace.trace_id, answer=f"Answer from {allowed_role}", abstained=False,
+                    citations=citations,
+                ),
+            )
+        with TestClient(app) as client:
+            owner_auth = {"Authorization": "Bearer " + _login(client, sender, owner, "manage")["session"]}
+            admin_auth = {"Authorization": "Bearer " + _login(client, sender, admin, "manage")["session"]}
+            rows = {r["query_text"]: r for r in client.get("/evaluation/traces", headers=owner_auth).json()["traces"]}
+            assert rows["restricted-review-test"]["mcp_answer"] == "Answer from restricted-review-test"
+            rows = {r["query_text"]: r for r in client.get("/evaluation/traces", headers=admin_auth).json()["traces"]}
+            assert rows["restricted-review-test"]["mcp_answer"] is None
+            assert rows["restricted-review-test"]["mcp_citations"] is None
+            assert rows["dev_general"]["mcp_answer"] == "Answer from dev_general"
+            assert rows["dev_general"]["mcp_citations"] == [{
+                "title": "Synthetic evidence dev_general", "document_id": str(doc.id),
+            }]
+    finally:
+        repo.close()

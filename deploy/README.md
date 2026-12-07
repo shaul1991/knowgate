@@ -424,3 +424,16 @@ sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env psql -c "select pg_s
 | `apply-migrations.sh`가 `superuser·BYPASSRLS 롤의 멤버` 오류 | 오류에 표시된 **직접 받은 멤버십** 롤에 대해 관리자 접속으로 `REVOKE <그 롤> FROM knowgate_app` 뒤 다시 실행. 특권 롤을 다른 롤을 거쳐 받았으면 특권 롤이 아니라 직접 받은 롤을 끊어야 한다 |
 | `apply-migrations.sh`가 `한 트랜잭션으로 적용할 수 없는 문장` 오류 | 표시된 파일·줄의 `BEGIN`·`COMMIT`을 빼고, `CONCURRENTLY`·`VACUUM` 등은 마이그레이션 밖의 수동 절차로 옮긴다. 이때는 어떤 파일도 적용되지 않은 상태다 |
 | `pg_restore -d 값이 접속 URL의 DB 이름과 다릅니다` | `-d`에 `--env-file` URL 끝의 DB 이름을 그대로 쓴다. 다른 DB에 복원해야 하면 그 DB를 가리키는 env 파일을 따로 만든다 |
+
+## 회사 질의 평가
+
+회사 인스턴스의 트래픽이 적은 시간에 `005_mcp_evaluation.sql`을 적용하고 이메일 인증이 켜진 토큰 모드에 아래 두 설정을 넣은 뒤 API를 재시작합니다. 관리자 이메일은 여러 개를 쉼표로 구분할 수 있습니다.
+
+```dotenv
+KNOWGATE_EVALUATION_ENABLED=true
+KNOWGATE_EVALUATION_ADMIN_EMAILS=<평가-관리자-이메일>
+```
+
+브라우저에서 서버의 `/evaluation`을 열고 회사 이메일을 인증합니다. 지정된 평가 관리자는 같은 회사 범위의 질의를, 일반 사용자는 본인 질의를 봅니다. 관리 권한은 분류용 `admin` 태그와 독립적입니다. 관리자가 다른 사용자의 기록을 볼 때도 답변과 인용은 현재 열람 가능한 문서에 근거한 경우만 표시합니다. 각 평가자의 판정·사유·메모는 다른 평가자의 판정과 별도로 저장됩니다.
+
+기존 질의는 저장된 질문과 메타데이터만 표시합니다. 활성화 이후 MCP가 반환한 답변 본문과 인용 제목·문서 ID를 해당 질의에 저장합니다. 채팅 클라이언트가 반환 내용을 재서술한 최종 문장은 이 기록 범위 밖입니다. 이메일 인증 세션은 기존 인증 수명을 사용하고 평가 화면은 토큰을 브라우저 저장소에 남기지 않습니다.

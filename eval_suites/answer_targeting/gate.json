@@ -1,0 +1,9 @@
+{
+  "suite": "answer_targeting",
+  "min_cases": 3,
+  "gates": {
+    "wrong_repository": {"min_pass_rate": 100.0},
+    "similar_campaign": {"min_pass_rate": 100.0},
+    "supported_repository": {"min_pass_rate": 100.0}
+  }
+}

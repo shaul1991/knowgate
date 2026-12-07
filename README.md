@@ -49,7 +49,7 @@ KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync ~/notes --prune
 KNOWGATE_ENV_FILE=.env.personal uv run knowgate status
 ```
 
-stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 도구 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
+stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 기존 질의 도구는 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. 오답 신고 도구는 모든 모드에서 서버 신원만 사용합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
 
 ## 사용자 분류 태그
 
@@ -90,7 +90,7 @@ KNOWGATE_LIVE_PG_ADMIN_URL=<격리-클러스터-superuser-URL> uv run pytest tes
 
 ## 원격 MCP 연결
 
-서버에 배포한 KnowGate는 `POST https://<도메인>/mcp`(MCP Streamable HTTP, JSON 응답)로 MCP 도구(`ask_knowgate`, `list_knowgate_documents`, `verify_knowgate_document`)를 제공합니다. 모든 요청에 `Authorization: Bearer <토큰>` 헤더가 필요합니다.
+서버에 배포한 KnowGate는 `POST https://<도메인>/mcp`(MCP Streamable HTTP, JSON 응답)로 MCP 도구(`ask_knowgate`, `list_knowgate_documents`, `verify_knowgate_document`, `report_knowgate_wrong_answer`)를 제공합니다. 모든 요청에 `Authorization: Bearer <토큰>` 헤더가 필요합니다.
 
 ### 1. 토큰 받기
 
@@ -149,3 +149,60 @@ printf 'Authorization: Bearer %s\n' "$KNOWGATE_TOKEN" | curl -sS -X POST https:/
 - `POST /api/v1/signals/git-sync` — Git CI Code–Doc Drift 시그널 수신
 - `POST /api/v1/documents/{id}/verify` — 담당자 코드 동기화 검증 완료
 - `GET /api/v1/traces/{trace_id}` / `POST /api/v1/traces/{trace_id}/feedback` — 관측·감사·피드백 환류
+
+## MCP 오답 신고
+
+`ask_knowgate` 응답의 `trace_id`로 `report_knowgate_wrong_answer`를 호출합니다. HTTP와 `python -m knowgate.mcp.server` stdio에서 같은 도구를 제공합니다. token 모드 stdio는 `KNOWGATE_STDIO_TOKEN`에 유효한 개인 토큰을 설정해야 합니다.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "report_knowgate_wrong_answer",
+    "arguments": {
+      "trace_id": "00000000-0000-4000-8000-000000000001",
+      "reason": "WRONG_REPOSITORY",
+      "note": "질문한 저장소와 인용한 문서의 대상이 다릅니다."
+    }
+  }
+}
+```
+
+- 예시 UUID는 실제 질의의 `trace_id`로 바꿉니다. `reason`은 필수이며 `WRONG_REPOSITORY`, `WRONG_CITATION`, `MISSING_DOC` 등의 원인 코드(공백만 있는 값 제외, 최대 64자)를 받습니다. `note`는 선택·null 가능·최대 2000자이며, 전체 답변·민감한 원문을 넣지 않습니다. trace ID는 UUID 문자열(최대 36자)입니다.
+- 항상 기존 trace의 `feedback=down`만 저장합니다. 반복 신고는 동일 행의 원인·메모를 교체하고 메모 생략 시 이전 메모를 비웁니다. 동시 신고는 마지막으로 반영된 값이 남습니다. 별도 신고 행·답변 원문·DB 스키마를 추가하지 않습니다.
+- 동일 tenant의 본인 trace 또는 기존 `sec_admin`만 신고할 수 있습니다. 토큰 모드는 인증된 신원, demo stdio는 인스턴스 기본 신원을 사용합니다. `user_id`·`roles`·`tenant_id`·`feedback` 같은 도구 인자를 보내도 신고 신원이나 `down` 값을 바꿀 수 없습니다.
+- 성공 결과의 text JSON은 `{"reported":true,"trace_id":"…"}`뿐입니다. 없는 trace·다른 사용자의 trace·다른 tenant의 trace는 모두 `isError=true`, `Error: Trace not found`로 응답하며 원문·소유자·존재 여부를 구분해 돌려주지 않습니다.
+- 기존 REST 피드백의 `up`/`down` 동작과 조회 응답은 유지됩니다. REST와 MCP의 원인·메모 길이 상한은 같습니다. 신고는 자동 재학습·문서 수정·검색 개선을 실행하지 않습니다.
+
+## 공개 오답 회귀의 검증 범위
+
+[`eval_suites/answer_targeting`](eval_suites/answer_targeting)과 [`seed/answer_targeting`](seed/answer_targeting)은 완전히 가상인 저장소와 유사 이름 캠페인으로 대상 혼동을 재현합니다. 실제 조직·내부 경로·질문자·질의/답변 원문은 포함하지 않습니다. 별도 비공개 사례도 기존 `EvalCase` 스키마로 관리할 수 있으며 이 공개 데이터와 합치지 않습니다.
+
+- `target-001`: 문서가 없는 `cedar-api` 질문에 `willow-api`를 대신 인용하면 실패, 근거가 없으면 기권 기대.
+- `target-002`: 문서가 없는 ‘별빛여정’ 질문에 ‘별빛여름’ 캠페인을 인용하면 실패, 근거가 없으면 기권 기대.
+- `target-003`: 문서가 있는 `willow-api` 질문은 해당 문서·재시도 횟수가 필요하며 다른 캠페인을 섞어 인용하면 실패.
+
+`tests/test_answer_targeting_eval.py`는 통제된 응답으로 **평가기의 오답 판정**을 검증합니다. 기권 표시와 함께 금지된 대상을 인용해도 실패합니다. 이 테스트의 pass는 실제 retrieval·reranker·외부 LLM의 문제가 해결됐다는 뜻이 아닙니다.
+
+```bash
+python -m pytest -q tests/test_mcp_feedback.py tests/test_answer_targeting_eval.py
+python -m knowgate.eval.runner --suite answer_targeting
+# 버려도 되는 pgvector 클러스터를 준비한 경우에만:
+python -m pytest -q -rs tests/test_live_pg_feedback.py
+```
+
+실제 결정적 어댑터로 별도 suite를 실행한 구현 시점 결과는 **1/3 통과, exit 1**입니다. `target-002`와 `target-003`에서 금지된 캠페인 인용을 검출했습니다. 실패 기대값을 완화하지 않았으며 이 suite는 남은 검색/생성 품질 문제를 드러내는 재현 자료입니다. 기존 `eng_ops` suite의 게이트와 독립입니다. live PG 테스트는 `KNOWGATE_LIVE_PG_ADMIN_URL`로 지정한 격리 클러스터에서만 실행하며, 미설정 시 건너뜁니다.
+
+## 로컬 평가 화면
+
+관찰 결과를 포함한 비공개 JSONL을 준비하면 브라우저에서 사례별 기대 기준과 실제 결과를 비교하고 판정을 저장할 수 있습니다. 별도 DB를 지정하지 않으면 `~/.local/state/knowgate/evaluation/reviews.sqlite3`에 저장됩니다. 실행 서버는 이 컴퓨터의 루프백 주소에만 바인딩합니다.
+
+```bash
+uv run python -m knowgate.eval.review_web --cases /path/to/private-cases.jsonl
+```
+
+[로컬 평가 화면](http://127.0.0.1:8765/)을 열어 관찰별 통과·실패·판단 보류와 사유를 기록합니다. 사례는 기존 `EvalCase` 필드에 `expected_outcome`과 `observations`를 추가하며, 각 관찰에는 `id`, `label`, `summary`가 필요합니다. `evidence`, `baseline`, 사례의 `workspace_id`, `target_repository`, `target_url`은 선택입니다. 같은 사례·관찰 조합에 다시 저장하면 해당 판정을 수정합니다.
+
+회사 인스턴스에서 실제 MCP 질의를 평가하려면 [회사 질의 평가 설정](deploy/README.md#회사-질의-평가)을 사용합니다.

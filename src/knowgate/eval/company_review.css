@@ -1,0 +1,34 @@
+:root{color-scheme:light;--ink:#1b2726;--muted:#4a635e;--accent:#155d4e;--line:#cfdcd7;--paper:#fff;--background:#f1f6f3}
+*{box-sizing:border-box}
+body{margin:0;background:var(--background);color:var(--ink);font:16px/1.55 system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+main{max-width:1030px;margin:auto;padding:30px clamp(15px,4vw,45px) 45px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(1.7rem,4vw,2.25rem);letter-spacing:-.04em}
+h2{font-size:1.18rem}
+h3{font-size:.89rem;margin-bottom:5px}
+.top,.toolbar,.line,.pagination{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.top,.toolbar{justify-content:space-between;margin-bottom:16px}
+.brand{font-weight:700;color:var(--accent)}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:12px}
+#login{max-width:560px}
+#login p{margin:5px 0 13px;color:var(--muted)}
+form{margin-top:12px}
+label{font-size:.88rem;font-weight:650;display:block}
+input,textarea,select{font:inherit;color:inherit;border:1px solid #96aaa3;border-radius:7px;padding:8px;width:100%;background:#fff;margin:4px 0 8px}
+input{width:min(100%,280px);margin:0}
+button{font:inherit;font-weight:650;color:#fff;background:var(--accent);border:1px solid var(--accent);border-radius:7px;padding:7px 12px;cursor:pointer}
+button.secondary{background:var(--paper);border-color:var(--line);color:var(--accent)}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid #1b876f;outline-offset:3px}
+summary{cursor:pointer;overflow-wrap:anywhere}
+.trace-title{font-weight:700}
+.trace-meta{display:block;color:var(--muted);font-size:.83rem;margin:2px 0 0 18px}
+.observations,.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
+.observations>div{border-top:1px solid var(--line);padding-top:8px;min-width:0}
+.body-text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;padding:8px 10px;background:#f5f8f6;border-radius:6px}
+.muted,#message,.save-message{color:var(--muted);overflow-wrap:anywhere}
+.muted{font-size:.85rem;margin-top:7px}
+#message:not(:empty){margin:0 0 14px}
+.pagination{justify-content:center}
+[hidden]{display:none!important}
+@media(max-width:630px){.observations,.fields{grid-template-columns:1fr}.panel{padding:13px}}

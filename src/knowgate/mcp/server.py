@@ -5,12 +5,14 @@ import json
 import logging
 import sys
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from knowgate.domain.models import KnowledgeTier, Principal
+from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.trace_service import TraceService
 
 if TYPE_CHECKING:
     from knowgate.config import Settings
@@ -99,6 +101,26 @@ _BASE_TOOLS_SPEC: list[dict[str, Any]] = [
             "required": ["document_id"],
         },
     },
+    {
+        "name": "report_knowgate_wrong_answer",
+        "description": "Report a wrong answer using its trace_id. Stores down feedback only. Uses server-bound identity; returns a receipt without trace contents. Repeated reports replace the previous reason/note.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "trace_id": {"type": "string", "maxLength": 36, "description": "Trace UUID from ask_knowgate"},
+                "reason": {
+                    "type": "string", "minLength": 1, "maxLength": 64,
+                    "description": "Reason code, e.g. WRONG_REPOSITORY, WRONG_CITATION, MISSING_DOC",
+                },
+                "note": {
+                    "type": "string", "maxLength": 2000,
+                    "description": "Optional short explanation; omit sensitive content and full answers.",
+                },
+            },
+            "required": ["trace_id", "reason"],
+        },
+    },
 ]
 
 
@@ -121,16 +143,19 @@ TOOLS_SPEC = build_tools_spec(IdentityDefaults())
 
 
 class KnowGateMCPAdapter:
-    """얇은 MCP Delivery Adapter: 비즈니스 로직 없이 AskService/KnowledgeService에 위임."""
+    """MCP delivery adapter delegating to ask, knowledge and trace services."""
 
     def __init__(
         self,
         ask_service: AskService,
         knowledge_service: KnowledgeService,
         defaults: IdentityDefaults | None = None,
+        capture_answer: Callable[[Principal, AskResponse], None] | None = None,
     ) -> None:
         self.ask_service = ask_service
+        self.capture_answer = capture_answer
         self.knowledge_service = knowledge_service
+        self.trace_service = TraceService(knowledge_service.repo)
         self.defaults = defaults or IdentityDefaults()
         self._tools_spec = build_tools_spec(self.defaults)
 
@@ -209,7 +234,16 @@ class KnowGateMCPAdapter:
             if caller_tenant is not None:
                 args["tenant_id"] = caller_tenant
             try:
-                result = self._dispatch_tool(tool_name, args)
+                if tool_name == "report_knowgate_wrong_answer":
+                    # Unlike legacy demo query tools, reports never accept identity from arguments.
+                    principal = Principal(
+                        user_id=caller_user if caller_user is not None else self.defaults.user_id,
+                        roles=caller_roles if caller_roles is not None else list(self.defaults.roles),
+                        tenant_id=caller_tenant if caller_tenant is not None else self.defaults.tenant_id,
+                    )
+                    result = self._report_wrong_answer(raw_args, principal)
+                else:
+                    result = self._dispatch_tool(tool_name, args)
                 return self._ok(
                     req_id,
                     {
@@ -243,6 +277,28 @@ class KnowGateMCPAdapter:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
+    def _report_wrong_answer(self, args: dict[str, Any], principal: Principal) -> dict[str, Any]:
+        raw_id = args.get("trace_id")
+        reason = args.get("reason")
+        if not isinstance(raw_id, str) or len(raw_id) > 36:
+            raise ValueError("trace_id must be a UUID string (max 36 characters)")
+        try:
+            trace_id = UUID(raw_id)
+        except ValueError:
+            raise ValueError("trace_id must be a UUID string") from None
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 64:
+            raise ValueError("reason must be a non-empty string (max 64 characters)")
+        note = args.get("note")
+        if note is not None and (not isinstance(note, str) or len(note) > 2000):
+            raise ValueError("note must be a string of at most 2000 characters or null")
+        req = FeedbackRequest(feedback="down", reason=reason, note=note)
+        try:
+            self.trace_service.submit_feedback(trace_id, req, principal)
+        except (ValueError, PermissionError):
+            # Same receipt error for missing, foreign-owner and cross-tenant traces.
+            raise ValueError("Trace not found") from None
+        return {"reported": True, "trace_id": str(trace_id)}
+
     def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         d = self.defaults
         tenant_id = str(args.get("tenant_id", d.tenant_id))
@@ -267,6 +323,8 @@ class KnowGateMCPAdapter:
                 context=context,
             )
             res = self.ask_service.ask(principal, query)
+            if self.capture_answer is not None:
+                self.capture_answer(principal, res)
             return res.model_dump(mode="json")
 
         if name == "list_knowgate_documents":
@@ -378,11 +436,7 @@ def run_stdio() -> None:
 
         verify_repository_on_startup(app.state.repo)
 
-    adapter = KnowGateMCPAdapter(
-        app.state.ask_service,
-        app.state.knowledge_service,
-        defaults=IdentityDefaults.from_settings(cfg),
-    )
+    adapter = app.state.mcp_adapter
 
     # 발급 토큰은 기동 뒤에도 회수·만료될 수 있으므로 요청마다 앱 저장소(같은 DB 풀)로 다시 확인한다
     issued_auth = None
