@@ -438,3 +438,61 @@ def test_verified_signup_bootstraps_admin_and_manages_other_members(live):
         assert all(results)
         assert sum(other.is_admin(email) for email in (first, second)) == 1
         assert store.is_admin(second)
+
+
+def test_browser_cookie_reopens_company_pages_and_is_revoked_on_employee_disable(live):
+    from knowgate.auth.web import BROWSER_SESSION_COOKIE
+
+    with psycopg.connect(live.admin_url(live.supa_db), autocommit=True) as conn:
+        for migration in ("004_user_tags.sql", "005_mcp_evaluation.sql", "006_company_projects.sql", "009_browser_sessions.sql"):
+            _apply(conn, migration)
+        for role in ("anon", "authenticated", "service_role"):
+            assert conn.execute(
+                "SELECT has_table_privilege(%s, 'public.auth_browser_sessions', 'SELECT')", (role,),
+            ).fetchone() == (False,)
+    suffix = uuid4().hex[:8]
+    admin = f"admin-{suffix}@example.com"
+    employee = f"employee-{suffix}@example.com"
+    tenant = f"cookie-{suffix}"
+    cfg = _settings(
+        live.app_url(live.supa_db), knowgate_evaluation_enabled=True, knowgate_default_tenant=tenant,
+        knowgate_evaluation_admin_emails=admin,
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    headers = {"X-KnowGate-Browser": "1"}
+
+    def authenticate(client, email):
+        assert client.post("/auth/login/request", headers=headers, json={"email": email}).status_code == 202
+        response = client.post("/auth/login/verify", headers=headers, json={
+            "email": email, "code": last_code(sender), "purpose": "manage", "browser": True,
+        })
+        assert response.status_code == 200
+
+    with TestClient(app, base_url="https://example.com") as admin_browser:
+        authenticate(admin_browser, admin)
+        assert admin_browser.get("/admin/members").status_code == 200
+        with TestClient(app, base_url="https://example.com") as employee_browser:
+            authenticate(employee_browser, employee)
+            cookie = employee_browser.cookies[BROWSER_SESSION_COOKIE]
+        # A new HTTP client reads the same server-side session under the same origin.
+        with TestClient(app, base_url="https://example.com", cookies={BROWSER_SESSION_COOKIE: cookie}) as reopened:
+            assert reopened.get("/evaluation/traces").status_code == 200
+            assert reopened.get("/admin/overview").status_code == 403
+            assert reopened.post("/auth/tokens/list", headers=headers, json={}).status_code == 200
+            assert reopened.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code == 401
+            assert admin_browser.patch("/admin/employees/status", headers=headers,
+                                       json={"email": employee, "disabled": True}).status_code == 200
+            assert reopened.get("/evaluation/traces").status_code == 401
+            assert admin_browser.patch("/admin/employees/status", headers=headers,
+                                       json={"email": employee, "disabled": False}).status_code == 200
+            assert reopened.get("/evaluation/traces").status_code == 401
+        with app.state.repo._connect() as conn, conn.cursor() as cursor:
+            cursor.execute("""
+                SELECT session_hash, expires_at - issued_at AS lifetime, revoked_at
+                FROM public.auth_browser_sessions WHERE tenant_id = %s AND email = %s
+            """, (tenant, employee))
+            row = cursor.fetchone()
+            assert row["session_hash"] != cookie and len(row["session_hash"]) == 64
+            assert row["lifetime"].total_seconds() == 64_800 and row["revoked_at"] is not None

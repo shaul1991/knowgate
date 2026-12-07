@@ -19,7 +19,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.auth.store import ApiTokenRecord, EmployeeAccess, LoginCodeRecord, RateDecision, RateSlot, _require_one
+from knowgate.auth.store import ApiTokenRecord, BrowserSessionRecord, EmployeeAccess, LoginCodeRecord, RateDecision, RateSlot, _require_one
 from knowgate.user_tags import normalize_tag, normalize_tags, tag_target, validate_tag_tenant
 
 _TOKEN_COLUMNS = "id, token_hash, email, roles, tenant_id, label, created_at, expires_at, last_used_at, revoked_at"
@@ -127,6 +127,11 @@ class PostgresAuthStore:
                 "UPDATE auth_api_tokens SET revoked_at = %s WHERE tenant_id = %s AND email = %s AND revoked_at IS NULL",
                 (now, tenant_id, email),
             )
+            cur.execute(
+                "UPDATE public.auth_browser_sessions SET revoked_at = %s "
+                "WHERE tenant_id = %s AND email = %s AND revoked_at IS NULL",
+                (now, tenant_id, email),
+            )
         else:
             cur.execute(
                 "UPDATE public.auth_employee_access SET disabled = false, updated_by = %s, "
@@ -135,6 +140,49 @@ class PostgresAuthStore:
                 (actor, now, tenant_id, email),
             )
         return cls._employee_access(cur, tenant_id, email)
+
+    def insert_browser_session(
+        self, record: BrowserSessionRecord, *, replace_hash: str | None, now: datetime, keep_since: datetime,
+    ) -> bool:
+        with self._connect() as conn, conn.cursor() as cur:
+            self._lock_employee(cur, record.tenant_id, record.email)
+            if not self._employee_access(cur, record.tenant_id, record.email).allows(record.authenticated_at):
+                return False
+            if replace_hash is not None:
+                self._revoke_browser_session(cur, record.tenant_id, replace_hash, now)
+            cur.execute("DELETE FROM public.auth_browser_sessions WHERE expires_at < %s", (keep_since,))
+            cur.execute("""
+                INSERT INTO public.auth_browser_sessions
+                    (session_hash, tenant_id, email, authenticated_at, issued_at, expires_at)
+                VALUES (%s, %s, %s, %s, %s, %s)
+            """, (record.session_hash, record.tenant_id, record.email, record.authenticated_at,
+                  record.issued_at, record.expires_at))
+            return True
+
+    def find_browser_session(self, tenant_id: str, session_hash: str, *, now: datetime) -> BrowserSessionRecord | None:
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("""
+                SELECT s.session_hash, s.tenant_id, s.email, s.authenticated_at, s.issued_at, s.expires_at, s.revoked_at
+                FROM public.auth_browser_sessions AS s
+                WHERE s.tenant_id = %s AND s.session_hash = %s AND s.revoked_at IS NULL AND s.expires_at > %s
+                  AND NOT EXISTS (SELECT 1 FROM public.auth_employee_access AS a
+                      WHERE a.tenant_id = s.tenant_id AND a.email = s.email
+                        AND (a.disabled OR s.authenticated_at <= a.revoked_before))
+            """, (tenant_id, session_hash, now))
+            row = cur.fetchone()
+            return BrowserSessionRecord(**row) if row else None
+
+    @staticmethod
+    def _revoke_browser_session(cur: Any, tenant_id: str, session_hash: str, now: datetime) -> None:
+        cur.execute(
+            "UPDATE public.auth_browser_sessions SET revoked_at = %s "
+            "WHERE tenant_id = %s AND session_hash = %s AND revoked_at IS NULL",
+            (now, tenant_id, session_hash),
+        )
+
+    def revoke_browser_session(self, tenant_id: str, session_hash: str, *, now: datetime) -> None:
+        with self._connect() as conn, conn.cursor() as cur:
+            self._revoke_browser_session(cur, tenant_id, session_hash, now)
 
     # --- 운영 CLI 전용 분류 태그 (인증 서비스에서는 읽지 않는다) ---
 

@@ -240,7 +240,9 @@ def test_login_page_has_manage_ui_without_inline_script() -> None:
     assert "read -rs " in script and "-s user" in script and '"Authorization: Bearer $"' in script
     # 다시 인증하면(세션 만료로 잠겼던) 관리 버튼을 다시 연다
     verify_body = script[script.index("function verify(") : script.index("function showToken(")]
-    assert "setBusy(stepManage, false)" in verify_body
+    assert "useSession(data)" in verify_body
+    restore_body = script[script.index("function useSession(") : script.index("function sessionExpired(")]
+    assert "setBusy(stepManage, false)" in restore_body
 
 
 def test_manage_session_ttl_is_short() -> None:
@@ -266,3 +268,76 @@ def test_offboarding_between_token_and_session_issuance_cannot_restore_access(mo
     result = env.login(email)
     assert _list(env, result["session"]).status_code == 401
     assert env.service.resolve_token(result["token"]) is None
+
+
+def test_browser_session_is_httponly_and_has_fixed_18_hour_lifetime() -> None:
+    from fastapi.testclient import TestClient
+    from knowgate.auth.web import BROWSER_SESSION_COOKIE
+
+    env = _Env()
+    headers = {"X-KnowGate-Browser": "1"}
+    with TestClient(env.app, base_url="https://knowgate.example.com") as client:
+        assert client.get("/auth/browser/session").json() == {"authenticated": False}
+        assert client.post("/auth/login/request", headers=headers, json={"email": "alice@example.com"}).status_code == 202
+        code = last_code(env.sender)
+        payload = {"email": "alice@example.com", "code": code, "purpose": "manage", "browser": True}
+        assert client.post("/auth/login/verify", json=payload).status_code == 403
+        response = client.post("/auth/login/verify", headers=headers, json=payload)
+        cookie = response.headers["set-cookie"]
+        assert all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=lax", "Max-Age=64800", "Path=/"))
+        assert "Domain=" not in cookie
+        assert "session" not in response.json() and "token" not in response.json()
+        raw = client.cookies[BROWSER_SESSION_COOKIE]
+        assert raw not in response.text
+        expires_at = response.json()["session_expires_at"]
+        assert expires_at == (env.clock.now + timedelta(hours=18)).isoformat()
+
+        with TestClient(env.app, base_url="https://knowgate.example.com", cookies={BROWSER_SESSION_COOKIE: raw}) as reopened:
+            assert reopened.get("/auth/browser/session").json()["session_expires_at"] == expires_at
+            assert reopened.post("/auth/tokens/list", json={}).status_code == 403
+            assert reopened.post("/auth/tokens/list", headers=headers, json={}).status_code == 200
+            assert reopened.post("/auth/browser/logout", json={}, headers={
+                **headers, "Origin": "https://other.example",
+            }).status_code == 403
+            assert reopened.post("/mcp", json=_list_docs_rpc()).status_code == 401
+            env.clock.advance(hours=17, minutes=59, seconds=59)
+            active = reopened.get("/auth/browser/session")
+            assert active.json()["session_expires_at"] == expires_at
+            assert "set-cookie" not in active.headers
+            env.clock.advance(seconds=1)
+            assert reopened.get("/auth/browser/session").json() == {"authenticated": False}
+            assert reopened.post("/auth/tokens/list", headers=headers, json={}).status_code == 401
+
+
+def test_browser_logout_and_worker_deactivation_prevent_cookie_replay() -> None:
+    from fastapi.testclient import TestClient
+    from knowgate.auth.web import BROWSER_SESSION_COOKIE
+
+    env = _Env()
+    headers = {"X-KnowGate-Browser": "1"}
+    email = "alice@example.com"
+    with TestClient(env.app, base_url="https://knowgate.example.com") as client:
+        def login():
+            assert client.post("/auth/login/request", headers=headers, json={"email": email}).status_code == 202
+            result = client.post("/auth/login/verify", headers=headers, json={
+                "email": email, "code": last_code(env.sender), "purpose": "manage", "browser": True,
+            })
+            assert result.status_code == 200
+            return client.cookies[BROWSER_SESSION_COOKIE]
+
+        first = login()
+        second = login()
+        assert first != second
+        with TestClient(env.app, base_url="https://knowgate.example.com", cookies={BROWSER_SESSION_COOKIE: first}) as old:
+            assert not old.get("/auth/browser/session").json()["authenticated"]
+        logged_out = client.post("/auth/browser/logout", headers=headers, json={})
+        assert logged_out.status_code == 200 and "Max-Age=0" in logged_out.headers["set-cookie"]
+        with TestClient(env.app, base_url="https://knowgate.example.com", cookies={BROWSER_SESSION_COOKIE: second}) as old:
+            assert not old.get("/auth/browser/session").json()["authenticated"]
+
+        third = login()
+        for disabled in (True, False):
+            env.clock.advance(seconds=1)
+            env.store.set_employee_disabled("acme", email, disabled=disabled, actor="admin@example.com", now=env.clock.now)
+            assert client.get("/auth/browser/session").json() == {"authenticated": False}
+        assert env.service.resolve_browser_session(third) is None

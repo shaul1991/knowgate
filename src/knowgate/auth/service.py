@@ -41,7 +41,7 @@ from knowgate.auth.policy import (
     normalize_code,
     normalize_email,
 )
-from knowgate.auth.store import ApiTokenRecord, AuthStore, LoginCodeRecord, RateDecision, RateSlot
+from knowgate.auth.store import ApiTokenRecord, AuthStore, BrowserSessionRecord, LoginCodeRecord, RateDecision, RateSlot
 
 logger = logging.getLogger("knowgate.auth")
 
@@ -125,6 +125,9 @@ class EmailAuthService:
     # 본인 토큰 관리 세션 유효 시간. 서버에 저장하지 않는 서명 값이라 짧게 둔다.
     MANAGE_SESSION_TTL = timedelta(minutes=15)
     MANAGE_SESSION_PREFIX = "kgs_"
+    BROWSER_SESSION_TTL = timedelta(hours=18)
+    BROWSER_RECORD_RETENTION = timedelta(days=30)
+    BROWSER_SESSION_PREFIX = "kgb_"
     _MANAGE_SESSION_MAX_LEN = 1024
     # 관리 화면에 보여 줄 본인 토큰 수(최근 순)
     MANAGE_LIST_LIMIT = 50
@@ -472,6 +475,44 @@ class EmailAuthService:
         if authenticated_at.tzinfo is None or not self.store.employee_access(tenant, email).allows(authenticated_at):
             return None
         return ManageSession(session=raw, email=email, tenant_id=tenant, expires_at=expires_at, authenticated_at=authenticated_at)
+
+    def _browser_session_hash(self, raw: str | None) -> str | None:
+        if raw is None or len(raw) != 47 or not raw.startswith(self.BROWSER_SESSION_PREFIX):
+            return None
+        return self._hmac("knowgate-browser-session", raw)
+
+    def open_browser_session(self, verified: ManageSession, previous: str | None) -> ManageSession | None:
+        issued_at = verified.expires_at - self.MANAGE_SESSION_TTL
+        now = self.now()
+        expires_at = issued_at + self.BROWSER_SESSION_TTL
+        if now >= expires_at:
+            return None
+        raw = self.BROWSER_SESSION_PREFIX + secrets.token_urlsafe(32)
+        record = BrowserSessionRecord(
+            session_hash=self._hmac("knowgate-browser-session", raw), tenant_id=verified.tenant_id,
+            email=verified.email, authenticated_at=verified.authenticated_at, issued_at=issued_at,
+            expires_at=expires_at,
+        )
+        if not self.store.insert_browser_session(
+            record, replace_hash=self._browser_session_hash(previous), now=now,
+            keep_since=now - self.BROWSER_RECORD_RETENTION,
+        ):
+            return None
+        return ManageSession(raw, record.email, record.tenant_id, expires_at, record.authenticated_at)
+
+    def resolve_browser_session(self, raw: str | None) -> ManageSession | None:
+        session_hash = self._browser_session_hash(raw)
+        if raw is None or session_hash is None:
+            return None
+        record = self.store.find_browser_session(self.policy.tenant_id, session_hash, now=self.now())
+        if record is None or not is_allowed_email(record.email, self.policy.allowed_domains):
+            return None
+        return ManageSession(raw, record.email, record.tenant_id, record.expires_at, record.authenticated_at)
+
+    def revoke_browser_session(self, raw: str | None) -> None:
+        session_hash = self._browser_session_hash(raw)
+        if session_hash is not None:
+            self.store.revoke_browser_session(self.policy.tenant_id, session_hash, now=self.now())
 
     def list_own_tokens(self, session: ManageSession) -> list[ApiTokenRecord]:
         """세션 이메일의 토큰(회수·만료 포함, 최근 순, 상한 MANAGE_LIST_LIMIT)."""

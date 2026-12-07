@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ValidationError
 
 from knowgate.auth.service import EmailAuthService
-from knowgate.auth.web import _bearer, _cross_site_rejection, _json_error, _origin_of, _secure
+from knowgate.auth.web import _cross_site_rejection, _json_error, _origin_of, _secure, resolve_web_session
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
 from knowgate.eval.company_projects import CompanyProjectStore
@@ -45,7 +45,7 @@ def register_company_evaluation(
     origin = _origin_of(public_url)
 
     def reviewer_for(request: Request) -> Reviewer | None:
-        session = auth.resolve_manage_session(_bearer(request))
+        session = resolve_web_session(auth, request)
         if session is None or session.tenant_id != tenant:
             return None
         admin = member_store.is_admin(session.email) if member_store is not None else session.email in admins

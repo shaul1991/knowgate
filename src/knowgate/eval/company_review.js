@@ -5,7 +5,8 @@ const labels = {pass: "통과", fail: "실패", needs_review: "판단 보류"};
 const verdicts = new Set(Object.keys(labels));
 const pageSize = 25;
 const timestamp = new Intl.DateTimeFormat("ko-KR", {dateStyle: "medium", timeStyle: "short"});
-let session = "";
+let session = null;
+let expiryTimer;
 let email = "";
 let offset = 0;
 let activeEmail = "";
@@ -35,13 +36,14 @@ class RequestError extends Error {
 }
 
 async function request(path, payload, authenticated = false, method = payload === undefined ? "GET" : "POST") {
-  const headers = {};
+  const headers = {"X-KnowGate-Browser": "1"};
   if (payload !== undefined) headers["Content-Type"] = "application/json";
-  if (authenticated) headers.Authorization = "Bearer " + session;
+  if (authenticated && !session) throw new RequestError("이메일 인증이 필요합니다.", 401);
   const response = await fetch(path, {
     method,
     headers,
     body: payload === undefined ? undefined : JSON.stringify(payload),
+    credentials: "same-origin",
     cache: "no-store",
   });
   if (!response.ok) {
@@ -58,7 +60,8 @@ async function request(path, payload, authenticated = false, method = payload ==
 function signOut(message = "", preserveDraft = false) {
   if (!preserveDraft) draft = null;
   activeEmail = "";
-  session = "";
+  session = null;
+  clearTimeout(expiryTimer);
   email = "";
   offset = 0;
   byId("email").value = "";
@@ -111,9 +114,10 @@ bindForm("send", async () => {
 });
 
 bindForm("verify", async () => {
-  const result = await request("./auth/login/verify", {email, code: byId("code").value, purpose: "manage"});
-  session = result.session;
-  activeEmail = result.email;
+  const result = await request("./auth/login/verify", {
+    email, code: byId("code").value, purpose: "manage", browser: true,
+  });
+  useSession(result);
   if (draft && draft.email !== activeEmail) draft = null;
   byId("code").value = "";
   offset = 0;
@@ -275,5 +279,34 @@ byId("trace-filter").addEventListener("change", (event) => {
   changeView();
 });
 byId("refresh-admin").addEventListener("click", () => load().catch(showError));
-byId("logout").addEventListener("click", () => signOut());
+function useSession(result) {
+  session = {};
+  activeEmail = result.email;
+  clearTimeout(expiryTimer);
+  expiryTimer = setTimeout(() => signOut("18시간이 지나 다시 이메일 인증이 필요합니다."), result.session_remaining_ms);
+}
+
+byId("logout").addEventListener("click", async () => {
+  const button = byId("logout");
+  button.disabled = true;
+  try {
+    await request("./auth/browser/logout", {});
+    signOut("로그아웃했습니다.");
+  } catch (error) {
+    showError(error);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+window.addEventListener("DOMContentLoaded", async () => {
+  try {
+    const result = await request("./auth/browser/session");
+    if (!result.authenticated || session) return;
+    useSession(result);
+    await load();
+  } catch (error) {
+    showError(error);
+  }
+});
 if (adminView()) byId("evaluate-link").hidden = false;
