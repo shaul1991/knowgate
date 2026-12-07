@@ -26,6 +26,8 @@ class Reviewer:
         if self.membership is None:
             return None
         grants: dict[str, list[str]] = {}
+        if self.membership.status != "active":
+            return Jsonb(grants)
         for grant in self.membership.grants:
             if grant.role in ACCESS_ROLES:
                 grants.setdefault(grant.workspace_id, []).append(grant.role)

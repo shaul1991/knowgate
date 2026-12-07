@@ -17,6 +17,8 @@ from knowgate.auth.web import _cross_site_rejection, _json_error, _origin_of, _s
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
 from knowgate.eval.company_projects import CompanyProjectStore
+from knowgate.skills.store import CompanySkillStore
+from knowgate.skills.web import register_skills
 from knowgate.eval.company_project_web import register_company_projects
 
 
@@ -36,6 +38,7 @@ def register_company_evaluation(
     public_url: str,
     project_store: CompanyProjectStore | None = None,
     member_store: CompanyMemberStore | None = None,
+    skill_store: CompanySkillStore | None = None,
 ) -> None:
     root = Path(__file__).parent
     assets = {
@@ -53,6 +56,9 @@ def register_company_evaluation(
 
     if project_store is not None:
         register_company_projects(app, project_store, reviewer_for, origin, auth, admins, member_store)
+
+    if skill_store is not None:
+        register_skills(app, skill_store, reviewer_for, origin, auth.policy.allowed_domains)
 
     @app.get("/company-projects.js", include_in_schema=False)
     def project_script() -> Response:
