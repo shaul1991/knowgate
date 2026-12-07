@@ -806,7 +806,7 @@ def test_live_membership_migration_cli_and_employee_policy(live, capsys):
         service.request_code(email, None)
         token = service.verify(email, last_code(sender)).token
         assert service.resolve_token(token).membership.grants[0].workspace_id == "lab"
-        app = create_app(cfg, email_auth=service, serve_http=False)
+        app = create_app(cfg, email_auth=service)
         try:
             for workspace, role in (("lab", "dev"), ("lab", "design"), ("main", "dev")):
                 app.state.knowledge_service.ingest_document(DocumentCreateRequest(
