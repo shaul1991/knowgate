@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KnowGate · 스킬</title>
+  <link rel="stylesheet" href="./evaluation.css">
+  <script defer src="./skills.js"></script>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div><p class="brand">KnowGate</p><h1>스킬</h1></div>
+    <nav class="line" aria-label="화면 이동">
+      <a href="./admin" id="admin" hidden>관리자 홈</a>
+      <a href="./evaluation">질의 평가</a>
+    </nav>
+  </header>
+  <p id="status" role="status" aria-live="polite"></p>
+  <p id="auth-required" hidden><a href="./evaluation">회사 이메일로 인증하기</a></p>
+  <section id="library" hidden aria-label="스킬 목록">
+    <div class="panel skill-selector">
+      <div class="line">
+        <label for="scope">범위</label>
+        <select id="scope">
+          <option value="company">회사 전체</option>
+          <option value="role">전문영역 전체</option>
+          <option value="project">프로젝트 전체</option>
+          <option value="repo">저장소별</option>
+        </select>
+        <div id="role-context" hidden><label for="role">전문영역</label><select id="role"></select></div>
+        <div id="project-context" hidden><label for="project">프로젝트</label><select id="project"></select></div>
+        <div id="repo-context" hidden><label for="repo">GitHub 저장소</label><select id="repo"></select></div>
+      </div>
+      <label id="match-control" hidden><input type="checkbox" id="matching"> 함께 적용되는 게시 스킬 보기</label>
+      <form id="repo-roles" class="repository-form" hidden>
+        <h2>연결된 전문영역</h2>
+        <div id="repo-role-list" class="line"></div>
+        <button>저장소 전문영역 저장</button>
+      </form>
+    </div>
+
+    <div id="skills-list" aria-live="polite"></div>
+    <div id="skills-pages" class="catalog-pages" hidden>
+      <button id="prev" type="button" class="secondary">이전</button>
+      <button id="next" type="button" class="secondary">다음</button>
+    </div>
+
+    <form id="skill-editor" class="panel" hidden>
+      <div class="toolbar"><h2 id="editor-title">스킬 추가</h2><button id="new-skill" type="button" class="secondary" hidden>새 스킬 작성</button></div>
+      <label>스킬 ID<input name="skill_key" maxlength="50" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="release-check" required></label>
+      <label>제목<input name="title" maxlength="120" required></label>
+      <label>본문 (Markdown)<textarea name="markdown" maxlength="8000" rows="12" required></textarea></label>
+      <div class="line">
+        <button name="action" value="draft" class="secondary">초안 저장</button>
+        <button name="action" value="publish">게시</button>
+        <button name="action" value="unpublish" class="secondary" id="unpublish" hidden>게시 해제</button>
+      </div>
+    </form>
+
+    <details id="role-admin" class="panel" hidden>
+      <summary>전문영역과 편집자 관리</summary>
+      <form id="role-editor">
+        <label>전문영역 선택<select id="role-edit-select"></select></label>
+        <label>전문영역 ID<input name="role_id" maxlength="50" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="backend" required></label>
+        <label>표시 이름<input name="name" maxlength="120" required></label>
+        <label>편집자 회사 이메일 (한 줄에 하나)<textarea name="editors" rows="4"></textarea></label>
+        <button>전문영역 저장</button>
+      </form>
+    </details>
+  </section>
+</main>
+</body>
+</html>

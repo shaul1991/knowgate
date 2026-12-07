@@ -120,13 +120,13 @@ def _cross_site_rejection(request: Request, allowed_origin: str | None) -> Respo
     return _json_error(403, "cross-site request rejected")
 
 
-async def _read_json_object(request: Request) -> dict[str, Any] | object:
-    """본문을 MAX_BODY_BYTES까지만 읽어 JSON 객체로 해석한다. 아니면 _INVALID_BODY."""
+async def _read_json_object(request: Request, *, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any] | object:
+    """본문을 max_bytes까지만 읽어 JSON 객체로 해석한다. 아니면 _INVALID_BODY."""
     chunks: list[bytes] = []
     size = 0
     async for chunk in request.stream():
         size += len(chunk)
-        if size > MAX_BODY_BYTES:
+        if size > max_bytes:
             return _INVALID_BODY
         chunks.append(chunk)
     try:
