@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.auth.store import ApiTokenRecord, LoginCodeRecord, RateDecision, RateSlot, _require_one
+from knowgate.user_tags import normalize_tag, normalize_tags, tag_target, validate_tag_tenant
 
 _TOKEN_COLUMNS = "id, token_hash, email, roles, tenant_id, label, created_at, expires_at, last_used_at, revoked_at"
 _CODE_COLUMNS = "id, email, code_hash, request_ip, created_at, expires_at, attempts, consumed_at"
@@ -84,6 +85,54 @@ class PostgresAuthStore:
     def _connect(self):  # type: ignore[no-untyped-def]
         # 같은 풀·권한 가드를 쓰기 위해 지식 저장소의 연결 대여 컨텍스트를 그대로 쓴다(블록 끝 커밋, 예외 시 롤백)
         return self._repo._connect()  # noqa: SLF001
+
+    # --- 운영 CLI 전용 분류 태그 (인증 서비스에서는 읽지 않는다) ---
+
+    def set_user_tags(self, tenant_id: str, email: str, tags: Sequence[str]) -> tuple[str, ...]:
+        tenant_id, email = tag_target(tenant_id, email)
+        tags = normalize_tags(tags)
+        with self._connect() as conn, conn.cursor() as cur:
+            # 빈 집합에도 잠금을 잡아 최초 set/clear의 경합까지 직렬화한다.
+            lock_key = f"knowgate-user-tags:{len(tenant_id)}:{tenant_id}:{email}"
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+            cur.execute(
+                "DELETE FROM public.user_tags WHERE tenant_id = %s AND email = %s AND NOT (tag = ANY(%s::text[]))",
+                (tenant_id, email, list(tags)),
+            )
+            if tags:
+                cur.execute(
+                    "INSERT INTO public.user_tags (tenant_id, email, tag) "
+                    "SELECT %s, %s, unnest(%s::text[]) ON CONFLICT DO NOTHING",
+                    (tenant_id, email, list(tags)),
+                )
+        return tags
+
+    def list_user_tags(
+        self, tenant_id: str, *, email: str | None = None, tag: str | None = None,
+        limit: int = 100, after_email: str | None = None,
+    ) -> list[dict[str, Any]]:
+        _require_one(email, tag, "email, tag")
+        if not 1 <= limit <= 1000:
+            raise ValueError("limit은 1~1000이어야 합니다")
+        # tenant 검증을 조회에도 동일하게 적용한다.
+        validate_tag_tenant(tenant_id)
+        if email is not None:
+            _, email = tag_target(tenant_id, email)
+        if tag is not None:
+            tag = normalize_tag(tag)
+        if after_email is not None:
+            _, after_email = tag_target(tenant_id, after_email)
+        column, value = ("email", email) if email is not None else ("tag", tag)
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "WITH users AS (SELECT DISTINCT email FROM public.user_tags "
+                f"WHERE tenant_id = %s AND {column} = %s AND email > %s ORDER BY email LIMIT %s) "
+                "SELECT t.tenant_id, t.email, array_agg(t.tag ORDER BY t.tag) AS tags "
+                "FROM public.user_tags t JOIN users u ON u.email = t.email "
+                "WHERE t.tenant_id = %s GROUP BY t.tenant_id, t.email ORDER BY t.email",
+                (tenant_id, value, after_email or "", limit, tenant_id),
+            )
+            return cur.fetchall()
 
     # --- 횟수 제한 ---
 

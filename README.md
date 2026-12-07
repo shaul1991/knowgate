@@ -51,6 +51,30 @@ KNOWGATE_ENV_FILE=.env.personal uv run knowgate status
 
 stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 도구 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
 
+## 사용자 분류 태그
+
+`dev`, `design`, `manager`, `admin` 등은 사용자 분류용 태그입니다. 한 이메일에 복수 태그를 붙일 수 있고, 로그인 전에도 등록할 수 있습니다. `admin`을 포함한 모든 태그는 권한 효과가 없습니다. 기존 토큰 `roles`·`dev_general` 접근 정책, 로그인, 검색 RLS, 문서 ACL은 그대로이며, 태그는 MCP 응답·외부 LLM 입력에도 포함되지 않습니다.
+
+PostgreSQL 백엔드와 새 `db/migrations/004_user_tags.sql`이 필요합니다. 기존 DB에는 운영자가 별도 적용해야 합니다. 개인·회사 인스턴스는 같은 코드와 CLI를 쓰며, tenant는 신뢰하는 프로필의 `KNOWGATE_DEFAULT_TENANT`만 사용합니다(`--tenant` 옵션 없음).
+
+```bash
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags set --email alice@example.com --tags dev,design
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags list --email alice@example.com --json
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags list --tag dev --json
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags clear --email alice@example.com
+```
+
+- `set`은 전체 집합을 원자적으로 교체하고, `clear`는 전부 지웁니다. 반복 실행해도 중복이 생기지 않습니다. 이메일과 태그는 앞뒤 공백 제거·소문자화하며, 태그 중복은 제거합니다. 태그는 영문·숫자를 단일 하이픈으로 연결한 1~63자 slug, 사용자당 최대 32개입니다. 빈 CSV 항목은 오류이며 전체 삭제에는 `clear`를 씁니다.
+- `list`는 `--email` 또는 `--tag` 하나를 받습니다. 태그로 찾은 사용자도 전체 태그를 반환합니다. 이메일 오름차순 최대 100명(`--limit 1~1000`), 다음 페이지는 마지막 이메일을 `--after-email`로 넘깁니다. 세 명령 모두 `--json`을 지원합니다.
+- 회사(`KNOWGATE_DEPLOYMENT=server`)에서는 이메일에 기존 `KNOWGATE_AUTH_EMAIL_DOMAINS` 정확 일치 정책을 적용합니다. DB 권한은 기존 auth store와 같이 앱 롤 전용 Forced RLS이며, tenant 격리는 모든 저장·조회 SQL의 명시적 필터로 보장합니다. DB 접속 권한이 있는 운영자용 CLI입니다.
+- 동료에게는 기존 `/login` 주소와 [클라이언트 연결 절차](deploy/README.md#8-클라이언트-연결)를 공유합니다. 동료가 각자 이메일 로그인으로 본인 토큰을 발급받습니다. 태그 등록은 계정 발급·로그인 허용·문서 공유를 대신하지 않으며, 태그별 ACL이나 권한 전환을 추가하지 않습니다.
+
+태그 스키마·동시성·롤백·권한 회귀의 실제 DB 검증은 **버려도 되는 격리 pgvector 클러스터**에서 실행합니다. 운영·개발 DB URL을 사용하지 않습니다.
+
+```bash
+KNOWGATE_LIVE_PG_ADMIN_URL=<격리-클러스터-superuser-URL> uv run pytest tests/test_live_pg_user_tags.py -v
+```
+
 ## 서버 배포
 
 두 가지 구성을 제공합니다.

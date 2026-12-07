@@ -234,6 +234,21 @@ deploy/compose.sh run --rm --no-deps -T api knowgate tokens issue --email <메�
 
 회수는 즉시 반영됩니다(api 재기동 불필요).
 
+### 사용자 분류 태그와 동료 공유
+
+사용자 태그는 `dev`, `design`, `manager`, `admin` 같은 분류 메타데이터입니다. `admin` 태그에도 관리자 권한이 없으며, 기존 토큰 `roles`·개발자 접근 정책·문서 ACL·검색 RLS·로그인 경로는 바뀌지 않습니다. 태그를 MCP 응답이나 외부 LLM 입력에 전달하지 않습니다. 동료에게는 이 서버의 `/login` 주소와 8장의 연결 방법을 안내하고, 각자 회사 메일로 본인 토큰을 발급받도록 합니다. 태그를 등록하거나 공용 토큰을 나누어 쓰는 방식으로 로그인을 대신하지 않습니다.
+
+`004_user_tags.sql`을 001~003 다음에 적용한 서버에서 운영자가 CLI로 관리합니다(적용은 별도 운영 작업). 기존 migration을 수정하거나 태그에 맞춰 ACL·토큰 역할을 바꾸지 않습니다. 앱 이미지와 인스턴스 프로필은 개인·회사에서 동일한 코드를 사용합니다.
+
+```bash
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags set --email alice@example.com --tags dev,design
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags list --email alice@example.com --json
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags list --tag dev --json
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags clear --email alice@example.com
+```
+
+`set`은 태그 전체를 원자적으로 교체하고 `clear`는 전체 삭제하며, 재실행은 멱등입니다. 이메일·slug는 공백 제거와 소문자화, 태그 중복 제거를 거칩니다(태그당 1~63자, 최대 32개, 빈 CSV 항목 거부). `list`는 이메일 또는 태그 하나로 조회하며 이메일 오름차순 기본 100명입니다. `--limit`(최대 1000)과 `--after-email <마지막-이메일>`로 이어서 조회합니다. tenant는 컨테이너 프로필의 `KNOWGATE_DEFAULT_TENANT`만 신뢰하고 모든 SQL에 필터를 적용합니다. 회사 모드의 이메일은 기존 허용 도메인 정책으로 검증합니다. 앱 롤에는 SELECT·INSERT·DELETE만 허용하고, PUBLIC·Supabase Data API 롤은 접근할 수 없습니다. 태그 목록도 운영용 분류 정보이므로 필요한 사람에게만 공유합니다.
+
 ### 7-2. 고정 토큰
 
 ```bash
@@ -347,7 +362,7 @@ deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c "select current
 deploy/apply-migrations.sh --env-file /etc/knowgate/restore.env --skip-app-password
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" -t documents <"$DUMP"
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" \
-  -t document_chunks -t query_traces -t eval_runs -t auth_api_tokens <"$DUMP"
+  -t document_chunks -t query_traces -t eval_runs -t auth_api_tokens -t user_tags <"$DUMP"
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c \
   "select (select count(*) from documents) docs, (select count(*) from document_chunks) chunks"
 exit
