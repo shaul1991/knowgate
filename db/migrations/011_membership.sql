@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS auth_memberships (
     tenant_id TEXT NOT NULL,
     email TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('active', 'suspended')),
+    revoked_before TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, email)
@@ -44,13 +45,13 @@ CREATE INDEX IF NOT EXISTS idx_auth_policy_events_target_created
 
 REVOKE ALL ON TABLE auth_memberships, auth_role_grants, auth_policy_events FROM PUBLIC, knowgate_app;
 -- Table REVOKE does not remove pre-existing column ACLs. Clear them explicitly on reapplication.
-REVOKE ALL (id, tenant_id, email, status, created_at, updated_at) ON auth_memberships FROM knowgate_app;
+REVOKE ALL (id, tenant_id, email, status, revoked_before, created_at, updated_at) ON auth_memberships FROM knowgate_app;
 REVOKE ALL (id, tenant_id, email, role, workspace_id, granted_by, granted_at, revoked_by, revoked_at)
     ON auth_role_grants FROM knowgate_app;
 REVOKE ALL (id, tenant_id, actor, actor_kind, action, target_email, workspace_id, roles_before, roles_after, reason, created_at)
     ON auth_policy_events FROM knowgate_app;
 GRANT SELECT, INSERT ON auth_memberships, auth_role_grants, auth_policy_events TO knowgate_app;
-GRANT UPDATE (status, updated_at) ON auth_memberships TO knowgate_app;
+GRANT UPDATE (status, updated_at, revoked_before) ON auth_memberships TO knowgate_app;
 GRANT UPDATE (revoked_by, revoked_at) ON auth_role_grants TO knowgate_app;
 DO $$
 DECLARE
@@ -61,13 +62,13 @@ BEGIN
             CONTINUE;
         END IF;
         EXECUTE format('REVOKE ALL ON TABLE public.auth_memberships, public.auth_role_grants, public.auth_policy_events FROM %I', api_role);
-        EXECUTE format('REVOKE ALL (id, tenant_id, email, status, created_at, updated_at) ON public.auth_memberships FROM %I', api_role);
+        EXECUTE format('REVOKE ALL (id, tenant_id, email, status, revoked_before, created_at, updated_at) ON public.auth_memberships FROM %I', api_role);
         EXECUTE format('REVOKE ALL (id, tenant_id, email, role, workspace_id, granted_by, granted_at, revoked_by, revoked_at) ON public.auth_role_grants FROM %I', api_role);
         EXECUTE format('REVOKE ALL (id, tenant_id, actor, actor_kind, action, target_email, workspace_id, roles_before, roles_after, reason, created_at) ON public.auth_policy_events FROM %I', api_role);
     END LOOP;
 END
 $$;
-REVOKE ALL (id, tenant_id, email, status, created_at, updated_at) ON auth_memberships FROM PUBLIC;
+REVOKE ALL (id, tenant_id, email, status, revoked_before, created_at, updated_at) ON auth_memberships FROM PUBLIC;
 REVOKE ALL (id, tenant_id, email, role, workspace_id, granted_by, granted_at, revoked_by, revoked_at) ON auth_role_grants FROM PUBLIC;
 REVOKE ALL (id, tenant_id, actor, actor_kind, action, target_email, workspace_id, roles_before, roles_after, reason, created_at) ON auth_policy_events FROM PUBLIC;
 ALTER TABLE auth_memberships ENABLE ROW LEVEL SECURITY;

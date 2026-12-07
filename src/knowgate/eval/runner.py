@@ -70,6 +70,11 @@ def _evaluate_knowgate(ask_svc: AskService, case: EvalCase) -> tuple[bool, str |
     res = ask_svc.ask(principal, case.query)
     doc_titles = [c.document_title for c in res.citations]
 
+    # A forbidden target remains wrong even if a response also claims to abstain.
+    for fd in case.forbidden_doc_substrings:
+        if any(fd in t for t in doc_titles):
+            return False, f"STALE_OR_FORBIDDEN_DOC:{fd}"
+
     if case.expect_abstain:
         if not res.abstained:
             return False, f"FAILED_TO_ABSTAIN (cited: {doc_titles})"
@@ -87,9 +92,6 @@ def _evaluate_knowgate(ask_svc: AskService, case: EvalCase) -> tuple[bool, str |
     for kw in case.forbidden_keywords:
         if kw in res.answer:
             return False, f"FORBIDDEN_KEYWORD:{kw}"
-    for fd in case.forbidden_doc_substrings:
-        if any(fd in t for t in doc_titles):
-            return False, f"STALE_OR_FORBIDDEN_DOC:{fd}"
     for kw in case.expected_keywords:
         if kw not in res.answer:
             return False, f"MISSING_KEYWORD:{kw}"

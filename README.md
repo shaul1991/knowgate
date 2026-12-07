@@ -28,6 +28,23 @@ cp .env.example .env
 docker compose up --build
 ```
 
+### 핵심 동작 테스트
+
+테스트를 추가할 때는 재현할 실패와 보호할 동작을 먼저 정합니다. 중요한 정책 경계는 관련 단위·통합 테스트로 검증하고, 여러 화면과 서버를 잇는 핵심 사용자 흐름은 E2E로 확인합니다. 기존 검증이 같은 실패를 잡으면 그 검증을 재사용합니다.
+
+브라우저 로그인 E2E는 새 탭에서 로그인 복원과 18시간 만료 후 이메일로 재인증해야 화면을 다시 열 수 있는지 검증합니다. `ego-browser`와 폐기 가능한 pgvector 클러스터를 준비한 뒤 아래 명령을 실행합니다. 메일과 시간은 테스트에서 제어하며 브라우저와 DB에는 실제 요청을 보냅니다.
+
+```bash
+export KNOWGATE_LIVE_PG_ADMIN_URL='postgresql://postgres:TEST_PASSWORD@127.0.0.1:55432/postgres'
+KNOWGATE_E2E=1 uv run --extra dev pytest -q tests/test_browser_session_e2e.py
+```
+
+### 변경 작업과 PR
+
+별도 브랜치에서 작업하고 변경 범위에 필요한 검증을 실행한 뒤 커밋합니다. 브랜치를 푸시하고 `main`을 대상으로 PR을 생성해 변경 내용과 검증 결과를 남깁니다. 리뷰와 필수 검사 결과를 확인한 뒤 GitHub에서 머지합니다.
+
+worktree를 정리할 때는 원격 `main`에 변경이 반영됐고 커밋되지 않은 작업 파일이 없는지 확인합니다. 검토할 변경이 남은 worktree는 PR과 함께 유지합니다.
+
 ## 임베딩 공간과 재색인
 
 Gemini 임베딩은 검색용 taskType(질의 `RETRIEVAL_QUERY`, 문서 `RETRIEVAL_DOCUMENT`)을 기본으로 사용하며 임베딩 공간 이름은 `gemini-embedding-001+retrieval-task`입니다(`GEMINI_EMBED_TASK_TYPES=false`면 기존 `gemini-embedding-001`). 임베딩 모델이나 이 설정을 바꾸면 기존 색인과 섞이지 않도록 질의가 `Embedding space mismatch`로 차단되고, 다음 `knowgate sync`에서 폴더 문서가 자동으로 다시 임베딩됩니다. API로 업로드한 문서는 다시 업로드해야 합니다.
@@ -49,7 +66,49 @@ KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync ~/notes --prune
 KNOWGATE_ENV_FILE=.env.personal uv run knowgate status
 ```
 
-stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 도구 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
+stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 기존 질의 도구는 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. 오답 신고 도구는 모든 모드에서 서버 신원만 사용합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
+
+## 사용자 분류 태그
+
+`dev`, `design`, `manager`, `admin` 등은 사용자 분류용 태그입니다. 한 이메일에 복수 태그를 붙일 수 있고, 로그인 전에도 등록할 수 있습니다. `admin`을 포함한 모든 태그는 권한 효과가 없습니다. 태그는 토큰 역할, 로그인, 검색 RLS, 문서 ACL에 영향을 주지 않으며 MCP 응답·외부 LLM 입력에도 포함되지 않습니다.
+
+PostgreSQL 백엔드와 새 `db/migrations/004_user_tags.sql`이 필요합니다. 기존 DB에는 운영자가 별도 적용해야 합니다. 개인·회사 인스턴스는 같은 코드와 CLI를 쓰며, tenant는 신뢰하는 프로필의 `KNOWGATE_DEFAULT_TENANT`만 사용합니다(`--tenant` 옵션 없음).
+
+```bash
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags set --email alice@example.com --tags dev,design
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags list --email alice@example.com --json
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags list --tag dev --json
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags clear --email alice@example.com
+```
+
+- `set`은 전체 집합을 원자적으로 교체하고, `clear`는 전부 지웁니다. 반복 실행해도 중복이 생기지 않습니다. 이메일과 태그는 앞뒤 공백 제거·소문자화하며, 태그 중복은 제거합니다. 태그는 영문·숫자를 단일 하이픈으로 연결한 1~63자 slug, 사용자당 최대 32개입니다. 빈 CSV 항목은 오류이며 전체 삭제에는 `clear`를 씁니다.
+- `list`는 `--email` 또는 `--tag` 하나를 받습니다. 태그로 찾은 사용자도 전체 태그를 반환합니다. 이메일 오름차순 최대 100명(`--limit 1~1000`), 다음 페이지는 마지막 이메일을 `--after-email`로 넘깁니다. 세 명령 모두 `--json`을 지원합니다.
+- 회사(`KNOWGATE_DEPLOYMENT=server`)에서는 이메일에 기존 `KNOWGATE_AUTH_EMAIL_DOMAINS` 정확 일치 정책을 적용합니다. DB 권한은 기존 auth store와 같이 앱 롤 전용 Forced RLS이며, tenant 격리는 모든 저장·조회 SQL의 명시적 필터로 보장합니다. DB 접속 권한이 있는 운영자용 CLI입니다.
+- 동료에게는 기존 `/login` 주소와 [클라이언트 연결 절차](deploy/README.md#8-클라이언트-연결)를 공유합니다. 동료가 각자 이메일 로그인으로 본인 토큰을 발급받습니다. 태그 등록은 계정 발급·로그인 허용·문서 공유를 대신하지 않으며, 태그별 ACL이나 권한 전환을 추가하지 않습니다.
+
+태그 스키마·동시성·롤백·권한 회귀의 실제 DB 검증은 **버려도 되는 격리 pgvector 클러스터**에서 실행합니다. 운영·개발 DB URL을 사용하지 않습니다.
+
+```bash
+KNOWGATE_LIVE_PG_ADMIN_URL=<격리-클러스터-superuser-URL> uv run pytest tests/test_live_pg_user_tags.py -v
+```
+
+## 워크스페이스 역할
+
+`KNOWGATE_AUTHZ_MODE=membership`을 설정한 인스턴스에서는 활성 멤버십과 허용 도메인 이메일이 로그인에 필요합니다. 기본값 `token_roles`에서는 기존 토큰 역할 정책을 사용합니다. 서버의 멤버십 모드에는 이메일 인증과 PostgreSQL이 필요합니다. `KNOWGATE_AUTH_TOKEN_ROLES`는 비워 둡니다.
+
+멤버십에서 부여한 `dev`, `design`은 해당 워크스페이스와 테넌트 전체(`*`)에 부여된 역할을 합쳐 계산합니다. REST, HTTP·stdio MCP에서 접근 역할이 없는 워크스페이스의 질의·문서 접근을 거부합니다. 공유 문서 발행·검증은 기존 `sec_admin` 권한을 사용합니다. 분류 태그와 회사 관리자 권한은 별도로 관리합니다.
+
+전환 전 `db/migrations/011_membership.sql`을 적용한 뒤 DB 접근 권한이 있는 운영자가 기존 사용자를 등록하고 역할을 지정합니다. 저장된 토큰 역할은 워크스페이스 역할로 자동 변환하지 않습니다.
+
+```bash
+uv run knowgate members import-preview
+uv run knowgate members add --email alice@example.com --actor operator@example.com --reason "신규 등록"
+uv run knowgate members grant --email alice@example.com --role dev --workspace eng-ops --actor operator@example.com --reason "개발 업무"
+uv run knowgate members list --email alice@example.com
+uv run knowgate members audit --email alice@example.com
+```
+
+활성 멤버십이 있는 기존 토큰에는 다음 요청부터 등록된 역할이 적용됩니다. `members revoke`로 역할을 회수하면 해당 역할을 다음 요청부터 사용할 수 없습니다. `members suspend`는 로그인·개인 토큰·웹 세션을 차단합니다. `members reactivate` 이후 새로 인증해야 합니다.
 
 ## 서버 배포
 
@@ -66,7 +125,7 @@ stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프
 
 ## 원격 MCP 연결
 
-서버에 배포한 KnowGate는 `POST https://<도메인>/mcp`(MCP Streamable HTTP, JSON 응답)로 MCP 도구(`ask_knowgate`, `list_knowgate_documents`, `verify_knowgate_document`)를 제공합니다. 모든 요청에 `Authorization: Bearer <토큰>` 헤더가 필요합니다.
+서버에 배포한 KnowGate는 `POST https://<도메인>/mcp`(MCP Streamable HTTP, JSON 응답)로 MCP 도구(`ask_knowgate`, `list_knowgate_documents`, `verify_knowgate_document`, `report_knowgate_wrong_answer`)를 제공합니다. 모든 요청에 `Authorization: Bearer <토큰>` 헤더가 필요합니다.
 
 ### 1. 토큰 받기
 
@@ -125,3 +184,60 @@ printf 'Authorization: Bearer %s\n' "$KNOWGATE_TOKEN" | curl -sS -X POST https:/
 - `POST /api/v1/signals/git-sync` — Git CI Code–Doc Drift 시그널 수신
 - `POST /api/v1/documents/{id}/verify` — 담당자 코드 동기화 검증 완료
 - `GET /api/v1/traces/{trace_id}` / `POST /api/v1/traces/{trace_id}/feedback` — 관측·감사·피드백 환류
+
+## MCP 오답 신고
+
+`ask_knowgate` 응답의 `trace_id`로 `report_knowgate_wrong_answer`를 호출합니다. HTTP와 `python -m knowgate.mcp.server` stdio에서 같은 도구를 제공합니다. token 모드 stdio는 `KNOWGATE_STDIO_TOKEN`에 유효한 개인 토큰을 설정해야 합니다.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "report_knowgate_wrong_answer",
+    "arguments": {
+      "trace_id": "00000000-0000-4000-8000-000000000001",
+      "reason": "WRONG_REPOSITORY",
+      "note": "질문한 저장소와 인용한 문서의 대상이 다릅니다."
+    }
+  }
+}
+```
+
+- 예시 UUID는 실제 질의의 `trace_id`로 바꿉니다. `reason`은 필수이며 `WRONG_REPOSITORY`, `WRONG_CITATION`, `MISSING_DOC` 등의 원인 코드(공백만 있는 값 제외, 최대 64자)를 받습니다. `note`는 선택·null 가능·최대 2000자이며, 전체 답변·민감한 원문을 넣지 않습니다. trace ID는 UUID 문자열(최대 36자)입니다.
+- 항상 기존 trace의 `feedback=down`만 저장합니다. 반복 신고는 동일 행의 원인·메모를 교체하고 메모 생략 시 이전 메모를 비웁니다. 동시 신고는 마지막으로 반영된 값이 남습니다. 별도 신고 행·답변 원문·DB 스키마를 추가하지 않습니다.
+- 동일 tenant의 본인 trace 또는 기존 `sec_admin`만 신고할 수 있습니다. 토큰 모드는 인증된 신원, demo stdio는 인스턴스 기본 신원을 사용합니다. `user_id`·`roles`·`tenant_id`·`feedback` 같은 도구 인자를 보내도 신고 신원이나 `down` 값을 바꿀 수 없습니다.
+- 성공 결과의 text JSON은 `{"reported":true,"trace_id":"…"}`뿐입니다. 없는 trace·다른 사용자의 trace·다른 tenant의 trace는 모두 `isError=true`, `Error: Trace not found`로 응답하며 원문·소유자·존재 여부를 구분해 돌려주지 않습니다.
+- 기존 REST 피드백의 `up`/`down` 동작과 조회 응답은 유지됩니다. REST와 MCP의 원인·메모 길이 상한은 같습니다. 신고는 자동 재학습·문서 수정·검색 개선을 실행하지 않습니다.
+
+## 공개 오답 회귀의 검증 범위
+
+[`eval_suites/answer_targeting`](eval_suites/answer_targeting)과 [`seed/answer_targeting`](seed/answer_targeting)은 완전히 가상인 저장소와 유사 이름 캠페인으로 대상 혼동을 재현합니다. 실제 조직·내부 경로·질문자·질의/답변 원문은 포함하지 않습니다. 별도 비공개 사례도 기존 `EvalCase` 스키마로 관리할 수 있으며 이 공개 데이터와 합치지 않습니다.
+
+- `target-001`: 문서가 없는 `cedar-api` 질문에 `willow-api`를 대신 인용하면 실패, 근거가 없으면 기권 기대.
+- `target-002`: 문서가 없는 ‘별빛여정’ 질문에 ‘별빛여름’ 캠페인을 인용하면 실패, 근거가 없으면 기권 기대.
+- `target-003`: 문서가 있는 `willow-api` 질문은 해당 문서·재시도 횟수가 필요하며 다른 캠페인을 섞어 인용하면 실패.
+
+`tests/test_answer_targeting_eval.py`는 통제된 응답으로 **평가기의 오답 판정**을 검증합니다. 기권 표시와 함께 금지된 대상을 인용해도 실패합니다. 이 테스트의 pass는 실제 retrieval·reranker·외부 LLM의 문제가 해결됐다는 뜻이 아닙니다.
+
+```bash
+python -m pytest -q tests/test_mcp_feedback.py tests/test_answer_targeting_eval.py
+python -m knowgate.eval.runner --suite answer_targeting
+# 버려도 되는 pgvector 클러스터를 준비한 경우에만:
+python -m pytest -q -rs tests/test_live_pg_feedback.py
+```
+
+실제 결정적 어댑터로 별도 suite를 실행한 구현 시점 결과는 **1/3 통과, exit 1**입니다. `target-002`와 `target-003`에서 금지된 캠페인 인용을 검출했습니다. 실패 기대값을 완화하지 않았으며 이 suite는 남은 검색/생성 품질 문제를 드러내는 재현 자료입니다. 기존 `eng_ops` suite의 게이트와 독립입니다. live PG 테스트는 `KNOWGATE_LIVE_PG_ADMIN_URL`로 지정한 격리 클러스터에서만 실행하며, 미설정 시 건너뜁니다.
+
+## 로컬 평가 화면
+
+관찰 결과를 포함한 비공개 JSONL을 준비하면 브라우저에서 사례별 기대 기준과 실제 결과를 비교하고 판정을 저장할 수 있습니다. 별도 DB를 지정하지 않으면 `~/.local/state/knowgate/evaluation/reviews.sqlite3`에 저장됩니다. 실행 서버는 이 컴퓨터의 루프백 주소에만 바인딩합니다.
+
+```bash
+uv run python -m knowgate.eval.review_web --cases /path/to/private-cases.jsonl
+```
+
+[로컬 평가 화면](http://127.0.0.1:8765/)을 열어 관찰별 통과·실패·판단 보류와 사유를 기록합니다. 사례는 기존 `EvalCase` 필드에 `expected_outcome`과 `observations`를 추가하며, 각 관찰에는 `id`, `label`, `summary`가 필요합니다. `evidence`, `baseline`, 사례의 `workspace_id`, `target_repository`, `target_url`은 선택입니다. 같은 사례·관찰 조합에 다시 저장하면 해당 판정을 수정합니다.
+
+회사 인스턴스에서 실제 MCP 질의를 평가하려면 [회사 질의 평가 설정](deploy/README.md#회사-질의-평가)을 사용합니다.

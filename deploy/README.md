@@ -234,6 +234,21 @@ deploy/compose.sh run --rm --no-deps -T api knowgate tokens issue --email <메�
 
 회수는 즉시 반영됩니다(api 재기동 불필요).
 
+### 사용자 분류 태그와 동료 공유
+
+사용자 태그는 `dev`, `design`, `manager`, `admin` 같은 분류 메타데이터입니다. `admin` 태그에도 관리자 권한이 없으며, 기존 토큰 `roles`·개발자 접근 정책·문서 ACL·검색 RLS·로그인 경로는 바뀌지 않습니다. 태그를 MCP 응답이나 외부 LLM 입력에 전달하지 않습니다. 동료에게는 이 서버의 `/login` 주소와 8장의 연결 방법을 안내하고, 각자 회사 메일로 본인 토큰을 발급받도록 합니다. 태그를 등록하거나 공용 토큰을 나누어 쓰는 방식으로 로그인을 대신하지 않습니다.
+
+`004_user_tags.sql`을 001~003 다음에 적용한 서버에서 운영자가 CLI로 관리합니다(적용은 별도 운영 작업). 기존 migration을 수정하거나 태그에 맞춰 ACL·토큰 역할을 바꾸지 않습니다. 앱 이미지와 인스턴스 프로필은 개인·회사에서 동일한 코드를 사용합니다.
+
+```bash
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags set --email alice@example.com --tags dev,design
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags list --email alice@example.com --json
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags list --tag dev --json
+deploy/compose.sh run --rm --no-deps -T api knowgate user-tags clear --email alice@example.com
+```
+
+`set`은 태그 전체를 원자적으로 교체하고 `clear`는 전체 삭제하며, 재실행은 멱등입니다. 이메일·slug는 공백 제거와 소문자화, 태그 중복 제거를 거칩니다(태그당 1~63자, 최대 32개, 빈 CSV 항목 거부). `list`는 이메일 또는 태그 하나로 조회하며 이메일 오름차순 기본 100명입니다. `--limit`(최대 1000)과 `--after-email <마지막-이메일>`로 이어서 조회합니다. tenant는 컨테이너 프로필의 `KNOWGATE_DEFAULT_TENANT`만 신뢰하고 모든 SQL에 필터를 적용합니다. 회사 모드의 이메일은 기존 허용 도메인 정책으로 검증합니다. 앱 롤에는 SELECT·INSERT·DELETE만 허용하고, PUBLIC·Supabase Data API 롤은 접근할 수 없습니다. 태그 목록도 운영용 분류 정보이므로 필요한 사람에게만 공유합니다.
+
 ### 7-2. 고정 토큰
 
 ```bash
@@ -347,7 +362,7 @@ deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c "select current
 deploy/apply-migrations.sh --env-file /etc/knowgate/restore.env --skip-app-password
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" -t documents <"$DUMP"
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" \
-  -t document_chunks -t query_traces -t eval_runs -t auth_api_tokens <"$DUMP"
+  -t document_chunks -t query_traces -t eval_runs -t auth_api_tokens -t user_tags <"$DUMP"
 deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c \
   "select (select count(*) from documents) docs, (select count(*) from document_chunks) chunks"
 exit
@@ -409,3 +424,34 @@ sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env psql -c "select pg_s
 | `apply-migrations.sh`가 `superuser·BYPASSRLS 롤의 멤버` 오류 | 오류에 표시된 **직접 받은 멤버십** 롤에 대해 관리자 접속으로 `REVOKE <그 롤> FROM knowgate_app` 뒤 다시 실행. 특권 롤을 다른 롤을 거쳐 받았으면 특권 롤이 아니라 직접 받은 롤을 끊어야 한다 |
 | `apply-migrations.sh`가 `한 트랜잭션으로 적용할 수 없는 문장` 오류 | 표시된 파일·줄의 `BEGIN`·`COMMIT`을 빼고, `CONCURRENTLY`·`VACUUM` 등은 마이그레이션 밖의 수동 절차로 옮긴다. 이때는 어떤 파일도 적용되지 않은 상태다 |
 | `pg_restore -d 값이 접속 URL의 DB 이름과 다릅니다` | `-d`에 `--env-file` URL 끝의 DB 이름을 그대로 쓴다. 다른 DB에 복원해야 하면 그 DB를 가리키는 env 파일을 따로 만든다 |
+
+## 회사 질의 평가
+
+회사용 PostgreSQL 마이그레이션을 적용하고 이메일 인증을 켠 토큰 모드에서 API를 재시작합니다. 기존 서버를 업그레이드할 때 `KNOWGATE_EVALUATION_ADMIN_EMAILS`는 초기 관리자 승계에 사용합니다. 관리자 이메일은 쉼표로 여러 개 지정할 수 있습니다. 가입자와 지정 관리자가 없는 새 회사에서는 최초 이메일 인증 가입자가 자동으로 관리자가 됩니다.
+
+```dotenv
+KNOWGATE_EVALUATION_ENABLED=true
+KNOWGATE_EVALUATION_ADMIN_EMAILS=<평가-관리자-이메일>
+```
+
+브라우저에서 서버의 `/evaluation`을 열고 회사 이메일을 인증합니다. 지정된 평가 관리자는 같은 회사 범위의 질의를, 일반 사용자는 본인 질의를 봅니다. 관리 권한은 사용자 역할 화면에서 부여한 `admin`으로 확인합니다. 이전 CLI 분류용 `admin` 태그는 관리 권한을 부여하지 않습니다. 관리자가 다른 사용자의 기록을 볼 때도 답변과 인용은 현재 열람 가능한 문서에 근거한 경우만 표시합니다. 각 평가자의 판정·사유·메모는 다른 평가자의 판정과 별도로 저장됩니다.
+
+기존 질의는 저장된 질문과 메타데이터만 표시합니다. 활성화 이후 MCP가 반환한 답변 본문과 인용 제목·문서 ID를 해당 질의에 저장합니다. 채팅 클라이언트가 반환 내용을 재서술한 최종 문장은 이 기록 범위 밖입니다. 세 회사 웹 화면의 브라우저 인증은 아래 보안 쿠키 정책을 사용합니다.
+
+### 관리자 홈
+
+`/admin`은 회사 질의 평가와 같은 이메일 인증과 현재 `admin` 역할을 사용합니다. 평가 관리자는 최근 7일 질의 수, 오답 신고가 남은 질의 수, 본인이 평가한 질의 수 및 열람 가능한 활성 문서의 워크스페이스별 현황을 확인할 수 있습니다. 문서 갱신일은 색인된 문서 레코드의 갱신일입니다.
+
+오답 신고와 미평가 링크는 같은 인증 세션에서 해당 조건으로 필터링한 질의 평가 화면을 엽니다. 일반 사용자는 `/evaluation`에서 본인 질의를 계속 평가할 수 있습니다.
+
+`/admin`의 **프로젝트 관리**에서 프로젝트를 추가하고 이름을 수정할 수 있습니다. 프로젝트를 선택한 다음 GitHub 저장소 주소와 용도를 등록하거나 수정합니다. 등록한 저장소 목록은 회사 범위에서 관리하며, GitHub 접근 권한과 MCP 문서 동기화 설정은 별도로 관리합니다.
+
+**프로젝트 담당자**에는 허용된 회사 이메일을 여러 개 지정할 수 있습니다. 담당자 배정은 분류 태그, 기존 문서 열람 권한, GitHub 권한과 독립적입니다. 직원 접근 관리에서는 회사 이메일의 접근 상태를 조회하고 비활성화하거나 다시 허용할 수 있습니다. 비활성화된 직원의 로그인과 기존 웹·MCP 요청은 차단됩니다. 다시 허용한 뒤에는 새 이메일 인증과 MCP 토큰이 필요합니다. 관리자를 비활성화하려면 사용자 역할 화면에서 `admin`을 먼저 해제하세요. 직원 접근 상태는 현재 관리자 화면에서 직접 변경합니다.
+
+**사용자 역할 관리**에서는 인증 가입자의 분류 역할과 `admin`을 관리합니다. 관리자를 여러 명 지정할 수 있습니다. 마지막 관리자의 역할을 해제하려면 다른 관리자를 먼저 지정하세요. 역할 변경은 다음 화면 요청부터 반영됩니다. 운영 전환 전에 발급된 개인 토큰의 이메일은 가입자 목록에 가져오고, 토큰 없이 화면만 이용한 기존 사용자는 다음 이메일 인증 시 추가합니다.
+
+### 브라우저 로그인 유지
+
+`/login`, `/evaluation`, `/admin`은 HTTPS에서 같은 `HttpOnly`, `Secure`, `SameSite=Lax` 쿠키를 사용합니다. 이메일 인증을 완료한 뒤 **최대 18시간** 동안 브라우저를 다시 열어도 로그인할 수 있습니다. 요청이나 화면 이동으로 만료가 연장되지 않으며, 서버는 18시간 경계에서 로그인 상태를 거부합니다. 만료된 세션은 이메일 인증으로 갱신합니다.
+
+`009_browser_sessions.sql`을 적용하면 회사 DB에 원문이 아닌 세션 해시, 인증·발급·만료·회수 시각을 저장합니다. 로그아웃은 현재 브라우저 세션을 회수하고, 직원 비활성화는 해당 직원의 모든 웹 세션을 회수합니다. 다시 허용해도 회수된 세션은 복구되지 않습니다. 세션 기록은 만료 30일 이후 새 브라우저 세션을 발급할 때 정리합니다. 새 MCP 토큰 발급은 별도 이메일 인증을 사용합니다.

@@ -52,7 +52,7 @@ API_ROLES = ("anon", "authenticated", "service_role")
 AUTH_TABLES = ("auth_login_codes", "auth_api_tokens", "auth_rate_events")
 SUPABASE_SEARCH_PATH = '"$user", public, extensions'
 ALL_TABLE_PRIVS = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
-ORDER = ("001_init.sql", "002_supabase_hardening.sql", "003_auth.sql")
+ORDER = ("001_init.sql", "002_supabase_hardening.sql", "003_auth.sql", "007_company_staff.sql", "008_company_members.sql", "009_browser_sessions.sql")
 IP = "198.51.100.20"
 
 
@@ -636,7 +636,7 @@ def test_redeem_is_atomic_and_send_failure_invalidates_code_on_postgres(live: Li
     try:
         # 토큰 저장이 실패하면(같은 해시) 코드 소모도 되돌려진다
         existing = ApiTokenRecord(
-            id=uuid4(), token_hash=f"dup-{tag}", email=f"dup-{tag}@example.com", roles=("dev_general",),
+            id=uuid4(), token_hash=f"dup-{tag}", email=f"redeem-{tag}@example.com", roles=("dev_general",),
             tenant_id="acme", label="", created_at=clock.now, expires_at=clock.now + timedelta(days=1),
         )
         store.insert_token(existing)
@@ -776,3 +776,47 @@ def test_http_self_service_token_management_on_postgres(live: LiveEnv) -> None:
         assert rows["n"] == 1
     finally:
         app.state.repo.close()
+
+
+def test_live_membership_migration_cli_and_employee_policy(live, capsys):
+    db = live.plain_db
+    with _admin(db) as conn:
+        _apply(conn, "011_membership.sql")
+        _apply(conn, "011_membership.sql")
+    cfg = _settings(live.app_url(db), knowgate_authz_mode="membership")
+    email = "scoped-member@example.com"
+    audit = ["--actor", "operator@example.com", "--reason", "Verify workspace membership"]
+    assert cli_main(["members", "add", "--email", email, *audit], settings=cfg) == 0
+    assert cli_main(["members", "grant", "--email", email, "--role", "dev", "--workspace", "lab", *audit],
+                    settings=cfg) == 0
+    capsys.readouterr()
+    assert cli_main(["members", "list", "--email", email], settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)[0]["grants"] == [{"role": "dev", "workspace_id": "lab"}]
+    sender = MemoryEmailSender()
+    service = build_email_auth_service(cfg, sender=sender)
+    try:
+        store = service.store
+        service.request_code(email, None)
+        token = service.verify(email, last_code(sender)).token
+        assert service.resolve_token(token).membership.grants[0].workspace_id == "lab"
+        service.request_code(email, None)
+        stale_code = last_code(sender)
+        verified = service.open_manage_session(email)
+        browser = service.open_browser_session(verified, None)
+        assert browser is not None
+        assert cli_main(["members", "suspend", "--email", email, *audit], settings=cfg) == 0
+        assert cli_main(["members", "reactivate", "--email", email, *audit], settings=cfg) == 0
+        assert service.resolve_token(token) is None
+        assert service.resolve_browser_session(browser.session) is None
+        assert service.resolve_manage_session(verified.session) is None
+        with pytest.raises(InvalidLoginCode):
+            service.verify(email, stale_code)
+
+        store.set_employee_disabled("acme", email, disabled=True, actor="operator@example.com", now=utc_now())
+        with pytest.raises(ValueError, match="employee access"):
+            service.issue_token(email)
+        store.set_employee_disabled("acme", email, disabled=False, actor="operator@example.com", now=utc_now())
+        new_token = service.issue_token(email).token
+        assert service.resolve_token(new_token) is not None
+    finally:
+        service.store.close()

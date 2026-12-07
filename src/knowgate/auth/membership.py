@@ -5,9 +5,10 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from threading import RLock
 from typing import Protocol
+from uuid import UUID
 
 from knowgate.auth.policy import ACCESS_ROLES, CAPABILITY_ROLES, is_allowed_email, normalize_email
-from knowgate.auth.store import InMemoryAuthStore
+from knowgate.auth.store import ApiTokenRecord, InMemoryAuthStore
 
 
 @dataclass(frozen=True, order=True)
@@ -22,11 +23,22 @@ class MembershipSnapshot:
     email: str
     status: str
     grants: tuple[RoleGrant, ...] = ()
+    revoked_before: datetime | None = None
+
+    def allows(self, authenticated_at: datetime) -> bool:
+        return self.status == "active" and (
+            self.revoked_before is None or authenticated_at > self.revoked_before
+        )
 
 
-def access_roles_for(snap: MembershipSnapshot, workspace_id: str | None) -> list[str]:
-    return sorted({g.role for g in snap.grants if snap.status == "active" and g.role in ACCESS_ROLES
-                   and (workspace_id is None or g.workspace_id in ("*", workspace_id))})
+def access_roles_for(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
+    return sorted({
+        grant.role
+        for grant in snap.grants
+        if snap.status == "active"
+        and grant.role in ACCESS_ROLES
+        and grant.workspace_id in ("*", workspace_id)
+    })
 
 
 def capabilities_for(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
@@ -34,7 +46,7 @@ def capabilities_for(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
                    and g.workspace_id in ("*", workspace_id)})
 
 
-def require_workspace(snap: MembershipSnapshot, workspace_id: str | None) -> list[str]:
+def require_workspace(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
     roles = access_roles_for(snap, workspace_id)
     if not roles:
         raise PermissionError("workspace access denied")
@@ -102,8 +114,8 @@ def event_for(c: MembershipChange, before: MembershipSnapshot | None,
 
 
 class MembershipStore(Protocol):
-    def insert_member_token(self, token) -> None: ...
-    def redeem_member_code(self, code_id, *, now: datetime, token) -> bool: ...
+    def insert_member_token(self, token: ApiTokenRecord) -> None: ...
+    def redeem_member_code(self, code_id: UUID, *, now: datetime, token: ApiTokenRecord) -> bool: ...
     def get(self, tenant_id: str, email: str) -> MembershipSnapshot | None: ...
     def apply_change(self, change: MembershipChange) -> dict: ...
     def list_members(self, tenant_id: str, *, email: str | None = None, limit: int = 1000) -> list: ...
@@ -167,6 +179,7 @@ class InMemoryMembershipStore:
             now = datetime.now(timezone.utc)
             revoked = 0
             if c.action == "suspend":
+                after = replace(after, revoked_before=now)
                 revoked = self._revoke(c.tenant_id, c.email, now)
             self._members[c.tenant_id, c.email] = after
             self._events.append(event_for(c, before, after, now))
@@ -217,16 +230,18 @@ class InMemoryMembershipStore:
             return count
 
 
-    def insert_member_token(self, token) -> None:
+    def insert_member_token(self, token: ApiTokenRecord) -> None:
         with self._lock:
             snap = self.get(token.tenant_id, token.email)
-            if snap is None or snap.status != "active":
+            if snap is None or not snap.allows(token.created_at):
                 raise ValueError("active membership required")
             self.auth_store.insert_token(token)
 
-    def redeem_member_code(self, code_id, *, now: datetime, token) -> bool:
+    def redeem_member_code(self, code_id: UUID, *, now: datetime, token: ApiTokenRecord) -> bool:
         with self._lock:
             snap = self.get(token.tenant_id, token.email)
-            if snap is None or snap.status != "active":
+            with self.auth_store._lock:
+                code = self.auth_store._codes.get(code_id)
+            if snap is None or code is None or not snap.allows(code.created_at):
                 return False
             return self.auth_store.redeem_code(code_id, now=now, token=token)

@@ -90,10 +90,12 @@ def collect_runtime_violations(cfg: Settings, env: Mapping[str, str] | None = No
     if cfg.knowgate_authz_mode == "membership":
         if cfg.knowgate_auth_mode != "token":
             violations.append("membership requires KNOWGATE_AUTH_MODE=token")
-        if cfg.knowgate_auth_token_roles:
+        if cfg.knowgate_auth_token_roles.strip():
             violations.append("membership requires empty KNOWGATE_AUTH_TOKEN_ROLES")
-        if is_server and (not cfg.knowgate_auth_email_enabled or cfg.knowgate_storage_backend != "postgres"):
-            violations.append("server membership requires email auth and postgres")
+        if not cfg.knowgate_auth_email_enabled:
+            violations.append("membership requires email auth")
+        if is_server and cfg.knowgate_storage_backend != "postgres":
+            violations.append("server membership requires postgres")
         try:
             tokens = json.loads(cfg.knowgate_api_tokens.strip() or "{}")
             if not isinstance(tokens, dict) or any(not isinstance(b, dict) or

@@ -695,3 +695,83 @@ def test_cli_tokens_argument_validation(cli_store: InMemoryAuthStore) -> None:
 def test_cli_tokens_require_postgres_backend(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli_main(["tokens", "list"], settings=_settings()) == 2
     assert "postgres" in capsys.readouterr().err
+
+
+def test_membership_roles_follow_the_workspace_in_rest_and_mcp():
+    from knowgate.auth.membership import MembershipService
+
+    env = _Env(knowgate_authz_mode="membership")
+    membership = MembershipService(env.service.membership_store, env.service.policy.allowed_domains)
+    change = dict(tenant_id="acme", email="alice@example.com", actor="ops@example.com", reason="test policy")
+    membership.change(action="add", **change)
+    membership.change(action="grant", roles=("dev",), workspace_id="main", **change)
+    membership.change(action="grant", roles=("design",), workspace_id="lab", **change)
+    for workspace in ("main", "lab", "archive"):
+        for role in ("dev", "design"):
+            env.app.state.knowledge_service.ingest_document(DocumentCreateRequest(
+                title=f"{workspace}-{role}", content=f"Document for {role}", tenant_id="acme",
+                workspace_id=workspace, tier=KnowledgeTier.GROUP, allowed_roles=[role],
+            ))
+    headers = _bearer(env.login()["token"])
+    for workspace, role in (("main", "dev"), ("lab", "design")):
+        response = env.client.get("/api/v1/documents", params={"workspace_id": workspace}, headers=headers)
+        assert response.status_code == 200
+        assert [doc["title"] for doc in response.json() if doc["tier"] == "group"] == [f"{workspace}-{role}"]
+        payload = _list_docs_rpc()
+        payload["params"]["arguments"]["workspace_id"] = workspace
+        result = env.client.post("/mcp", json=payload, headers=headers).json()["result"]
+        assert not result["isError"]
+        assert [doc["title"] for doc in json.loads(result["content"][0]["text"])["documents"]
+                if doc["tier"] == "group"] == [f"{workspace}-{role}"]
+
+    assert env.client.post("/api/v1/ask", json={"workspace_id": "archive", "query": "Find the guide"},
+                           headers=headers).status_code == 403
+    assert env.client.get("/api/v1/documents", params={"workspace_id": "archive"}, headers=headers).status_code == 403
+    payload = _list_docs_rpc()
+    payload["params"]["arguments"]["workspace_id"] = "archive"
+    assert env.client.post("/mcp", json=payload, headers=headers).json()["result"]["isError"]
+
+    created = env.client.post("/api/v1/documents", json={
+        "title": "My note", "content": "My workspace note", "workspace_id": "lab", "tier": "personal",
+    }, headers=headers)
+    assert created.status_code == 200, created.text
+    doc_id = created.json()["document"]["id"]
+    answer = env.client.post("/api/v1/ask", json={"workspace_id": "lab", "query": "Find the guide"}, headers=headers)
+    assert answer.status_code == 200
+    trace_id = answer.json()["trace_id"]
+    membership.change(action="revoke", roles=("design",), workspace_id="lab", **change)
+    assert env.client.patch(f"/api/v1/documents/{doc_id}", json={"title": "Updated"}, headers=headers).status_code == 403
+    assert env.client.get(f"/api/v1/traces/{trace_id}", headers=headers).status_code == 403
+    assert env.client.post(f"/api/v1/traces/{trace_id}/feedback", json={"feedback": "down"},
+                           headers=headers).status_code == 403
+    assert env.client.get("/api/v1/documents", headers=headers).status_code == 200
+
+
+def test_stdio_membership_uses_scope_and_reloads_grants(monkeypatch):
+    from knowgate.auth.membership import MembershipService
+    from knowgate.mcp.server import run_stdio
+
+    env = _Env(knowgate_authz_mode="membership")
+    membership = MembershipService(env.service.membership_store, env.service.policy.allowed_domains)
+    change = dict(tenant_id="acme", email="alice@example.com", actor="ops@example.com", reason="test policy")
+    membership.change(action="add", **change)
+    membership.change(action="grant", roles=("dev",), workspace_id="main", **change)
+    token = env.login()["token"]
+    monkeypatch.setenv("KNOWGATE_STDIO_TOKEN", token)
+
+    def requests():
+        yield json.dumps(_list_docs_rpc())
+        membership.change(action="revoke", roles=("dev",), workspace_id="main", **change)
+        yield json.dumps(_list_docs_rpc())
+
+    stdout = io.StringIO()
+    with patch("knowgate.config.get_settings", return_value=env.cfg), patch(
+        "knowgate.api.app.create_app", return_value=env.app
+    ), patch("knowgate.auth.factory.resolve_token_once", return_value=env.service.resolve_token(token)), patch(
+        "knowgate.auth.factory.build_token_resolver", return_value=env.service
+    ), patch("sys.stdin", requests()), patch("sys.stdout", stdout):
+        run_stdio()
+
+    before, after = [json.loads(line)["result"] for line in stdout.getvalue().splitlines()]
+    assert not before["isError"]
+    assert after["isError"]

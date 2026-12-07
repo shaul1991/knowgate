@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>KnowGate 평가 · $case_id</title>
+  <style>
+    :root { color-scheme: light; --ink:#182524; --muted:#4d625f; --line:#d9e3df; --paper:#fff; --canvas:#f2f6f4; --accent:#13594c; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--canvas); color:var(--ink); font-family:system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif; line-height:1.6; }
+    a { color:var(--accent); text-underline-offset:.2em; }
+    a:focus-visible, button:focus-visible, select:focus-visible, textarea:focus-visible { outline:3px solid #1c8971; outline-offset:3px; }
+    .layout { display:grid; grid-template-columns:230px minmax(0,1fr); max-width:1280px; min-height:100vh; margin:auto; }
+    aside { padding:32px 21px; border-right:1px solid var(--line); }
+    aside h2 { font-size:.86rem; margin:25px 0 10px; }
+    .brand { display:flex; align-items:center; gap:9px; font-size:1rem; font-weight:750; letter-spacing:-.02em; }
+    .brand::before { content:""; width:.76rem; height:.76rem; border:3px solid var(--accent); border-radius:4px; }
+    nav { display:grid; gap:6px; }
+    nav a { display:grid; gap:4px; line-height:1.4; text-decoration:none; padding:11px; border:1px solid transparent; border-radius:8px; overflow-wrap:anywhere; }
+    nav a[aria-current] { background:#e1efea; border-color:#bdd8cc; }
+    nav a span:first-child { font:650 .76rem ui-monospace,monospace; }
+    nav a span:last-child { font-size:.88rem; }
+    main { padding:36px clamp(16px,4vw,52px) 46px; min-width:0; }
+    h1,h2,h3,p,dl { margin:0; }
+    h1 { font-size:clamp(1.5rem,3vw,2.15rem); letter-spacing:-.04em; line-height:1.3; margin:8px 0 16px; overflow-wrap:anywhere; }
+    .case-id { color:var(--accent); font:700 .8rem ui-monospace,monospace; }
+    .case-meta { display:flex; flex-wrap:wrap; gap:8px 30px; font-size:.9rem; }
+    .case-meta div { display:flex; gap:.55rem; flex-wrap:wrap; }
+    dt { color:var(--muted); } dd { margin:0; font-weight:650; overflow-wrap:anywhere; }
+    .expected { margin:24px 0 28px; padding:14px 18px; background:#e8f1ec; border-left:3px solid #5b9d86; border-radius:0 8px 8px 0; }
+    .expected h2 { font-size:.92rem; margin-bottom:4px; }
+    .expected p { white-space:pre-wrap; }
+    .section-title { font-size:1.15rem; margin-bottom:12px; }
+    .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,310px),1fr)); gap:14px; }
+    .observation { display:flex; flex-direction:column; padding:18px; border:1px solid var(--line); border-radius:11px; background:var(--paper); overflow-wrap:anywhere; }
+    .observation-header { display:flex; flex-wrap:wrap; align-items:baseline; gap:5px 13px; justify-content:space-between; }
+    h3 { font-size:1.02rem; }
+    .status { color:var(--accent); background:#e8f1ec; padding:2px 8px; border-radius:5px; font-size:.75rem; font-weight:700; }
+    .baseline { margin:5px 0 11px; color:var(--muted); font-size:.85rem; }
+    .summary,.evidence { white-space:pre-wrap; }
+    .evidence { margin-top:10px; color:var(--muted); font-size:.86rem; }
+    form { margin-top:auto; padding-top:18px; }
+    .fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    label { display:block; margin-bottom:4px; font-size:.86rem; font-weight:700; }
+    select,textarea { width:100%; min-height:41px; color:inherit; font:inherit; border:1px solid #a9bbb5; background:#fff; border-radius:6px; padding:7px; }
+    textarea { resize:vertical; display:block; }
+    form > label { margin-top:9px; }
+    .optional { color:var(--muted); font-weight:400; }
+    .actions { display:flex; flex-wrap:wrap; align-items:center; margin-top:12px; gap:8px 14px; }
+    button { font:inherit; font-weight:680; color:#fff; background:var(--accent); padding:7px 14px; border:1px solid var(--accent); border-radius:6px; cursor:pointer; }
+    button:hover { background:#0d453b; }
+    .saved { font-size:.86rem; color:var(--accent); }
+    @media (max-width:680px) {
+      .layout { grid-template-columns:1fr; }
+      aside { border-right:0; border-bottom:1px solid var(--line); padding:16px; }
+      aside h2 { margin:10px 0 6px; }
+      main { padding-top:24px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside>
+      <p class="brand">KnowGate 평가</p>
+      <h2 id="case-list">평가 사례</h2>
+      <nav aria-labelledby="case-list">$navigation</nav>
+    </aside>
+    <main>
+      <p class="case-id">$case_id</p>
+      <h1>$query</h1>
+      <dl class="case-meta">
+        <div><dt>기대 출처</dt><dd>$target</dd></div>
+        <div><dt>질의 범위</dt><dd>$workspace</dd></div>
+      </dl>
+      <section class="expected" aria-labelledby="expected-title">
+        <h2 id="expected-title">통과 기준</h2>
+        <p>$expected</p>
+      </section>
+      <section aria-labelledby="observations-title">
+        <h2 class="section-title" id="observations-title">답변 평가</h2>
+        <div class="cards">$cards</div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

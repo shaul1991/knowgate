@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -82,6 +83,14 @@ def _origin_of(url: str) -> str | None:
     return f"{parts.scheme}://{parts.netloc}".lower()
 
 
+BROWSER_SESSION_COOKIE = "__Host-knowgate-session"
+BROWSER_REQUEST_HEADER = "x-knowgate-browser"
+
+
+def _browser_request(request: Request) -> bool:
+    return request.headers.get(BROWSER_REQUEST_HEADER) == "1"
+
+
 def _cross_site_rejection(request: Request, allowed_origin: str | None) -> Response | None:
     """다른 사이트에서 보낸 요청이면 403 응답을 돌려준다(CSRF 방어, FastAPI 기본 동작에 기대지 않는다).
 
@@ -90,6 +99,8 @@ def _cross_site_rejection(request: Request, allowed_origin: str | None) -> Respo
     - Origin이 있으면 KNOWGATE_PUBLIC_BASE_URL의 출처나 요청 Host와 같아야 한다
     Origin·Sec-Fetch-Site를 보내지 않는 CLI 클라이언트는 그대로 통과한다.
     """
+    if BROWSER_SESSION_COOKIE in request.cookies and not request.headers.get("authorization") and not _browser_request(request):
+        return _json_error(403, "browser request header required")
     content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if content_type != "application/json":
         return _json_error(415, "content type must be application/json")
@@ -147,6 +158,12 @@ def _bearer(request: Request) -> str | None:
     return value[len("Bearer "):].strip() if value.startswith("Bearer ") else None
 
 
+def resolve_web_session(service: EmailAuthService, request: Request) -> ManageSession | None:
+    if "authorization" in request.headers:
+        return service.resolve_manage_session(_bearer(request))
+    return service.resolve_browser_session(request.cookies.get(BROWSER_SESSION_COOKIE))
+
+
 def _field(payload: dict[str, Any] | object, name: str) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -155,7 +172,7 @@ def _field(payload: dict[str, Any] | object, name: str) -> str | None:
 
 
 def render_login_html(
-    *, public_base_url: str, mcp_server_name: str, code_ttl_minutes: int, token_ttl_days: int, manage_minutes: int
+    *, public_base_url: str, mcp_server_name: str, code_ttl_minutes: int, token_ttl_days: int
 ) -> str:
     base = html.escape(public_base_url.rstrip("/"), quote=True)
     name = html.escape(mcp_server_name, quote=True)
@@ -239,7 +256,7 @@ def render_login_html(
   <section id="step-manage" hidden>
     <h2>내 토큰</h2>
     <p class="hint">이메일 <strong id="manage-email"></strong>로 발급된 토큰입니다. 토큰 원문은 서버에 저장하지 않아 다시 볼 수 없습니다.
-      이 관리 화면은 인증 뒤 {manage_minutes}분(<span id="manage-expires"></span>까지) 동안 쓸 수 있습니다.</p>
+      로그인은 <span id="manage-expires"></span>에 만료됩니다.</p>
     <div class="table-wrap">
       <table>
         <thead><tr><th>상태</th><th>메모</th><th>발급</th><th>만료</th><th>마지막 사용</th><th></th></tr></thead>
@@ -250,6 +267,8 @@ def render_login_html(
     <div class="actions">
       <button type="button" id="revoke-all" class="danger">사용 중인 토큰 모두 회수</button>
       <button type="button" id="refresh" class="link">새로 고침</button>
+      <button type="button" id="reauth-token" class="secondary">새 MCP 토큰 발급</button>
+      <button type="button" id="logout" class="secondary">로그아웃</button>
     </div>
   </section>
 
@@ -324,7 +343,9 @@ LOGIN_JS = r"""(function () {
   var codeInput = document.getElementById("code");
   var formCode = document.getElementById("form-code");
   var currentEmail = "";
-  var session = "";
+  var loggedIn = false;
+  var expiryTimer;
+  var sessionVersion = 0;
   var currentTokenId = "";
   var STATUS = { active: "사용 중", expired: "만료", revoked: "회수됨" };
 
@@ -335,9 +356,8 @@ LOGIN_JS = r"""(function () {
   function setBusy(root, busy) {
     Array.prototype.forEach.call(root.querySelectorAll("button, input"), function (el) { el.disabled = busy; });
   }
-  function post(path, body, bearer) {
-    var headers = { "Content-Type": "application/json", "Accept": "application/json" };
-    if (bearer) { headers["Authorization"] = "Bearer " + bearer; }
+  function post(path, body) {
+    var headers = { "Content-Type": "application/json", "Accept": "application/json", "X-KnowGate-Browser": "1" };
     return fetch(path, {
       method: "POST", headers: headers, body: JSON.stringify(body || {}),
       credentials: "same-origin", cache: "no-store"
@@ -383,7 +403,7 @@ LOGIN_JS = r"""(function () {
     var code = codeInput.value.replace(/\s+/g, "");
     if (!/^[0-9]{6}$/.test(code)) { say("6자리 숫자 코드를 입력하세요."); return; }
     setBusy(formCode, true); say("");
-    post("auth/login/verify", { email: currentEmail, code: code, purpose: purpose }).then(function (res) {
+    post("auth/login/verify", { email: currentEmail, code: code, purpose: purpose, browser: true }).then(function (res) {
       if (res.status === 429) { say("시도가 너무 많습니다. 잠시 후 다시 시도하세요."); return null; }
       if (res.status !== 200) {
         say("코드가 올바르지 않거나 만료되었습니다. 다시 확인하거나 새 코드를 받으세요.");
@@ -391,12 +411,9 @@ LOGIN_JS = r"""(function () {
       }
       return res.json();
     }).then(function (data) {
-      if (!data || !data.session) { return; }
+      if (!data) { return; }
       codeInput.value = "";
-      session = data.session;
-      setBusy(stepManage, false);  // 이전 세션이 만료되며 잠긴 관리 버튼을 다시 연다
-      document.getElementById("manage-email").textContent = data.email || currentEmail;
-      document.getElementById("manage-expires").textContent = fmt(data.session_expires_at);
+      useSession(data);
       if (data.token) {
         currentTokenId = data.token_id || "";
         showToken(data);
@@ -437,23 +454,34 @@ LOGIN_JS = r"""(function () {
       'agy mcp add --type http --header "' + header + '" ' + name + " " + mcpUrl;
   }
 
+  function useSession(data) {
+    loggedIn = true;
+    sessionVersion += 1;
+    currentEmail = data.email;
+    setBusy(stepManage, false);
+    document.getElementById("manage-email").textContent = data.email;
+    document.getElementById("manage-expires").textContent = fmt(data.session_expires_at);
+    clearTimeout(expiryTimer);
+    expiryTimer = setTimeout(sessionExpired, data.session_remaining_ms);
+  }
   function sessionExpired() {
-    session = "";
-    // 방금 받은 토큰을 아직 복사하지 않았을 수 있으므로 토큰 화면은 남기고 관리 화면만 닫는다
-    var keep = [stepEmail];
-    if (!stepToken.hidden) { keep.unshift(stepToken); }
-    show(keep);
-    say("관리 시간이 지났습니다. 토큰을 관리하려면 이메일 인증을 다시 하세요.");
+    loggedIn = false;
+    sessionVersion += 1;
+    clearTimeout(expiryTimer);
+    clearDisplayedToken();
+    show([stepEmail]);
+    say("로그인이 만료됐습니다. 이메일 인증을 다시 하세요.");
   }
 
   function loadTokens() {
-    if (!session) { return; }
-    post("auth/tokens/list", {}, session).then(function (res) {
+    if (!loggedIn) { return; }
+    var version = sessionVersion;
+    post("auth/tokens/list", {}).then(function (res) {
       if (res.status === 401) { sessionExpired(); return null; }
       if (res.status !== 200) { say("토큰 목록을 불러오지 못했습니다."); return null; }
       return res.json();
     }).then(function (data) {
-      if (data) { renderTokens(data.tokens || []); }
+      if (data && version === sessionVersion) { renderTokens(data.tokens || []); }
     }).catch(function () { say("서버에 연결하지 못했습니다."); });
   }
 
@@ -501,7 +529,7 @@ LOGIN_JS = r"""(function () {
     if (includesCurrent) { text += "\n(방금 발급한 토큰도 회수됩니다.)"; }
     if (!window.confirm(text)) { return; }
     setBusy(stepManage, true); say("");
-    post("auth/tokens/revoke", body, session).then(function (res) {
+    post("auth/tokens/revoke", body).then(function (res) {
       if (res.status === 401) { sessionExpired(); return null; }
       if (res.status !== 200) { say("회수하지 못했습니다. 잠시 후 다시 시도하세요."); return null; }
       return res.json();
@@ -509,13 +537,53 @@ LOGIN_JS = r"""(function () {
       if (data) { say("토큰 " + data.revoked + "개를 회수했습니다.", true); loadTokens(); }
     }).catch(function () {
       say("서버에 연결하지 못했습니다.");
-    }).then(function () { if (session) { setBusy(stepManage, false); } });
+    }).then(function () { if (loggedIn) { setBusy(stepManage, false); } });
   }
 
   document.getElementById("revoke-all").addEventListener("click", function () {
     revoke({ all: true }, currentTokenId !== "");
   });
   document.getElementById("refresh").addEventListener("click", function () { say(""); loadTokens(); });
+
+  document.getElementById("reauth-token").addEventListener("click", function () {
+    emailInput.value = currentEmail;
+    show([stepEmail]);
+    say("새 토큰을 발급하려면 이메일 인증을 진행하세요.");
+    emailInput.focus();
+  });
+  function clearDisplayedToken() {
+    currentTokenId = "";
+    document.getElementById("token-value").textContent = "";
+    ["cmd-read", "cmd-claude", "cmd-claude-remove", "cmd-codex", "cmd-agy"].forEach(function (id) {
+      document.getElementById(id).textContent = "";
+    });
+    document.getElementById("tokens-body").replaceChildren();
+  }
+  document.getElementById("logout").addEventListener("click", function () {
+    setBusy(stepManage, true);
+    post("auth/browser/logout", {}).then(function (res) {
+      if (!res.ok) { throw new Error("logout"); }
+      loggedIn = false;
+      sessionVersion += 1;
+      currentEmail = "";
+      emailInput.value = "";
+      clearTimeout(expiryTimer);
+      clearDisplayedToken();
+      show([stepEmail]);
+      say("로그아웃했습니다.", true);
+    }).catch(function () {
+      say("로그아웃하지 못했습니다. 다시 시도하세요.");
+    }).then(function () { setBusy(stepManage, false); });
+  });
+
+  fetch("auth/browser/session", {credentials: "same-origin", cache: "no-store"}).then(function (res) {
+    return res.ok ? res.json() : null;
+  }).then(function (data) {
+    if (!data || !data.authenticated || sessionVersion) { return; }
+    useSession(data);
+    show([stepManage]);
+    loadTokens();
+  }).catch(function () { /* 이메일 로그인 화면을 유지한다. */ });
 
   Array.prototype.forEach.call(document.querySelectorAll("button.copy"), function (btn) {
     btn.addEventListener("click", function () {
@@ -538,6 +606,7 @@ def register_email_auth_routes(
     *,
     public_base_url: str,
     mcp_server_name: str,
+    register_verified: Callable[[str, datetime], bool] | None = None,
 ) -> None:
     code_ttl_minutes = max(1, int(service.policy.code_ttl.total_seconds() // 60))
     token_ttl_days = max(1, service.policy.token_ttl.days)
@@ -546,7 +615,6 @@ def register_email_auth_routes(
         mcp_server_name=mcp_server_name,
         code_ttl_minutes=code_ttl_minutes,
         token_ttl_days=token_ttl_days,
-        manage_minutes=max(1, int(service.MANAGE_SESSION_TTL.total_seconds() // 60)),
     )
 
     @app.get("/login", include_in_schema=False)
@@ -586,6 +654,9 @@ def register_email_auth_routes(
         payload = await _read_json_object(request)
         email, code, ip = _field(payload, "email"), _field(payload, "code"), _client_ip(request)
         manage_only = _field(payload, "purpose") == "manage"
+        browser = isinstance(payload, dict) and payload.get("browser") is True
+        if browser and not _browser_request(request):
+            return _json_error(403, "browser request header required")
         try:
             if manage_only:
                 managed = await run_in_threadpool(service.verify_for_management, email, code, ip)
@@ -600,19 +671,64 @@ def register_email_auth_routes(
             content = {"email": managed.email}
         else:
             # 토큰을 받은 화면에서 바로 본인 토큰도 관리할 수 있게 관리 세션을 함께 준다
-            managed = service.open_manage_session(issued.email)
+            managed = service.open_manage_session(
+                issued.email, now=issued.record.created_at, authenticated_at=issued.record.created_at,
+            )
             content = {
                 "token": issued.token,
                 "token_id": str(issued.record.id),
                 "expires_at": issued.expires_at.isoformat(),
                 "email": issued.email,
             }
-        content["session"] = managed.session
-        content["session_expires_at"] = managed.expires_at.isoformat()
-        return _secure(JSONResponse(status_code=200, content=content))
+        if register_verified is not None:
+            registered = await run_in_threadpool(register_verified, managed.email, managed.authenticated_at)
+            if not registered:
+                return _json_error(400, INVALID_CODE_MESSAGE)
+        if not browser:
+            content["session"] = managed.session
+            content["session_expires_at"] = managed.expires_at.isoformat()
+            return _secure(JSONResponse(content=content))
+
+        browser_session = await run_in_threadpool(
+            service.open_browser_session, managed, request.cookies.get(BROWSER_SESSION_COOKIE),
+        )
+        if browser_session is None:
+            return _json_error(400, INVALID_CODE_MESSAGE)
+        remaining = max(0, int((browser_session.expires_at - service.now()).total_seconds() * 1000))
+        content["session_expires_at"] = browser_session.expires_at.isoformat()
+        content["session_remaining_ms"] = remaining
+        response = _secure(JSONResponse(content=content))
+        response.set_cookie(
+            BROWSER_SESSION_COOKIE, browser_session.session,
+            max_age=remaining // 1000,
+            path="/", secure=True, httponly=True, samesite="lax",
+        )
+        return response
+
+    @app.get("/auth/browser/session", include_in_schema=False)
+    def browser_status(request: Request) -> Response:
+        managed = service.resolve_browser_session(request.cookies.get(BROWSER_SESSION_COOKIE))
+        if managed is None:
+            return _secure(JSONResponse({"authenticated": False}))
+        return _secure(JSONResponse({
+            "authenticated": True, "email": managed.email, "session_expires_at": managed.expires_at.isoformat(),
+            "session_remaining_ms": max(0, int((managed.expires_at - service.now()).total_seconds() * 1000)),
+        }))
+
+    @app.post("/auth/browser/logout", include_in_schema=False)
+    async def browser_logout(request: Request) -> Response:
+        rejected = _cross_site_rejection(request, allowed_origin)
+        if rejected is not None:
+            return rejected
+        if not _browser_request(request):
+            return _json_error(403, "browser request header required")
+        await run_in_threadpool(service.revoke_browser_session, request.cookies.get(BROWSER_SESSION_COOKIE))
+        response = _secure(JSONResponse({"authenticated": False}))
+        response.delete_cookie(BROWSER_SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+        return response
 
     def _manage_session(request: Request) -> ManageSession | None:
-        return service.resolve_manage_session(_bearer(request))
+        return resolve_web_session(service, request)
 
     _SESSION_REQUIRED = {"WWW-Authenticate": 'Bearer realm="knowgate-manage"'}
 
@@ -621,7 +737,7 @@ def register_email_auth_routes(
         rejected = _cross_site_rejection(request, allowed_origin)
         if rejected is not None:
             return rejected
-        managed = _manage_session(request)
+        managed = await run_in_threadpool(_manage_session, request)
         if managed is None:
             return _json_error(401, "management session required", _SESSION_REQUIRED)
         rows = await run_in_threadpool(service.list_own_tokens, managed)
@@ -634,7 +750,7 @@ def register_email_auth_routes(
         rejected = _cross_site_rejection(request, allowed_origin)
         if rejected is not None:
             return rejected
-        managed = _manage_session(request)
+        managed = await run_in_threadpool(_manage_session, request)
         if managed is None:
             return _json_error(401, "management session required", _SESSION_REQUIRED)
         payload = await _read_json_object(request)

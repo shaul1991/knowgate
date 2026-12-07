@@ -90,6 +90,9 @@ class Settings(BaseSettings):
     # 켜면 GET /login에서 허용 도메인 이메일로 6자리 코드를 받아 개인 API 토큰(kg_...)을 발급한다.
     # 발급 토큰은 정적 토큰(KNOWGATE_API_TOKENS)과 같은 Authorization: Bearer 헤더로 쓴다.
     knowgate_auth_email_enabled: bool = False
+    # Web 평가는 로그인 계정을 사용한다. 이 이메일만 회사 전체 기록을 검토할 수 있다.
+    knowgate_evaluation_enabled: bool = False
+    knowgate_evaluation_admin_emails: str = ""
     # 허용 도메인(쉼표 구분). 정확히 일치·대소문자 무시, 하위 도메인은 따로 적어야 허용된다.
     knowgate_auth_email_domains: str = ""
     knowgate_auth_token_ttl_days: int = Field(default=90, ge=1, le=365)

@@ -4,8 +4,9 @@ import argparse
 import json
 import sys
 from collections import Counter
+from dataclasses import asdict
 from datetime import datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import psycopg
@@ -15,7 +16,8 @@ from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import MAX_PURGE_OLDER_THAN_DAYS, PostgresKnowledgeRepository
-from knowgate.auth.policy import ADMIN_ROLE, is_allowed_email, normalize_email, parse_roles
+from knowgate.auth.membership import MembershipService
+from knowgate.auth.policy import ADMIN_ROLE, is_allowed_email, normalize_email, parse_domains, parse_roles
 from knowgate.auth.service import utc_now
 from knowgate.auth.store import ApiTokenRecord, AuthStore
 from knowgate.config import Settings, get_settings
@@ -23,6 +25,10 @@ from knowgate.domain.models import KnowledgeTier
 from knowgate.services.folder_sync import sync_markdown_folder
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.user_tags import normalize_tag, normalize_tags
+
+if TYPE_CHECKING:
+    from knowgate.auth.postgres_store import PostgresAuthStore
 
 
 def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassifier]:
@@ -95,6 +101,20 @@ def _email_arg(raw: str) -> str:
     if email is None:
         raise argparse.ArgumentTypeError(f"이메일 주소 형식이 아닙니다: {raw}")
     return email
+
+
+def _tag_arg(raw: str) -> str:
+    try:
+        return normalize_tag(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _tags_arg(raw: str) -> tuple[str, ...]:
+    try:
+        return normalize_tags(raw.split(","))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
@@ -203,6 +223,42 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     )
     p_tissue.add_argument("--label", default="cli-issued", help="토큰 메모 (기본: cli-issued)")
     p_tissue.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력(토큰 포함)")
+
+    p_tags = sub.add_parser("user-tags", help="사용자 분류 태그 관리 (권한·문서 ACL과 무관, postgres 전용)")
+    tags_sub = p_tags.add_subparsers(dest="tags_command", required=True)
+    p_set = tags_sub.add_parser("set", help="이메일의 태그 전체를 교체")
+    p_set.add_argument("--email", type=_email_arg, required=True)
+    p_set.add_argument("--tags", type=_tags_arg, required=True, help="쉼표 구분 slug (예: dev,design)")
+    p_list = tags_sub.add_parser("list", help="이메일 또는 태그로 조회")
+    tags_target = p_list.add_mutually_exclusive_group(required=True)
+    tags_target.add_argument("--email", type=_email_arg)
+    tags_target.add_argument("--tag", type=_tag_arg)
+    p_list.add_argument("--limit", type=int, default=100, help="최대 사용자 수 (1~1000, 기본 100)")
+    p_list.add_argument("--after-email", type=_email_arg, help="이 이메일 다음부터 조회 (이메일 오름차순)")
+    p_clear = tags_sub.add_parser("clear", help="이메일의 분류 태그 전체 삭제")
+    p_clear.add_argument("--email", type=_email_arg, required=True)
+    for p in (p_set, p_list, p_clear):
+        p.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    members = sub.add_parser("members", help="워크스페이스 멤버십과 역할 관리 (postgres 전용)")
+    member_commands = members.add_subparsers(dest="members_command", required=True)
+    for action in ("add", "grant", "revoke", "suspend", "reactivate", "bootstrap-admin"):
+        command = member_commands.add_parser(action)
+        command.add_argument("--email", type=_email_arg, required=True)
+        command.add_argument("--actor", type=_email_arg, required=True)
+        command.add_argument("--reason", required=True)
+        if action in ("grant", "revoke"):
+            command.add_argument("--role", required=True)
+            command.add_argument("--workspace", required=True, help="워크스페이스 ID 또는 테넌트 전체 (*)")
+        if action in ("grant", "revoke", "suspend", "reactivate"):
+            command.add_argument("--break-glass", action="store_true")
+    for action in ("list", "audit"):
+        command = member_commands.add_parser(action)
+        command.add_argument("--email", type=_email_arg)
+    member_commands.add_parser("import-preview", help="활성 토큰의 이메일과 기존 역할을 조회")
+    revoke_non_members = member_commands.add_parser("revoke-non-members", help="활성 멤버십이 없는 이메일의 토큰 회수")
+    revoke_non_members.add_argument("--actor", type=_email_arg, required=True)
+    revoke_non_members.add_argument("--reason", required=True)
 
     return parser
 
@@ -319,11 +375,11 @@ class _CliError(RuntimeError):
     """사용자에게 한 줄로 알리고 종료 코드 2로 끝낼 오류."""
 
 
-def _build_auth_store(cfg: Settings) -> AuthStore:
-    """tokens 명령용 저장소. memory 백엔드는 프로세스마다 비어 있어 의미가 없으므로 거부한다."""
+def _build_auth_store(cfg: Settings, *, command: str = "tokens") -> PostgresAuthStore:
+    """운영 CLI용 auth 저장소와 풀. 영속 저장이 필요한 명령이므로 memory 백엔드는 거부한다."""
     if str(cfg.knowgate_storage_backend).strip().lower() != "postgres":
         raise _CliError(
-            "tokens 명령은 postgres 백엔드(KNOWGATE_STORAGE_BACKEND=postgres)에서만 쓸 수 있습니다. "
+            f"{command} 명령은 postgres 백엔드(KNOWGATE_STORAGE_BACKEND=postgres)에서만 쓸 수 있습니다. "
             "memory 백엔드의 토큰은 서버 프로세스 안에만 있습니다."
         )
     from knowgate.auth.postgres_store import PostgresAuthStore
@@ -447,6 +503,83 @@ def _run_tokens(args: argparse.Namespace, cfg: Settings) -> int:
         store.close()
 
 
+def _run_user_tags(args: argparse.Namespace, cfg: Settings) -> int:
+    store = None
+    try:
+        email = getattr(args, "email", None)
+        if cfg.knowgate_deployment == "server" and email is not None:
+            if not is_allowed_email(email, parse_domains(cfg.knowgate_auth_email_domains)):
+                raise _CliError("허용 도메인(KNOWGATE_AUTH_EMAIL_DOMAINS)이 아닌 이메일입니다")
+        if args.tags_command == "list" and not 1 <= args.limit <= 1000:
+            raise _CliError("--limit은 1~1000이어야 합니다")
+        store = _build_auth_store(cfg, command="user-tags")
+        store.open()
+        tenant = cfg.knowgate_default_tenant
+        if args.tags_command == "list":
+            result = store.list_user_tags(
+                tenant, email=args.email, tag=args.tag, limit=args.limit, after_email=args.after_email,
+            )
+        else:
+            tags = args.tags if args.tags_command == "set" else ()
+            saved = store.set_user_tags(tenant, args.email, tags)
+            result = {"tenant_id": tenant, "email": args.email, "tags": list(saved)}
+        if args.as_json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            rows = result if isinstance(result, list) else [result]
+            if not rows:
+                print("사용자 태그 없음")
+            for row in rows:
+                print(f"{row['email']}  tags={','.join(row['tags']) or '-'}  tenant={row['tenant_id']}")
+        return 0
+    except psycopg.errors.UndefinedTable:
+        print("ERROR: 태그 테이블이 없습니다. db/migrations/004_user_tags.sql을 관리자 계정으로 적용하세요.", file=sys.stderr)
+        return 2
+    except (RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+
+
+def _run_members(args: argparse.Namespace, cfg: Settings) -> int:
+    store = None
+    try:
+        store = _build_auth_store(cfg, command="members")
+        store.open()
+        service = MembershipService(store, parse_domains(cfg.knowgate_auth_email_domains))
+        tenant = cfg.knowgate_default_tenant
+        action = args.members_command
+        if action == "list":
+            result = [asdict(snapshot) for snapshot in store.list_members(tenant, email=args.email)]
+        elif action == "audit":
+            result = store.list_events(tenant, email=args.email)
+        elif action == "import-preview":
+            result = store.active_token_emails(tenant)
+        elif action == "revoke-non-members":
+            result = {"revoked": service.revoke_non_members(tenant, actor=args.actor, reason=args.reason)}
+        else:
+            result = service.change(
+                tenant_id=tenant, email=args.email, action=action, actor=args.actor, reason=args.reason,
+                roles=(args.role,) if hasattr(args, "role") else (),
+                workspace_id=getattr(args, "workspace", "*"),
+                break_glass=getattr(args, "break_glass", False),
+            )
+            result["membership"] = asdict(result["membership"])
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0
+    except psycopg.errors.UndefinedTable:
+        print("ERROR: 멤버십 테이블이 없습니다. db/migrations/011_membership.sql을 적용하세요.", file=sys.stderr)
+        return 2
+    except (RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+
+
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
     if settings is not None:
         cfg = settings
@@ -458,6 +591,12 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
             return 2
     parser = _build_parser(cfg)
     args = parser.parse_args(argv)
+
+    if args.command == "members":
+        return _run_members(args, cfg)
+
+    if args.command == "user-tags":
+        return _run_user_tags(args, cfg)
 
     if args.command == "tokens":
         # 지식 저장소·AI 포트 없이 인증 저장소만 연다

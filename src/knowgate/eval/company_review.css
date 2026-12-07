@@ -1,0 +1,67 @@
+:root{color-scheme:light;--ink:#1b2726;--muted:#4a635e;--accent:#155d4e;--line:#cfdcd7;--paper:#fff;--background:#f1f6f3}
+*{box-sizing:border-box}
+body{margin:0;background:var(--background);color:var(--ink);font:16px/1.55 system-ui,"Apple SD Gothic Neo","Malgun Gothic",sans-serif}
+main{max-width:1030px;margin:auto;padding:30px clamp(15px,4vw,45px) 45px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(1.7rem,4vw,2.25rem);letter-spacing:-.04em}
+h2{font-size:1.18rem}
+h3{font-size:.89rem;margin-bottom:5px}
+.top,.toolbar,.line,.pagination{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.top,.toolbar{justify-content:space-between;margin-bottom:16px}
+.brand{font-weight:700;color:var(--accent)}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:12px}
+#login{max-width:560px}
+#login p{margin:5px 0 13px;color:var(--muted)}
+form{margin-top:12px}
+label{font-size:.88rem;font-weight:650;display:block}
+input,textarea,select{font:inherit;color:inherit;border:1px solid #96aaa3;border-radius:7px;padding:8px;width:100%;background:#fff;margin:4px 0 8px}
+input{width:min(100%,280px);margin:0}
+button{font:inherit;font-weight:650;color:#fff;background:var(--accent);border:1px solid var(--accent);border-radius:7px;padding:7px 12px;cursor:pointer}
+button.secondary{background:var(--paper);border-color:var(--line);color:var(--accent)}
+button:disabled{opacity:.55;cursor:default}
+:focus-visible{outline:3px solid #1b876f;outline-offset:3px}
+summary{cursor:pointer;overflow-wrap:anywhere}
+.trace-title{font-weight:700}
+.trace-meta{display:block;color:var(--muted);font-size:.83rem;margin:2px 0 0 18px}
+.observations,.fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
+.observations>div{border-top:1px solid var(--line);padding-top:8px;min-width:0}
+.body-text{white-space:pre-wrap;overflow-wrap:anywhere;max-height:22rem;overflow:auto;padding:8px 10px;background:#f5f8f6;border-radius:6px}
+.muted,#message,.save-message{color:var(--muted);overflow-wrap:anywhere}
+.muted{font-size:.85rem;margin-top:7px}
+#message:not(:empty){margin:0 0 14px}
+.pagination{justify-content:center}
+[hidden]{display:none!important}
+@media(max-width:630px){.observations,.fields{grid-template-columns:1fr}.panel{padding:13px}}
+
+.navigation { color:var(--accent); text-underline-offset:.22em; }
+.top .navigation { padding:7px 12px; border:1px solid var(--line); border-radius:7px; background:var(--paper); font-weight:650; text-decoration:none; }
+.metric-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin:0 0 14px; }
+.metric { margin:0; }
+.metric dt { color:var(--muted); font-size:.88rem; }
+.metric dd { margin:3px 0; font-size:1.8rem; font-weight:700; font-variant-numeric:tabular-nums; }
+.metric a { font-size:.85rem; }
+.table-frame { overflow:auto; }
+table { width:100%; min-width:480px; border-collapse:collapse; margin-top:10px; text-align:left; font-size:.9rem; }
+th,td { padding:8px 10px; border-bottom:1px solid var(--line); }
+th { color:var(--muted); font-weight:650; }
+td:nth-child(2),td:nth-child(3) { font-variant-numeric:tabular-nums; }
+#trace-filter { width:auto; margin:0; }
+
+.project-layout{display:grid;grid-template-columns:minmax(200px,1fr) minmax(0,2fr);gap:12px;align-items:start}
+.project-layout input,.project-layout select{width:100%;margin:4px 0 9px}
+.project-name,.repository-form{margin:0 0 14px;padding-bottom:12px;border-bottom:1px solid var(--line)}
+.repository-form{margin:14px 0 0;padding-bottom:0;border-bottom:0;border-top:1px solid var(--line);padding-top:12px}
+.catalog-add{margin-top:15px;border-top:1px solid var(--line);padding-top:10px}
+.catalog-pages{display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:7px}
+.catalog-pages button,.repository-list button{font-size:.86rem}
+.repository-list{margin:6px 0;padding:0;list-style:none}
+.repository-list li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:8px 0;overflow-wrap:anywhere}
+.repository-list p{font-size:.85rem;color:var(--muted)}
+#project-message:not(:empty){margin-bottom:12px;color:var(--muted)}
+@media(max-width:630px){.project-layout{grid-template-columns:1fr}}
+
+#member-management{margin-top:20px;scroll-margin-top:16px}
+#member-list li{display:block}
+#member-list form{gap:12px;flex-wrap:wrap}
+#member-list label:has(input[type=checkbox]){display:flex;align-items:center;gap:5px}
+#member-list input[type=checkbox]{width:auto}
