@@ -45,13 +45,20 @@ class CompanyEvaluationStore:
             """, (response.answer, Jsonb(citations), response.trace_id, principal.tenant_id, principal.user_id))
             conn.commit()
 
-    def list(self, reviewer: Reviewer, *, offset: int, limit: int) -> list[dict[str, Any]]:
+    def list(
+        self, reviewer: Reviewer, *, offset: int, limit: int, review_filter: str = "all",
+    ) -> list[dict[str, Any]]:
         with self.repo._connect() as conn, conn.cursor() as cur:
             cur.execute("""
                 WITH page AS (
-                    SELECT * FROM public.query_traces
-                    WHERE tenant_id = %s AND (%s OR user_id = %s)
-                    ORDER BY created_at DESC, trace_id DESC LIMIT %s OFFSET %s
+                    SELECT t.*, r.verdict, r.issue, r.note, r.updated_at AS review_updated_at
+                    FROM public.query_traces t
+                    LEFT JOIN public.mcp_trace_reviews r
+                      ON r.tenant_id = t.tenant_id AND r.trace_id = t.trace_id AND r.reviewer_id = %s
+                    WHERE t.tenant_id = %s AND (%s OR t.user_id = %s)
+                      AND (%s = 'all' OR (%s = 'reported' AND t.feedback = 'down') OR
+                           (%s = 'pending' AND r.verdict IS NULL))
+                    ORDER BY t.created_at DESC, t.trace_id DESC LIMIT %s OFFSET %s
                 )
                 SELECT t.trace_id, t.workspace_id, t.user_id, t.query_text,
                        CASE WHEN visibility.allowed THEN t.mcp_answer END AS mcp_answer,
@@ -60,7 +67,7 @@ class CompanyEvaluationStore:
                        CASE WHEN t.abstain_reason = 'DENIED_ACL' THEN 'LOW_RELEVANCE'
                             ELSE t.abstain_reason END AS abstain_reason,
                        t.feedback, t.feedback_reason, t.created_at,
-                       r.verdict, r.issue, r.note, r.updated_at
+                       t.verdict, t.issue, t.note, t.review_updated_at AS updated_at
                 FROM page t
                 CROSS JOIN LATERAL (
                     SELECT t.user_id = %s OR (
@@ -76,12 +83,52 @@ class CompanyEvaluationStore:
                         )
                     ) AS allowed
                 ) visibility
+                ORDER BY t.created_at DESC, t.trace_id DESC
+            """, (reviewer.email, reviewer.tenant, reviewer.admin, reviewer.email,
+                  review_filter, review_filter, review_filter, limit, offset,
+                  reviewer.email, list(reviewer.document_roles)))
+            return cur.fetchall()
+
+    def admin_overview(self, reviewer: Reviewer) -> dict[str, Any]:
+        if not reviewer.admin:
+            raise PermissionError("Evaluation administrator required")
+        with self.repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur.execute("""
+                SELECT count(*) FILTER (WHERE t.created_at >= now() - interval '7 days') AS recent_queries,
+                       count(*) FILTER (WHERE t.feedback = 'down') AS reported_queries,
+                       count(r.verdict) AS reviewed_by_you
+                FROM public.query_traces t
                 LEFT JOIN public.mcp_trace_reviews r
                   ON r.tenant_id = t.tenant_id AND r.trace_id = t.trace_id AND r.reviewer_id = %s
-                ORDER BY t.created_at DESC, t.trace_id DESC
-            """, (reviewer.tenant, reviewer.admin, reviewer.email, limit, offset,
-                  reviewer.email, list(reviewer.document_roles), reviewer.email))
-            return cur.fetchall()
+                WHERE t.tenant_id = %s
+            """, (reviewer.email, reviewer.tenant))
+            stats = cur.fetchone()
+            cur.execute("""
+                WITH visible AS (
+                    SELECT workspace_id, count(*) AS active_documents,
+                           count(*) FILTER (WHERE drift_status <> 'synced') AS flagged_documents,
+                           max(updated_at) AS last_document_update
+                    FROM public.documents
+                    WHERE tenant_id = %s AND status = 'active' AND scope_labels = '{}'::jsonb
+                      AND (tier = 'company' OR (tier = 'group' AND allowed_roles && %s::text[]))
+                    GROUP BY workspace_id
+                )
+                SELECT *, (sum(active_documents) OVER ())::bigint AS visible_documents,
+                       count(*) OVER () AS visible_workspaces
+                FROM visible ORDER BY workspace_id LIMIT 100
+            """, (reviewer.tenant, list(reviewer.document_roles)))
+            rows = cur.fetchall()
+            metadata = rows[0] if rows else {}
+            return {
+                **stats,
+                "active_documents": metadata.get("visible_documents", 0),
+                "workspace_count": metadata.get("visible_workspaces", 0),
+                "workspaces": [
+                    {key: value for key, value in row.items() if key not in {"visible_documents", "visible_workspaces"}}
+                    for row in rows
+                ],
+            }
 
     def review(
         self, reviewer: Reviewer, trace_id: UUID, *, verdict: str, issue: str, note: str,

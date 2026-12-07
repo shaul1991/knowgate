@@ -11,6 +11,22 @@ let offset = 0;
 let activeEmail = "";
 let draft = null;
 
+const filters = new Set(["all", "reported", "pending"]);
+const count = new Intl.NumberFormat("ko-KR");
+const adminView = () => location.pathname.replace(/\/$/, "").endsWith("/admin");
+const reviewFilter = () => {
+  const candidate = new URLSearchParams(location.search).get("filter");
+  return filters.has(candidate) ? candidate : "all";
+};
+
+function namePage() {
+  const title = adminView() ? "관리자" : "질의 평가";
+  byId("page-title").textContent = title;
+  document.title = "KnowGate · " + title;
+}
+
+namePage();
+
 class RequestError extends Error {
   constructor(message, status) {
     super(message);
@@ -43,6 +59,13 @@ function signOut(message = "", preserveDraft = false) {
   byId("verify").hidden = true;
   byId("traces").replaceChildren();
   byId("queue").hidden = true;
+  byId("admin-dashboard").hidden = true;
+  byId("workspace-rows").replaceChildren();
+  for (const id of ["metric-recent", "metric-reports", "metric-reviewed", "metric-indexed"]) {
+    byId(id).textContent = "—";
+  }
+  byId("admin-link").hidden = true;
+  byId("evaluate-link").hidden = !adminView();
   byId("logout").hidden = true;
   byId("login").hidden = false;
   byId("message").textContent = message;
@@ -50,6 +73,7 @@ function signOut(message = "", preserveDraft = false) {
 
 function showError(error, destination = byId("message")) {
   if (error.status === 401) signOut("인증이 만료됐습니다. 다시 인증해 주세요.", true);
+  else if (error.status === 403) signOut("관리자 권한이 필요합니다.");
   else if (error.status === 429) destination.textContent = "인증 요청이 많습니다. 잠시 후 다시 시도하세요.";
   else if (error.status === 400) destination.textContent = "입력한 인증 코드를 확인하세요.";
   else destination.textContent = error.message;
@@ -86,23 +110,61 @@ bindForm("verify", async () => {
   byId("code").value = "";
   offset = 0;
   await load();
-  byId("login").hidden = true;
-  byId("logout").hidden = false;
-  byId("queue").hidden = false;
 });
+
+function renderOverview(result) {
+  const values = {
+    "metric-recent": result.recent_queries,
+    "metric-reports": result.reported_queries,
+    "metric-reviewed": result.reviewed_by_you,
+    "metric-indexed": result.active_documents,
+  };
+  for (const [id, value] of Object.entries(values)) byId(id).textContent = count.format(value);
+  const rows = result.workspaces.map((workspace) => {
+    const row = document.createElement("tr");
+    const date = workspace.last_document_update ? timestamp.format(new Date(workspace.last_document_update)) : "—";
+    for (const value of [workspace.workspace_id, count.format(workspace.active_documents),
+        count.format(workspace.flagged_documents), date]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    return row;
+  });
+  byId("workspace-rows").replaceChildren(...rows);
+  byId("workspace-status").textContent = !rows.length ? "열람 가능한 색인 문서가 없습니다." :
+    (result.workspace_count > rows.length ? count.format(result.workspace_count) + "곳 중 " + rows.length + "곳 표시" : "");
+}
 
 async function load() {
   const requestedOffset = offset;
   const requestedSession = session;
-  const result = await request("./evaluation/traces?offset=" + requestedOffset, undefined, true);
-  if (session !== requestedSession || offset !== requestedOffset) return;
+  const requestedURL = location.href;
+  const isAdmin = adminView();
+  const filter = reviewFilter();
+  const path = isAdmin ? "./admin/overview" : "./evaluation/traces?" +
+    new URLSearchParams({offset: String(requestedOffset), filter}).toString();
+  const result = await request(path, undefined, true);
+  if (session !== requestedSession || offset !== requestedOffset || location.href !== requestedURL) return;
+  if (isAdmin) renderOverview(result);
+  else renderQueue(result, filter);
+  byId("login").hidden = true;
+  byId("logout").hidden = false;
+  byId("admin-dashboard").hidden = !isAdmin;
+  byId("queue").hidden = isAdmin;
+  byId("admin-link").hidden = isAdmin || !result.admin;
+  byId("evaluate-link").hidden = !isAdmin;
+  byId("message").textContent = "";
+}
+
+function renderQueue(result, filter) {
   byId("scope").textContent = result.admin ? "회사 전체 질의" : "내 질의";
+  byId("trace-filter").value = filter;
   byId("traces").replaceChildren(...result.traces.map((trace) => renderTrace(trace, result.admin)));
   if (!result.traces.length) byId("traces").textContent = "이 범위에 표시할 질의가 없습니다.";
   byId("previous").disabled = offset === 0;
   byId("next").disabled = !result.has_more;
   byId("page-number").textContent = Math.floor(offset / pageSize) + 1 + "페이지";
-  byId("message").textContent = "";
 }
 
 function renderTrace(trace, admin) {
@@ -172,4 +234,30 @@ for (const [id, delta] of [["refresh", 0], ["previous", -pageSize], ["next", pag
     }
   });
 }
+function changeView() {
+  namePage();
+  offset = 0;
+  byId("queue").hidden = true;
+  byId("admin-dashboard").hidden = true;
+  if (session) load().catch(showError);
+  else byId("evaluate-link").hidden = !adminView();
+}
+
+for (const link of document.querySelectorAll(".navigation")) {
+  link.addEventListener("click", (event) => {
+    if (!session || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    history.pushState(null, "", link.href);
+    changeView();
+  });
+}
+window.addEventListener("popstate", changeView);
+byId("trace-filter").addEventListener("change", (event) => {
+  const url = new URL(location.href);
+  url.searchParams.set("filter", event.target.value);
+  history.replaceState(null, "", url);
+  changeView();
+});
+byId("refresh-admin").addEventListener("click", () => load().catch(showError));
 byId("logout").addEventListener("click", () => signOut());
+if (adminView()) byId("evaluate-link").hidden = false;

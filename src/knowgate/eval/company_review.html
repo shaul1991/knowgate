@@ -10,8 +10,12 @@
 <body>
 <main>
   <header class="top">
-    <div><p class="brand">KnowGate</p><h1>질의 평가</h1></div>
-    <button id="logout" class="secondary" type="button" hidden>로그아웃</button>
+    <div><p class="brand">KnowGate</p><h1 id="page-title">질의 평가</h1></div>
+    <nav class="line" aria-label="화면 이동">
+      <a id="admin-link" class="secondary navigation" href="./admin" hidden>관리자 홈</a>
+      <a id="evaluate-link" class="secondary navigation" href="./evaluation" hidden>질의 평가</a>
+      <button id="logout" class="secondary" type="button" hidden>로그아웃</button>
+    </nav>
   </header>
   <section class="panel" id="login" aria-labelledby="login-title">
     <h2 id="login-title">회사 이메일 인증</h2>
@@ -26,8 +30,29 @@
     </form>
   </section>
   <p id="message" role="status" aria-live="polite"></p>
+  <section id="admin-dashboard" hidden aria-labelledby="admin-title">
+    <div class="toolbar"><h2 id="admin-title">운영 현황</h2><button id="refresh-admin" class="secondary" type="button">새로고침</button></div>
+    <dl class="metric-grid">
+      <div class="panel metric"><dt>최근 7일 질의</dt><dd id="metric-recent">—</dd></div>
+      <div class="panel metric"><dt>오답 신고가 남은 질의</dt><dd id="metric-reports">—</dd><a class="navigation" href="./evaluation?filter=reported">신고 보기</a></div>
+      <div class="panel metric"><dt>내가 평가한 질의</dt><dd id="metric-reviewed">—</dd><a class="navigation" href="./evaluation?filter=pending">미평가 질의 보기</a></div>
+      <div class="panel metric"><dt>열람 가능한 색인 문서</dt><dd id="metric-indexed">—</dd></div>
+    </dl>
+    <section class="panel" aria-labelledby="source-title">
+      <h2 id="source-title">워크스페이스별 색인 현황</h2>
+      <div class="table-frame">
+        <table>
+          <thead><tr><th scope="col">워크스페이스</th><th scope="col">활성 문서</th><th scope="col">출처 확인 필요</th><th scope="col">최근 문서 갱신</th></tr></thead>
+          <tbody id="workspace-rows"></tbody>
+        </table>
+      </div>
+      <p id="workspace-status" class="muted"></p>
+    </section>
+  </section>
   <section id="queue" hidden aria-labelledby="scope">
-    <div class="toolbar"><h2 id="scope"></h2><button id="refresh" class="secondary" type="button">새로고침</button></div>
+    <div class="toolbar"><h2 id="scope"></h2><div class="line"><label for="trace-filter">보기</label>
+      <select id="trace-filter"><option value="all">모든 질의</option><option value="reported">오답 신고</option><option value="pending">내 미평가</option></select>
+      <button id="refresh" class="secondary" type="button">새로고침</button></div></div>
     <div id="traces"></div>
     <div class="pagination">
       <button id="previous" class="secondary" type="button">이전</button>

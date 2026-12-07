@@ -32,3 +32,17 @@ summary{cursor:pointer;overflow-wrap:anywhere}
 .pagination{justify-content:center}
 [hidden]{display:none!important}
 @media(max-width:630px){.observations,.fields{grid-template-columns:1fr}.panel{padding:13px}}
+
+.navigation { color:var(--accent); text-underline-offset:.22em; }
+.top .navigation { padding:7px 12px; border:1px solid var(--line); border-radius:7px; background:var(--paper); font-weight:650; text-decoration:none; }
+.metric-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin:0 0 14px; }
+.metric { margin:0; }
+.metric dt { color:var(--muted); font-size:.88rem; }
+.metric dd { margin:3px 0; font-size:1.8rem; font-weight:700; font-variant-numeric:tabular-nums; }
+.metric a { font-size:.85rem; }
+.table-frame { overflow:auto; }
+table { width:100%; min-width:480px; border-collapse:collapse; margin-top:10px; text-align:left; font-size:.9rem; }
+th,td { padding:8px 10px; border-bottom:1px solid var(--line); }
+th { color:var(--muted); font-weight:650; }
+td:nth-child(2),td:nth-child(3) { font-variant-numeric:tabular-nums; }
+#trace-filter { width:auto; margin:0; }

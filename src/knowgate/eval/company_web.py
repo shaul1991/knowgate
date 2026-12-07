@@ -45,6 +45,7 @@ def register_company_evaluation(
             return None
         return Reviewer(session.tenant_id, session.email, session.email in admins, auth.policy.token_roles)
 
+    @app.get("/admin", include_in_schema=False)
     @app.get("/evaluation", include_in_schema=False)
     def page() -> Response:
         return _secure(Response(assets["html"], media_type="text/html; charset=utf-8"))
@@ -57,12 +58,25 @@ def register_company_evaluation(
     def script() -> Response:
         return _secure(Response(assets["js"], media_type="text/javascript; charset=utf-8"))
 
+    @app.get("/admin/overview", include_in_schema=False)
+    def admin_overview(request: Request) -> Response:
+        reviewer = reviewer_for(request)
+        if reviewer is None:
+            return _json_error(401, "관리자 화면에는 이메일 인증이 필요합니다.")
+        if not reviewer.admin:
+            return _json_error(403, "평가 관리자 권한이 필요합니다.")
+        return _secure(JSONResponse(jsonable_encoder(store.admin_overview(reviewer))))
+
     @app.get("/evaluation/traces", include_in_schema=False)
-    def list_traces(request: Request, offset: int = Query(default=0, ge=0)) -> Response:
+    def list_traces(
+        request: Request,
+        offset: int = Query(default=0, ge=0),
+        review_filter: Literal["all", "reported", "pending"] = Query(default="all", alias="filter"),
+    ) -> Response:
         reviewer = reviewer_for(request)
         if reviewer is None:
             return _json_error(401, "평가를 보려면 이메일 인증이 필요합니다.")
-        rows = store.list(reviewer, offset=offset, limit=26)
+        rows = store.list(reviewer, offset=offset, limit=26, review_filter=review_filter)
         return _secure(JSONResponse(jsonable_encoder({
             "admin": reviewer.admin, "traces": rows[:25], "has_more": len(rows) > 25,
         })))

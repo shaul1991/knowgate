@@ -181,3 +181,71 @@ def test_admin_sees_trace_but_not_answer_from_unavailable_documents(live):
             }]
     finally:
         repo.close()
+
+
+def test_admin_overview_only_counts_authorized_company_data_and_links_to_filtered_queue(live):
+    with psycopg.connect(live.admin_url(live.plain_db), autocommit=True) as conn:
+        _apply(conn, "005_mcp_evaluation.sql")
+    suffix = uuid4().hex[:8]
+    tenant = "dashboard-" + suffix
+    owner, administrator = f"reader-{suffix}@example.com", f"reviewer-{suffix}@example.com"
+    cfg = _settings(
+        live.app_url(live.plain_db), knowgate_evaluation_enabled=True,
+        knowgate_evaluation_admin_emails=administrator, knowgate_default_tenant=tenant,
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    repo = app.state.repo
+    try:
+        def trace(question, scope=tenant):
+            return repo.save_trace(QueryTrace(
+                user_id=owner, tenant_id=scope, workspace_id="dashboard-tests", query_text=question, abstained=True,
+            ))
+
+        reported = trace("Synthetic reported question")
+        regular = trace("Synthetic ordinary question")
+        foreign = trace("Synthetic out-of-tenant question", scope="other-dashboard")
+        repo.update_feedback(reported.trace_id, "down", "WRONG_CITATION")
+        repo.update_feedback(foreign.trace_id, "down", "WRONG_CITATION")
+        for tier, roles, scope_labels, scope in (
+            (KnowledgeTier.GROUP, ["dev_general"], {}, tenant),
+            (KnowledgeTier.GROUP, ["restricted"], {}, tenant),
+            (KnowledgeTier.GROUP, ["dev_general"], {"project": "limited"}, tenant),
+            (KnowledgeTier.COMPANY, [], {}, "other-dashboard"),
+            (KnowledgeTier.PERSONAL, [], {}, tenant),
+        ):
+            app.state.knowledge_service.ingest_document(DocumentCreateRequest(
+                title=f"Synthetic {tier.value} evidence", content="Synthetic administrator dashboard fixture.",
+                tenant_id=scope, workspace_id="dashboard-tests", owner_id=owner, tier=tier,
+                allowed_roles=roles, scope_labels=scope_labels,
+            ))
+        with TestClient(app) as client:
+            assert client.get("/admin").status_code == 200
+            assert client.get("/admin/overview").status_code == 401
+            head = lambda email: {"Authorization": "Bearer " + _login(client, sender, email, "manage")["session"]}
+            owner_auth = head(owner)
+            admin_auth = head(administrator)
+            assert client.get("/admin/overview", headers=owner_auth).status_code == 403
+            assert client.post(f"/evaluation/traces/{reported.trace_id}", headers=admin_auth,
+                               json={"verdict": "fail"}).status_code == 200
+            result = client.get("/admin/overview", headers=admin_auth)
+            assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+            data = result.json()
+            assert {k: data[k] for k in (
+                "recent_queries", "reported_queries", "reviewed_by_you", "active_documents", "workspace_count",
+            )} == {
+                "recent_queries": 2, "reported_queries": 1, "reviewed_by_you": 1,
+                "active_documents": 1, "workspace_count": 1,
+            }
+            assert len(data["workspaces"]) == 1
+            assert data["workspaces"][0]["workspace_id"] == "dashboard-tests"
+            assert data["workspaces"][0]["active_documents"] == 1
+            assert "title" not in data["workspaces"][0]
+            for headers in (admin_auth, owner_auth):
+                rows = client.get("/evaluation/traces?filter=reported", headers=headers).json()["traces"]
+                assert [row["trace_id"] for row in rows] == [str(reported.trace_id)]
+            pending = client.get("/evaluation/traces?filter=pending", headers=admin_auth).json()["traces"]
+            assert [row["trace_id"] for row in pending] == [str(regular.trace_id)]
+    finally:
+        repo.close()
