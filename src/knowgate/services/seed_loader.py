@@ -7,7 +7,7 @@ from knowgate.domain.models import DocumentCreateRequest
 from knowgate.services.knowledge_service import KnowledgeService
 
 
-def load_seed_pack(knowledge_service: KnowledgeService, seed_dir: Path) -> int:
+def load_seed_pack(knowledge_service: KnowledgeService, seed_dir: Path, *, tenant_id: str = "default") -> int:
     manifest_path = seed_dir / "manifest.json"
     if not manifest_path.exists():
         return 0
@@ -27,6 +27,7 @@ def load_seed_pack(knowledge_service: KnowledgeService, seed_dir: Path) -> int:
             doc_version=item.get("doc_version", "v1"),
             source_type=item.get("source_type", "upload"),
             source_filename=item["file"],
+            tenant_id=tenant_id,
             workspace_id=item.get("workspace_id", "eng-ops"),
             linked_repo=item.get("linked_repo"),
             linked_paths=item.get("linked_paths", []),

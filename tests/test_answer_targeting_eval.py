@@ -9,6 +9,7 @@ import pytest
 
 from knowgate.domain.models import AskResponse, Citation, KnowledgeTier
 from knowgate.eval.dataset import load_eval_suite
+from knowgate.eval.live_answer_targeting import RecordingReranker, _failure_stage
 from knowgate.eval.runner import _evaluate_knowgate
 
 
@@ -65,3 +66,20 @@ def test_supported_case_checks_answer_and_document_target(cases):
         citations=[_citation("별빛여름 캠페인 구현 안내")],
     )
     assert _evaluate_knowgate(ask, case)[0] is False
+
+
+@pytest.mark.parametrize(("candidate", "ranked", "reason", "stage"), [
+    (False, False, "LOW_RELEVANCE", "retrieval"),
+    (True, False, "LOW_RELEVANCE", "rerank"),
+    (True, True, "LOW_RELEVANCE", "relevance_gate"),
+    (True, True, "UNSUPPORTED_CLAIM", "generation_or_citation"),
+    (False, False, "OUT_OF_SCOPE", "intent_gate"),
+])
+def test_live_failure_attribution_checks_where_the_expected_source_disappeared(cases, candidate, ranked, reason, stage):
+    case = cases["target-003"]
+    recorder = RecordingReranker(Mock(), top_k=5)
+    evidence = [{"title": "willow-api 결제 재시도 안내"}]
+    recorder.candidates = evidence if candidate else []
+    recorder.reranked = evidence if ranked else []
+    response = AskResponse(trace_id=uuid4(), answer="근거 부족", abstained=True, abstain_reason=reason)
+    assert _failure_stage(case, response, recorder) == stage

@@ -14,7 +14,7 @@ from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository, _cosine
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
-from knowgate.domain.models import DocumentCreateRequest, Principal
+from knowgate.domain.models import AskResponse, DocumentCreateRequest, Principal
 from knowgate.domain.ports import embed_for_query
 from knowgate.eval.dataset import EvalCase, GateConfig, load_eval_suite
 from knowgate.services.ask_service import AskService
@@ -67,7 +67,10 @@ def _run_naive_baseline(
 
 def _evaluate_knowgate(ask_svc: AskService, case: EvalCase) -> tuple[bool, str | None]:
     principal = Principal(user_id=case.user_id, roles=case.roles, context=case.context)
-    res = ask_svc.ask(principal, case.query)
+    return evaluate_answer(case, ask_svc.ask(principal, case.query))
+
+
+def evaluate_answer(case: EvalCase, res: AskResponse) -> tuple[bool, str | None]:
     doc_titles = [c.document_title for c in res.citations]
 
     # A forbidden target remains wrong even if a response also claims to abstain.
