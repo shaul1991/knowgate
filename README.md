@@ -39,6 +39,12 @@ export KNOWGATE_LIVE_PG_ADMIN_URL='postgresql://postgres:TEST_PASSWORD@127.0.0.1
 KNOWGATE_E2E=1 uv run --extra dev pytest -q tests/test_browser_session_e2e.py
 ```
 
+### 변경 작업과 PR
+
+별도 브랜치에서 작업하고 변경 범위에 필요한 검증을 실행한 뒤 커밋합니다. 브랜치를 푸시하고 `main`을 대상으로 PR을 생성해 변경 내용과 검증 결과를 남깁니다. 리뷰와 필수 검사 결과를 확인한 뒤 GitHub에서 머지합니다.
+
+worktree를 정리할 때는 원격 `main`에 변경이 반영됐고 커밋되지 않은 작업 파일이 없는지 확인합니다. 검토할 변경이 남은 worktree는 PR과 함께 유지합니다.
+
 ## 임베딩 공간과 재색인
 
 Gemini 임베딩은 검색용 taskType(질의 `RETRIEVAL_QUERY`, 문서 `RETRIEVAL_DOCUMENT`)을 기본으로 사용하며 임베딩 공간 이름은 `gemini-embedding-001+retrieval-task`입니다(`GEMINI_EMBED_TASK_TYPES=false`면 기존 `gemini-embedding-001`). 임베딩 모델이나 이 설정을 바꾸면 기존 색인과 섞이지 않도록 질의가 `Embedding space mismatch`로 차단되고, 다음 `knowgate sync`에서 폴더 문서가 자동으로 다시 임베딩됩니다. API로 업로드한 문서는 다시 업로드해야 합니다.
