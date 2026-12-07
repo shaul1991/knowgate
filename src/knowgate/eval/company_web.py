@@ -52,7 +52,7 @@ def register_company_evaluation(
         if session is None or session.tenant_id != tenant:
             return None
         admin = member_store.is_admin(session.email) if member_store is not None else session.email in admins
-        return Reviewer(session.tenant_id, session.email, admin, auth.policy.token_roles)
+        return Reviewer(session.tenant_id, session.email, admin, auth.policy.token_roles, session.membership)
 
     if project_store is not None:
         register_company_projects(app, project_store, reviewer_for, origin, auth, admins, member_store)

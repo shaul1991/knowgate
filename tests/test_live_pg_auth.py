@@ -776,3 +776,69 @@ def test_http_self_service_token_management_on_postgres(live: LiveEnv) -> None:
         assert rows["n"] == 1
     finally:
         app.state.repo.close()
+
+
+def test_live_membership_migration_cli_and_employee_policy(live, capsys):
+    from knowgate.domain.models import DocumentCreateRequest, KnowledgeTier
+
+    db = live.supa_db
+    with _admin(db) as conn:
+        _apply(conn, "011_membership.sql")
+        _apply(conn, "011_membership.sql")
+        for role in API_ROLES:
+            assert not conn.execute(
+                "SELECT has_table_privilege(%s, 'public.auth_role_grants', 'SELECT') AS allowed",
+                (role,),
+            ).fetchone()["allowed"]
+    cfg = _settings(live.app_url(db), knowgate_authz_mode="membership")
+    email = "scoped-member@example.com"
+    audit = ["--actor", "operator@example.com", "--reason", "Verify workspace membership"]
+    assert cli_main(["members", "add", "--email", email, *audit], settings=cfg) == 0
+    assert cli_main(["members", "grant", "--email", email, "--role", "dev", "--workspace", "lab", *audit],
+                    settings=cfg) == 0
+    capsys.readouterr()
+    assert cli_main(["members", "list", "--email", email], settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)[0]["grants"] == [{"role": "dev", "workspace_id": "lab"}]
+    sender = MemoryEmailSender()
+    service = build_email_auth_service(cfg, sender=sender)
+    try:
+        store = service.store
+        service.request_code(email, None)
+        token = service.verify(email, last_code(sender)).token
+        assert service.resolve_token(token).membership.grants[0].workspace_id == "lab"
+        app = create_app(cfg, email_auth=service)
+        try:
+            for workspace, role in (("lab", "dev"), ("lab", "design"), ("main", "dev")):
+                app.state.knowledge_service.ingest_document(DocumentCreateRequest(
+                    tenant_id="acme", workspace_id=workspace, title=f"{workspace}-{role}",
+                    content="Synthetic deployment procedure", tier=KnowledgeTier.GROUP, allowed_roles=[role],
+                ))
+            client = TestClient(app)
+            headers = {"Authorization": f"Bearer {token}"}
+            lab = client.get("/api/v1/documents", headers=headers, params={"workspace_id": "lab"})
+            assert [document["title"] for document in lab.json()] == ["lab-dev"]
+            main = client.get("/api/v1/documents", headers=headers)
+            assert main.status_code == 403
+        finally:
+            app.state.repo.close()
+        service.request_code(email, None)
+        stale_code = last_code(sender)
+        verified = service.open_manage_session(email)
+        browser = service.open_browser_session(verified, None)
+        assert browser is not None
+        assert cli_main(["members", "suspend", "--email", email, *audit], settings=cfg) == 0
+        assert cli_main(["members", "reactivate", "--email", email, *audit], settings=cfg) == 0
+        assert service.resolve_token(token) is None
+        assert service.resolve_browser_session(browser.session) is None
+        assert service.resolve_manage_session(verified.session) is None
+        with pytest.raises(InvalidLoginCode):
+            service.verify(email, stale_code)
+
+        store.set_employee_disabled("acme", email, disabled=True, actor="operator@example.com", now=utc_now())
+        with pytest.raises(ValueError, match="employee access"):
+            service.issue_token(email)
+        store.set_employee_disabled("acme", email, disabled=False, actor="operator@example.com", now=utc_now())
+        new_token = service.issue_token(email).token
+        assert service.resolve_token(new_token) is not None
+    finally:
+        service.store.close()

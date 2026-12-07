@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from dataclasses import asdict
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -15,6 +16,7 @@ from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import MAX_PURGE_OLDER_THAN_DAYS, PostgresKnowledgeRepository
+from knowgate.auth.membership import MembershipService
 from knowgate.auth.policy import ADMIN_ROLE, is_allowed_email, normalize_email, parse_domains, parse_roles
 from knowgate.auth.service import utc_now
 from knowgate.auth.store import ApiTokenRecord, AuthStore
@@ -237,6 +239,26 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_clear.add_argument("--email", type=_email_arg, required=True)
     for p in (p_set, p_list, p_clear):
         p.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    members = sub.add_parser("members", help="워크스페이스 멤버십과 역할 관리 (postgres 전용)")
+    member_commands = members.add_subparsers(dest="members_command", required=True)
+    for action in ("add", "grant", "revoke", "suspend", "reactivate", "bootstrap-admin"):
+        command = member_commands.add_parser(action)
+        command.add_argument("--email", type=_email_arg, required=True)
+        command.add_argument("--actor", type=_email_arg, required=True)
+        command.add_argument("--reason", required=True)
+        if action in ("grant", "revoke"):
+            command.add_argument("--role", required=True)
+            command.add_argument("--workspace", required=True, help="워크스페이스 ID 또는 테넌트 전체 (*)")
+        if action in ("grant", "revoke", "suspend", "reactivate"):
+            command.add_argument("--break-glass", action="store_true")
+    for action in ("list", "audit"):
+        command = member_commands.add_parser(action)
+        command.add_argument("--email", type=_email_arg)
+    member_commands.add_parser("import-preview", help="활성 토큰의 이메일과 기존 역할을 조회")
+    revoke_non_members = member_commands.add_parser("revoke-non-members", help="활성 멤버십이 없는 이메일의 토큰 회수")
+    revoke_non_members.add_argument("--actor", type=_email_arg, required=True)
+    revoke_non_members.add_argument("--reason", required=True)
 
     return parser
 
@@ -521,6 +543,43 @@ def _run_user_tags(args: argparse.Namespace, cfg: Settings) -> int:
             store.close()
 
 
+def _run_members(args: argparse.Namespace, cfg: Settings) -> int:
+    store = None
+    try:
+        store = _build_auth_store(cfg, command="members")
+        store.open()
+        service = MembershipService(store, parse_domains(cfg.knowgate_auth_email_domains))
+        tenant = cfg.knowgate_default_tenant
+        action = args.members_command
+        if action == "list":
+            result = [asdict(snapshot) for snapshot in store.list_members(tenant, email=args.email)]
+        elif action == "audit":
+            result = store.list_events(tenant, email=args.email)
+        elif action == "import-preview":
+            result = store.active_token_emails(tenant)
+        elif action == "revoke-non-members":
+            result = {"revoked": service.revoke_non_members(tenant, actor=args.actor, reason=args.reason)}
+        else:
+            result = service.change(
+                tenant_id=tenant, email=args.email, action=action, actor=args.actor, reason=args.reason,
+                roles=(args.role,) if hasattr(args, "role") else (),
+                workspace_id=getattr(args, "workspace", "*"),
+                break_glass=getattr(args, "break_glass", False),
+            )
+            result["membership"] = asdict(result["membership"])
+        print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
+        return 0
+    except psycopg.errors.UndefinedTable:
+        print("ERROR: 멤버십 테이블이 없습니다. db/migrations/011_membership.sql을 적용하세요.", file=sys.stderr)
+        return 2
+    except (RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    finally:
+        if store is not None:
+            store.close()
+
+
 def main(argv: list[str] | None = None, settings: Settings | None = None) -> int:
     if settings is not None:
         cfg = settings
@@ -532,6 +591,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
             return 2
     parser = _build_parser(cfg)
     args = parser.parse_args(argv)
+
+    if args.command == "members":
+        return _run_members(args, cfg)
 
     if args.command == "user-tags":
         return _run_user_tags(args, cfg)

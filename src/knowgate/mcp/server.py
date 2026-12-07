@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from knowgate.auth.membership import MembershipSnapshot, require_workspace
 from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
@@ -180,6 +181,8 @@ class KnowGateMCPAdapter:
         caller_user: str | None = None,
         caller_roles: list[str] | None = None,
         caller_tenant: str | None = None,
+        *,
+        caller_membership: MembershipSnapshot | None = None,
     ) -> dict[str, Any] | None:
         if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
             return {
@@ -249,14 +252,22 @@ class KnowGateMCPAdapter:
             if caller_tenant is not None:
                 args["tenant_id"] = caller_tenant
             try:
+                if caller_membership is not None:
+                    args["roles"] = []
+                    if tool_name in ("ask_knowgate", "list_knowgate_documents"):
+                        workspace_id = args.get("workspace_id", self.defaults.workspace_id)
+                        if not isinstance(workspace_id, str):
+                            raise ValueError("workspace_id must be a string")
+                        args["roles"] = require_workspace(caller_membership, workspace_id)
                 if tool_name == "report_knowgate_wrong_answer":
                     # Unlike legacy demo query tools, reports never accept identity from arguments.
+                    report_roles = caller_roles if caller_roles is not None else self.defaults.roles
                     principal = Principal(
                         user_id=caller_user if caller_user is not None else self.defaults.user_id,
-                        roles=caller_roles if caller_roles is not None else list(self.defaults.roles),
+                        roles=[] if caller_membership is not None else list(report_roles),
                         tenant_id=caller_tenant if caller_tenant is not None else self.defaults.tenant_id,
                     )
-                    result = self._report_wrong_answer(raw_args, principal)
+                    result = self._report_wrong_answer(raw_args, principal, membership=caller_membership)
                 elif tool_name == "get_knowgate_skills" and self.resolve_skills is not None:
                     if not caller_user or not caller_tenant:
                         raise PermissionError("Company authentication required")
@@ -304,7 +315,9 @@ class KnowGateMCPAdapter:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def _report_wrong_answer(self, args: dict[str, Any], principal: Principal) -> dict[str, Any]:
+    def _report_wrong_answer(
+        self, args: dict[str, Any], principal: Principal, *, membership: MembershipSnapshot | None = None,
+    ) -> dict[str, Any]:
         raw_id = args.get("trace_id")
         reason = args.get("reason")
         if not isinstance(raw_id, str) or len(raw_id) > 36:
@@ -320,7 +333,7 @@ class KnowGateMCPAdapter:
             raise ValueError("note must be a string of at most 2000 characters or null")
         req = FeedbackRequest(feedback="down", reason=reason, note=note)
         try:
-            self.trace_service.submit_feedback(trace_id, req, principal)
+            self.trace_service.submit_feedback(trace_id, req, principal, membership=membership)
         except (ValueError, PermissionError):
             # Same receipt error for missing, foreign-owner and cross-tenant traces.
             raise ValueError("Trace not found") from None
@@ -422,6 +435,7 @@ def run_stdio() -> None:
     caller_user: str | None = None
     caller_roles: list[str] | None = None
     caller_tenant: str | None = None
+    caller_membership: MembershipSnapshot | None = None
     issued_token: str | None = None  # 이메일 인증 발급 토큰이면 요청마다 다시 확인한다
     if str(cfg.knowgate_auth_mode).strip().lower() != "demo":
         tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
@@ -515,11 +529,13 @@ def run_stdio() -> None:
             caller_user = identity.user_id
             caller_roles = list(identity.roles)
             caller_tenant = identity.tenant_id
+            caller_membership = identity.membership
         resp = adapter.handle_jsonrpc(
             req,
             caller_user=caller_user,
             caller_roles=caller_roles,
             caller_tenant=caller_tenant,
+            caller_membership=caller_membership,
         )
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")

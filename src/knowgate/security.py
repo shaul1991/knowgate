@@ -87,6 +87,23 @@ def collect_runtime_violations(cfg: Settings, env: Mapping[str, str] | None = No
     is_server = deployment == "server"
     violations: list[str] = []
 
+    if cfg.knowgate_authz_mode == "membership":
+        if cfg.knowgate_auth_mode != "token":
+            violations.append("membership requires KNOWGATE_AUTH_MODE=token")
+        if cfg.knowgate_auth_token_roles.strip():
+            violations.append("membership requires empty KNOWGATE_AUTH_TOKEN_ROLES")
+        if not cfg.knowgate_auth_email_enabled:
+            violations.append("membership requires email auth")
+        if is_server and cfg.knowgate_storage_backend != "postgres":
+            violations.append("server membership requires postgres")
+        try:
+            tokens = json.loads(cfg.knowgate_api_tokens.strip() or "{}")
+            if not isinstance(tokens, dict) or any(not isinstance(b, dict) or
+                    not isinstance(b.get('roles'), list) or ADMIN_ROLE not in b['roles'] for b in tokens.values()):
+                violations.append("membership static tokens require sec_admin")
+        except (ValueError, TypeError):
+            violations.append("membership static tokens must be valid JSON")
+
     if is_server:
         violations.extend(_check_server_auth(cfg, environ=environ, http=http))
     elif _email_auth_enabled(cfg):
@@ -220,7 +237,7 @@ def _check_email_auth(cfg: Settings, *, is_server: bool, http: bool = True) -> l
             "추측할 수 없는 무작위 값을 쓴다(예: secrets.token_urlsafe(48))."
         )
 
-    roles = cfg.auth_token_roles_list()
+    roles = cfg.auth_token_roles_list() if cfg.knowgate_authz_mode == "token_roles" else []
     if ADMIN_ROLE in roles:
         source = "KNOWGATE_AUTH_TOKEN_ROLES" if cfg.knowgate_auth_token_roles.strip() else "KNOWGATE_DEFAULT_ROLES"
         violations.append(

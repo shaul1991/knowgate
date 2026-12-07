@@ -496,3 +496,54 @@ def test_browser_cookie_reopens_company_pages_and_is_revoked_on_employee_disable
             row = cursor.fetchone()
             assert row["session_hash"] != cookie and len(row["session_hash"]) == 64
             assert row["lifetime"].total_seconds() == 64_800 and row["revoked_at"] is not None
+
+
+def test_membership_roles_scope_company_review_and_document_counts(live):
+    from knowgate.auth.membership import MembershipService
+
+    with psycopg.connect(live.admin_url(live.plain_db), autocommit=True) as conn:
+        for migration in ("004_user_tags.sql", "005_mcp_evaluation.sql", "006_company_projects.sql", "011_membership.sql"):
+            _apply(conn, migration)
+    tenant = "scoped-review"
+    email = "workspace-reviewer@example.com"
+    cfg = _settings(
+        live.app_url(live.plain_db), knowgate_authz_mode="membership", knowgate_evaluation_enabled=True,
+        knowgate_default_tenant=tenant, knowgate_evaluation_admin_emails=email,
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    with TestClient(app) as client:
+        service = MembershipService(app.state.auth_service.membership_store, frozenset({"example.com"}))
+        change = dict(tenant_id=tenant, email=email, actor="operator@example.com", reason="Verify review access")
+        service.change(action="add", **change)
+        service.change(action="grant", workspace_id="lab", roles=("design",), **change)
+        service.change(action="grant", workspace_id="main", roles=("dev",), **change)
+        lab_trace = None
+        for workspace in ("lab", "main", "archive"):
+            trace = app.state.repo.save_trace(QueryTrace(
+                tenant_id=tenant, workspace_id=workspace, user_id=email, query_text=workspace, abstained=True,
+            ))
+            if workspace == "lab":
+                lab_trace = trace.trace_id
+            for role in ("dev", "design"):
+                app.state.knowledge_service.ingest_document(DocumentCreateRequest(
+                    title=f"{workspace}-{role}", content=f"Guide for {role}", tenant_id=tenant,
+                    workspace_id=workspace, tier=KnowledgeTier.GROUP, allowed_roles=[role],
+                ))
+        headers = {"Authorization": "Bearer " + _login(client, sender, email, "manage")["session"]}
+        overview = client.get("/admin/overview", headers=headers)
+        assert overview.status_code == 200, overview.text
+        summary = overview.json()
+        assert summary["workspaces"]
+        assert {row["workspace_id"]: row["active_documents"] for row in summary["workspaces"]} == {
+            "lab": 1, "main": 1,
+        }
+        assert summary["active_documents"] == 2
+        assert summary["recent_queries"] == 2
+        traces = client.get("/evaluation/traces", headers=headers)
+        assert {row["workspace_id"] for row in traces.json()["traces"]} == {"main", "lab"}
+        service.change(action="revoke", workspace_id="lab", roles=("design",), **change)
+        assert client.post(f"/evaluation/traces/{lab_trace}", headers=headers, json={"verdict": "pass"}).status_code == 404
+        remaining = client.get("/evaluation/traces", headers=headers)
+        assert [row["workspace_id"] for row in remaining.json()["traces"]] == ["main"]

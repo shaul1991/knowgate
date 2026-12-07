@@ -70,7 +70,7 @@ stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프
 
 ## 사용자 분류 태그
 
-`dev`, `design`, `manager`, `admin` 등은 사용자 분류용 태그입니다. 한 이메일에 복수 태그를 붙일 수 있고, 로그인 전에도 등록할 수 있습니다. `admin`을 포함한 모든 태그는 권한 효과가 없습니다. 기존 토큰 `roles`·`dev_general` 접근 정책, 로그인, 검색 RLS, 문서 ACL은 그대로이며, 태그는 MCP 응답·외부 LLM 입력에도 포함되지 않습니다.
+`dev`, `design`, `manager`, `admin` 등은 사용자 분류용 태그입니다. 한 이메일에 복수 태그를 붙일 수 있고, 로그인 전에도 등록할 수 있습니다. `admin`을 포함한 모든 태그는 권한 효과가 없습니다. 태그는 토큰 역할, 로그인, 검색 RLS, 문서 ACL에 영향을 주지 않으며 MCP 응답·외부 LLM 입력에도 포함되지 않습니다.
 
 PostgreSQL 백엔드와 새 `db/migrations/004_user_tags.sql`이 필요합니다. 기존 DB에는 운영자가 별도 적용해야 합니다. 개인·회사 인스턴스는 같은 코드와 CLI를 쓰며, tenant는 신뢰하는 프로필의 `KNOWGATE_DEFAULT_TENANT`만 사용합니다(`--tenant` 옵션 없음).
 
@@ -91,6 +91,24 @@ KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags clear --email alice@ex
 ```bash
 KNOWGATE_LIVE_PG_ADMIN_URL=<격리-클러스터-superuser-URL> uv run pytest tests/test_live_pg_user_tags.py -v
 ```
+
+## 워크스페이스 역할
+
+`KNOWGATE_AUTHZ_MODE=membership`을 설정한 인스턴스에서는 활성 멤버십과 허용 도메인 이메일이 로그인에 필요합니다. 기본값 `token_roles`에서는 기존 토큰 역할 정책을 사용합니다. 서버의 멤버십 모드에는 이메일 인증과 PostgreSQL이 필요합니다. `KNOWGATE_AUTH_TOKEN_ROLES`는 비워 둡니다.
+
+멤버십에서 부여한 `dev`, `design`은 해당 워크스페이스와 테넌트 전체(`*`)에 부여된 역할을 합쳐 계산합니다. REST, HTTP·stdio MCP에서 접근 역할이 없는 워크스페이스의 질의·문서 접근을 거부합니다. 공유 문서 발행·검증은 기존 `sec_admin` 권한을 사용합니다. 분류 태그와 회사 관리자 권한은 별도로 관리합니다.
+
+전환 전 `db/migrations/011_membership.sql`을 적용한 뒤 DB 접근 권한이 있는 운영자가 기존 사용자를 등록하고 역할을 지정합니다. 저장된 토큰 역할은 워크스페이스 역할로 자동 변환하지 않습니다. 기존 그룹 문서에 `dev_general` 같은 역할이 설정되어 있다면, 전환 전에 사용할 문서 ACL과 새 역할을 대조합니다.
+
+```bash
+uv run knowgate members import-preview
+uv run knowgate members add --email alice@example.com --actor operator@example.com --reason "신규 등록"
+uv run knowgate members grant --email alice@example.com --role dev --workspace eng-ops --actor operator@example.com --reason "개발 업무"
+uv run knowgate members list --email alice@example.com
+uv run knowgate members audit --email alice@example.com
+```
+
+활성 멤버십이 있는 기존 토큰에는 다음 요청부터 등록된 역할이 적용됩니다. `members revoke`로 역할을 회수하면 해당 역할을 다음 요청부터 사용할 수 없습니다. `members suspend`는 로그인·개인 토큰·웹 세션을 차단합니다. `members reactivate` 이후 새로 인증해야 합니다.
 
 ## 서버 배포
 

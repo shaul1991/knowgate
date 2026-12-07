@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 from knowgate.auth.mailer import LOGIN_CODE_SUBJECT, EmailSender, login_code_body
+from knowgate.auth.membership import InMemoryMembershipStore, MembershipSnapshot, MembershipStore
 from knowgate.auth.policy import (
     ADMIN_ROLE,
     CODE_DIGITS,
@@ -41,7 +42,7 @@ from knowgate.auth.policy import (
     normalize_code,
     normalize_email,
 )
-from knowgate.auth.store import ApiTokenRecord, AuthStore, BrowserSessionRecord, LoginCodeRecord, RateDecision, RateSlot
+from knowgate.auth.store import ApiTokenRecord, AuthStore, BrowserSessionRecord, InMemoryAuthStore, LoginCodeRecord, RateDecision, RateSlot
 
 logger = logging.getLogger("knowgate.auth")
 
@@ -88,6 +89,7 @@ class AuthIdentity:
     tenant_id: str
     token_id: UUID
     expires_at: datetime
+    membership: MembershipSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,7 @@ class ManageSession:
     tenant_id: str
     expires_at: datetime
     authenticated_at: datetime
+    membership: MembershipSnapshot | None = None
 
 
 @dataclass(frozen=True)
@@ -140,10 +143,23 @@ class EmailAuthService:
         policy: AuthPolicy,
         pepper: str,
         clock: Clock | None = None,
+        membership_store: MembershipStore | None = None,
     ) -> None:
         if not pepper:
             raise ValueError("KNOWGATE_AUTH_PEPPER is required for email auth")
         self.store = store
+        self.membership_store: MembershipStore | None = None
+        if policy.authz_mode == "membership":
+            if membership_store is not None:
+                self.membership_store = membership_store
+            elif isinstance(store, InMemoryAuthStore):
+                self.membership_store = InMemoryMembershipStore(store)
+            else:
+                from knowgate.auth.postgres_store import PostgresAuthStore
+
+                if not isinstance(store, PostgresAuthStore):
+                    raise ValueError("membership mode requires a membership store")
+                self.membership_store = store
         self.sender = sender
         self.policy = policy
         self._pepper = pepper.encode("utf-8")
@@ -208,6 +224,8 @@ class EmailAuthService:
         """이메일별·인스턴스 전체 발급 한도 안에서 코드를 저장하고 보낸다. 발송에 실패하면 그 코드를 바로 무효화한다."""
         now = self.now()
         if not self.store.employee_access(self.policy.tenant_id, email).allows(now):
+            return
+        if not self._membership_allows(self.policy.tenant_id, email, now):
             return
         decision = self.store.acquire_rate_slots(
             [
@@ -279,7 +297,11 @@ class EmailAuthService:
         normalized, record, gate, now = self._claim_valid_code(email, code, ip)
         raw, token_record = self._new_token(normalized, roles=None, ttl=None, label="email-login", now=now)
         # 코드 소모와 토큰 저장을 한 트랜잭션으로(저장 실패 시 코드도 그대로, 동시 사용은 한쪽만 성공)
-        if not self.store.redeem_code(record.id, now=now, token=token_record):
+        redeem = (
+            self.membership_store.redeem_member_code if self.membership_store is not None
+            else self.store.redeem_code
+        )
+        if not redeem(record.id, now=now, token=token_record):
             raise InvalidLoginCode()
         self._release_after_success(gate)
         logger.info("이메일 로그인 토큰 발급 token_id=%s", token_record.id)
@@ -329,7 +351,12 @@ class EmailAuthService:
         # 허용 여부와 상관없이 같은 작업 한 번: 최신 유효 코드의 시도 횟수를 비교 전에 원자적으로 올린다
         record = self.store.claim_attempt(normalized, max_attempts=self.policy.code_max_attempts, now=now)
         access = self.store.employee_access(self.policy.tenant_id, normalized)
-        if record is None or not is_allowed_email(normalized, self.policy.allowed_domains) or not access.allows(record.created_at):
+        if (
+            record is None
+            or not is_allowed_email(normalized, self.policy.allowed_domains)
+            or not access.allows(record.created_at)
+            or not self._membership_allows(self.policy.tenant_id, normalized, record.created_at)
+        ):
             raise InvalidLoginCode()
         expected = record.code_hash
         actual = self.code_hash(record.id, normalized, clean_code)
@@ -353,6 +380,8 @@ class EmailAuthService:
         if ADMIN_ROLE in token_roles:
             # 관리자 권한은 이메일로 발급하는 토큰에 주지 않는다(관리 API는 정적 KNOWGATE_API_TOKENS만)
             raise ValueError(f"issued tokens cannot carry the {ADMIN_ROLE} role")
+        if self.membership_store is not None and token_roles:
+            raise ValueError("membership token roles are assigned with members grant")
         raw = TOKEN_PREFIX + secrets.token_urlsafe(TOKEN_BYTES)
         record = ApiTokenRecord(
             id=uuid4(),
@@ -379,12 +408,21 @@ class EmailAuthService:
         if normalized is None:
             raise ValueError("invalid email address")
         raw, record = self._new_token(normalized, roles=roles, ttl=ttl, label=label, now=self.now())
-        self.store.insert_token(record)
+        if self.membership_store is not None:
+            self.membership_store.insert_member_token(record)
+        else:
+            self.store.insert_token(record)
         return IssuedToken(token=raw, record=record)
 
     # ------------------------------------------------------------------
     # 토큰 확인·회수
     # ------------------------------------------------------------------
+
+    def _membership_allows(self, tenant_id: str, email: str, authenticated_at: datetime) -> bool:
+        if self.membership_store is None:
+            return True
+        snapshot = self.membership_store.get(tenant_id, email)
+        return snapshot is not None and snapshot.allows(authenticated_at)
 
     def resolve_token(self, raw: str | None) -> AuthIdentity | None:
         """발급 토큰을 확인한다. 모르는 값·회수·만료·허용 목록에서 빠진 도메인이면 None."""
@@ -401,6 +439,11 @@ class EmailAuthService:
             return None
         if not is_allowed_email(record.email, self.policy.allowed_domains):
             return None
+        membership = None
+        if self.membership_store is not None:
+            membership = self.membership_store.get(record.tenant_id, record.email)
+            if membership is None or not membership.allows(record.created_at):
+                return None
         if record.last_used_at is None or now - record.last_used_at >= self.TOUCH_INTERVAL:
             try:
                 self.store.touch_token(record.id, now=now, min_interval=self.TOUCH_INTERVAL)
@@ -409,7 +452,8 @@ class EmailAuthService:
         return AuthIdentity(
             user_id=record.email,
             # 저장된 값에 관리자 역할이 있어도(이전 버전 발급·직접 수정) 발급 토큰으로는 관리자 권한을 주지 않는다
-            roles=tuple(r for r in record.roles if r != ADMIN_ROLE),
+            roles=() if membership is not None else tuple(r for r in record.roles if r != ADMIN_ROLE),
+            membership=membership,
             tenant_id=record.tenant_id,
             token_id=record.id,
             expires_at=record.expires_at,
@@ -474,7 +518,12 @@ class EmailAuthService:
             return None
         if authenticated_at.tzinfo is None or not self.store.employee_access(tenant, email).allows(authenticated_at):
             return None
-        return ManageSession(session=raw, email=email, tenant_id=tenant, expires_at=expires_at, authenticated_at=authenticated_at)
+        membership = None
+        if self.membership_store is not None:
+            membership = self.membership_store.get(tenant, email)
+            if membership is None or not membership.allows(authenticated_at):
+                return None
+        return ManageSession(raw, email, tenant, expires_at, authenticated_at, membership)
 
     def _browser_session_hash(self, raw: str | None) -> str | None:
         if raw is None or len(raw) != 47 or not raw.startswith(self.BROWSER_SESSION_PREFIX):
@@ -485,7 +534,9 @@ class EmailAuthService:
         issued_at = verified.expires_at - self.MANAGE_SESSION_TTL
         now = self.now()
         expires_at = issued_at + self.BROWSER_SESSION_TTL
-        if now >= expires_at:
+        if now >= expires_at or not self._membership_allows(
+            verified.tenant_id, verified.email, verified.authenticated_at,
+        ):
             return None
         raw = self.BROWSER_SESSION_PREFIX + secrets.token_urlsafe(32)
         record = BrowserSessionRecord(
@@ -507,7 +558,12 @@ class EmailAuthService:
         record = self.store.find_browser_session(self.policy.tenant_id, session_hash, now=self.now())
         if record is None or not is_allowed_email(record.email, self.policy.allowed_domains):
             return None
-        return ManageSession(raw, record.email, record.tenant_id, record.expires_at, record.authenticated_at)
+        membership = None
+        if self.membership_store is not None:
+            membership = self.membership_store.get(record.tenant_id, record.email)
+            if membership is None or not membership.allows(record.authenticated_at):
+                return None
+        return ManageSession(raw, record.email, record.tenant_id, record.expires_at, record.authenticated_at, membership)
 
     def revoke_browser_session(self, raw: str | None) -> None:
         session_hash = self._browser_session_hash(raw)

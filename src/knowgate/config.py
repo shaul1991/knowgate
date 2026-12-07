@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     # 인증 경계 (Fail-Closed 기본값: token)
     # - token: 프로덕션 기본값. Authorization Bearer 토큰에 바인딩된 user/roles/tenant만 신뢰(X-Demo-* 무시)
     # - demo: 로컬 개발/테스트 전용. 명시적으로 설정했을 때만 X-Demo-* 헤더 허용
+    knowgate_authz_mode: Literal["token_roles", "membership"] = "token_roles"
     knowgate_auth_mode: Literal["token", "demo"] = "token"
     knowgate_api_tokens: str = "{}"  # JSON: {"<token>": {"user_id":"...","roles":[...],"tenant_id":"default"}}
 
@@ -124,7 +125,7 @@ class Settings(BaseSettings):
     knowgate_smtp_timeout: float = Field(default=20.0, gt=0, le=120)
 
     @field_validator(
-        "knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", "knowgate_storage_backend", mode="before"
+        "knowgate_authz_mode", "knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", "knowgate_storage_backend", mode="before"
     )
     @classmethod
     def _normalize_modes(cls, v: object) -> object:

@@ -22,6 +22,7 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.auth.membership import MembershipSnapshot, require_workspace
 from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains
 from knowgate.auth.service import EmailAuthService
 from knowgate.config import Settings, get_settings, normalize_origin
@@ -333,12 +334,13 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict | Response:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         resp = mcp_adapter.handle_jsonrpc(
             payload,
             caller_user=user_id,
             caller_roles=roles,
             caller_tenant=tenant_id,
+            caller_membership=membership,
         )
         if resp is None:
             # JSON-RPC 2.0 Notification 규격: 알림에는 RPC 응답 본문을 반환하지 않음 (HTTP 202 Accepted)
@@ -375,7 +377,7 @@ def create_app(
         x_demo_user: str,
         x_demo_roles: str,
         x_demo_tenant: str,
-    ) -> tuple[str, list[str], str]:
+    ) -> tuple[str, list[str], str, MembershipSnapshot | None]:
         """단일 인증 경계(Fail-Closed): 명시적 demo 모드가 아닌 모든 경우 X-Demo-* 무시하고 서버 토큰 바인딩 신원만 신뢰.
 
         Bearer 토큰은 정적 토큰(KNOWGATE_API_TOKENS)을 먼저 보고, 없으면(이메일 인증이 켜졌을 때만) 발급 토큰 저장소에서
@@ -399,7 +401,7 @@ def create_app(
                         detail="Invalid Bearer token",
                         headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
                     )
-                return identity.user_id, list(identity.roles), identity.tenant_id
+                return identity.user_id, list(identity.roles), identity.tenant_id, identity.membership
             user_id = str(bound["user_id"])
             tenant_id = str(bound.get("tenant_id") or default_tenant)
             email = normalize_email(user_id)
@@ -410,8 +412,18 @@ def create_app(
                         detail="Invalid Bearer token",
                         headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
                     )
-            return user_id, [str(r) for r in bound.get("roles", [])], tenant_id
-        return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant
+            return user_id, [str(r) for r in bound.get("roles", [])], tenant_id, None
+        return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant, None
+
+    def _workspace_roles(
+        roles: list[str], membership: MembershipSnapshot | None, workspace_id: str,
+    ) -> list[str]:
+        if membership is None:
+            return roles
+        try:
+            return require_workspace(membership, workspace_id)
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Workspace access denied") from exc
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error_after_auth(request: Request, exc: RequestValidationError) -> Response:
@@ -439,7 +451,7 @@ def create_app(
         x_demo_roles: str,
         x_demo_tenant: str,
     ) -> tuple[str, list[str], str]:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, _ = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if "sec_admin" not in roles:
             raise HTTPException(status_code=403, detail="Admin role (sec_admin) required")
         return user_id, roles, tenant_id
@@ -475,15 +487,16 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> AskResponse:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         # tenant를 명시했을 때만 신원 tenant와 비교한다(생략하면 신원 tenant 사용)
         if req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        workspace_id = req.workspace_id or default_workspace
         principal = Principal(
             user_id=user_id,
-            roles=roles,
+            roles=_workspace_roles(roles, membership, workspace_id),
             tenant_id=tenant_id,
-            workspace_id=req.workspace_id or default_workspace,
+            workspace_id=workspace_id,
             context=req.context,
         )
         return ask_svc.ask(principal, req.query)
@@ -522,7 +535,7 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         # 본문에 tenant를 명시했을 때만 비교한다(모델 기본값 "default"는 비기본 tenant 인스턴스에서 오탐을 낸다)
         if "tenant_id" in req.model_fields_set and req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant write denied")
@@ -530,6 +543,7 @@ def create_app(
         if "workspace_id" not in req.model_fields_set:
             update["workspace_id"] = default_workspace
         req = req.model_copy(update=update)
+        roles = _workspace_roles(roles, membership, req.workspace_id)
         if req.tier == KnowledgeTier.PERSONAL:
             req = req.model_copy(update={"owner_id": user_id})
         elif "sec_admin" not in roles:
@@ -553,7 +567,8 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        roles = _workspace_roles(roles, membership, workspace_id)
         try:
             parsed_tier = KnowledgeTier(tier)
         except ValueError as exc:
@@ -643,9 +658,10 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> list[DocumentRecord]:
-        user_id, roles, caller_tenant = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, caller_tenant, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if tenant_id and tenant_id != caller_tenant:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        roles = _workspace_roles(roles, membership, workspace_id)
         try:
             req_context = json.loads(context)
             if not isinstance(req_context, dict) or not all(
@@ -666,7 +682,7 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> DocumentRecord:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         is_admin = "sec_admin" in roles
         existing = repo.get_document(doc_id)
         if existing and existing.tenant_id != tenant_id:
@@ -681,6 +697,7 @@ def create_app(
             if not existing or (existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id):
                 raise HTTPException(status_code=404, detail="Document not found")
 
+        _workspace_roles(roles, membership, existing.workspace_id)
         updated = knowledge_svc.patch_document(doc_id, patch)
         assert updated is not None
         return updated
@@ -741,10 +758,10 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryTrace:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         principal = Principal(user_id=user_id, roles=roles, tenant_id=tenant_id)
         try:
-            return trace_svc.get_trace(trace_id, principal)
+            return trace_svc.get_trace(trace_id, principal, membership=membership)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail="Forbidden") from exc
         except ValueError as exc:
@@ -759,10 +776,10 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> QueryTrace:
-        user_id, roles, tenant_id = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         principal = Principal(user_id=user_id, roles=roles, tenant_id=tenant_id)
         try:
-            return trace_svc.submit_feedback(trace_id, req, principal)
+            return trace_svc.submit_feedback(trace_id, req, principal, membership=membership)
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail="Forbidden") from exc
         except ValueError as exc:
