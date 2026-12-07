@@ -24,7 +24,6 @@ from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository,
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
 from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains
 from knowgate.auth.service import EmailAuthService
-from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.config import Settings, get_settings, normalize_origin
 from knowgate.domain.models import (
     AskResponse,
@@ -37,6 +36,8 @@ from knowgate.domain.models import (
     Principal,
     QueryTrace,
 )
+from knowgate.eval.company_members import CompanyMemberStore
+from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
 from knowgate.mcp.server import SUPPORTED_PROTOCOL_VERSIONS, IdentityDefaults, KnowGateMCPAdapter
 from knowgate.security import validate_runtime_settings
 from knowgate.services.ask_service import AskService
@@ -48,7 +49,8 @@ from knowgate.services.jev_classifier import (
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
-from knowgate.eval.company_store import CompanyEvaluationStore
+from knowgate.skills.models import SkillContext
+from knowgate.skills.store import CompanySkillStore
 
 
 class AskRequest(BaseModel):
@@ -199,6 +201,7 @@ def create_app(
 
     evaluation_store: CompanyEvaluationStore | None = None
     member_store: CompanyMemberStore | None = None
+    skill_store: CompanySkillStore | None = None
     evaluation_admins: frozenset[str] = frozenset()
     if cfg.knowgate_evaluation_enabled:
         if not isinstance(repo, PostgresKnowledgeRepository) or not cfg.knowgate_auth_email_enabled:
@@ -213,6 +216,7 @@ def create_app(
         if any(not is_allowed_email(email, allowed_domains) for email in evaluation_admins):
             raise RuntimeError("평가 관리자 이메일은 로그인 허용 도메인에 있어야 합니다.")
         evaluation_store = CompanyEvaluationStore(repo)
+        skill_store = CompanySkillStore(repo)
         if serve_http:
             member_store = CompanyMemberStore(repo, default_tenant, allowed_domains)
 
@@ -225,11 +229,18 @@ def create_app(
             # Keep a successful answer available even if the optional review snapshot fails.
             logging.getLogger(__name__).warning("MCP evaluation snapshot could not be saved")
 
+    def resolve_company_skills(principal: Principal, context: SkillContext) -> dict[str, Any]:
+        email = normalize_email(principal.user_id)
+        if skill_store is None or email is None or principal.tenant_id != default_tenant:
+            raise PermissionError("Company authentication required")
+        return skill_store.published(Reviewer(principal.tenant_id, email, False, ()), context)
+
     mcp_adapter = KnowGateMCPAdapter(
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
         defaults=identity_defaults,
         capture_answer=record_mcp_response if evaluation_store is not None else None,
+        resolve_skills=resolve_company_skills if skill_store is not None else None,
     )
 
     # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)
@@ -288,6 +299,7 @@ def create_app(
             admins=evaluation_admins, public_url=cfg.knowgate_public_base_url,
             project_store=CompanyProjectStore(evaluation_store.repo),
             member_store=member_store,
+            skill_store=skill_store,
         )
 
     @app.middleware("http")
