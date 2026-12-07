@@ -145,7 +145,6 @@ class AuthPolicy:
     allowed_domains: frozenset[str]
     token_roles: tuple[str, ...]
     tenant_id: str
-    authz_mode: AuthzMode = "token_roles"
     token_ttl: timedelta = timedelta(days=90)
     code_ttl: timedelta = timedelta(minutes=10)
     code_max_attempts: int = 5
@@ -155,6 +154,7 @@ class AuthPolicy:
     verify_failures_per_ip_hour: int = 20
     global_verify_failures_per_hour: int = 50
     global_codes_per_hour: int = 100
+    authz_mode: AuthzMode = "token_roles"
 
     @classmethod
     def from_settings(cls, cfg: Settings) -> AuthPolicy:

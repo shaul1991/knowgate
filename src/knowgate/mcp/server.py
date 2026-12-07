@@ -261,9 +261,10 @@ class KnowGateMCPAdapter:
                         args["roles"] = require_workspace(caller_membership, workspace_id)
                 if tool_name == "report_knowgate_wrong_answer":
                     # Unlike legacy demo query tools, reports never accept identity from arguments.
+                    report_roles = caller_roles if caller_roles is not None else self.defaults.roles
                     principal = Principal(
                         user_id=caller_user if caller_user is not None else self.defaults.user_id,
-                        roles=args["roles"] if caller_membership is not None else list(caller_roles if caller_roles is not None else self.defaults.roles),
+                        roles=[] if caller_membership is not None else list(report_roles),
                         tenant_id=caller_tenant if caller_tenant is not None else self.defaults.tenant_id,
                     )
                     result = self._report_wrong_answer(raw_args, principal, membership=caller_membership)
