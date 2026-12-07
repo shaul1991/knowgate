@@ -14,6 +14,7 @@
     <div><p class="brand">KnowGate</p><h1 id="page-title">질의 평가</h1></div>
     <nav class="line" aria-label="화면 이동">
       <a id="admin-link" class="secondary navigation" href="./admin" hidden>관리자 홈</a>
+      <a id="members-link" class="secondary" href="#member-management" hidden>사용자 역할</a>
       <a id="evaluate-link" class="secondary navigation" href="./evaluation" hidden>질의 평가</a>
       <button id="logout" class="secondary" type="button" hidden>로그아웃</button>
     </nav>
@@ -121,6 +122,17 @@
       </form>
       <p id="employee-message" role="status" aria-live="polite"></p>
     </section>
+  </section>
+  <section class="panel" id="member-management" hidden aria-labelledby="member-title">
+    <h2 id="member-title">사용자 역할 관리</h2>
+    <p>admin은 관리자 기능을 사용할 수 있습니다. 다른 역할은 업무 분류에 사용합니다.</p>
+    <ul id="member-list" class="repository-list"></ul>
+    <div class="catalog-pages">
+      <button id="member-prev" type="button" class="secondary">이전</button>
+      <span id="member-page"></span>
+      <button id="member-next" type="button" class="secondary">다음</button>
+    </div>
+    <p id="member-message" role="status" aria-live="polite"></p>
   </section>
   <section id="queue" hidden aria-labelledby="scope">
     <div class="toolbar"><h2 id="scope"></h2><div class="line"><label for="trace-filter">보기</label>

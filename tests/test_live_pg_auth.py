@@ -52,7 +52,7 @@ API_ROLES = ("anon", "authenticated", "service_role")
 AUTH_TABLES = ("auth_login_codes", "auth_api_tokens", "auth_rate_events")
 SUPABASE_SEARCH_PATH = '"$user", public, extensions'
 ALL_TABLE_PRIVS = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
-ORDER = ("001_init.sql", "002_supabase_hardening.sql", "003_auth.sql", "007_company_staff.sql")
+ORDER = ("001_init.sql", "002_supabase_hardening.sql", "003_auth.sql", "007_company_staff.sql", "008_company_members.sql")
 IP = "198.51.100.20"
 
 

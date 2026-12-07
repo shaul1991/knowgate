@@ -378,3 +378,63 @@ def test_staff_offboarding_blocks_existing_web_and_mcp_credentials(live):
         assert client.patch(managers, headers=admin_headers,
                             json={"email": another, "assigned": False}).status_code == 200
         assert client.get(managers, headers=admin_headers).json()["managers"] == [{"email": employee, "disabled": False}]
+
+
+def test_verified_signup_bootstraps_admin_and_manages_other_members(live):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timezone
+    from knowgate.eval.company_members import CompanyMemberStore
+
+    for migration in ("004_user_tags.sql", "005_mcp_evaluation.sql", "006_company_projects.sql"):
+        with psycopg.connect(live.admin_url(live.supa_db), autocommit=True) as conn:
+            _apply(conn, migration)
+    suffix = uuid4().hex[:8]
+    first = f"first-{suffix}@example.com"
+    second = f"second-{suffix}@example.com"
+    cfg = _settings(
+        live.app_url(live.supa_db), knowgate_evaluation_enabled=True,
+        knowgate_evaluation_admin_emails="", knowgate_default_tenant=f"roles-{suffix}",
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    root = "/admin/members"
+    with TestClient(app) as client:
+        assert client.get(root).status_code == 401
+        assert client.post("/auth/login/request", json={"email": second}).status_code == 202
+        one = {"Authorization": "Bearer " + _login(client, sender, first, "manage")["session"]}
+        two = {"Authorization": "Bearer " + _login(client, sender, second, "")["session"]}
+        assert client.get(root, headers=two).status_code == 403
+        assert client.get(root, headers=one).json()["members"] == [
+            {"email": first, "is_admin": True, "disabled": False, "tags": []},
+            {"email": second, "is_admin": False, "disabled": False, "tags": []},
+        ]
+        def update(headers, email, admin, tags):
+            return client.patch(root, headers=headers, json={"email": email, "admin": admin, "tags": tags})
+        assert update(one, first, False, []).status_code == 409
+        assert update(one, second, False, ["admin"]).status_code == 422
+        assert update(two, second, True, []).status_code == 403
+        assert update(one, "not-signed-up@example.com", True, []).status_code == 404
+        assert update(one, second, True, ["Design", "manager"]).status_code == 200
+        assert client.get("/admin/overview", headers=two).status_code == 200
+        assert app.state.auth_service.store.list_user_tags(cfg.knowgate_default_tenant, email=second)[0]["tags"] == [
+            "design", "manager",
+        ]
+        assert client.patch("/admin/employees/status", headers=one,
+                            json={"email": second, "disabled": True}).status_code == 409
+        assert update(two, first, False, ["dev"]).status_code == 200
+        assert client.get(root, headers=one).status_code == 403
+        assert update(two, second, False, []).status_code == 409
+        store = CompanyMemberStore(app.state.repo, cfg.knowgate_default_tenant, frozenset({"example.com"}))
+        store.initialize(frozenset({first}))
+        assert not store.is_admin(first)
+        assert store.is_admin(second)
+
+        other = CompanyMemberStore(app.state.repo, f"concurrent-{suffix}", frozenset({"example.com"}))
+        other.initialize(frozenset())
+        now = datetime.now(timezone.utc)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(lambda email: other.register_verified(email, now), (first, second)))
+        assert all(results)
+        assert sum(other.is_admin(email) for email in (first, second)) == 1
+        assert store.is_admin(second)

@@ -98,6 +98,7 @@ class ManageSession:
     email: str
     tenant_id: str
     expires_at: datetime
+    authenticated_at: datetime
 
 
 @dataclass(frozen=True)
@@ -429,17 +430,18 @@ class EmailAuthService:
         """관리 세션 서명에 인증 시각을 포함해 비활성화 전에 발급한 세션을 회수할 수 있게 한다."""
         now = now or self.now()
         expires_at = now + self.MANAGE_SESSION_TTL
+        authenticated_at = authenticated_at or now
         payload = json.dumps(
             {
                 "e": email, "t": self.policy.tenant_id, "x": int(expires_at.timestamp()),
-                "a": (authenticated_at or now).isoformat(), "n": secrets.token_urlsafe(8),
+                "a": authenticated_at.isoformat(), "n": secrets.token_urlsafe(8),
             },
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
         body = base64.urlsafe_b64encode(payload).rstrip(b"=").decode("ascii")
         session = f"{self.MANAGE_SESSION_PREFIX}{body}.{self._hmac('knowgate-manage-session', body)}"
-        return ManageSession(session=session, email=email, tenant_id=self.policy.tenant_id, expires_at=expires_at)
+        return ManageSession(session=session, email=email, tenant_id=self.policy.tenant_id, expires_at=expires_at, authenticated_at=authenticated_at)
 
     def resolve_manage_session(self, raw: str | None) -> ManageSession | None:
         """관리 세션을 확인한다. 서명이 틀리거나 만료됐거나 다른 tenant·허용 목록 밖 이메일이면 None."""
@@ -469,7 +471,7 @@ class EmailAuthService:
             return None
         if authenticated_at.tzinfo is None or not self.store.employee_access(tenant, email).allows(authenticated_at):
             return None
-        return ManageSession(session=raw, email=email, tenant_id=tenant, expires_at=expires_at)
+        return ManageSession(session=raw, email=email, tenant_id=tenant, expires_at=expires_at, authenticated_at=authenticated_at)
 
     def list_own_tokens(self, session: ManageSession) -> list[ApiTokenRecord]:
         """세션 이메일의 토큰(회수·만료 포함, 최근 순, 상한 MANAGE_LIST_LIMIT)."""

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import html
 import json
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlsplit
@@ -538,6 +539,7 @@ def register_email_auth_routes(
     *,
     public_base_url: str,
     mcp_server_name: str,
+    register_verified: Callable[[str, datetime], bool] | None = None,
 ) -> None:
     code_ttl_minutes = max(1, int(service.policy.code_ttl.total_seconds() // 60))
     token_ttl_days = max(1, service.policy.token_ttl.days)
@@ -607,6 +609,10 @@ def register_email_auth_routes(
                 "expires_at": issued.expires_at.isoformat(),
                 "email": issued.email,
             }
+        if register_verified is not None:
+            registered = await run_in_threadpool(register_verified, managed.email, managed.authenticated_at)
+            if not registered:
+                return _json_error(400, INVALID_CODE_MESSAGE)
         content["session"] = managed.session
         content["session_expires_at"] = managed.expires_at.isoformat()
         return _secure(JSONResponse(status_code=200, content=content))

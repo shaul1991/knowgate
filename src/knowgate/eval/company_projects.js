@@ -51,6 +51,7 @@ function clearProjectCatalog() {
   byId("manager-list").replaceChildren();
   byId("manager-form").reset();
   resetEmployeeLookup();
+  clearMembers();
   resetRepositoryForm();
   catalogMessage("");
 }
@@ -348,9 +349,105 @@ byId("employee-status-form").addEventListener("submit", async (event) => {
     if (session !== previousSession || !adminView()) return;
     if (employeeResult === target) renderEmployee(result);
     if (catalog.selected) await loadManagers();
+    await loadMembers();
   } catch (error) {
     if (session === previousSession && adminView()) employeeError(error);
   } finally {
     button.disabled = false;
   }
 });
+
+const membersPath = "./admin/members";
+let memberOffset = 0;
+let memberRequests = 0;
+
+function clearMembers() {
+  memberRequests++;
+  memberOffset = 0;
+  byId("member-management").hidden = true;
+  byId("members-link").hidden = true;
+  byId("member-list").replaceChildren();
+  byId("member-message").textContent = "";
+}
+
+function memberError(error) {
+  if (error.status === 401 || error.status === 403) {
+    clearMembers();
+    showError(error);
+  } else {
+    byId("member-message").textContent = error.message;
+  }
+}
+
+async function loadMembers() {
+  const sequence = ++memberRequests;
+  const result = await request(membersPath + "?offset=" + memberOffset, undefined, true);
+  if (sequence !== memberRequests || !adminView()) return;
+  byId("member-management").hidden = false;
+  byId("members-link").hidden = false;
+  const list = byId("member-list");
+  list.replaceChildren(...result.members.map(memberRow));
+  if (!result.members.length) {
+    const empty = document.createElement("li");
+    empty.textContent = "가입한 사용자가 없습니다.";
+    list.append(empty);
+  }
+  byId("member-prev").disabled = memberOffset === 0;
+  byId("member-next").disabled = !result.has_more;
+  byId("member-page").textContent = Math.floor(memberOffset / 25) + 1 + "페이지";
+}
+
+function memberRow(member) {
+  const row = document.createElement("li");
+  const form = document.createElement("form");
+  form.className = "line";
+  const name = document.createElement("strong");
+  name.textContent = member.email + (member.disabled ? " · 비활성화" : "");
+  const labels = document.createElement("label");
+  labels.textContent = "분류 역할 (쉼표로 구분)";
+  const tags = document.createElement("input");
+  tags.type = "text";
+  tags.value = member.tags.join(", ");
+  tags.maxLength = 2100;
+  labels.append(tags);
+  const admin = document.createElement("input");
+  admin.type = "checkbox";
+  admin.checked = member.is_admin;
+  admin.disabled = member.disabled;
+  const adminLabel = document.createElement("label");
+  adminLabel.append(admin, " admin");
+  const save = document.createElement("button");
+  save.textContent = "역할 저장";
+  form.append(name, labels, adminLabel, save);
+  row.append(form);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const previousSession = session;
+    save.disabled = true;
+    byId("member-message").textContent = "";
+    try {
+      const roles = tags.value.split(",").map((tag) => tag.trim()).filter(Boolean);
+      await request(membersPath, {email: member.email, admin: admin.checked, tags: roles}, true, "PATCH");
+      if (session !== previousSession || !adminView()) return;
+      if (!admin.checked && member.email === activeEmail) {
+        clearProjectCatalog();
+        await load().catch(showError);
+        return;
+      }
+      byId("member-message").textContent = member.email + " 역할을 저장했습니다.";
+      await loadMembers();
+    } catch (error) {
+      if (session === previousSession && adminView()) memberError(error);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  return row;
+}
+
+for (const [direction, step] of [["prev", -25], ["next", 25]]) {
+  byId("member-" + direction).addEventListener("click", () => {
+    memberOffset = Math.max(0, memberOffset + step);
+    loadMembers().catch(memberError);
+  });
+}

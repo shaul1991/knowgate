@@ -108,27 +108,33 @@ class PostgresAuthStore:
         self, tenant_id: str, email: str, *, disabled: bool, actor: str, now: datetime,
     ) -> EmployeeAccess:
         with self._connect() as conn, conn.cursor() as cur:
-            self._lock_employee(cur, tenant_id, email)
-            if disabled:
-                cur.execute(
-                    """INSERT INTO public.auth_employee_access (tenant_id, email, disabled, revoked_before, updated_by)
-                    VALUES (%s, %s, true, %s, %s) ON CONFLICT (tenant_id, email) DO UPDATE
-                    SET disabled = true, revoked_before = greatest(auth_employee_access.revoked_before, excluded.revoked_before),
-                        updated_by = excluded.updated_by""",
-                    (tenant_id, email, now, actor),
-                )
-                cur.execute(
-                    "UPDATE auth_api_tokens SET revoked_at = %s WHERE tenant_id = %s AND email = %s AND revoked_at IS NULL",
-                    (now, tenant_id, email),
-                )
-            else:
-                cur.execute(
-                    "UPDATE public.auth_employee_access SET disabled = false, updated_by = %s, "
-                    "revoked_before = greatest(revoked_before, %s) "
-                    "WHERE tenant_id = %s AND email = %s AND disabled",
-                    (actor, now, tenant_id, email),
-                )
-            return self._employee_access(cur, tenant_id, email)
+            return self._set_employee_disabled(cur, tenant_id, email, disabled=disabled, actor=actor, now=now)
+
+    @classmethod
+    def _set_employee_disabled(
+        cls, cur: Any, tenant_id: str, email: str, *, disabled: bool, actor: str, now: datetime,
+    ) -> EmployeeAccess:
+        cls._lock_employee(cur, tenant_id, email)
+        if disabled:
+            cur.execute(
+                """INSERT INTO public.auth_employee_access (tenant_id, email, disabled, revoked_before, updated_by)
+                VALUES (%s, %s, true, %s, %s) ON CONFLICT (tenant_id, email) DO UPDATE
+                SET disabled = true, revoked_before = greatest(auth_employee_access.revoked_before, excluded.revoked_before),
+                    updated_by = excluded.updated_by""",
+                (tenant_id, email, now, actor),
+            )
+            cur.execute(
+                "UPDATE auth_api_tokens SET revoked_at = %s WHERE tenant_id = %s AND email = %s AND revoked_at IS NULL",
+                (now, tenant_id, email),
+            )
+        else:
+            cur.execute(
+                "UPDATE public.auth_employee_access SET disabled = false, updated_by = %s, "
+                "revoked_before = greatest(revoked_before, %s) "
+                "WHERE tenant_id = %s AND email = %s AND disabled",
+                (actor, now, tenant_id, email),
+            )
+        return cls._employee_access(cur, tenant_id, email)
 
     # --- 운영 CLI 전용 분류 태그 (인증 서비스에서는 읽지 않는다) ---
 
@@ -136,20 +142,24 @@ class PostgresAuthStore:
         tenant_id, email = tag_target(tenant_id, email)
         tags = normalize_tags(tags)
         with self._connect() as conn, conn.cursor() as cur:
-            # 빈 집합에도 잠금을 잡아 최초 set/clear의 경합까지 직렬화한다.
-            lock_key = f"knowgate-user-tags:{len(tenant_id)}:{tenant_id}:{email}"
-            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+            self._replace_user_tags(cur, tenant_id, email, tags)
+        return tags
+
+    @staticmethod
+    def _replace_user_tags(cur: Any, tenant_id: str, email: str, tags: Sequence[str]) -> None:
+        # 빈 집합에도 잠금을 잡아 최초 set/clear의 경합까지 직렬화한다.
+        lock_key = f"knowgate-user-tags:{len(tenant_id)}:{tenant_id}:{email}"
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+        cur.execute(
+            "DELETE FROM public.user_tags WHERE tenant_id = %s AND email = %s AND NOT (tag = ANY(%s::text[]))",
+            (tenant_id, email, list(tags)),
+        )
+        if tags:
             cur.execute(
-                "DELETE FROM public.user_tags WHERE tenant_id = %s AND email = %s AND NOT (tag = ANY(%s::text[]))",
+                "INSERT INTO public.user_tags (tenant_id, email, tag) "
+                "SELECT %s, %s, unnest(%s::text[]) ON CONFLICT DO NOTHING",
                 (tenant_id, email, list(tags)),
             )
-            if tags:
-                cur.execute(
-                    "INSERT INTO public.user_tags (tenant_id, email, tag) "
-                    "SELECT %s, %s, unnest(%s::text[]) ON CONFLICT DO NOTHING",
-                    (tenant_id, email, list(tags)),
-                )
-        return tags
 
     def list_user_tags(
         self, tenant_id: str, *, email: str | None = None, tag: str | None = None,

@@ -168,7 +168,7 @@ async function load() {
   byId("message").textContent = "";
   if (isAdmin) {
     byId("project-management").hidden = false;
-    await loadProjects().catch(projectError);
+    await Promise.all([loadProjects().catch(projectError), loadMembers().catch(memberError)]);
   }
 }
 

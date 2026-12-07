@@ -24,6 +24,7 @@ from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository,
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
 from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains
 from knowgate.auth.service import EmailAuthService
+from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.config import Settings, get_settings, normalize_origin
 from knowgate.domain.models import (
     AskResponse,
@@ -197,6 +198,7 @@ def create_app(
         load_seed_pack(knowledge_svc, seed_dir)
 
     evaluation_store: CompanyEvaluationStore | None = None
+    member_store: CompanyMemberStore | None = None
     evaluation_admins: frozenset[str] = frozenset()
     if cfg.knowgate_evaluation_enabled:
         if not isinstance(repo, PostgresKnowledgeRepository) or not cfg.knowgate_auth_email_enabled:
@@ -204,13 +206,15 @@ def create_app(
         admin_emails = {
             normalize_email(email) for email in cfg.knowgate_evaluation_admin_emails.split(",") if email.strip()
         }
-        if cfg.knowgate_auth_mode.strip().lower() != "token" or not admin_emails or None in admin_emails:
-            raise RuntimeError("평가 화면에는 토큰 모드와 유효한 평가 관리자 이메일 설정이 필요합니다.")
+        if cfg.knowgate_auth_mode.strip().lower() != "token" or None in admin_emails:
+            raise RuntimeError("평가 화면에는 토큰 모드가 필요하며 지정한 관리자 이메일은 유효해야 합니다.")
         evaluation_admins = frozenset(email for email in admin_emails if email is not None)
         allowed_domains = parse_domains(cfg.knowgate_auth_email_domains)
         if any(not is_allowed_email(email, allowed_domains) for email in evaluation_admins):
             raise RuntimeError("평가 관리자 이메일은 로그인 허용 도메인에 있어야 합니다.")
         evaluation_store = CompanyEvaluationStore(repo)
+        if serve_http:
+            member_store = CompanyMemberStore(repo, default_tenant, allowed_domains)
 
     def record_mcp_response(principal: Principal, response: AskResponse) -> None:
         if evaluation_store is None:
@@ -237,6 +241,8 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if verify_db_on_startup:
             await run_in_threadpool(verify_repository_on_startup, repo)
+        if member_store is not None:
+            await run_in_threadpool(member_store.initialize, evaluation_admins)
         yield
 
     # server 모드는 인증 없이 열리는 API 문서(/docs·/redoc·/openapi.json)를 끈다.
@@ -270,6 +276,7 @@ def create_app(
             auth_service,
             public_base_url=cfg.knowgate_public_base_url,
             mcp_server_name=cfg.knowgate_mcp_server_name,
+            register_verified=member_store.register_verified if member_store is not None else None,
         )
     app.state.auth_service = auth_service
     if evaluation_store is not None and auth_service is not None:
@@ -280,6 +287,7 @@ def create_app(
             app, auth_service, evaluation_store, tenant=default_tenant,
             admins=evaluation_admins, public_url=cfg.knowgate_public_base_url,
             project_store=CompanyProjectStore(evaluation_store.repo),
+            member_store=member_store,
         )
 
     @app.middleware("http")

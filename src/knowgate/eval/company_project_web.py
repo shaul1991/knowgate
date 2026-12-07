@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError
 from knowgate.auth.policy import is_allowed_email, normalize_email
 from knowgate.auth.service import EmailAuthService
 from knowgate.auth.web import _cross_site_rejection, _json_error, _read_json_object, _secure
+from knowgate.eval.company_members import CompanyMemberStore, MemberConflict, MemberForbidden
+from knowgate.user_tags import MAX_USER_TAGS, normalize_tags
 from knowgate.eval.company_projects import CompanyProjectStore, NewProject, ProjectName, ProjectRepository
 from knowgate.eval.company_store import Reviewer
 
@@ -33,6 +35,11 @@ class ManagerAssignment(EmployeeEmail):
     assigned: StrictBool
 
 
+class MemberRoles(EmployeeEmail):
+    admin: StrictBool
+    tags: list[str] = Field(max_length=MAX_USER_TAGS)
+
+
 def register_company_projects(
     app: FastAPI,
     store: CompanyProjectStore,
@@ -40,6 +47,7 @@ def register_company_projects(
     origin: str | None,
     auth: EmailAuthService,
     admins: frozenset[str],
+    members: CompanyMemberStore | None = None,
 ) -> None:
     def admin_for(request: Request) -> Reviewer | Response:
         reviewer = reviewer_for(request)
@@ -157,6 +165,9 @@ def register_company_projects(
             return _json_error(404, "프로젝트를 찾을 수 없습니다.")
         return _secure(JSONResponse({"saved": True}))
 
+    def protected_admin(email: str) -> bool:
+        return members.is_admin(email) if members is not None else email in admins
+
     @app.post("/admin/employees/status", include_in_schema=False)
     async def employee_status(request: Request) -> Response:
         values = await write_input(request, EmployeeEmail)
@@ -167,7 +178,7 @@ def register_company_projects(
         if email is None:
             return _json_error(422, "허용된 회사 이메일을 입력하세요.")
         state = await run_in_threadpool(auth.store.employee_access, reviewer.tenant, email)
-        return _secure(JSONResponse({"email": email, "disabled": state.disabled, "protected": email in admins}))
+        return _secure(JSONResponse({"email": email, "disabled": state.disabled, "protected": await run_in_threadpool(protected_admin, email)}))
 
     @app.patch("/admin/employees/status", include_in_schema=False)
     async def set_employee_status(request: Request) -> Response:
@@ -178,10 +189,57 @@ def register_company_projects(
         email = employee_email(data)
         if email is None:
             return _json_error(422, "허용된 회사 이메일을 입력하세요.")
-        if data.disabled and email in admins:
-            return _json_error(409, "설정에 등록된 관리자 계정입니다. 관리자 지정 해제 후 비활성화할 수 있습니다.")
-        state = await run_in_threadpool(
-            auth.store.set_employee_disabled, reviewer.tenant, email,
-            disabled=data.disabled, actor=reviewer.email, now=auth.now(),
-        )
-        return _secure(JSONResponse({"email": email, "disabled": state.disabled, "protected": email in admins}))
+        if members is None:
+            if data.disabled and email in admins:
+                return _json_error(409, "관리자 지정 해제 후 비활성화할 수 있습니다.")
+            state = await run_in_threadpool(
+                auth.store.set_employee_disabled, reviewer.tenant, email,
+                disabled=data.disabled, actor=reviewer.email, now=auth.now(),
+            )
+        else:
+            try:
+                state = await run_in_threadpool(
+                    members.set_employee_disabled, reviewer.email, email, disabled=data.disabled, now=auth.now(),
+                )
+            except MemberForbidden:
+                return _json_error(403, "관리자 권한이 필요합니다.")
+            except MemberConflict as exc:
+                return _json_error(409, str(exc))
+        return _secure(JSONResponse({
+            "email": email, "disabled": state.disabled, "protected": await run_in_threadpool(protected_admin, email),
+        }))
+
+    if members is None:
+        return
+
+    @app.get("/admin/members", include_in_schema=False)
+    def list_members(request: Request, offset: int = Query(default=0, ge=0)) -> Response:
+        reviewer = admin_for(request)
+        if isinstance(reviewer, Response):
+            return reviewer
+        rows = members.list_members(offset=offset, limit=PAGE_SIZE + 1)
+        return _secure(JSONResponse({"members": rows[:PAGE_SIZE], "has_more": len(rows) > PAGE_SIZE}))
+
+    @app.patch("/admin/members", include_in_schema=False)
+    async def update_member(request: Request) -> Response:
+        values = await write_input(request, MemberRoles)
+        if isinstance(values, Response):
+            return values
+        reviewer, data = values
+        email = employee_email(data)
+        if email is None:
+            return _json_error(422, "허용된 회사 이메일을 입력하세요.")
+        try:
+            tags = normalize_tags(data.tags)
+            if "admin" in tags:
+                return _json_error(422, "admin 역할은 관리자 체크박스로 지정하세요.")
+            saved = await run_in_threadpool(members.update_roles, reviewer.email, email, admin=data.admin, tags=tags)
+        except MemberForbidden:
+            return _json_error(403, "관리자 권한이 필요합니다.")
+        except MemberConflict as exc:
+            return _json_error(409, str(exc))
+        except ValueError as exc:
+            return _json_error(422, str(exc))
+        if not saved:
+            return _json_error(404, "가입한 사용자를 찾을 수 없습니다.")
+        return _secure(JSONResponse({"saved": True}))

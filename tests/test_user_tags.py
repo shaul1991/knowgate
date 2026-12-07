@@ -130,14 +130,14 @@ def test_004_is_accepted_by_deploy_transaction_scanner():
     assert result.returncode == 0, result.stderr
 
 
-def test_only_operator_cli_consumes_user_tags():
-    """인증·API·MCP·검색·LLM 경로가 분류 태그를 읽는 것을 방지한다."""
+def test_only_admin_management_and_operator_cli_consume_user_tags():
+    """관리 기능 밖의 인증·MCP·검색·LLM 경로가 분류 태그를 읽는 것을 방지한다."""
     source = Path(__file__).resolve().parents[1] / "src/knowgate"
     for path in source.rglob("*.py"):
         relative = path.relative_to(source).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module == "knowgate.user_tags":
-                assert relative in {"cli.py", "auth/postgres_store.py"}, relative
+                assert relative in {"cli.py", "auth/postgres_store.py", "eval/company_project_web.py"}, relative
             if isinstance(node, ast.Attribute) and node.attr in {"set_user_tags", "list_user_tags"}:
                 assert relative == "cli.py", relative

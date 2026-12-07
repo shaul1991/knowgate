@@ -59,3 +59,9 @@ td:nth-child(2),td:nth-child(3) { font-variant-numeric:tabular-nums; }
 .repository-list p{font-size:.85rem;color:var(--muted)}
 #project-message:not(:empty){margin-bottom:12px;color:var(--muted)}
 @media(max-width:630px){.project-layout{grid-template-columns:1fr}}
+
+#member-management{margin-top:20px;scroll-margin-top:16px}
+#member-list li{display:block}
+#member-list form{gap:12px;flex-wrap:wrap}
+#member-list label:has(input[type=checkbox]){display:flex;align-items:center;gap:5px}
+#member-list input[type=checkbox]{width:auto}
