@@ -380,12 +380,17 @@ def create_app(
                         headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
                     )
                 return identity.user_id, list(identity.roles), identity.tenant_id
-            return (
-                str(bound["user_id"]),
-                [str(r) for r in bound.get("roles", [])],
-                # 토큰에 tenant가 없으면 인스턴스 기본 tenant
-                str(bound.get("tenant_id") or default_tenant),
-            )
+            user_id = str(bound["user_id"])
+            tenant_id = str(bound.get("tenant_id") or default_tenant)
+            email = normalize_email(user_id)
+            if auth_service is not None and email and is_allowed_email(email, auth_service.policy.allowed_domains):
+                if auth_service.store.employee_access(tenant_id, email).disabled:
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Invalid Bearer token",
+                        headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
+                    )
+            return user_id, [str(r) for r in bound.get("roles", [])], tenant_id
         return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant
 
     @app.exception_handler(RequestValidationError)

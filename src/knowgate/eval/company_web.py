@@ -49,7 +49,7 @@ def register_company_evaluation(
         return Reviewer(session.tenant_id, session.email, session.email in admins, auth.policy.token_roles)
 
     if project_store is not None:
-        register_company_projects(app, project_store, reviewer_for, origin)
+        register_company_projects(app, project_store, reviewer_for, origin, auth, admins)
 
     @app.get("/company-projects.js", include_in_schema=False)
     def project_script() -> Response:

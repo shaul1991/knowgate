@@ -248,3 +248,21 @@ def test_manage_session_ttl_is_short() -> None:
     managed = svc.open_manage_session("alice@example.com")
     assert managed.expires_at - clock.now == timedelta(minutes=15)
     assert managed.session not in repr(managed)  # 세션 값은 repr·로그에 나오지 않는다
+
+
+def test_offboarding_between_token_and_session_issuance_cannot_restore_access(monkeypatch) -> None:
+    env = _Env()
+    verify = env.service.verify
+    email = "alice@example.com"
+
+    def verify_then_offboard(*args, **kwargs):
+        issued = verify(*args, **kwargs)
+        for disabled in (True, False):
+            env.clock.advance(seconds=1)
+            env.store.set_employee_disabled("acme", email, disabled=disabled, actor="admin@example.com", now=env.clock.now)
+        return issued
+
+    monkeypatch.setattr(env.service, "verify", verify_then_offboard)
+    result = env.login(email)
+    assert _list(env, result["session"]).status_code == 401
+    assert env.service.resolve_token(result["token"]) is None

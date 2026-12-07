@@ -76,6 +76,20 @@
           <label>프로젝트 이름<input id="project-name" name="name" maxlength="120" required></label>
           <button class="secondary">이름 저장</button>
         </form>
+
+        <section aria-labelledby="manager-title" class="repository-form">
+          <h3 id="manager-title">프로젝트 담당자</h3>
+          <ul id="manager-list" class="repository-list"></ul>
+          <div class="catalog-pages" id="manager-pages" hidden>
+            <button id="manager-prev" type="button" class="secondary">이전</button>
+            <span id="manager-page"></span>
+            <button id="manager-next" type="button" class="secondary">다음</button>
+          </div>
+          <form id="manager-form" class="line">
+            <label>담당자 회사 이메일<input name="email" type="email" maxlength="254" required></label>
+            <button>담당자 추가</button>
+          </form>
+        </section>
         <h3>GitHub 저장소</h3>
         <ul id="repository-list" class="repository-list"></ul>
         <div class="catalog-pages">
@@ -95,6 +109,18 @@
       </div>
     </div>
     <p id="project-message" role="status" aria-live="polite"></p>
+    <section class="panel" aria-labelledby="employee-access-title">
+      <h3 id="employee-access-title">직원 접근 관리</h3>
+      <form id="employee-lookup" class="line">
+        <label>직원 회사 이메일<input name="email" type="email" maxlength="254" required></label>
+        <button>접근 상태 조회</button>
+      </form>
+      <form id="employee-status-form" class="line" hidden>
+        <span id="employee-state"></span>
+        <button id="employee-action" class="secondary"></button>
+      </form>
+      <p id="employee-message" role="status" aria-live="polite"></p>
+    </section>
   </section>
   <section id="queue" hidden aria-labelledby="scope">
     <div class="toolbar"><h2 id="scope"></h2><div class="line"><label for="trace-filter">보기</label>

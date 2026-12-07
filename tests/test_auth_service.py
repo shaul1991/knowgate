@@ -512,7 +512,7 @@ def test_store_calls_before_response_do_not_depend_on_email() -> None:
 
     with_code = verify_calls("carol@example.com", wrong)
     assert with_code == verify_calls("nobody@example.com", wrong) == verify_calls("x@other.test", wrong)
-    assert with_code == ["acquire_rate_slots", "claim_attempt"]
+    assert with_code == ["acquire_rate_slots", "claim_attempt", "employee_access"]
 
 
 def test_failed_token_storage_keeps_code_usable() -> None:

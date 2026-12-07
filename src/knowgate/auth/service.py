@@ -203,6 +203,8 @@ class EmailAuthService:
     def _issue_and_send(self, email: str, ip_bucket: str) -> None:
         """이메일별·인스턴스 전체 발급 한도 안에서 코드를 저장하고 보낸다. 발송에 실패하면 그 코드를 바로 무효화한다."""
         now = self.now()
+        if not self.store.employee_access(self.policy.tenant_id, email).allows(now):
+            return
         decision = self.store.acquire_rate_slots(
             [
                 RateSlot(SCOPE_CODE_EMAIL, email, self.policy.rate_per_email_hour),
@@ -286,7 +288,7 @@ class EmailAuthService:
             raise InvalidLoginCode()
         self._release_after_success(gate)
         logger.info("본인 토큰 관리 세션 시작(토큰 발급 없음)")
-        return self.open_manage_session(normalized, now=now)
+        return self.open_manage_session(normalized, now=now, authenticated_at=record.created_at)
 
     def _release_after_success(self, gate: RateDecision) -> None:
         try:
@@ -322,7 +324,8 @@ class EmailAuthService:
             raise RateLimited(self._retry_after(gate, now))
         # 허용 여부와 상관없이 같은 작업 한 번: 최신 유효 코드의 시도 횟수를 비교 전에 원자적으로 올린다
         record = self.store.claim_attempt(normalized, max_attempts=self.policy.code_max_attempts, now=now)
-        if record is None or not is_allowed_email(normalized, self.policy.allowed_domains):
+        access = self.store.employee_access(self.policy.tenant_id, normalized)
+        if record is None or not is_allowed_email(normalized, self.policy.allowed_domains) or not access.allows(record.created_at):
             raise InvalidLoginCode()
         expected = record.code_hash
         actual = self.code_hash(record.id, normalized, clean_code)
@@ -420,12 +423,17 @@ class EmailAuthService:
     # 본인 토큰 관리(이메일 인증 뒤 /login 화면)
     # ------------------------------------------------------------------
 
-    def open_manage_session(self, email: str, *, now: datetime | None = None) -> ManageSession:
-        """관리 세션 값을 만든다: kgs_<base64url(JSON)>.<HMAC>. 서버에 저장하지 않고 서명과 만료로만 확인한다."""
+    def open_manage_session(
+        self, email: str, *, now: datetime | None = None, authenticated_at: datetime | None = None,
+    ) -> ManageSession:
+        """관리 세션 서명에 인증 시각을 포함해 비활성화 전에 발급한 세션을 회수할 수 있게 한다."""
         now = now or self.now()
         expires_at = now + self.MANAGE_SESSION_TTL
         payload = json.dumps(
-            {"e": email, "t": self.policy.tenant_id, "x": int(expires_at.timestamp()), "n": secrets.token_urlsafe(8)},
+            {
+                "e": email, "t": self.policy.tenant_id, "x": int(expires_at.timestamp()),
+                "a": (authenticated_at or now).isoformat(), "n": secrets.token_urlsafe(8),
+            },
             separators=(",", ":"),
             sort_keys=True,
         ).encode("utf-8")
@@ -448,13 +456,18 @@ class EmailAuthService:
             return None
         try:
             data = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
-            email, tenant, expires_ts = str(data["e"]), str(data["t"]), int(data["x"])
-        except (ValueError, KeyError, TypeError):
+            email, tenant = str(data["e"]), str(data["t"])
+            expires_at = datetime.fromtimestamp(int(data["x"]), tz=timezone.utc)
+            authenticated_at = (
+                datetime.fromisoformat(data["a"]) if "a" in data else expires_at - self.MANAGE_SESSION_TTL
+            )
+        except (ValueError, KeyError, TypeError, OSError, OverflowError):
             return None
-        expires_at = datetime.fromtimestamp(expires_ts, tz=timezone.utc)
         if expires_at <= self.now() or tenant != self.policy.tenant_id:
             return None
         if not is_allowed_email(email, self.policy.allowed_domains):
+            return None
+        if authenticated_at.tzinfo is None or not self.store.employee_access(tenant, email).allows(authenticated_at):
             return None
         return ManageSession(session=raw, email=email, tenant_id=tenant, expires_at=expires_at)
 

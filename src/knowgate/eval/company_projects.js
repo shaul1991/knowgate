@@ -4,6 +4,8 @@ const catalog = {
   projects: [],
   projectOffset: 0,
   repositoryOffset: 0,
+  managerOffset: 0,
+  managerRequests: 0,
   selected: "",
   editing: "",
   requests: 0,
@@ -19,7 +21,7 @@ function projectError(error) {
   } else if (error.status === 409) {
     catalogMessage("이미 등록된 프로젝트 ID 또는 저장소입니다.");
   } else if (error.status === 422) {
-    catalogMessage("프로젝트 ID, 이름 또는 GitHub 저장소 주소와 역할을 확인해 주세요.");
+    catalogMessage(error.message);
   } else {
     catalogMessage(error.message);
   }
@@ -38,12 +40,17 @@ function clearProjectCatalog() {
   catalog.projects = [];
   catalog.projectOffset = 0;
   catalog.repositoryOffset = 0;
+  catalog.managerOffset = 0;
+  catalog.managerRequests++;
   catalog.selected = "";
   byId("project-management").hidden = true;
   byId("project-details").hidden = true;
   byId("project-create").reset();
   byId("project-select").replaceChildren();
   byId("repository-list").replaceChildren();
+  byId("manager-list").replaceChildren();
+  byId("manager-form").reset();
+  resetEmployeeLookup();
   resetRepositoryForm();
   catalogMessage("");
 }
@@ -69,12 +76,13 @@ async function loadProjects(preferred = catalog.selected) {
   }
   if (catalog.selected !== project.project_id) {
     catalog.repositoryOffset = 0;
+    resetManagerList();
     resetRepositoryForm();
   }
   catalog.selected = project.project_id;
   select.value = project.project_id;
   byId("project-name").value = project.name;
-  await loadRepositories();
+  await Promise.all([loadRepositories(), loadManagers()]);
 }
 
 async function loadRepositories() {
@@ -183,9 +191,10 @@ byId("project-select").addEventListener("change", (event) => {
   catalog.selected = project.project_id;
   catalog.repositoryOffset = 0;
   byId("project-name").value = project.name;
+  resetManagerList();
   resetRepositoryForm();
   catalogMessage("");
-  loadRepositories().catch(projectError);
+  Promise.all([loadRepositories(), loadManagers()]).catch(projectError);
 });
 byId("repository-cancel").addEventListener("click", resetRepositoryForm);
 
@@ -199,3 +208,149 @@ for (const [name, offsetKey, load] of [
     });
   }
 }
+
+
+function resetManagerList() {
+  catalog.managerOffset = 0;
+  catalog.managerRequests++;
+  byId("manager-list").replaceChildren();
+  byId("manager-pages").hidden = true;
+  byId("manager-form").reset();
+}
+
+async function loadManagers() {
+  const sequence = ++catalog.managerRequests;
+  const path = selectedPath() + "/managers";
+  const result = await request(path + "?offset=" + catalog.managerOffset, undefined, true);
+  if (sequence !== catalog.managerRequests || !adminView()) return;
+  if (!result.managers.length && catalog.managerOffset > 0) {
+    catalog.managerOffset -= 25;
+    await loadManagers();
+    return;
+  }
+  const list = byId("manager-list");
+  list.replaceChildren(...result.managers.map((manager) => {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = manager.email + (manager.disabled ? " · 비활성화" : "");
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.textContent = "담당 해제";
+    remove.className = "secondary";
+    remove.setAttribute("aria-label", manager.email + " 담당 해제");
+    remove.addEventListener("click", async () => {
+      const previousSession = session;
+      remove.disabled = true;
+      try {
+        await request(path, {email: manager.email, assigned: false}, true, "PATCH");
+        if (session === previousSession && selectedPath() + "/managers" === path) await loadManagers();
+      } catch (error) {
+        if (session === previousSession) projectError(error);
+      } finally {
+        remove.disabled = false;
+      }
+    });
+    row.append(label, remove);
+    return row;
+  }));
+  if (!result.managers.length) {
+    const empty = document.createElement("li");
+    empty.textContent = "지정된 담당자가 없습니다.";
+    list.append(empty);
+  }
+  byId("manager-prev").disabled = catalog.managerOffset === 0;
+  byId("manager-next").disabled = !result.has_more;
+  byId("manager-pages").hidden = catalog.managerOffset === 0 && !result.has_more;
+  byId("manager-page").textContent = Math.floor(catalog.managerOffset / 25) + 1 + "페이지";
+}
+
+bindCatalogForm("manager-form", async (data) => {
+  const id = catalog.selected;
+  await request(selectedPath() + "/managers", {...data, assigned: true}, true, "PATCH");
+  return async () => {
+    if (catalog.selected !== id) return;
+    byId("manager-form").reset();
+    await loadManagers();
+    catalogMessage("프로젝트 담당자를 저장했습니다.");
+  };
+});
+
+for (const [direction, step] of [["prev", -25], ["next", 25]]) {
+  byId("manager-" + direction).addEventListener("click", () => {
+    catalog.managerOffset = Math.max(0, catalog.managerOffset + step);
+    loadManagers().catch(projectError);
+  });
+}
+
+const employeePath = "./admin/employees/status";
+let employeeResult = null;
+
+function resetEmployeeLookup() {
+  employeeResult = null;
+  byId("employee-lookup").reset();
+  byId("employee-status-form").hidden = true;
+  byId("employee-state").textContent = "";
+  byId("employee-message").textContent = "";
+}
+
+function renderEmployee(result) {
+  employeeResult = result;
+  byId("employee-status-form").hidden = false;
+  byId("employee-state").textContent = result.email + (result.disabled ? " · 비활성화" : " · 접근 허용");
+  const action = byId("employee-action");
+  action.textContent = result.disabled ? "접근 다시 허용" : "접근 비활성화";
+  action.hidden = result.protected && !result.disabled;
+  byId("employee-message").textContent = action.hidden ? "관리자 지정이 해제된 뒤 접근을 비활성화할 수 있습니다." : "";
+}
+
+function employeeError(error) {
+  if (error.status === 401 || error.status === 403) showError(error);
+  else byId("employee-message").textContent = error.message;
+}
+
+byId("employee-lookup").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector("button");
+  const previousSession = session;
+  const email = form.elements.email.value;
+  byId("employee-status-form").hidden = true;
+  byId("employee-message").textContent = "";
+  employeeResult = null;
+  button.disabled = true;
+  try {
+    const result = await request(employeePath, {email}, true);
+    if (session === previousSession && adminView() && form.elements.email.value === email) renderEmployee(result);
+  } catch (error) {
+    if (session === previousSession && adminView()) employeeError(error);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byId("employee-lookup").elements.email.addEventListener("input", () => {
+  employeeResult = null;
+  byId("employee-status-form").hidden = true;
+  byId("employee-message").textContent = "";
+});
+
+byId("employee-status-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const target = employeeResult;
+  if (!target) return;
+  const disabled = !target.disabled;
+  if (disabled && !window.confirm(target.email + "의 웹과 MCP 접근을 비활성화할까요? 기존 토큰은 회수됩니다.")) return;
+  const button = byId("employee-action");
+  const previousSession = session;
+  button.disabled = true;
+  try {
+    const result = await request(employeePath, {email: target.email, disabled}, true, "PATCH");
+    if (session !== previousSession || !adminView()) return;
+    if (employeeResult === target) renderEmployee(result);
+    if (catalog.selected) await loadManagers();
+  } catch (error) {
+    if (session === previousSession && adminView()) employeeError(error);
+  } finally {
+    button.disabled = false;
+  }
+});

@@ -308,3 +308,73 @@ def test_project_repository_catalog_persists_and_isolated_by_tenant(live):
             assert cur.fetchall() == []
     finally:
         repo.close()
+
+
+def test_staff_offboarding_blocks_existing_web_and_mcp_credentials(live):
+    with psycopg.connect(live.admin_url(live.supa_db), autocommit=True) as conn:
+        for migration in ("005_mcp_evaluation.sql", "006_company_projects.sql", "007_company_staff.sql"):
+            _apply(conn, migration)
+        for role in ("anon", "authenticated", "service_role"):
+            for table in ("auth_employee_access", "company_project_managers"):
+                assert conn.execute(
+                    "SELECT has_table_privilege(%s, %s, 'SELECT')", (role, table),
+                ).fetchone() == (False,)
+    key = uuid4().hex[:8]
+    admin = f"admin-{key}@example.com"
+    employee = f"employee-{key}@example.com"
+    another = f"another-{key}@example.com"
+    tenant = f"staff-{key}"
+    static = {"Authorization": "Bearer static-fixture"}
+    cfg = _settings(
+        live.app_url(live.supa_db), knowgate_evaluation_enabled=True,
+        knowgate_default_tenant=tenant, knowgate_evaluation_admin_emails=admin,
+        knowgate_api_tokens=json.dumps({"static-fixture": {"user_id": employee, "tenant_id": tenant}}),
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    auth = app.state.auth_service
+    root = "/admin/projects"
+    status = "/admin/employees/status"
+    managers = root + "/example/managers"
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    with TestClient(app) as client:
+        creds = _login(client, sender, employee, "")
+        service_headers = {"Authorization": "Bearer " + creds["token"]}
+        employee_headers = {"Authorization": "Bearer " + creds["session"]}
+        admin_headers = {"Authorization": "Bearer " + _login(client, sender, admin, "manage")["session"]}
+        assert client.post(root, headers=admin_headers, json={"project_id": "example", "name": "Example"}).status_code == 201
+        assert client.patch(managers, headers=employee_headers, json={"email": employee, "assigned": True}).status_code == 403
+        assert client.patch(status, headers=employee_headers, json={"email": employee, "disabled": True}).status_code == 403
+        assert client.patch(status, headers=admin_headers, json={"email": admin, "disabled": True}).status_code == 409
+        assert client.patch(status, headers={**admin_headers, "Origin": "https://wrong.example"},
+                            json={"email": employee, "disabled": True}).status_code == 403
+        for email in (employee.upper(), employee, another):
+            assert client.patch(managers, headers=admin_headers, json={"email": email, "assigned": True}).status_code == 200
+        assert client.patch(root + "/absent/managers", headers=admin_headers,
+                            json={"email": employee, "assigned": True}).status_code == 404
+        assert client.post("/mcp", headers=static, json=rpc).status_code == 200
+        assert client.post("/mcp", headers=service_headers, json=rpc).status_code == 200
+        assert client.get("/evaluation/traces", headers=employee_headers).status_code == 200
+        assert client.post("/auth/login/request", json={"email": employee}).status_code == 202
+        old_code = last_code(sender)
+
+        assert client.patch(status, headers=admin_headers, json={"email": employee, "disabled": True}).json()["disabled"]
+        assert not auth.store.employee_access("another-tenant", employee).disabled
+        assert client.post("/auth/login/request", json={"email": employee}).status_code == 202
+        assert last_code(sender) == old_code
+        assert client.post("/mcp", headers=static, json=rpc).status_code == 401
+        assert client.post("/mcp", headers=service_headers, json=rpc).status_code == 401
+        assert client.get("/evaluation/traces", headers=employee_headers).status_code == 401
+        assert client.get(managers, headers=admin_headers).json()["managers"] == [
+            {"email": another, "disabled": False}, {"email": employee, "disabled": True},
+        ]
+        assert client.patch(status, headers=admin_headers, json={"email": employee, "disabled": False}).status_code == 200
+        assert client.post("/mcp", headers=service_headers, json=rpc).status_code == 401
+        assert client.get("/evaluation/traces", headers=employee_headers).status_code == 401
+        assert client.post("/auth/login/verify", json={"email": employee, "code": old_code}).status_code == 400
+        fresh = _login(client, sender, employee, "")
+        assert client.post("/mcp", headers={"Authorization": "Bearer " + fresh["token"]}, json=rpc).status_code == 200
+        assert client.patch(managers, headers=admin_headers,
+                            json={"email": another, "assigned": False}).status_code == 200
+        assert client.get(managers, headers=admin_headers).json()["managers"] == [{"email": employee, "disabled": False}]

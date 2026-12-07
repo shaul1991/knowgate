@@ -44,7 +44,14 @@ async function request(path, payload, authenticated = false, method = payload ==
     body: payload === undefined ? undefined : JSON.stringify(payload),
     cache: "no-store",
   });
-  if (!response.ok) throw new RequestError("요청을 처리하지 못했습니다. 다시 시도하세요.", response.status);
+  if (!response.ok) {
+    let message = "요청을 처리하지 못했습니다. 다시 시도하세요.";
+    if (response.status === 409 || response.status === 422) {
+      const error = await response.json().catch(() => ({}));
+      if (typeof error.detail === "string") message = error.detail;
+    }
+    throw new RequestError(message, response.status);
+  }
   return response.json();
 }
 

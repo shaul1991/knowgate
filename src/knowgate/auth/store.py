@@ -55,6 +55,15 @@ class ApiTokenRecord:
 
 
 @dataclass(frozen=True)
+class EmployeeAccess:
+    disabled: bool = False
+    revoked_before: datetime | None = None
+
+    def allows(self, authenticated_at: datetime) -> bool:
+        return not self.disabled and (self.revoked_before is None or authenticated_at > self.revoked_before)
+
+
+@dataclass(frozen=True)
 class RateSlot:
     """횟수 제한 한 칸: (scope, bucket)마다 창 안에서 limit건까지 허용한다."""
 
@@ -81,6 +90,12 @@ class AuthStore(Protocol):
     def open(self) -> None: ...
 
     def close(self) -> None: ...
+
+    def employee_access(self, tenant_id: str, email: str) -> EmployeeAccess: ...
+
+    def set_employee_disabled(
+        self, tenant_id: str, email: str, *, disabled: bool, actor: str, now: datetime,
+    ) -> EmployeeAccess: ...
 
     # --- 횟수 제한 ---
     def acquire_rate_slots(self, slots: Sequence[RateSlot], *, since: datetime, now: datetime) -> RateDecision:
@@ -156,6 +171,7 @@ class InMemoryAuthStore:
         self._codes: dict[UUID, LoginCodeRecord] = {}
         self._tokens: dict[UUID, ApiTokenRecord] = {}
         self._events: dict[UUID, RateEvent] = {}
+        self._employee_access: dict[tuple[str, str], EmployeeAccess] = {}
         self._lock = threading.Lock()
 
     def open(self) -> None:
@@ -163,6 +179,26 @@ class InMemoryAuthStore:
 
     def close(self) -> None:
         return None
+
+    def employee_access(self, tenant_id: str, email: str) -> EmployeeAccess:
+        with self._lock:
+            return self._employee_access.get((tenant_id, email), EmployeeAccess())
+
+    def set_employee_disabled(
+        self, tenant_id: str, email: str, *, disabled: bool, actor: str, now: datetime,
+    ) -> EmployeeAccess:
+        with self._lock:
+            key = (tenant_id, email)
+            previous = self._employee_access.get(key, EmployeeAccess())
+            if disabled:
+                state = EmployeeAccess(True, max(now, previous.revoked_before or now))
+                for tid, token in self._tokens.items():
+                    if token.tenant_id == tenant_id and token.email == email and token.revoked_at is None:
+                        self._tokens[tid] = replace(token, revoked_at=now)
+            else:
+                state = EmployeeAccess(False, max(now, previous.revoked_before or now)) if previous.disabled else previous
+            self._employee_access[key] = state
+            return state
 
     def acquire_rate_slots(self, slots: Sequence[RateSlot], *, since: datetime, now: datetime) -> RateDecision:
         with self._lock:
@@ -220,6 +256,10 @@ class InMemoryAuthStore:
         with self._lock:
             if any(t.token_hash == token.token_hash for t in self._tokens.values()):
                 raise ValueError("duplicate token hash")
+            code = self._codes.get(code_id)
+            access = self._employee_access.get((token.tenant_id, token.email), EmployeeAccess())
+            if code is None or code.email != token.email or not access.allows(code.created_at):
+                return False
             if not self._consume_locked(code_id, now):
                 return False
             self._tokens[token.id] = token
@@ -237,6 +277,9 @@ class InMemoryAuthStore:
 
     def insert_token(self, record: ApiTokenRecord) -> None:
         with self._lock:
+            access = self._employee_access.get((record.tenant_id, record.email), EmployeeAccess())
+            if not access.allows(record.created_at):
+                raise ValueError("employee access is unavailable")
             if any(t.token_hash == record.token_hash for t in self._tokens.values()):
                 raise ValueError("duplicate token hash")
             self._tokens[record.id] = record

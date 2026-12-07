@@ -52,7 +52,7 @@ API_ROLES = ("anon", "authenticated", "service_role")
 AUTH_TABLES = ("auth_login_codes", "auth_api_tokens", "auth_rate_events")
 SUPABASE_SEARCH_PATH = '"$user", public, extensions'
 ALL_TABLE_PRIVS = "SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER"
-ORDER = ("001_init.sql", "002_supabase_hardening.sql", "003_auth.sql")
+ORDER = ("001_init.sql", "002_supabase_hardening.sql", "003_auth.sql", "007_company_staff.sql")
 IP = "198.51.100.20"
 
 
@@ -636,7 +636,7 @@ def test_redeem_is_atomic_and_send_failure_invalidates_code_on_postgres(live: Li
     try:
         # 토큰 저장이 실패하면(같은 해시) 코드 소모도 되돌려진다
         existing = ApiTokenRecord(
-            id=uuid4(), token_hash=f"dup-{tag}", email=f"dup-{tag}@example.com", roles=("dev_general",),
+            id=uuid4(), token_hash=f"dup-{tag}", email=f"redeem-{tag}@example.com", roles=("dev_general",),
             tenant_id="acme", label="", created_at=clock.now, expires_at=clock.now + timedelta(days=1),
         )
         store.insert_token(existing)

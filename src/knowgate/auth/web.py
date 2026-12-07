@@ -600,7 +600,7 @@ def register_email_auth_routes(
             content = {"email": managed.email}
         else:
             # 토큰을 받은 화면에서 바로 본인 토큰도 관리할 수 있게 관리 세션을 함께 준다
-            managed = service.open_manage_session(issued.email)
+            managed = service.open_manage_session(issued.email, authenticated_at=issued.record.created_at)
             content = {
                 "token": issued.token,
                 "token_id": str(issued.record.id),

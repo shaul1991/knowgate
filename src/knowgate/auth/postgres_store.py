@@ -19,7 +19,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.auth.store import ApiTokenRecord, LoginCodeRecord, RateDecision, RateSlot, _require_one
+from knowgate.auth.store import ApiTokenRecord, EmployeeAccess, LoginCodeRecord, RateDecision, RateSlot, _require_one
 from knowgate.user_tags import normalize_tag, normalize_tags, tag_target, validate_tag_tenant
 
 _TOKEN_COLUMNS = "id, token_hash, email, roles, tenant_id, label, created_at, expires_at, last_used_at, revoked_at"
@@ -85,6 +85,50 @@ class PostgresAuthStore:
     def _connect(self):  # type: ignore[no-untyped-def]
         # 같은 풀·권한 가드를 쓰기 위해 지식 저장소의 연결 대여 컨텍스트를 그대로 쓴다(블록 끝 커밋, 예외 시 롤백)
         return self._repo._connect()  # noqa: SLF001
+
+    @staticmethod
+    def _lock_employee(cur: Any, tenant_id: str, email: str) -> None:
+        key = f"knowgate-employee:{len(tenant_id)}:{tenant_id}:{email}"
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (key,))
+
+    @staticmethod
+    def _employee_access(cur: Any, tenant_id: str, email: str) -> EmployeeAccess:
+        cur.execute(
+            "SELECT disabled, revoked_before FROM public.auth_employee_access WHERE tenant_id = %s AND email = %s",
+            (tenant_id, email),
+        )
+        row = cur.fetchone()
+        return EmployeeAccess(**row) if row else EmployeeAccess()
+
+    def employee_access(self, tenant_id: str, email: str) -> EmployeeAccess:
+        with self._connect() as conn, conn.cursor() as cur:
+            return self._employee_access(cur, tenant_id, email)
+
+    def set_employee_disabled(
+        self, tenant_id: str, email: str, *, disabled: bool, actor: str, now: datetime,
+    ) -> EmployeeAccess:
+        with self._connect() as conn, conn.cursor() as cur:
+            self._lock_employee(cur, tenant_id, email)
+            if disabled:
+                cur.execute(
+                    """INSERT INTO public.auth_employee_access (tenant_id, email, disabled, revoked_before, updated_by)
+                    VALUES (%s, %s, true, %s, %s) ON CONFLICT (tenant_id, email) DO UPDATE
+                    SET disabled = true, revoked_before = greatest(auth_employee_access.revoked_before, excluded.revoked_before),
+                        updated_by = excluded.updated_by""",
+                    (tenant_id, email, now, actor),
+                )
+                cur.execute(
+                    "UPDATE auth_api_tokens SET revoked_at = %s WHERE tenant_id = %s AND email = %s AND revoked_at IS NULL",
+                    (now, tenant_id, email),
+                )
+            else:
+                cur.execute(
+                    "UPDATE public.auth_employee_access SET disabled = false, updated_by = %s, "
+                    "revoked_before = greatest(revoked_before, %s) "
+                    "WHERE tenant_id = %s AND email = %s AND disabled",
+                    (actor, now, tenant_id, email),
+                )
+            return self._employee_access(cur, tenant_id, email)
 
     # --- 운영 CLI 전용 분류 태그 (인증 서비스에서는 읽지 않는다) ---
 
@@ -227,6 +271,12 @@ class PostgresAuthStore:
     def redeem_code(self, code_id: UUID, *, now: datetime, token: ApiTokenRecord) -> bool:
         # 코드 소모와 토큰 저장을 한 트랜잭션으로: 토큰 저장이 실패하면 코드도 소모되지 않는다(블록 끝 커밋, 예외 시 롤백)
         with self._connect() as conn, conn.cursor() as cur:
+            self._lock_employee(cur, token.tenant_id, token.email)
+            access = self._employee_access(cur, token.tenant_id, token.email)
+            cur.execute("SELECT created_at FROM auth_login_codes WHERE id = %s AND email = %s", (code_id, token.email))
+            code = cur.fetchone()
+            if code is None or not access.allows(code["created_at"]):
+                return False
             if not self._consume(cur, code_id, now):
                 return False
             self._insert_token(cur, token)
@@ -261,11 +311,17 @@ class PostgresAuthStore:
 
     def insert_token(self, record: ApiTokenRecord) -> None:
         with self._connect() as conn, conn.cursor() as cur:
+            self._lock_employee(cur, record.tenant_id, record.email)
+            if not self._employee_access(cur, record.tenant_id, record.email).allows(record.created_at):
+                raise ValueError("employee access is unavailable")
             self._insert_token(cur, record)
 
     def get_token_by_hash(self, token_hash: str) -> ApiTokenRecord | None:
         with self._connect() as conn, conn.cursor() as cur:
-            cur.execute(f"SELECT {_TOKEN_COLUMNS} FROM auth_api_tokens WHERE token_hash = %s", (token_hash,))
+            cur.execute(f"SELECT {_TOKEN_COLUMNS} FROM auth_api_tokens AS token WHERE token_hash = %s "
+                "AND NOT EXISTS (SELECT FROM public.auth_employee_access AS access "
+                "WHERE access.tenant_id = token.tenant_id AND access.email = token.email AND access.disabled)",
+                (token_hash,))
             row = cur.fetchone()
         return _token(row) if row else None
 

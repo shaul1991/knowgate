@@ -147,3 +147,46 @@ class CompanyProjectStore:
                 RETURNING repository_id
             """, (data.github_path, data.role, reviewer.tenant, project_id, repository_id))
             return cur.fetchone() is not None
+
+    def list_managers(
+        self, reviewer: Reviewer, project_id: str, *, offset: int, limit: int,
+    ) -> list[dict[str, Any]] | None:
+        with self._cursor(reviewer) as cur:
+            cur.execute("""
+                SELECT manager.email, coalesce(access.disabled, false) AS disabled
+                FROM public.company_projects AS p
+                LEFT JOIN LATERAL (
+                    SELECT email FROM public.company_project_managers
+                    WHERE tenant_id = p.tenant_id AND project_id = p.project_id
+                    ORDER BY email LIMIT %s OFFSET %s
+                ) AS manager ON true
+                LEFT JOIN public.auth_employee_access AS access
+                    ON access.tenant_id = p.tenant_id AND access.email = manager.email
+                WHERE p.tenant_id = %s AND p.project_id = %s
+                ORDER BY manager.email
+            """, (limit, offset, reviewer.tenant, project_id))
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            return [row for row in rows if row["email"] is not None]
+
+    def set_manager(self, reviewer: Reviewer, project_id: str, email: str, *, assigned: bool) -> bool:
+        with self._cursor(reviewer) as cur:
+            cur.execute(
+                "SELECT 1 FROM public.company_projects WHERE tenant_id = %s AND project_id = %s",
+                (reviewer.tenant, project_id),
+            )
+            if cur.fetchone() is None:
+                return False
+            if assigned:
+                cur.execute(
+                    """INSERT INTO public.company_project_managers (tenant_id, project_id, email, assigned_by)
+                    VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                    (reviewer.tenant, project_id, email, reviewer.email),
+                )
+            else:
+                cur.execute(
+                    "DELETE FROM public.company_project_managers WHERE tenant_id = %s AND project_id = %s AND email = %s",
+                    (reviewer.tenant, project_id, email),
+                )
+            return True
