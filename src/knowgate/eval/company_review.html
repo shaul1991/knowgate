@@ -6,6 +6,7 @@
   <title>KnowGate · 질의 평가</title>
   <link rel="stylesheet" href="./evaluation.css">
   <script defer src="./evaluation.js"></script>
+  <script defer src="./company-projects.js"></script>
 </head>
 <body>
 <main>
@@ -48,6 +49,52 @@
       </div>
       <p id="workspace-status" class="muted"></p>
     </section>
+  </section>
+  <section id="project-management" hidden aria-labelledby="project-title">
+    <div class="toolbar"><h2 id="project-title">프로젝트 관리</h2></div>
+    <div class="project-layout">
+      <div class="panel">
+        <label for="project-select">회사 프로젝트</label>
+        <select id="project-select"></select>
+        <p id="project-empty" class="muted" hidden>등록된 프로젝트가 없습니다.</p>
+        <div class="catalog-pages">
+          <button id="project-prev" type="button" class="secondary">이전</button>
+          <span id="project-page"></span>
+          <button id="project-next" type="button" class="secondary">다음</button>
+        </div>
+        <details class="catalog-add">
+          <summary>프로젝트 추가</summary>
+          <form id="project-create">
+            <label>프로젝트 ID<input name="project_id" placeholder="my-project" pattern="[a-z0-9]+(-[a-z0-9]+)*" maxlength="50" required></label>
+            <label>표시 이름<input name="name" maxlength="120" required></label>
+            <button>프로젝트 등록</button>
+          </form>
+        </details>
+      </div>
+      <div id="project-details" class="panel" hidden>
+        <form id="project-edit" class="project-name">
+          <label>프로젝트 이름<input id="project-name" name="name" maxlength="120" required></label>
+          <button class="secondary">이름 저장</button>
+        </form>
+        <h3>GitHub 저장소</h3>
+        <ul id="repository-list" class="repository-list"></ul>
+        <div class="catalog-pages">
+          <button id="repo-prev" type="button" class="secondary">이전</button>
+          <span id="repo-page"></span>
+          <button id="repo-next" type="button" class="secondary">다음</button>
+        </div>
+        <form id="repository-form" class="repository-form">
+          <h3 id="repository-mode">저장소 등록</h3>
+          <label>GitHub 저장소 주소<input name="github_url" type="url" placeholder="https://github.com/org/repo" maxlength="250" required></label>
+          <label>저장소 역할<input name="role" maxlength="200" placeholder="예: 앱 API" required></label>
+          <div class="line">
+            <button id="repository-save">저장소 등록</button>
+            <button id="repository-cancel" type="button" class="secondary" hidden>수정 취소</button>
+          </div>
+        </form>
+      </div>
+    </div>
+    <p id="project-message" role="status" aria-live="polite"></p>
   </section>
   <section id="queue" hidden aria-labelledby="scope">
     <div class="toolbar"><h2 id="scope"></h2><div class="line"><label for="trace-filter">보기</label>

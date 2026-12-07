@@ -249,3 +249,62 @@ def test_admin_overview_only_counts_authorized_company_data_and_links_to_filtere
             assert [row["trace_id"] for row in pending] == [str(regular.trace_id)]
     finally:
         repo.close()
+
+
+def test_project_repository_catalog_persists_and_isolated_by_tenant(live):
+    with psycopg.connect(live.admin_url(live.supa_db), autocommit=True) as conn:
+        _apply(conn, "005_mcp_evaluation.sql")
+        _apply(conn, "006_company_projects.sql")
+        _apply(conn, "006_company_projects.sql")
+    suffix = uuid4().hex[:8]
+    admin = f"catalog-admin-{suffix}@example.com"
+    tenant = f"catalog-{suffix}"
+    cfg = _settings(
+        live.app_url(live.supa_db), knowgate_evaluation_enabled=True,
+        knowgate_evaluation_admin_emails=admin, knowgate_default_tenant=tenant,
+    )
+    sender = MemoryEmailSender()
+    with patch("knowgate.auth.factory.build_email_sender", return_value=sender):
+        app = create_app(cfg)
+    repo = app.state.repo
+    try:
+        with repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', 'other', true)")
+            cur.execute("INSERT INTO public.company_projects (tenant_id, project_id, name) VALUES ('other', 'foreign', 'Other')")
+            conn.commit()
+        with TestClient(app) as client:
+            headers = {"Authorization": "Bearer " + _login(client, sender, admin, "manage")["session"]}
+            root = "/admin/projects"
+            assert client.post(root, headers=headers, json={"project_id": "example", "name": " Demo "}).status_code == 201
+            assert client.post(root, headers=headers, json={"project_id": "example", "name": "Duplicate"}).status_code == 409
+            assert client.patch(root + "/example", headers=headers, json={"name": "Updated"}).status_code == 200
+            assert client.patch(root + "/foreign", headers=headers, json={"name": "Foreign update"}).status_code == 404
+            url = root + "/example/repositories"
+            assert client.get(url, headers=headers).json()["repositories"] == []
+            payload = {"github_url": "https://github.com/Example-org/example-repo.git/", "role": "API"}
+            added = client.post(url, headers=headers, json=payload)
+            assert added.status_code == 201
+            repo_id = added.json()["repository_id"]
+            assert client.post(url, headers=headers, json={
+                "github_url": "https://github.com/example-org/EXAMPLE-REPO", "role": "Duplicate",
+            }).status_code == 409
+            assert client.get(root + "/foreign/repositories", headers=headers).status_code == 404
+            assert client.get(root + "/foreign/repositories?offset=25", headers=headers).status_code == 404
+            assert client.post(root + "/foreign/repositories", headers=headers, json=payload).status_code == 404
+            assert client.patch(url + "/" + repo_id, headers=headers, json={
+                "github_url": "https://github.com/Example-org/example-repo", "role": "Updated API",
+            }).status_code == 200
+            assert client.patch(root + "/foreign/repositories/" + repo_id, headers=headers, json=payload).status_code == 404
+            assert client.get(root, headers=headers).json()["projects"] == [{
+                "name": "Updated", "project_id": "example", "repository_count": 1,
+            }]
+            assert client.get(url, headers=headers).json()["repositories"] == [{
+                "repository_id": repo_id, "github_url": "https://github.com/Example-org/example-repo",
+                "role": "Updated API",
+            }]
+            assert client.get(url + "?offset=25", headers=headers).json()["repositories"] == []
+        with repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM public.company_projects")
+            assert cur.fetchall() == []
+    finally:
+        repo.close()

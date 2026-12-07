@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field, ValidationError
 from knowgate.auth.service import EmailAuthService
 from knowgate.auth.web import _bearer, _cross_site_rejection, _json_error, _origin_of, _secure
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
+from knowgate.eval.company_projects import CompanyProjectStore
+from knowgate.eval.company_project_web import register_company_projects
 
 
 class ReviewInput(BaseModel):
@@ -31,6 +33,7 @@ def register_company_evaluation(
     tenant: str,
     admins: frozenset[str],
     public_url: str,
+    project_store: CompanyProjectStore | None = None,
 ) -> None:
     root = Path(__file__).parent
     assets = {
@@ -44,6 +47,13 @@ def register_company_evaluation(
         if session is None or session.tenant_id != tenant:
             return None
         return Reviewer(session.tenant_id, session.email, session.email in admins, auth.policy.token_roles)
+
+    if project_store is not None:
+        register_company_projects(app, project_store, reviewer_for, origin)
+
+    @app.get("/company-projects.js", include_in_schema=False)
+    def project_script() -> Response:
+        return _secure(Response((root / "company_projects.js").read_bytes(), media_type="text/javascript; charset=utf-8"))
 
     @app.get("/admin", include_in_schema=False)
     @app.get("/evaluation", include_in_schema=False)

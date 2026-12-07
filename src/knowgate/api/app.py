@@ -273,11 +273,13 @@ def create_app(
         )
     app.state.auth_service = auth_service
     if evaluation_store is not None and auth_service is not None:
+        from knowgate.eval.company_projects import CompanyProjectStore
         from knowgate.eval.company_web import register_company_evaluation
 
         register_company_evaluation(
             app, auth_service, evaluation_store, tenant=default_tenant,
             admins=evaluation_admins, public_url=cfg.knowgate_public_base_url,
+            project_store=CompanyProjectStore(evaluation_store.repo),
         )
 
     @app.middleware("http")

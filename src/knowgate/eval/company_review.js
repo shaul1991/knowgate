@@ -34,12 +34,12 @@ class RequestError extends Error {
   }
 }
 
-async function request(path, payload, authenticated = false) {
+async function request(path, payload, authenticated = false, method = payload === undefined ? "GET" : "POST") {
   const headers = {};
   if (payload !== undefined) headers["Content-Type"] = "application/json";
   if (authenticated) headers.Authorization = "Bearer " + session;
   const response = await fetch(path, {
-    method: payload === undefined ? "GET" : "POST",
+    method,
     headers,
     body: payload === undefined ? undefined : JSON.stringify(payload),
     cache: "no-store",
@@ -60,6 +60,7 @@ function signOut(message = "", preserveDraft = false) {
   byId("traces").replaceChildren();
   byId("queue").hidden = true;
   byId("admin-dashboard").hidden = true;
+  clearProjectCatalog();
   byId("workspace-rows").replaceChildren();
   for (const id of ["metric-recent", "metric-reports", "metric-reviewed", "metric-indexed"]) {
     byId(id).textContent = "—";
@@ -147,7 +148,10 @@ async function load() {
   const result = await request(path, undefined, true);
   if (session !== requestedSession || offset !== requestedOffset || location.href !== requestedURL) return;
   if (isAdmin) renderOverview(result);
-  else renderQueue(result, filter);
+  else {
+    clearProjectCatalog();
+    renderQueue(result, filter);
+  }
   byId("login").hidden = true;
   byId("logout").hidden = false;
   byId("admin-dashboard").hidden = !isAdmin;
@@ -155,6 +159,10 @@ async function load() {
   byId("admin-link").hidden = isAdmin || !result.admin;
   byId("evaluate-link").hidden = !isAdmin;
   byId("message").textContent = "";
+  if (isAdmin) {
+    byId("project-management").hidden = false;
+    await loadProjects().catch(projectError);
+  }
 }
 
 function renderQueue(result, filter) {
@@ -239,6 +247,7 @@ function changeView() {
   offset = 0;
   byId("queue").hidden = true;
   byId("admin-dashboard").hidden = true;
+  clearProjectCatalog();
   if (session) load().catch(showError);
   else byId("evaluate-link").hidden = !adminView();
 }
