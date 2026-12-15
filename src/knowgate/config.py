@@ -170,6 +170,20 @@ class Settings(BaseSettings):
     knowgate_teams_default_roles: str = "dev_general"
     knowgate_teams_workspace_id: str = ""
 
+    # Opt-in MIT 무료 OIDC / SSO (Google Workspace · Okta · Microsoft Entra ID · 표준 OIDC, 기본 꺼짐: 404 fail-closed)
+    knowgate_auth_oidc_enabled: bool = False
+    knowgate_auth_oidc_provider_name: str = "SSO"
+    knowgate_auth_oidc_issuer: str = ""  # 예: https://accounts.google.com 또는 https://your-org.okta.com/oauth2/default
+    knowgate_auth_oidc_client_id: str = ""
+    knowgate_auth_oidc_client_secret: SecretStr = SecretStr("")
+    knowgate_auth_oidc_redirect_uri: str = ""  # 비우면 KNOWGATE_PUBLIC_BASE_URL + /auth/oidc/callback
+    knowgate_auth_oidc_scopes: str = "openid email profile"
+    knowgate_auth_oidc_groups_claim: str = "groups"
+    knowgate_auth_oidc_group_roles_json: str = "{}"  # JSON: {"eng-oncall": ["ops_oncall"], "engineering": ["dev_general"]}
+    knowgate_auth_oidc_authorize_url: str = ""  # 선택: 비우면 OIDC Discovery로 자동 조회
+    knowgate_auth_oidc_token_url: str = ""
+    knowgate_auth_oidc_jwks_url: str = ""
+
     @field_validator(
         "knowgate_authz_mode",
         "knowgate_auth_mode",

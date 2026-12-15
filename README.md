@@ -19,6 +19,7 @@ Instead of bolting security onto a vector database as an afterthought (or lockin
 
 | Production Capability | Typical SaaS / Open-Core Paywall | **KnowGate (100% MIT)** |
 | --- | --- | --- |
+| **Enterprise SSO (OIDC: Google · Okta · Entra ID)** | Classic "SSO Tax" ($20–$50+/seat Enterprise tier) | **Built-in** — OAuth2 Auth Code + PKCE (S256), RS256 JWKS, `groups`→role mapping, zero SSO tax |
 | **Document-Level DB ACL / RBAC & Audit Trail** | Glean ($50+/seat), Onyx / Dify / AnythingLLM Enterprise tiers | **Built-in** — PostgreSQL 16 Forced RLS, 2-axis ABAC + JSONB Scope `@>`, `QueryTrace` |
 | **Permission-Inheriting Remote MCP Server** | Local single-user MCP or paid enterprise plans | **Built-in** — Streamable HTTP `/mcp` + stdio, per-user token/membership RBAC, `Origin` guard |
 | **Zero-Leakage Team Chat Bots (Slack & Teams)** | Public-channel leakage or paid enterprise connectors | **Built-in** — Slack auto-`ephemeral`, Teams channel `dm_required`, mixed-context side-channel guard |
@@ -335,6 +336,7 @@ KNOWGATE_TEAMS_USER_ROLES_JSON='{"<aad-object-id>":{"user_id":"ops_hana","roles"
 | `GET /status` · `/status/api` | Live component health dashboard | Opt-in + Cloudflare Access JWT (else 404) |
 | `POST /integrations/slack/*` | Slack slash command & Events API webhooks | Opt-in + HMAC-SHA256 + replay window (else 404) |
 | `POST /integrations/teams/messages` | Microsoft Teams Bot Framework webhook | Opt-in + RS256 JWKS JWT (else 404) |
+| `GET /auth/oidc/login` · `/auth/oidc/callback` | MIT-free OIDC/SSO (PKCE S256 + RS256 JWKS + `groups`→roles) | Opt-in (else 404) |
 
 ---
 
