@@ -143,6 +143,17 @@ def parse_mcp_payload_metadata(payload: Mapping[str, Any]) -> tuple[str, str, st
     return method, tool_name, workspace_id, client_name, client_version, summary
 
 
+def extract_protocol_version(payload: Mapping[str, Any], header_value: str | None = None) -> str:
+    """initialize params 또는 MCP-Protocol-Version 헤더에서 프로토콜 버전을 안전 추출한다."""
+    params = payload.get("params") if isinstance(payload.get("params"), Mapping) else {}
+    raw = params.get("protocolVersion") if isinstance(params, Mapping) else None
+    if isinstance(raw, str) and raw.strip():
+        return sanitize_client_label(raw)[:24]
+    if isinstance(header_value, str) and header_value.strip():
+        return sanitize_client_label(header_value)[:24]
+    return ""
+
+
 @dataclass(frozen=True)
 class McpActivityEvent:
     tenant_id: str
@@ -151,6 +162,9 @@ class McpActivityEvent:
     client_label: str = ""
     client_name: str = ""
     client_version: str = ""
+    protocol_version: str = ""
+    server_commit: str = ""
+    tools_hash: str = ""
     tool_name: str = ""
     workspace_id: str = ""
     status: str = "ok"
@@ -191,6 +205,9 @@ def _sanitize_event(event: McpActivityEvent) -> McpActivityEvent:
         client_label=sanitize_client_label(event.client_label),
         client_name=sanitize_summary(event.client_name, max_len=64),
         client_version=sanitize_summary(event.client_version, max_len=32),
+        protocol_version=sanitize_client_label(event.protocol_version)[:24],
+        server_commit=sanitize_client_label(event.server_commit)[:40],
+        tools_hash=sanitize_client_label(event.tools_hash)[:24],
         tool_name=sanitize_summary(event.tool_name, max_len=64),
         workspace_id=sanitize_client_label(event.workspace_id)[:40],
         status=event.status[:16],
@@ -224,17 +241,24 @@ class InMemoryMcpActivityStore:
             items = [e for e in self._events if e.tenant_id == tenant_id]
 
         buckets: dict[str, dict[str, Any]] = {}
-        for ev in items:
+        for idx, ev in enumerate(items):
             ts = ev.created_at if ev.created_at.tzinfo is not None else ev.created_at.replace(tzinfo=timezone.utc)
             if ts < cutoff_nd:
                 continue
             cid, labeled = _effective_client_id(ev.client_label, ev.client_name, ev.user_agent)
+            key = (ts, idx)
             b = buckets.get(cid)
             if b is None:
                 b = {
                     "client_id": cid,
                     "labeled": labeled,
-                    "client_name": ev.client_name or "",
+                    "client_name": "",
+                    "client_version": "",
+                    "protocol_version": "",
+                    "last_schema_commit": "",
+                    "last_schema_hash": "",
+                    "last_schema_at": None,
+                    "last_server_commit": "",
                     "calls_24h": 0,
                     "calls_7d": 0,
                     "errors_24h": 0,
@@ -242,6 +266,10 @@ class InMemoryMcpActivityStore:
                     "last_tool": ev.tool_name or ev.mcp_method,
                     "last_ip": ev.client_ip,
                     "last_seen_at": ts,
+                    "_last_key": key,
+                    "_id_key": None,
+                    "_proto_key": None,
+                    "_schema_key": None,
                 }
                 buckets[cid] = b
             b["calls_7d"] += 1
@@ -249,20 +277,50 @@ class InMemoryMcpActivityStore:
                 b["calls_24h"] += 1
                 if ev.status != "ok":
                     b["errors_24h"] += 1
-            if ev.client_name and not b["client_name"]:
-                b["client_name"] = ev.client_name
-            if ts >= b["last_seen_at"]:
+            if (ev.client_name or ev.client_version) and (b["_id_key"] is None or key >= b["_id_key"]):
+                b["_id_key"] = key
+                if ev.client_name:
+                    b["client_name"] = ev.client_name
+                if ev.client_version:
+                    b["client_version"] = ev.client_version
+            if ev.protocol_version and (b["_proto_key"] is None or key >= b["_proto_key"]):
+                b["_proto_key"] = key
+                b["protocol_version"] = ev.protocol_version
+            if ev.mcp_method in ("initialize", "tools/list") and (b["_schema_key"] is None or key >= b["_schema_key"]):
+                b["_schema_key"] = key
+                b["last_schema_commit"] = ev.server_commit
+                b["last_schema_hash"] = ev.tools_hash
+                b["last_schema_at"] = ts
+            if key >= b["_last_key"]:
+                b["_last_key"] = key
                 b["last_seen_at"] = ts
                 b["last_method"] = ev.mcp_method
                 b["last_tool"] = ev.tool_name or ev.mcp_method
                 if ev.client_ip:
                     b["last_ip"] = ev.client_ip
-                if ev.client_name:
-                    b["client_name"] = ev.client_name
+                if ev.server_commit:
+                    b["last_server_commit"] = ev.server_commit
 
         ordered = sorted(buckets.values(), key=lambda x: x["last_seen_at"], reverse=True)[:limit]
         return [
-            {**row, "last_seen_at": row["last_seen_at"].isoformat()}
+            {
+                "client_id": row["client_id"],
+                "labeled": row["labeled"],
+                "client_name": row["client_name"],
+                "client_version": row["client_version"],
+                "protocol_version": row["protocol_version"],
+                "last_schema_commit": row["last_schema_commit"],
+                "last_schema_hash": row["last_schema_hash"],
+                "last_schema_at": row["last_schema_at"].isoformat() if row["last_schema_at"] is not None else None,
+                "last_server_commit": row["last_server_commit"],
+                "calls_24h": row["calls_24h"],
+                "calls_7d": row["calls_7d"],
+                "errors_24h": row["errors_24h"],
+                "last_method": row["last_method"],
+                "last_tool": row["last_tool"],
+                "last_ip": row["last_ip"],
+                "last_seen_at": row["last_seen_at"].isoformat(),
+            }
             for row in ordered
         ]
 
@@ -319,10 +377,11 @@ class PostgresMcpActivityStore:
                 """
                 INSERT INTO public.mcp_activity_log (
                     tenant_id, user_id, client_label, client_name, client_version,
+                    protocol_version, server_commit, tools_hash,
                     mcp_method, tool_name, workspace_id, status, latency_ms,
                     client_ip, user_agent, summary, created_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
                     clean.tenant_id,
@@ -330,6 +389,9 @@ class PostgresMcpActivityStore:
                     clean.client_label,
                     clean.client_name,
                     clean.client_version,
+                    clean.protocol_version,
+                    clean.server_commit,
+                    clean.tools_hash,
                     clean.mcp_method,
                     clean.tool_name,
                     clean.workspace_id,
@@ -356,6 +418,7 @@ class PostgresMcpActivityStore:
                 """
                 WITH scoped AS (
                     SELECT
+                        id,
                         CASE
                             WHEN client_label <> '' THEN client_label
                             WHEN client_name <> '' THEN 'unlabeled:' || client_name
@@ -364,6 +427,10 @@ class PostgresMcpActivityStore:
                         END AS client_id,
                         (client_label <> '') AS labeled,
                         client_name,
+                        client_version,
+                        protocol_version,
+                        server_commit,
+                        tools_hash,
                         mcp_method,
                         tool_name,
                         status,
@@ -379,18 +446,47 @@ class PostgresMcpActivityStore:
                         mcp_method AS last_method,
                         CASE WHEN tool_name <> '' THEN tool_name ELSE mcp_method END AS last_tool,
                         client_ip AS last_ip,
-                        client_name AS latest_client_name
+                        server_commit AS last_server_commit
                     FROM scoped
-                    ORDER BY client_id, created_at DESC
+                    ORDER BY client_id, created_at DESC, id DESC
+                ),
+                latest_identity AS (
+                    SELECT DISTINCT ON (client_id)
+                        client_id,
+                        client_name,
+                        client_version
+                    FROM scoped
+                    WHERE client_name <> '' OR client_version <> ''
+                    ORDER BY client_id, created_at DESC, id DESC
+                ),
+                latest_proto AS (
+                    SELECT DISTINCT ON (client_id)
+                        client_id,
+                        protocol_version
+                    FROM scoped
+                    WHERE protocol_version <> ''
+                    ORDER BY client_id, created_at DESC, id DESC
+                ),
+                latest_schema AS (
+                    SELECT DISTINCT ON (client_id)
+                        client_id,
+                        server_commit AS last_schema_commit,
+                        tools_hash AS last_schema_hash,
+                        created_at AS last_schema_at
+                    FROM scoped
+                    WHERE mcp_method IN ('initialize', 'tools/list')
+                    ORDER BY client_id, created_at DESC, id DESC
                 )
                 SELECT
                     s.client_id,
                     bool_or(s.labeled) AS labeled,
-                    COALESCE(
-                        NULLIF(l.latest_client_name, ''),
-                        NULLIF(max(s.client_name), ''),
-                        ''
-                    ) AS client_name,
+                    COALESCE(li.client_name, '') AS client_name,
+                    COALESCE(li.client_version, '') AS client_version,
+                    COALESCE(lp.protocol_version, '') AS protocol_version,
+                    COALESCE(ls.last_schema_commit, '') AS last_schema_commit,
+                    COALESCE(ls.last_schema_hash, '') AS last_schema_hash,
+                    ls.last_schema_at,
+                    COALESCE(l.last_server_commit, '') AS last_server_commit,
                     count(*) FILTER (WHERE s.created_at >= now() - interval '24 hours') AS calls_24h,
                     count(*) AS calls_7d,
                     count(*) FILTER (WHERE s.created_at >= now() - interval '24 hours' AND s.status <> 'ok') AS errors_24h,
@@ -400,7 +496,13 @@ class PostgresMcpActivityStore:
                     max(s.created_at) AS last_seen_at
                 FROM scoped s
                 JOIN latest l ON l.client_id = s.client_id
-                GROUP BY s.client_id, l.last_method, l.last_tool, l.last_ip, l.latest_client_name
+                LEFT JOIN latest_identity li ON li.client_id = s.client_id
+                LEFT JOIN latest_proto lp ON lp.client_id = s.client_id
+                LEFT JOIN latest_schema ls ON ls.client_id = s.client_id
+                GROUP BY
+                    s.client_id, l.last_method, l.last_tool, l.last_ip, l.last_server_commit,
+                    li.client_name, li.client_version, lp.protocol_version,
+                    ls.last_schema_commit, ls.last_schema_hash, ls.last_schema_at
                 ORDER BY last_seen_at DESC
                 LIMIT %s
                 """,
@@ -412,6 +514,12 @@ class PostgresMcpActivityStore:
                 "client_id": str(r["client_id"]),
                 "labeled": bool(r["labeled"]),
                 "client_name": str(r.get("client_name") or ""),
+                "client_version": str(r.get("client_version") or ""),
+                "protocol_version": str(r.get("protocol_version") or ""),
+                "last_schema_commit": str(r.get("last_schema_commit") or ""),
+                "last_schema_hash": str(r.get("last_schema_hash") or ""),
+                "last_schema_at": r["last_schema_at"].isoformat() if r.get("last_schema_at") else None,
+                "last_server_commit": str(r.get("last_server_commit") or ""),
                 "calls_24h": int(r.get("calls_24h") or 0),
                 "calls_7d": int(r.get("calls_7d") or 0),
                 "errors_24h": int(r.get("errors_24h") or 0),

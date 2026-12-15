@@ -595,3 +595,123 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     r_ok = client.post("/mcp", headers=mcp_headers_m4, json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     assert r_ok.status_code == 200
     assert "result" in r_ok.json()
+
+
+def test_mcp_client_version_and_schema_sync_status() -> None:
+    """/status/api는 서버 커밋·tools_hash와 기기별 클라이언트 최신/구버전·스키마 동기화 상태를 정확히 판정한다."""
+    from fastapi.testclient import TestClient
+
+    from knowgate.api.app import create_app
+    from knowgate.config import Settings
+    from knowgate.status.activity import McpActivityEvent
+
+    priv, pub_jwk = _make_rsa_keypair("k-ver-1")
+    jwks = {"keys": [pub_jwk]}
+    aud = "aud-ver-test"
+    team = "shaul1991.cloudflareaccess.com"
+    verifier = CloudflareAccessVerifier(
+        team_domain=team,
+        aud=aud,
+        allowed_emails=["shaul1991@gmail.com"],
+        jwks_fetcher=lambda _url: jwks,
+    )
+    api_tok = "test-token-0123456789abcdef0123456789"
+    app = create_app(
+        Settings(
+            _env_file=None,
+            knowgate_deployment="server",
+            knowgate_storage_backend="memory",
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auth_mode="token",
+            knowgate_api_tokens=json.dumps({api_tok: {"user_id": "shaul", "roles": ["owner"], "tenant_id": "personal"}}),
+            knowgate_default_tenant="personal",
+            knowgate_default_workspace="main",
+            knowgate_jev_profile="personal",
+            knowgate_auto_seed=False,
+            knowgate_deployed_commit="abc1234",
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain=team,
+            knowgate_status_cf_access_aud=aud,
+            knowgate_status_allowed_emails="shaul1991@gmail.com",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    cf_tok = _sign_cf_jwt(priv, kid="k-ver-1", aud=aud, iss=f"https://{team}", email="shaul1991@gmail.com")
+
+    # 1) M4 Claude(최신 2.1.347)가 현재 서버에 initialize → serverInfo.version에 커밋 반영 + current 스키마
+    r_m4 = client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {api_tok}", "X-KnowGate-Client": "macbook-m4/claude"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code", "version": "2.1.347"}},
+        },
+    )
+    assert r_m4.status_code == 200
+    assert r_m4.json()["result"]["serverInfo"]["version"] == "0.1.0+abc1234"
+
+    # 2) M1 Claude(구버전 2.1.337)가 이전 tools_hash에서 initialize했던 이력 시뮬레이션
+    app.state.activity_store.record(
+        McpActivityEvent(
+            tenant_id="personal",
+            user_id="shaul",
+            mcp_method="initialize",
+            client_label="macbook-m1/claude",
+            client_name="claude-code",
+            client_version="2.1.337",
+            protocol_version="2025-03-26",
+            server_commit="bf7affe",
+            tools_hash="oldhash00001",
+            status="ok",
+        )
+    )
+    # 3) 레거시(016 이전) 이벤트
+    app.state.activity_store.record(
+        McpActivityEvent(
+            tenant_id="personal",
+            user_id="shaul",
+            mcp_method="tools/call",
+            client_label="home-server/codex",
+            tool_name="list_tasks",
+            status="ok",
+        )
+    )
+
+    st = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    assert st.status_code == 200
+    body = st.json()
+    assert body["runtime"]["server_version"] == "0.1.0+abc1234"
+    assert len(body["runtime"]["tools_hash"]) == 12
+
+    by_id = {c["client_id"]: c for c in body["activity"]["clients_7d"]}
+    m4 = by_id["macbook-m4/claude"]
+    assert m4["client_version"] == "2.1.347"
+    assert m4["version_status"] == "latest"
+    assert m4["schema_status"] == "current"
+    assert m4["protocol_version"] == "2025-11-25"
+    assert m4["last_schema_hash"] == body["runtime"]["tools_hash"]
+
+    m1 = by_id["macbook-m1/claude"]
+    assert m1["client_version"] == "2.1.337"
+    assert m1["version_status"] == "outdated"
+    assert m1["latest_client_version"] == "2.1.347"
+    assert m1["schema_status"] == "stale"
+    assert m1["last_schema_commit"] == "bf7affe"
+
+    hs = by_id["home-server/codex"]
+    assert hs["version_status"] == "unknown"
+    assert hs["schema_status"] == "legacy"
+
+    vs = body["activity"]["version_summary"]
+    assert vs["outdated_clients"] == 1
+    assert vs["stale_schema_clients"] == 1
+    assert vs["latest_by_agent"]["claude-code"] == "2.1.347"
+
+    html_resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    assert html_resp.status_code == 200
+    assert "clients-version-summary" in html_resp.text
+    assert "Schema Sync" in html_resp.text

@@ -76,6 +76,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "013_task_hub.sql",
         "014_second_brain_search.sql",
         "015_mcp_activity.sql",
+        "016_mcp_activity_versions.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -855,10 +856,31 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
                 mcp_method="initialize",
                 client_label="macbook-m4/agy",
                 client_name="antigravity",
+                client_version="1.2.0",
+                protocol_version="2025-11-25",
+                server_commit="abc1234",
+                tools_hash="curhash12345",
                 status="ok",
                 latency_ms=12.4,
                 client_ip="198.51.100.7",
                 summary="proto=2025-11-25",
+            )
+        )
+        act_store.record(
+            McpActivityEvent(
+                tenant_id="personal",
+                user_id="shaul",
+                mcp_method="initialize",
+                client_label="macbook-m1/agy",
+                client_name="antigravity",
+                client_version="1.1.0",
+                protocol_version="2025-03-26",
+                server_commit="old1111",
+                tools_hash="oldhash00000",
+                status="ok",
+                latency_ms=14.0,
+                client_ip="198.51.100.8",
+                summary="proto=2025-03-26",
             )
         )
         act_store.record(
@@ -873,11 +895,14 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
             )
         )
         clients = act_store.summarize_clients("personal", days=7)
-        assert [c["client_id"] for c in clients] == ["macbook-m4/agy"]
-        assert clients[0]["calls_24h"] == 1
-        assert clients[0]["last_ip"] == "198.51.100.7"
+        by_cid = {c["client_id"]: c for c in clients}
+        assert set(by_cid.keys()) == {"macbook-m4/agy", "macbook-m1/agy"}
+        assert by_cid["macbook-m4/agy"]["calls_24h"] == 1
+        assert by_cid["macbook-m4/agy"]["last_ip"] == "198.51.100.7"
+        assert by_cid["macbook-m4/agy"]["client_version"] == "1.2.0"
+        assert by_cid["macbook-m4/agy"]["last_schema_hash"] == "curhash12345"
         assert act_store.recent_events("other-tenant")[0]["client_id"] == "other-dev/claude"
-        assert len(act_store.recent_events("personal")) == 1
+        assert len(act_store.recent_events("personal")) == 2
 
         task_store = PostgresTaskStateStore(repo)
         task_store.claim(
@@ -894,6 +919,13 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
         assert task_store.list_recent_states("other-tenant", limit=5) == []
 
         status_svc.activity_store = act_store
+        status_svc.tools_hash = "curhash12345"
         rep_with_act = status_svc.collect(live=False)
-        assert rep_with_act["activity"]["clients_7d"][0]["client_id"] == "macbook-m4/agy"
-        assert len(rep_with_act["activity"]["recent_events"]) == 1
+        enriched = {c["client_id"]: c for c in rep_with_act["activity"]["clients_7d"]}
+        assert enriched["macbook-m4/agy"]["version_status"] == "latest"
+        assert enriched["macbook-m4/agy"]["schema_status"] == "current"
+        assert enriched["macbook-m1/agy"]["version_status"] == "outdated"
+        assert enriched["macbook-m1/agy"]["schema_status"] == "stale"
+        assert rep_with_act["activity"]["version_summary"]["outdated_clients"] == 1
+        assert rep_with_act["activity"]["version_summary"]["stale_schema_clients"] == 1
+        assert len(rep_with_act["activity"]["recent_events"]) == 2

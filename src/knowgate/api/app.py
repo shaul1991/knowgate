@@ -66,10 +66,12 @@ from knowgate.status import (
 )
 from knowgate.status.activity import (
     extract_client_ip,
+    extract_protocol_version,
     parse_mcp_payload_metadata,
     sanitize_client_label,
 )
 from knowgate.status.cf_access import parse_allowed_emails
+from knowgate.status.service import _read_deployed_commit
 from knowgate.tasks import (
     InMemoryTaskStateStore,
     JiraClient,
@@ -329,6 +331,9 @@ def create_app(
             sink=gh_sink,
         )
 
+    deployed_commit = _read_deployed_commit(cfg)
+    mcp_server_version = f"0.1.0+{deployed_commit}" if deployed_commit and deployed_commit != "unknown" else "0.1.0"
+
     mcp_adapter = KnowGateMCPAdapter(
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
@@ -339,6 +344,7 @@ def create_app(
         memory_writer=memory_writer_svc,
         personal_workspaces=personal_workspaces,
         allow_multi_workspace=(cfg.knowgate_jev_profile == "personal"),
+        server_version=mcp_server_version,
     )
 
     # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)
@@ -431,6 +437,8 @@ def create_app(
                 github_sink_enabled=(memory_writer_svc is not None and memory_writer_svc.sink is not None),
                 personal_workspaces=personal_workspaces,
                 activity_store=activity_store,
+                tools_hash=mcp_adapter.tools_hash,
+                server_version=mcp_adapter.server_version,
             )
             register_status_routes(
                 app,
@@ -521,6 +529,12 @@ def create_app(
                         client_label=sanitize_client_label(request.headers.get("x-knowgate-client")),
                         client_name=c_name,
                         client_version=c_ver,
+                        protocol_version=extract_protocol_version(
+                            payload,
+                            request.headers.get("mcp-protocol-version"),
+                        ),
+                        server_commit=deployed_commit if deployed_commit != "unknown" else "",
+                        tools_hash=mcp_adapter.tools_hash,
                         tool_name=tool_name,
                         workspace_id=ws_id,
                         status="error" if is_err else "ok",
