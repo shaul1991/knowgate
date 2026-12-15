@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     jev_api_url: str = "https://api.typesafe.ai/v1/systemone"
     jev_model: str = "jev-latest"
     jev_timeout: float = 5.0
+    # Jev 분류 프로필: company(사내 엔지니어링 기본) | personal(개인 세컨드브레인 워크스페이스·유형 라우팅)
+    knowgate_jev_profile: Literal["company", "personal"] = "company"
+    # 개인 세컨드브레인 다중 워크스페이스 통합 검색/자동 라우팅 허용 목록(쉼표 구분)
+    knowgate_personal_workspaces: str = "main,family,personal,ops"
 
     knowgate_rerank_threshold: float = 0.28
     knowgate_top_k: int = 5
@@ -131,9 +135,24 @@ class Settings(BaseSettings):
     knowgate_jira_api_token: SecretStr = SecretStr("")
     knowgate_jira_default_project: str = "HUB"
     knowgate_jira_timeout: float = Field(default=15.0, gt=0, le=60)
+    knowgate_task_hub_record_to_knowledge: bool = True
+
+    # Personal Second Brain MCP 쓰기 도구(save_memory, 기본 꺼짐: 회사 인스턴스에 노출되지 않음)
+    knowgate_memory_write_enabled: bool = False
+    # 선택적 GitHub Contents API write-through (read-only 컨테이너에서도 SSoT GitHub 저장소에 동시 기록)
+    knowgate_memory_github_token: SecretStr = SecretStr("")
+    knowgate_memory_github_repos: str = "{}"  # JSON: {"main": "owner/repo", "family": "owner/repo"}
+    knowgate_memory_github_branch: str = "main"
+    knowgate_memory_github_timeout: float = Field(default=15.0, gt=0, le=60)
 
     @field_validator(
-        "knowgate_authz_mode", "knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", "knowgate_storage_backend", mode="before"
+        "knowgate_authz_mode",
+        "knowgate_auth_mode",
+        "knowgate_deployment",
+        "knowgate_smtp_security",
+        "knowgate_storage_backend",
+        "knowgate_jev_profile",
+        mode="before",
     )
     @classmethod
     def _normalize_modes(cls, v: object) -> object:
@@ -171,6 +190,14 @@ class Settings(BaseSettings):
 
     def default_roles_list(self) -> list[str]:
         return [r for r in self.knowgate_default_roles.split(",") if r]
+
+    def personal_workspaces_list(self) -> list[str]:
+        seen: list[str] = []
+        for raw in self.knowgate_personal_workspaces.split(","):
+            ws = raw.strip()
+            if ws and ws not in seen:
+                seen.append(ws)
+        return seen or [self.knowgate_default_workspace]
 
     def auth_token_roles_list(self) -> list[str]:
         """이메일 인증으로 발급하는 토큰의 역할(비어 있으면 KNOWGATE_DEFAULT_ROLES)."""

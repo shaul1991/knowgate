@@ -12,6 +12,7 @@ from knowgate.domain.models import (
     Principal,
     QueryTrace,
     RetrievedChunk,
+    SearchFilters,
 )
 from knowgate.domain.ports import (
     ChatModelPort,
@@ -21,7 +22,12 @@ from knowgate.domain.ports import (
     ToolRegistryPort,
     embed_for_query,
 )
-from knowgate.services.jev_classifier import KnowGateJevClassifier, QueryIntent, QueryIntentResult
+from knowgate.services.jev_classifier import (
+    KnowGateJevClassifier,
+    PersonalQueryRoutingResult,
+    QueryIntent,
+    QueryIntentResult,
+)
 from knowgate.services.prompt_builder import build_grounded_chat_request
 
 UUID_CITE_RE = re.compile(
@@ -55,6 +61,9 @@ class AskService:
         rerank_threshold: float = 0.28,
         top_k: int = 5,
         jev_classifier: KnowGateJevClassifier | None = None,
+        *,
+        jev_profile: str = "company",
+        personal_workspaces: list[str] | None = None,
     ) -> None:
         self.repo = repo
         self.embedder = embedder
@@ -64,8 +73,40 @@ class AskService:
         self.rerank_threshold = rerank_threshold
         self.top_k = top_k
         self.jev_classifier = jev_classifier
+        self.jev_profile = jev_profile
+        self.personal_workspaces = list(personal_workspaces or ["main", "family", "personal", "ops"])
 
-    def ask(self, principal: Principal, query: str) -> AskResponse:
+    def _call_hybrid_search(
+        self,
+        principal: Principal,
+        query: str,
+        q_vec: list[float],
+        filters: SearchFilters | None,
+    ) -> list[RetrievedChunk]:
+        if filters is None:
+            return self.repo.hybrid_search(
+                principal,
+                query,
+                q_vec,
+                embedding_model=self.embedder.model_id,
+                top_k=20,
+            )
+        return self.repo.hybrid_search(
+            principal,
+            query,
+            q_vec,
+            embedding_model=self.embedder.model_id,
+            top_k=20,
+            filters=filters,
+        )
+
+    def ask(
+        self,
+        principal: Principal,
+        query: str,
+        *,
+        filters: SearchFilters | None = None,
+    ) -> AskResponse:
         t0 = time.perf_counter()
 
         # 1a. Fast Deterministic L4_LIVE Scope Gate (zero-cost regex guard)
@@ -94,90 +135,161 @@ class AskService:
                 cost_usd=0.0,
             )
 
-        # 1b. Optional Jev System One Query Intent Gate (Fail-Safe: 오류/미설정 시 일반 RAG 계속 진행)
+        # 1b. Optional Jev System One Gate / Personal Workspace Router
         intent_res: QueryIntentResult | None = None
+        personal_route: PersonalQueryRoutingResult | None = None
         intent_ms: float | None = None
+        effective_profile = (
+            getattr(self.jev_classifier, "profile", self.jev_profile)
+            if self.jev_classifier is not None
+            else self.jev_profile
+        )
+
+        # 허용된 다중 워크스페이스 목록 계산 (filters.workspaces가 주어지면 그것을 상한으로 존중)
+        candidate_workspaces = (
+            list(filters.workspaces)
+            if filters is not None and filters.workspaces
+            else list(self.personal_workspaces)
+        )
+        wants_auto_route = principal.workspace_id == "auto"
+        wants_all_workspaces = principal.workspace_id == "all"
+
         if self.jev_classifier is not None:
             t_intent0 = time.perf_counter()
-            try:
-                intent_res = self.jev_classifier.classify_query_intent(query)
-            except Exception:
-                intent_res = QueryIntentResult(
-                    intent=QueryIntent.UNKNOWN,
-                    confidence=None,
-                    source="fallback:classifier_error",
-                )
-            intent_ms = round((time.perf_counter() - t_intent0) * 1000, 2)
+            if effective_profile == "personal":
+                try:
+                    personal_route = self.jev_classifier.classify_personal_query(
+                        query, allowed_workspaces=candidate_workspaces
+                    )
+                except Exception:
+                    personal_route = PersonalQueryRoutingResult(
+                        target_workspace="all" if len(candidate_workspaces) > 1 else candidate_workspaces[0],
+                        source="fallback:classifier_error",
+                    )
+                intent_ms = round((time.perf_counter() - t_intent0) * 1000, 2)
+            else:
+                try:
+                    intent_res = self.jev_classifier.classify_query_intent(query)
+                except Exception:
+                    intent_res = QueryIntentResult(
+                        intent=QueryIntent.UNKNOWN,
+                        confidence=None,
+                        source="fallback:classifier_error",
+                    )
+                intent_ms = round((time.perf_counter() - t_intent0) * 1000, 2)
 
-            if intent_res.intent == QueryIntent.LIVE_METRICS and not self.tools.available_tools():
-                latency = {
-                    "intent_ms": intent_ms,
-                    "total_ms": round((time.perf_counter() - t0) * 1000, 2),
-                }
-                trace = self.repo.save_trace(
-                    QueryTrace(
-                        tenant_id=principal.tenant_id,
-                        workspace_id=principal.workspace_id,
-                        user_id=principal.user_id,
-                        user_roles=principal.roles,
-                        query_text=query,
+                if intent_res.intent == QueryIntent.LIVE_METRICS and not self.tools.available_tools():
+                    latency = {
+                        "intent_ms": intent_ms,
+                        "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    }
+                    trace = self.repo.save_trace(
+                        QueryTrace(
+                            tenant_id=principal.tenant_id,
+                            workspace_id=principal.workspace_id,
+                            user_id=principal.user_id,
+                            user_roles=principal.roles,
+                            query_text=query,
+                            abstained=True,
+                            abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                            latency_breakdown=latency,
+                            token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                        )
+                    )
+                    return AskResponse(
+                        trace_id=trace.trace_id,
+                        answer=OUT_OF_SCOPE_LIVE_MSG,
                         abstained=True,
                         abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
-                        latency_breakdown=latency,
-                        token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                        query_intent=intent_res.intent.value,
+                        query_intent_confidence=intent_res.confidence,
+                        query_intent_source=intent_res.source,
+                        latency_ms=latency,
+                        cost_usd=0.0,
                     )
-                )
-                return AskResponse(
-                    trace_id=trace.trace_id,
-                    answer=OUT_OF_SCOPE_LIVE_MSG,
-                    abstained=True,
-                    abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
-                    query_intent=intent_res.intent.value,
-                    query_intent_confidence=intent_res.confidence,
-                    query_intent_source=intent_res.source,
-                    latency_ms=latency,
-                    cost_usd=0.0,
-                )
 
-            if intent_res.intent == QueryIntent.OUT_OF_SCOPE:
-                latency = {
-                    "intent_ms": intent_ms,
-                    "total_ms": round((time.perf_counter() - t0) * 1000, 2),
-                }
-                trace = self.repo.save_trace(
-                    QueryTrace(
-                        tenant_id=principal.tenant_id,
-                        workspace_id=principal.workspace_id,
-                        user_id=principal.user_id,
-                        user_roles=principal.roles,
-                        query_text=query,
+                if intent_res.intent == QueryIntent.OUT_OF_SCOPE:
+                    latency = {
+                        "intent_ms": intent_ms,
+                        "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+                    }
+                    trace = self.repo.save_trace(
+                        QueryTrace(
+                            tenant_id=principal.tenant_id,
+                            workspace_id=principal.workspace_id,
+                            user_id=principal.user_id,
+                            user_roles=principal.roles,
+                            query_text=query,
+                            abstained=True,
+                            abstain_reason=AbstainReason.OUT_OF_SCOPE.value,
+                            latency_breakdown=latency,
+                            token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                        )
+                    )
+                    return AskResponse(
+                        trace_id=trace.trace_id,
+                        answer=OUT_OF_SCOPE_MSG,
                         abstained=True,
                         abstain_reason=AbstainReason.OUT_OF_SCOPE.value,
-                        latency_breakdown=latency,
-                        token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
+                        query_intent=intent_res.intent.value,
+                        query_intent_confidence=intent_res.confidence,
+                        query_intent_source=intent_res.source,
+                        latency_ms=latency,
+                        cost_usd=0.0,
                     )
-                )
-                return AskResponse(
-                    trace_id=trace.trace_id,
-                    answer=OUT_OF_SCOPE_MSG,
-                    abstained=True,
-                    abstain_reason=AbstainReason.OUT_OF_SCOPE.value,
-                    query_intent=intent_res.intent.value,
-                    query_intent_confidence=intent_res.confidence,
-                    query_intent_source=intent_res.source,
-                    latency_ms=latency,
-                    cost_usd=0.0,
-                )
 
-        intent_kwargs = (
-            {
+        if personal_route is not None:
+            intent_kwargs = {
+                "query_intent": personal_route.intent.value,
+                "query_intent_confidence": personal_route.intent_confidence,
+                "query_intent_source": personal_route.source,
+            }
+        elif intent_res is not None:
+            intent_kwargs = {
                 "query_intent": intent_res.intent.value,
                 "query_intent_confidence": intent_res.confidence,
                 "query_intent_source": intent_res.source,
             }
-            if intent_res is not None
-            else {}
-        )
+        else:
+            intent_kwargs = {}
+
+        # 1c. 워크스페이스 라우팅 결정
+        active_filters = filters.model_copy(deep=True) if filters is not None else None
+        routed_workspaces: list[str]
+        can_broaden_fallback = False
+
+        if wants_all_workspaces:
+            routed_workspaces = list(candidate_workspaces)
+            active_filters = (active_filters or SearchFilters()).model_copy(
+                update={"workspaces": routed_workspaces}
+            )
+        elif wants_auto_route:
+            if (
+                personal_route is not None
+                and personal_route.target_workspace != "all"
+                and personal_route.target_workspace in candidate_workspaces
+            ):
+                routed_workspaces = [personal_route.target_workspace]
+                can_broaden_fallback = len(candidate_workspaces) > 1
+            else:
+                routed_workspaces = list(candidate_workspaces)
+            active_filters = (active_filters or SearchFilters()).model_copy(
+                update={"workspaces": routed_workspaces}
+            )
+        elif active_filters is not None and active_filters.workspaces:
+            routed_workspaces = list(active_filters.workspaces)
+        else:
+            routed_workspaces = [principal.workspace_id]
+
+        applied_filters_meta: dict[str, object] = {}
+        if active_filters is not None:
+            if active_filters.tags:
+                applied_filters_meta["tags"] = list(active_filters.tags)
+                applied_filters_meta["tag_match"] = active_filters.tag_match
+            if active_filters.date_from is not None:
+                applied_filters_meta["date_from"] = active_filters.date_from.isoformat()
+            if active_filters.date_to is not None:
+                applied_filters_meta["date_to"] = active_filters.date_to.isoformat()
 
         # 2. Embed + RLS Pre-filtered Hybrid Search (with Embedding Space Guard)
         t_emb0 = time.perf_counter()
@@ -185,13 +297,7 @@ class AskService:
         embed_ms = round((time.perf_counter() - t_emb0) * 1000, 2)
 
         t_ret0 = time.perf_counter()
-        candidates = self.repo.hybrid_search(
-            principal,
-            query,
-            q_vec,
-            embedding_model=self.embedder.model_id,
-            top_k=20,
-        )
+        candidates = self._call_hybrid_search(principal, query, q_vec, active_filters)
         retrieve_ms = round((time.perf_counter() - t_ret0) * 1000, 2)
 
         # 3. Rerank + 1차 기권 게이트 (LLM 호출 전 차단)
@@ -199,6 +305,23 @@ class AskService:
         ranked = self.reranker.rerank(query, candidates)[: self.top_k]
         rerank_ms = round((time.perf_counter() - t_rr0) * 1000, 2)
         top_score = ranked[0].rerank_score if ranked else 0.0
+
+        # Personal auto-route에서 단일 워크스페이스가 근거 부족이면 허용된 전체 워크스페이스로 1회 자동 확장
+        if (not ranked or top_score < self.rerank_threshold) and can_broaden_fallback:
+            broad_filters = (active_filters or SearchFilters()).model_copy(
+                update={"workspaces": list(candidate_workspaces)}
+            )
+            t_ret1 = time.perf_counter()
+            broad_candidates = self._call_hybrid_search(principal, query, q_vec, broad_filters)
+            retrieve_ms = round(retrieve_ms + (time.perf_counter() - t_ret1) * 1000, 2)
+            t_rr1 = time.perf_counter()
+            broad_ranked = self.reranker.rerank(query, broad_candidates)[: self.top_k]
+            rerank_ms = round(rerank_ms + (time.perf_counter() - t_rr1) * 1000, 2)
+            broad_top = broad_ranked[0].rerank_score if broad_ranked else 0.0
+            if broad_top > top_score:
+                ranked = broad_ranked
+                top_score = broad_top
+                routed_workspaces = list(candidate_workspaces)
 
         if not ranked or top_score < self.rerank_threshold:
             # 내부 감사 로그에만 DENIED_ACL 구분 기록 (사용자에겐 Existence Leakage 방지를 위해 동일 중립 응답)
@@ -237,6 +360,8 @@ class AskService:
                 abstained=True,
                 abstain_reason=AbstainReason.LOW_RELEVANCE.value,
                 **intent_kwargs,
+                routed_workspaces=routed_workspaces,
+                applied_filters=applied_filters_meta,
                 latency_ms=latency,
                 cost_usd=0.0,
             )
@@ -302,6 +427,8 @@ class AskService:
                 abstained=True,
                 abstain_reason=AbstainReason.UNSUPPORTED_CLAIM.value,
                 **intent_kwargs,
+                routed_workspaces=routed_workspaces,
+                applied_filters=applied_filters_meta,
                 latency_ms=latency,
                 cost_usd=float(usage.get("cost_usd", 0.0)),
             )
@@ -357,6 +484,8 @@ class AskService:
             answer=raw_answer,
             abstained=False,
             **intent_kwargs,
+            routed_workspaces=routed_workspaces,
+            applied_filters=applied_filters_meta,
             knowledge_layers_used=layers_used,
             citations=citations,
             drift_warnings=drift_warnings,

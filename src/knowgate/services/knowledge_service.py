@@ -40,6 +40,7 @@ class KnowledgeService:
             owner_id=req.owner_id,
             allowed_roles=req.allowed_roles,
             scope_labels=req.scope_labels,
+            tags=req.tags,
             status=req.status,
             doc_version=req.doc_version,
             effective_date=req.effective_date,

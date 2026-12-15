@@ -46,7 +46,7 @@ def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassif
         embedder=embedder,
         freshness=GitHashFreshnessAdapter(),
     )
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg), profile=cfg.knowgate_jev_profile)
     return knowledge_svc, jev_classifier
 
 

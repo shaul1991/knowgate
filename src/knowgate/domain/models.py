@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -52,6 +52,7 @@ class DocumentRecord(BaseModel):
     owner_id: str
     allowed_roles: list[str] = Field(default_factory=list)
     scope_labels: dict[str, str] = Field(default_factory=dict)  # AND 교집합 조건 (비어있으면 전사 기본)
+    tags: list[str] = Field(default_factory=list)  # 검색·분류용 정규화 태그 (tags/stack/domain/topics/aliases)
     status: DocumentStatus = DocumentStatus.ACTIVE
     doc_version: str = "v1"
     effective_date: date | None = None
@@ -85,7 +86,18 @@ class ChunkRecord(BaseModel):
     owner_id: str
     allowed_roles: list[str] = Field(default_factory=list)
     scope_labels: dict[str, str] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
     doc_status: DocumentStatus = DocumentStatus.ACTIVE
+
+
+class SearchFilters(BaseModel):
+    """선택적 검색 필터(태그·기간·다중 워크스페이스). 비어 있으면 기존 동작과 동일."""
+
+    tags: list[str] = Field(default_factory=list)
+    tag_match: Literal["any", "all"] = "any"
+    date_from: date | None = None
+    date_to: date | None = None
+    workspaces: list[str] = Field(default_factory=list)
 
 
 class RetrievedChunk(BaseModel):
@@ -93,6 +105,7 @@ class RetrievedChunk(BaseModel):
     document: DocumentRecord
     dense_score: float = 0.0
     lexical_score: float = 0.0
+    trigram_score: float = 0.0
     rrf_score: float = 0.0
     rerank_score: float = 0.0
 
@@ -135,6 +148,8 @@ class AskResponse(BaseModel):
     query_intent: str | None = None
     query_intent_confidence: float | None = None
     query_intent_source: str | None = None
+    routed_workspaces: list[str] = Field(default_factory=list)
+    applied_filters: dict[str, Any] = Field(default_factory=dict)
     knowledge_layers_used: list[str] = Field(default_factory=list)
     citations: list[Citation] = Field(default_factory=list)
     drift_warnings: list[str] = Field(default_factory=list)
@@ -180,6 +195,7 @@ class DocumentCreateRequest(BaseModel):
     owner_id: str = "system"
     allowed_roles: list[str] = Field(default_factory=list)
     scope_labels: dict[str, str] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
     status: DocumentStatus = DocumentStatus.ACTIVE
     doc_version: str = "v1"
     effective_date: date | None = None
@@ -198,6 +214,7 @@ class DocumentPatchRequest(BaseModel):
     tier: KnowledgeTier | None = None
     allowed_roles: list[str] | None = None
     scope_labels: dict[str, str] | None = None
+    tags: list[str] | None = None
     status: DocumentStatus | None = None
     doc_version: str | None = None
     valid_until: date | None = None

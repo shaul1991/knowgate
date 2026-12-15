@@ -4,8 +4,9 @@ import inspect
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
@@ -36,6 +37,7 @@ from knowgate.domain.models import (
     KnowledgeTier,
     Principal,
     QueryTrace,
+    SearchFilters,
 )
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
@@ -48,6 +50,7 @@ from knowgate.services.jev_classifier import (
     QueryIntentResult,
 )
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import GitHubContentsMemorySink, PersonalMemoryWriter
 from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
@@ -67,6 +70,10 @@ class AskRequest(BaseModel):
     # 생략하면 인증된 신원의 tenant(토큰 바인딩·demo 헤더). 값을 주면 그 tenant와 같아야 한다(교차 테넌트 403)
     tenant_id: str | None = None
     context: dict[str, str] = {}  # AND Scope 매칭 컨텍스트 (예: {"env":"prod","project":"bigsmile-2026"})
+    tags: list[str] = []
+    tag_match: Literal["any", "all"] = "any"
+    date_from: date | None = None
+    date_to: date | None = None
 
 
 class VerifyRequest(BaseModel):
@@ -189,7 +196,12 @@ def create_app(
     freshness = GitHashFreshnessAdapter()
     tools = EmptyToolRegistry()
 
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
+    personal_workspaces = (
+        cfg.personal_workspaces_list()
+        if cfg.knowgate_jev_profile == "personal"
+        else [default_workspace]
+    )
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg), profile=cfg.knowgate_jev_profile)
     knowledge_svc = KnowledgeService(repo=repo, connector=connector, embedder=embedder, freshness=freshness)
     trace_svc = TraceService(repo)
     ask_svc = AskService(
@@ -201,6 +213,8 @@ def create_app(
         rerank_threshold=cfg.knowgate_rerank_threshold,
         top_k=cfg.knowgate_top_k,
         jev_classifier=jev_classifier,
+        jev_profile=cfg.knowgate_jev_profile,
+        personal_workspaces=personal_workspaces,
     )
 
     if cfg.knowgate_auto_seed and cfg.knowgate_storage_backend == "memory":
@@ -265,8 +279,38 @@ def create_app(
             tracker=jira_client,
             state_store=task_state_store,
             ask_service=ask_svc,
+            knowledge_service=knowledge_svc,
+            record_to_knowledge=cfg.knowgate_task_hub_record_to_knowledge,
+            worklog_workspace=default_workspace,
             default_project=cfg.knowgate_jira_default_project,
             allowed_tenant=default_tenant,
+        )
+
+    memory_writer_svc: PersonalMemoryWriter | None = None
+    if cfg.knowgate_memory_write_enabled:
+        gh_sink: GitHubContentsMemorySink | None = None
+        gh_token = cfg.knowgate_memory_github_token.get_secret_value().strip()
+        if gh_token:
+            try:
+                parsed_repos = json.loads((cfg.knowgate_memory_github_repos or "").strip() or "{}")
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("KNOWGATE_MEMORY_GITHUB_REPOS must be a valid JSON object") from exc
+            if not isinstance(parsed_repos, dict):
+                raise RuntimeError("KNOWGATE_MEMORY_GITHUB_REPOS must be a JSON object mapping workspace_id to owner/repo")
+            if parsed_repos:
+                gh_sink = GitHubContentsMemorySink(
+                    token=gh_token,
+                    workspace_repos={str(k): str(v) for k, v in parsed_repos.items()},
+                    branch=cfg.knowgate_memory_github_branch,
+                    timeout=cfg.knowgate_memory_github_timeout,
+                )
+        memory_writer_svc = PersonalMemoryWriter(
+            knowledge_service=knowledge_svc,
+            jev_classifier=jev_classifier if cfg.knowgate_jev_profile == "personal" else None,
+            allowed_tenant=default_tenant,
+            allowed_workspaces=personal_workspaces,
+            default_workspace=default_workspace,
+            sink=gh_sink,
         )
 
     mcp_adapter = KnowGateMCPAdapter(
@@ -276,6 +320,9 @@ def create_app(
         capture_answer=record_mcp_response if evaluation_store is not None else None,
         resolve_skills=resolve_company_skills if skill_store is not None else None,
         task_hub=task_hub_svc,
+        memory_writer=memory_writer_svc,
+        personal_workspaces=personal_workspaces,
+        allow_multi_workspace=(cfg.knowgate_jev_profile == "personal"),
     )
 
     # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)
@@ -360,6 +407,18 @@ def create_app(
                 )
         return await call_next(request)
 
+    def _token_allowed_workspaces(authorization: str | None) -> list[str] | None:
+        if auth_mode == "demo" or not authorization or not authorization.startswith("Bearer "):
+            return None
+        raw_tok = authorization[len("Bearer "):].strip()
+        bound = token_registry.get(raw_tok) if raw_tok else None
+        if not isinstance(bound, dict) or "allowed_workspaces" not in bound or bound["allowed_workspaces"] is None:
+            return None
+        raw_ws = bound.get("allowed_workspaces")
+        if not isinstance(raw_ws, list):
+            return []
+        return [str(w).strip() for w in raw_ws if isinstance(w, str) and w.strip()]
+
     @app.post("/mcp", response_model=None)
     def mcp_endpoint(
         payload: dict,
@@ -369,12 +428,14 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict | Response:
         user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        allowed_ws = _token_allowed_workspaces(authorization)
         resp = mcp_adapter.handle_jsonrpc(
             payload,
             caller_user=user_id,
             caller_roles=roles,
             caller_tenant=tenant_id,
             caller_membership=membership,
+            caller_allowed_workspaces=allowed_ws,
         )
         if resp is None:
             # JSON-RPC 2.0 Notification 규격: 알림에는 RPC 응답 본문을 반환하지 않음 (HTTP 202 Accepted)
@@ -526,14 +587,37 @@ def create_app(
         if req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
         workspace_id = req.workspace_id or default_workspace
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if workspace_id in ("auto", "all") and (cfg.knowgate_jev_profile != "personal" or membership is not None):
+            raise HTTPException(status_code=403, detail="Multi-workspace routing is not enabled")
+        if allowed_ws is not None and workspace_id not in ("auto", "all") and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
+        scoped_workspaces: list[str] = []
+        if workspace_id in ("auto", "all"):
+            scoped_workspaces = [w for w in personal_workspaces if allowed_ws is None or w in allowed_ws]
+            if not scoped_workspaces:
+                raise HTTPException(status_code=403, detail="Workspace access denied")
+        filters: SearchFilters | None = None
+        if req.tags or req.date_from is not None or req.date_to is not None or scoped_workspaces:
+            filters = SearchFilters(
+                tags=[t.strip().lower() for t in req.tags if t.strip()],
+                tag_match=req.tag_match,
+                date_from=req.date_from,
+                date_to=req.date_to,
+                workspaces=scoped_workspaces,
+            )
         principal = Principal(
             user_id=user_id,
-            roles=_workspace_roles(roles, membership, workspace_id),
+            roles=roles if workspace_id in ("auto", "all") else _workspace_roles(roles, membership, workspace_id),
             tenant_id=tenant_id,
             workspace_id=workspace_id,
             context=req.context,
         )
-        return ask_svc.ask(principal, req.query)
+        return (
+            ask_svc.ask(principal, req.query, filters=filters)
+            if filters is not None
+            else ask_svc.ask(principal, req.query)
+        )
 
     @app.post("/api/v1/classify/query-intent", response_model=QueryIntentResult)
     def classify_query_intent_endpoint(
@@ -577,6 +661,9 @@ def create_app(
         if "workspace_id" not in req.model_fields_set:
             update["workspace_id"] = default_workspace
         req = req.model_copy(update=update)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and req.workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         roles = _workspace_roles(roles, membership, req.workspace_id)
         if req.tier == KnowledgeTier.PERSONAL:
             req = req.model_copy(update={"owner_id": user_id})
@@ -602,6 +689,9 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         roles = _workspace_roles(roles, membership, workspace_id)
         try:
             parsed_tier = KnowledgeTier(tier)
@@ -695,6 +785,9 @@ def create_app(
         user_id, roles, caller_tenant, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if tenant_id and tenant_id != caller_tenant:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         roles = _workspace_roles(roles, membership, workspace_id)
         try:
             req_context = json.loads(context)
@@ -731,6 +824,9 @@ def create_app(
             if not existing or (existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id):
                 raise HTTPException(status_code=404, detail="Document not found")
 
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and existing.workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         _workspace_roles(roles, membership, existing.workspace_id)
         updated = knowledge_svc.patch_document(doc_id, patch)
         assert updated is not None

@@ -22,6 +22,7 @@ from knowgate.domain.models import (
     Principal,
     QueryTrace,
     RetrievedChunk,
+    SearchFilters,
 )
 
 
@@ -47,11 +48,20 @@ _ROLE_GUARD_SQL = """
     ORDER BY via_membership, r.rolname
 """
 
-# Forced RLS 세션 컨텍스트 5개를 한 번의 왕복으로 설정한다.
+# Forced RLS 세션 컨텍스트를 한 번의 왕복으로 설정한다.
 # is_local=true: 현재 트랜잭션에서만 유효하므로 풀에 반환된 연결의 다음 사용자에게 새지 않는다.
 _SET_RLS_CONTEXT_SQL = """
     SELECT set_config('app.tenant_id', %s, true),
            set_config('app.workspace_id', %s, true),
+           set_config('app.user_id', %s, true),
+           set_config('app.user_roles', %s, true),
+           set_config('app.request_context', %s, true)
+"""
+
+_SET_RLS_CONTEXT_MULTI_WS_SQL = """
+    SELECT set_config('app.tenant_id', %s, true),
+           set_config('app.workspace_id', %s, true),
+           set_config('app.workspace_ids', %s, true),
            set_config('app.user_id', %s, true),
            set_config('app.user_roles', %s, true),
            set_config('app.request_context', %s, true)
@@ -246,17 +256,18 @@ class PostgresKnowledgeRepository:
                 cur.execute(
                     """
                     INSERT INTO documents (
-                        id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels,
+                        id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels, tags,
                         status, doc_version, effective_date, valid_until, source_type, source_filename,
                         linked_repo, linked_paths, verified_commit_sha, latest_code_sha,
                         drift_status, drift_pr_url, drift_summary
                     ) VALUES (
-                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
                     )
                     """,
                     (
                         doc.id, doc.tenant_id, doc.workspace_id, doc.title, doc.tier.value,
-                        doc.owner_id, doc.allowed_roles, json.dumps(doc.scope_labels), doc.status.value, doc.doc_version,
+                        doc.owner_id, doc.allowed_roles, json.dumps(doc.scope_labels), doc.tags,
+                        doc.status.value, doc.doc_version,
                         doc.effective_date, doc.valid_until, doc.source_type, doc.source_filename,
                         doc.linked_repo, doc.linked_paths, doc.verified_commit_sha, doc.latest_code_sha,
                         doc.drift_status.value, doc.drift_pr_url, doc.drift_summary,
@@ -268,14 +279,14 @@ class PostgresKnowledgeRepository:
                         INSERT INTO document_chunks (
                             id, document_id, tenant_id, workspace_id, chunk_index, section_path,
                             page_number, raw_text, contextual_text, embedding, embedding_model,
-                            tier, owner_id, allowed_roles, scope_labels, doc_status
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s::jsonb,%s)
+                            tier, owner_id, allowed_roles, scope_labels, tags, doc_status
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s::jsonb,%s,%s)
                         """,
                         (
                             ch.id, ch.document_id, ch.tenant_id, ch.workspace_id, ch.chunk_index,
                             ch.section_path, ch.page_number, ch.raw_text, ch.contextual_text,
                             _vec_literal(ch.embedding), ch.embedding_model, ch.tier.value, ch.owner_id,
-                            ch.allowed_roles, json.dumps(ch.scope_labels), ch.doc_status.value,
+                            ch.allowed_roles, json.dumps(ch.scope_labels), ch.tags, ch.doc_status.value,
                         ),
                     )
             conn.commit()
@@ -312,7 +323,7 @@ class PostgresKnowledgeRepository:
                 cur.execute(
                     """
                     UPDATE documents
-                    SET title=%s, tier=%s, allowed_roles=%s, scope_labels=%s::jsonb, status=%s, doc_version=%s,
+                    SET title=%s, tier=%s, allowed_roles=%s, scope_labels=%s::jsonb, tags=%s, status=%s, doc_version=%s,
                         valid_until=%s, linked_repo=%s, linked_paths=%s, drift_status=%s,
                         updated_at=now()
                     WHERE id=%s
@@ -320,19 +331,26 @@ class PostgresKnowledgeRepository:
                     """,
                     (
                         merged.title, merged.tier.value, merged.allowed_roles, json.dumps(merged.scope_labels),
-                        merged.status.value, merged.doc_version, merged.valid_until, merged.linked_repo,
+                        merged.tags, merged.status.value, merged.doc_version, merged.valid_until, merged.linked_repo,
                         merged.linked_paths, merged.drift_status.value, doc_id,
                     ),
                 )
                 row = cur.fetchone()
-                # RLS 가드 컬럼 원자적 동기화
+                # RLS 가드 컬럼 및 태그 원자적 동기화
                 cur.execute(
                     """
                     UPDATE document_chunks
-                    SET tier=%s, allowed_roles=%s, scope_labels=%s::jsonb, doc_status=%s
+                    SET tier=%s, allowed_roles=%s, scope_labels=%s::jsonb, tags=%s, doc_status=%s
                     WHERE document_id=%s
                     """,
-                    (merged.tier.value, merged.allowed_roles, json.dumps(merged.scope_labels), merged.status.value, doc_id),
+                    (
+                        merged.tier.value,
+                        merged.allowed_roles,
+                        json.dumps(merged.scope_labels),
+                        merged.tags,
+                        merged.status.value,
+                        doc_id,
+                    ),
                 )
             conn.commit()
         return DocumentRecord(**row) if row else None
@@ -383,41 +401,135 @@ class PostgresKnowledgeRepository:
         query_embedding: list[float],
         embedding_model: str | None = None,
         top_k: int = 20,
+        filters: SearchFilters | None = None,
     ) -> list[RetrievedChunk]:
         vec = _vec_literal(query_embedding)
         roles_csv = ",".join(principal.roles)
+        workspaces_csv = ",".join(filters.workspaces) if filters and filters.workspaces else ""
+
+        filter_clauses: list[str] = []
+        filter_params: list[Any] = []
+        join_docs_for_filter = False
+        if filters is not None:
+            norm_tags = [t.strip().lower() for t in filters.tags if t.strip()]
+            if norm_tags:
+                op = "@>" if filters.tag_match == "all" else "&&"
+                filter_clauses.append(f"c.tags {op} %s::text[]")
+                filter_params.append(norm_tags)
+            if filters.date_from is not None:
+                join_docs_for_filter = True
+                filter_clauses.append("COALESCE(d.effective_date, d.updated_at::date) >= %s")
+                filter_params.append(filters.date_from)
+            if filters.date_to is not None:
+                join_docs_for_filter = True
+                filter_clauses.append("COALESCE(d.effective_date, d.updated_at::date) <= %s")
+                filter_params.append(filters.date_to)
+
+        doc_join = " JOIN documents d ON d.id = c.document_id" if join_docs_for_filter else ""
+        base_where = " AND ".join(filter_clauses) if filter_clauses else "TRUE"
+        use_trgm = len(query_text.strip()) >= 2
+
         with self._connect() as conn, conn.cursor() as cur:
             # Forced RLS 세션 컨텍스트 설정 (Pre-filtering, 트랜잭션 로컬)
-            cur.execute(
-                _SET_RLS_CONTEXT_SQL,
-                (
-                    principal.tenant_id,
-                    principal.workspace_id,
-                    principal.user_id,
-                    roles_csv,
-                    json.dumps(principal.context),
-                ),
-            )
+            if workspaces_csv:
+                cur.execute(
+                    _SET_RLS_CONTEXT_MULTI_WS_SQL,
+                    (
+                        principal.tenant_id,
+                        principal.workspace_id,
+                        workspaces_csv,
+                        principal.user_id,
+                        roles_csv,
+                        json.dumps(principal.context),
+                    ),
+                )
+            else:
+                cur.execute(
+                    _SET_RLS_CONTEXT_SQL,
+                    (
+                        principal.tenant_id,
+                        principal.workspace_id,
+                        principal.user_id,
+                        roles_csv,
+                        json.dumps(principal.context),
+                    ),
+                )
 
-            cur.execute(
-                """
+            if use_trgm:
+                sql = f"""
                 WITH dense AS (
-                    SELECT id, 1 - (embedding <=> %s::vector) AS dense_score,
-                           ROW_NUMBER() OVER (ORDER BY embedding <=> %s::vector) AS dr
-                    FROM document_chunks
+                    SELECT c.id, 1 - (c.embedding <=> %s::vector) AS dense_score,
+                           ROW_NUMBER() OVER (ORDER BY c.embedding <=> %s::vector) AS dr
+                    FROM document_chunks c{doc_join}
+                    WHERE {base_where}
                     LIMIT 30
                 ),
                 lexical AS (
-                    SELECT id, ts_rank(fts_vector, plainto_tsquery('simple', %s)) AS lex_score,
-                           ROW_NUMBER() OVER (ORDER BY ts_rank(fts_vector, plainto_tsquery('simple', %s)) DESC) AS lr
-                    FROM document_chunks
-                    WHERE fts_vector @@ plainto_tsquery('simple', %s)
+                    SELECT c.id, ts_rank(c.fts_vector, plainto_tsquery('simple', %s)) AS lex_score,
+                           ROW_NUMBER() OVER (ORDER BY ts_rank(c.fts_vector, plainto_tsquery('simple', %s)) DESC) AS lr
+                    FROM document_chunks c{doc_join}
+                    WHERE {base_where}
+                      AND c.fts_vector @@ plainto_tsquery('simple', %s)
+                    LIMIT 30
+                ),
+                trigram AS (
+                    SELECT c.id, word_similarity(%s, c.contextual_text) AS trgm_score,
+                           ROW_NUMBER() OVER (ORDER BY word_similarity(%s, c.contextual_text) DESC) AS tr
+                    FROM document_chunks c{doc_join}
+                    WHERE {base_where}
+                      AND word_similarity(%s, c.contextual_text) >= 0.15
+                    LIMIT 30
+                ),
+                fused AS (
+                    SELECT COALESCE(d.id, l.id, t.id) AS chunk_id,
+                           COALESCE(d.dense_score, 0.0) AS dense_score,
+                           COALESCE(l.lex_score, 0.0) AS lex_score,
+                           COALESCE(t.trgm_score, 0.0) AS trgm_score,
+                           (CASE WHEN d.dr IS NOT NULL THEN 1.0 / (60 + d.dr) ELSE 0.0 END) +
+                           (CASE WHEN l.lr IS NOT NULL THEN 1.0 / (60 + l.lr) ELSE 0.0 END) +
+                           (CASE WHEN t.tr IS NOT NULL THEN 0.85 / (60 + t.tr) ELSE 0.0 END) AS rrf_score
+                    FROM dense d
+                    FULL OUTER JOIN lexical l ON d.id = l.id
+                    FULL OUTER JOIN trigram t ON COALESCE(d.id, l.id) = t.id
+                    ORDER BY rrf_score DESC
+                    LIMIT %s
+                )
+                SELECT c.id, c.document_id, c.tenant_id, c.workspace_id, c.chunk_index,
+                       c.section_path, c.page_number, c.raw_text, c.contextual_text,
+                       c.embedding_model, c.tier, c.owner_id, c.allowed_roles, c.scope_labels, c.tags, c.doc_status,
+                       f.dense_score, f.lex_score, f.trgm_score, f.rrf_score
+                FROM fused f
+                JOIN document_chunks c ON c.id = f.chunk_id
+                ORDER BY f.rrf_score DESC
+                """
+                params: list[Any] = [
+                    vec, vec, *filter_params,
+                    query_text, query_text, *filter_params, query_text,
+                    query_text, query_text, *filter_params, query_text,
+                    top_k,
+                ]
+            else:
+                sql = f"""
+                WITH dense AS (
+                    SELECT c.id, 1 - (c.embedding <=> %s::vector) AS dense_score,
+                           ROW_NUMBER() OVER (ORDER BY c.embedding <=> %s::vector) AS dr
+                    FROM document_chunks c{doc_join}
+                    WHERE {base_where}
+                    LIMIT 30
+                ),
+                lexical AS (
+                    SELECT c.id, ts_rank(c.fts_vector, plainto_tsquery('simple', %s)) AS lex_score,
+                           ROW_NUMBER() OVER (ORDER BY ts_rank(c.fts_vector, plainto_tsquery('simple', %s)) DESC) AS lr
+                    FROM document_chunks c{doc_join}
+                    WHERE {base_where}
+                      AND c.fts_vector @@ plainto_tsquery('simple', %s)
                     LIMIT 30
                 ),
                 fused AS (
                     SELECT COALESCE(d.id, l.id) AS chunk_id,
                            COALESCE(d.dense_score, 0.0) AS dense_score,
                            COALESCE(l.lex_score, 0.0) AS lex_score,
+                           0.0::double precision AS trgm_score,
                            (CASE WHEN d.dr IS NOT NULL THEN 1.0 / (60 + d.dr) ELSE 0.0 END) +
                            (CASE WHEN l.lr IS NOT NULL THEN 1.0 / (60 + l.lr) ELSE 0.0 END) AS rrf_score
                     FROM dense d
@@ -427,14 +539,19 @@ class PostgresKnowledgeRepository:
                 )
                 SELECT c.id, c.document_id, c.tenant_id, c.workspace_id, c.chunk_index,
                        c.section_path, c.page_number, c.raw_text, c.contextual_text,
-                       c.embedding_model, c.tier, c.owner_id, c.allowed_roles, c.scope_labels, c.doc_status,
-                       f.dense_score, f.lex_score, f.rrf_score
+                       c.embedding_model, c.tier, c.owner_id, c.allowed_roles, c.scope_labels, c.tags, c.doc_status,
+                       f.dense_score, f.lex_score, f.trgm_score, f.rrf_score
                 FROM fused f
                 JOIN document_chunks c ON c.id = f.chunk_id
                 ORDER BY f.rrf_score DESC
-                """,
-                (vec, vec, query_text, query_text, query_text, top_k),
-            )
+                """
+                params = [
+                    vec, vec, *filter_params,
+                    query_text, query_text, *filter_params, query_text,
+                    top_k,
+                ]
+
+            cur.execute(sql.strip(), tuple(params))
             rows = cur.fetchall()
 
             if embedding_model:
@@ -473,6 +590,7 @@ class PostgresKnowledgeRepository:
                 owner_id=r["owner_id"],
                 allowed_roles=r["allowed_roles"],
                 scope_labels=r["scope_labels"] or {},
+                tags=list(r.get("tags") or []),
                 doc_status=DocumentStatus(r["doc_status"]),
             )
             results.append(
@@ -481,6 +599,7 @@ class PostgresKnowledgeRepository:
                     document=doc,
                     dense_score=float(r["dense_score"]),
                     lexical_score=float(r["lex_score"]),
+                    trigram_score=float(r.get("trgm_score") or 0.0),
                     rrf_score=float(r["rrf_score"]),
                 )
             )
