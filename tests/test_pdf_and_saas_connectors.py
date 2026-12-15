@@ -1,0 +1,329 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from knowgate.adapters.ai.deterministic import DeterministicEmbeddingAdapter
+from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
+from knowgate.adapters.connectors.pdf_parser import (
+    extract_pdf_to_markdown,
+    format_markdown_table,
+    is_pdf_payload,
+)
+from knowgate.adapters.connectors.saas import (
+    ConfluenceConnector,
+    GoogleDriveConnector,
+    NotionConnector,
+    SlackChannelConnector,
+    confluence_html_to_markdown,
+    sync_external_source,
+)
+from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
+from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
+from knowgate.api.app import create_app
+from knowgate.config import Settings
+from knowgate.domain.models import DocumentStatus, KnowledgeTier
+from knowgate.services.folder_sync import sync_markdown_folder
+from knowgate.services.knowledge_service import KnowledgeService
+
+
+def _build_minimal_pdf_with_table() -> bytes:
+    """외부 폰트/라이브러리 없이 표준 Helvetica + 격자선 표가 포함된 실제 유효 PDF 1.4 바이트를 생성한다."""
+    # 페이지 상단 본문 + 2x2 격자선 표 (pdfplumber가 find_tables()로 표 인식)
+    stream_lines = [
+        "BT /F1 12 Tf 50 750 Td (Coupon Policy v2 2026 Overview) Tj ET",
+        # 2x2 grid: x in [50, 220, 400], y in [650, 680, 710]
+        "0.5 w",
+        "50 710 m 400 710 l S",
+        "50 680 m 400 680 l S",
+        "50 650 m 400 650 l S",
+        "50 650 m 50 710 l S",
+        "220 650 m 220 710 l S",
+        "400 650 m 400 710 l S",
+        "BT /F1 10 Tf 60 692 Td (Severity) Tj ET",
+        "BT /F1 10 Tf 230 692 Td (SLA) Tj ET",
+        "BT /F1 10 Tf 60 662 Td (SEV-1) Tj ET",
+        "BT /F1 10 Tf 230 662 Td (15min) Tj ET",
+    ]
+    stream = "\n".join(stream_lines).encode("ascii")
+
+    objs: list[bytes] = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n",
+        f"4 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream\nendobj\n",
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+    ]
+
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objs:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(buf)
+
+
+def test_pdf_parser_extracts_prose_and_gfm_table_and_validates_limits() -> None:
+    pdf_bytes = _build_minimal_pdf_with_table()
+    assert is_pdf_payload("sev_matrix.pdf", pdf_bytes) is True
+    assert is_pdf_payload("note.md", b"# Hello") is False
+
+    res = extract_pdf_to_markdown(pdf_bytes, engine="pdfplumber")
+    assert res.engine == "pdfplumber"
+    assert res.page_count == 1
+    assert res.table_count >= 1
+    assert "Coupon Policy v2 2026 Overview" in res.markdown
+    assert "| Severity | SLA |" in res.markdown
+    assert "| SEV-1 | 15min |" in res.markdown
+
+    # 크기 초과·헤더 위조·미설치 docling 엔진 에러 확인
+    with pytest.raises(ValueError, match="exceeds limit"):
+        extract_pdf_to_markdown(pdf_bytes, max_bytes=10)
+    with pytest.raises(ValueError, match="Invalid PDF header"):
+        extract_pdf_to_markdown(b"not a pdf")
+    with pytest.raises(RuntimeError, match="Docling extra"):
+        extract_pdf_to_markdown(pdf_bytes, engine="docling")
+
+    assert format_markdown_table([["A|B", "C"], ["1", "2"]]) == "| A\\|B | C |\n| --- | --- |\n| 1 | 2 |"
+
+
+def test_pdf_upload_endpoint_and_folder_sync_include_pdf(tmp_path: Path) -> None:
+    pdf_bytes = _build_minimal_pdf_with_table()
+    app = create_app(
+        Settings(
+            _env_file=None,
+            knowgate_deployment="local",
+            knowgate_storage_backend="memory",
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auth_mode="demo",
+            knowgate_auto_seed=False,
+        )
+    )
+    client = TestClient(app)
+
+    # 정상 PDF 업로드 → 표 포함 Markdown 색인 + pdf_meta 반환
+    r_ok = client.post(
+        "/api/v1/documents/upload",
+        headers={"X-Demo-User": "sec_lead", "X-Demo-Roles": "sec_admin"},
+        data={"title": "SEV SLA PDF", "tier": "group", "allowed_roles": '["ops_oncall"]', "recommend_classification": "false"},
+        files={"file": ("sev_matrix.pdf", pdf_bytes, "application/pdf")},
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    body = r_ok.json()
+    assert body["pdf_meta"]["engine"] == "pdfplumber"
+    assert body["pdf_meta"]["page_count"] == 1
+    assert body["pdf_meta"]["table_count"] >= 1
+    assert body["chunk_count"] >= 1
+
+    # 손상된 PDF 업로드 → 400
+    r_bad = client.post(
+        "/api/v1/documents/upload",
+        headers={"X-Demo-User": "sec_lead", "X-Demo-Roles": "sec_admin"},
+        data={"title": "Bad PDF", "tier": "personal", "recommend_classification": "false"},
+        files={"file": ("broken.pdf", b"%PDF-1.4 broken-garbage", "application/pdf")},
+    )
+    assert r_bad.status_code == 400
+
+    # folder_sync include_pdf=True / False
+    (tmp_path / "sev_matrix.pdf").write_bytes(pdf_bytes)
+    (tmp_path / "readme.md").write_text("# 안내\n본문입니다.\n", encoding="utf-8")
+    svc = app.state.knowledge_service
+    rep_md_only = sync_markdown_folder(svc, tmp_path, workspace_id="ws-pdf", include_pdf=False)
+    assert rep_md_only.created == 1
+    rep_with_pdf = sync_markdown_folder(svc, tmp_path, workspace_id="ws-pdf", include_pdf=True)
+    assert rep_with_pdf.created == 1
+    assert rep_with_pdf.unchanged == 1
+
+
+def test_saas_connectors_ssrf_guard_and_incremental_sync_with_mocks() -> None:
+    # SSRF / 비HTTPS 방어
+    with pytest.raises(ValueError, match="https"):
+        ConfluenceConnector(base_url="http://example.atlassian.net/wiki", api_token="t")
+    with pytest.raises(ValueError, match="forbidden"):
+        ConfluenceConnector(base_url="https://127.0.0.1/wiki", api_token="t")
+    with pytest.raises(ValueError, match="forbidden"):
+        ConfluenceConnector(base_url="https://169.254.169.254/latest", api_token="t")
+
+    repo = InMemoryKnowledgeRepository()
+    ks = KnowledgeService(
+        repo=repo,
+        connector=MarkdownFileConnector(),
+        embedder=DeterministicEmbeddingAdapter(),
+        freshness=GitHashFreshnessAdapter(),
+    )
+
+    # 1) Notion mock
+    notion_state = {"rev": "2026-12-15T10:00:00.000Z", "text": "쿠폰 정책 v2 본문"}
+
+    def _notion_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/v1/search":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": "page-1",
+                            "archived": False,
+                            "last_edited_time": notion_state["rev"],
+                            "properties": {"Name": {"type": "title", "title": [{"plain_text": "쿠폰 정책"}]}},
+                        }
+                    ],
+                    "has_more": False,
+                },
+            )
+        if req.url.path == "/v1/blocks/page-1/children":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"id": "b1", "type": "heading_2", "heading_2": {"rich_text": [{"plain_text": "환불 규칙"}]}},
+                        {"id": "b2", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": notion_state["text"]}]}},
+                        {"id": "t1", "type": "table", "has_children": True, "table": {}},
+                    ]
+                },
+            )
+        if req.url.path == "/v1/blocks/t1/children":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"type": "table_row", "table_row": {"cells": [[{"plain_text": "항목"}], [{"plain_text": "값"}]]}},
+                        {"type": "table_row", "table_row": {"cells": [[{"plain_text": "기한"}], [{"plain_text": "7일"}]]}},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    notion_client = httpx.Client(transport=httpx.MockTransport(_notion_handler))
+    notion = NotionConnector(
+        api_token="secret_notion_mock",
+        allowed_roles=["dev_general"],
+        http_client=notion_client,
+    )
+    r1 = sync_external_source(ks, notion, tenant_id="t1", workspace_id="eng-ops")
+    assert r1.created == 1 and r1.updated == 0
+    r2 = sync_external_source(ks, notion, tenant_id="t1", workspace_id="eng-ops")
+    assert r2.unchanged == 1 and r2.created == 0
+    notion_state["rev"] = "2026-12-15T11:00:00.000Z"
+    notion_state["text"] = "쿠폰 정책 v2 갱신 본문"
+    r3 = sync_external_source(ks, notion, tenant_id="t1", workspace_id="eng-ops")
+    assert r3.updated == 1
+
+    # 2) Confluence mock (HTML + Table + script strip)
+    html_md = confluence_html_to_markdown(
+        "<h1>장애 런북</h1><script>alert(1)</script><p>ERR_SETTLE_409 대응</p>"
+        "<table><tr><th>코드</th><th>조치</th></tr><tr><td>409</td><td>재시도</td></tr></table>"
+    )
+    assert "alert(1)" not in html_md
+    assert "| 코드 | 조치 |" in html_md
+
+    def _conf_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "id": "9901",
+                        "title": "정산 장애 런북",
+                        "space": {"key": "OPS"},
+                        "version": {"number": 3, "when": "2026-12-15T09:00:00.000Z"},
+                        "metadata": {"labels": {"results": [{"name": "runbook"}]}},
+                        "body": {"storage": {"value": "<h2>대응</h2><p>수동 보정 실행</p>"}},
+                    }
+                ]
+            },
+        )
+
+    conf = ConfluenceConnector(
+        base_url="https://example.atlassian.net/wiki",
+        api_token="conf_tok",
+        email="bot@example.com",
+        space_key="OPS",
+        allowed_roles=["ops_oncall"],
+        http_client=httpx.Client(transport=httpx.MockTransport(_conf_handler)),
+    )
+    rc = sync_external_source(ks, conf, tenant_id="t1", workspace_id="eng-ops")
+    assert rc.created == 1
+
+    # 3) Google Drive mock (Google Doc + PDF with table)
+    pdf_bytes = _build_minimal_pdf_with_table()
+
+    def _gd_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/drive/v3/files":
+            return httpx.Response(
+                200,
+                json={
+                    "files": [
+                        {"id": "gd1", "name": "아키텍처.gdoc", "mimeType": "application/vnd.google-apps.document", "modifiedTime": "2026-12-15T08:00:00Z", "version": "2"},
+                        {"id": "gd2", "name": "sla.pdf", "mimeType": "application/pdf", "modifiedTime": "2026-12-15T08:00:00Z", "version": "1"},
+                    ]
+                },
+            )
+        if req.url.path == "/drive/v3/files/gd1/export":
+            return httpx.Response(200, text="# 정산 아키텍처\n핵심 테이블 설명")
+        if req.url.path == "/drive/v3/files/gd2":
+            return httpx.Response(200, content=pdf_bytes)
+        return httpx.Response(404)
+
+    gd = GoogleDriveConnector(
+        access_token="gd_tok",
+        folder_id="folder-1",
+        allowed_roles=["dev_general"],
+        http_client=httpx.Client(transport=httpx.MockTransport(_gd_handler)),
+    )
+    rgd = sync_external_source(ks, gd, tenant_id="t1", workspace_id="eng-ops")
+    assert rgd.created == 2
+
+    # 4) Slack Channel mock (thread + reply + PEM skip guard)
+    def _slack_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/conversations.history"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": [
+                        {"ts": "1765780000.000100", "user": "U1", "text": "SEV-1 캐시 장애 조치 완료", "reply_count": 1, "latest_reply": "1765780100.000200"},
+                        {"ts": "1765780200.000300", "user": "U2", "text": "-----BEGIN PRIVATE KEY-----\nSECRET"},
+                    ],
+                },
+            )
+        if req.url.path.endswith("/conversations.replies"):
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "messages": [
+                        {"ts": "1765780000.000100", "user": "U1", "text": "SEV-1 캐시 장애 조치 완료"},
+                        {"ts": "1765780100.000200", "user": "U3", "text": "원인: Redis 연결 풀 고갈"},
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    slack_conn = SlackChannelConnector(
+        bot_token="xoxb-mock",
+        channel_id="C_INCIDENT",
+        channel_name="ops-incident",
+        allowed_roles=["ops_oncall"],
+        http_client=httpx.Client(transport=httpx.MockTransport(_slack_handler)),
+    )
+    rsl = sync_external_source(ks, slack_conn, tenant_id="t1", workspace_id="eng-ops", prune=True)
+    assert rsl.created == 1
+    assert rsl.skipped == 1  # PEM 개인키 포함 메시지 자동 스킵
+
+    active_types = sorted(
+        d.source_type for d in ks.list_documents("t1", "eng-ops") if d.status == DocumentStatus.ACTIVE
+    )
+    assert active_types == ["confluence", "google_drive", "google_drive", "notion", "slack"]

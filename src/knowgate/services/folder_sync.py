@@ -254,6 +254,7 @@ def sync_markdown_folder(
     dry_run: bool = False,
     recommend: bool = False,
     jev_classifier: KnowGateJevClassifier | None = None,
+    include_pdf: bool = False,
 ) -> FolderSyncReport:
     """로컬 폴더 / Obsidian Vault의 Markdown(.md) 문서를 KnowGate에 멱등 동기화한다.
 
@@ -296,6 +297,7 @@ def sync_markdown_folder(
     )
     seen_active_paths: set[str] = set()
 
+    allowed_suffixes = MARKDOWN_SUFFIXES | ({".pdf"} if include_pdf else frozenset())
     candidates: list[Path] = []
     for path in sorted(root_path.rglob("*")):
         rel_parts = path.relative_to(root_path).parts
@@ -303,7 +305,7 @@ def sync_markdown_folder(
             continue
         if path.name.startswith("."):
             continue
-        if path.suffix.lower() not in MARKDOWN_SUFFIXES:
+        if path.suffix.lower() not in allowed_suffixes:
             continue
         if not path.is_file():
             continue
@@ -343,7 +345,24 @@ def sync_markdown_folder(
             )
             continue
 
-        raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+        if file_path.suffix.lower() == ".pdf":
+            from knowgate.adapters.connectors.pdf_parser import extract_pdf_to_markdown
+
+            try:
+                parsed_pdf = extract_pdf_to_markdown(resolved_file.read_bytes())
+            except (ValueError, RuntimeError, OSError) as exc:
+                report.skipped += 1
+                report.files.append(
+                    SyncFileResult(
+                        path=rel_posix,
+                        action="skipped_ignored",
+                        reason=f"Invalid PDF: {exc}",
+                    )
+                )
+                continue
+            raw_text = parsed_pdf.markdown
+        else:
+            raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
         if _PRIVATE_KEY_RE.search(raw_text):
             report.skipped += 1
             report.files.append(
