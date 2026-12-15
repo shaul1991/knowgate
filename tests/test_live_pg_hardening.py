@@ -775,3 +775,64 @@ def test_second_brain_live_pg_search_rls_and_lossless_append(live: LiveEnv, db_k
         body = active_conc[0].raw_content or ""
         for k in ["base", "0", "1", "2", "3", "4", "5", "final"]:
             assert f"ENTRY-{k}." in body
+
+
+def test_status_service_postgres_check(live: LiveEnv) -> None:
+    """실제 PG16(knowgate_app 비슈퍼유저 + Forced RLS)에서 StatusService._check_database()가 정상 동작한다."""
+    from knowgate.adapters.ai.deterministic import DeterministicChatAdapter, DeterministicRerankerAdapter
+    from knowgate.status.service import StatusService
+
+    db = live.plain_db
+    ws = f"status-ws-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=4) as repo:
+        svc = _svc(repo)
+        svc.ingest_document(
+            DocumentCreateRequest(
+                title="상태 점검 테스트 문서",
+                content="pgvector와 pg_trgm 하이브리드 검색 테스트 내용입니다.",
+                tier=KnowledgeTier.PERSONAL,
+                owner_id="shaul",
+                tags=["ops", "status"],
+                workspace_id=ws,
+                tenant_id="personal",
+                source_filename="status.md",
+                effective_date=date(2026, 12, 15),
+            )
+        )
+        cfg = Settings(
+            _env_file=None,
+            knowgate_deployment="local",
+            knowgate_storage_backend="postgres",
+            knowgate_default_tenant="personal",
+            knowgate_default_workspace="main",
+            knowgate_personal_workspaces=f"main,{ws}",
+            knowgate_auto_seed=False,
+        )
+        status_svc = StatusService(
+            cfg=cfg,
+            repo=repo,
+            embedder=DeterministicEmbeddingAdapter(),
+            reranker=DeterministicRerankerAdapter(),
+            chat_model=DeterministicChatAdapter(),
+            jev_classifier=None,
+            task_hub=None,
+            mcp_tools=["ask_knowgate", "save_memory"],
+            memory_write_enabled=True,
+            github_sink_enabled=False,
+            personal_workspaces=["main", ws],
+        )
+        report = status_svc.collect(live=False)
+        db_sec = report["database"]
+        assert db_sec["backend"] == "postgres"
+        assert db_sec["status"] == "ok", db_sec
+        assert db_sec["forced_rls"] is True
+        assert "vector" in db_sec["extensions"]
+        assert "pg_trgm" in db_sec["extensions"]
+        for expected_idx in ("idx_chunks_fts", "idx_chunks_hnsw", "idx_chunks_tags", "idx_chunks_trgm", "idx_documents_tags"):
+            assert expected_idx in db_sec["indexes"]
+        ws_entry = next(w for w in db_sec["workspaces"] if w["workspace_id"] == ws)
+        assert ws_entry["active_docs"] == 1
+        assert ws_entry["tagged_docs"] == 1
+        assert ws_entry["dated_docs"] == 1
+        assert ws_entry["active_chunks"] >= 1
+        assert db_sec["traces_24h"]["total"] >= 0

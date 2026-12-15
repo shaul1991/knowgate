@@ -55,6 +55,8 @@ from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
 from knowgate.skills.store import CompanySkillStore
+from knowgate.status import CloudflareAccessVerifier, StatusService, register_status_routes
+from knowgate.status.cf_access import parse_allowed_emails
 from knowgate.tasks import (
     InMemoryTaskStateStore,
     JiraClient,
@@ -165,6 +167,7 @@ def create_app(
     *,
     email_auth: EmailAuthService | None = None,
     task_hub: TaskHubService | None = None,
+    status_verifier: CloudflareAccessVerifier | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -372,6 +375,49 @@ def create_app(
             register_verified=member_store.register_verified if member_store is not None else None,
         )
     app.state.auth_service = auth_service
+    if cfg.knowgate_status_page_enabled and serve_http:
+        effective_status_verifier = status_verifier
+        demo_bypass = (
+            cfg.knowgate_deployment != "server"
+            and str(cfg.knowgate_auth_mode).strip().lower() == "demo"
+            and cfg.knowgate_status_allow_demo_bypass
+        )
+        if effective_status_verifier is None and not demo_bypass:
+            allowed_status_emails = parse_allowed_emails(cfg.knowgate_status_allowed_emails)
+            if (
+                not cfg.knowgate_status_cf_access_team_domain.strip()
+                or not cfg.knowgate_status_cf_access_aud.strip()
+                or not allowed_status_emails
+            ):
+                raise RuntimeError(
+                    "Status 페이지 활성화 시 KNOWGATE_STATUS_CF_ACCESS_TEAM_DOMAIN, "
+                    "KNOWGATE_STATUS_CF_ACCESS_AUD, KNOWGATE_STATUS_ALLOWED_EMAILS가 필요합니다."
+                )
+            effective_status_verifier = CloudflareAccessVerifier(
+                team_domain=cfg.knowgate_status_cf_access_team_domain,
+                aud=cfg.knowgate_status_cf_access_aud,
+                allowed_emails=allowed_status_emails,
+            )
+        status_svc = StatusService(
+            cfg=cfg,
+            repo=repo,
+            embedder=embedder,
+            reranker=reranker,
+            chat_model=chat_model,
+            jev_classifier=jev_classifier,
+            task_hub=task_hub_svc,
+            mcp_tools=[str(t["name"]) for t in mcp_adapter._tools_spec],
+            memory_write_enabled=(memory_writer_svc is not None),
+            github_sink_enabled=(memory_writer_svc is not None and memory_writer_svc.sink is not None),
+            personal_workspaces=personal_workspaces,
+        )
+        register_status_routes(
+            app,
+            status_svc,
+            verifier=effective_status_verifier,
+            allow_demo_bypass=demo_bypass,
+        )
+        app.state.status_service = status_svc
     if evaluation_store is not None and auth_service is not None:
         from knowgate.eval.company_projects import CompanyProjectStore
         from knowgate.eval.company_web import register_company_evaluation

@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+
+from knowgate.adapters.ai.jev_client import JevAnswer, JevDecisionResult, JevSystemOneClient
+from knowgate.api.app import create_app
+from knowgate.config import Settings
+from knowgate.domain.models import DocumentCreateRequest, KnowledgeTier
+from knowgate.services.jev_classifier import KnowGateJevClassifier
+from knowgate.status.cf_access import CloudflareAccessVerifier, normalize_team_domain, parse_allowed_emails
+from knowgate.tasks.models import TaskItem
+from knowgate.tasks.service import TaskHubService
+from knowgate.tasks.store import InMemoryTaskStateStore
+
+
+def _make_rsa_keypair(kid: str) -> tuple[rsa.RSAPrivateKey, dict[str, Any]]:
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(priv.public_key()))
+    pub_jwk["kid"] = kid
+    pub_jwk["alg"] = "RS256"
+    pub_jwk["use"] = "sig"
+    return priv, pub_jwk
+
+
+def _sign_cf_jwt(
+    priv: rsa.RSAPrivateKey,
+    *,
+    kid: str,
+    email: str,
+    aud: str = "test-aud-123",
+    iss: str = "https://shaul1991.cloudflareaccess.com",
+    exp_offset: int = 300,
+) -> str:
+    now = int(time.time())
+    payload = {
+        "aud": [aud],
+        "email": email,
+        "sub": f"sub-{email}",
+        "iss": iss,
+        "iat": now - 10,
+        "exp": now + exp_offset,
+    }
+    return jwt.encode(payload, priv, algorithm="RS256", headers={"kid": kid})
+
+
+def _base_settings(**overrides: Any) -> Settings:
+    defaults: dict[str, Any] = {
+        "_env_file": None,
+        "knowgate_deployment": "local",
+        "knowgate_storage_backend": "memory",
+        "knowgate_embed_provider": "deterministic",
+        "knowgate_rerank_provider": "deterministic",
+        "knowgate_chat_provider": "deterministic",
+        "jev_api_key": "",
+        "typesafe_api_key": "",
+        "knowgate_auth_mode": "token",
+        "knowgate_api_tokens": json.dumps({"tok": {"user_id": "shaul1991", "roles": ["owner"], "tenant_id": "personal"}}),
+        "knowgate_default_tenant": "personal",
+        "knowgate_default_workspace": "main",
+        "knowgate_default_user": "shaul1991",
+        "knowgate_default_roles": "owner",
+        "knowgate_jev_profile": "personal",
+        "knowgate_personal_workspaces": "main,family,personal,ops",
+        "knowgate_memory_write_enabled": True,
+        "knowgate_auto_seed": False,
+    }
+    defaults.update(overrides)
+    return Settings(**defaults)
+
+
+def test_status_page_disabled_by_default_returns_404() -> None:
+    app = create_app(_base_settings(knowgate_status_page_enabled=False))
+    client = TestClient(app)
+    assert client.get("/status").status_code == 404
+    assert client.get("/status/api").status_code == 404
+
+
+def test_status_page_fail_closed_when_cf_access_config_missing() -> None:
+    with pytest.raises(RuntimeError, match="KNOWGATE_STATUS_CF_ACCESS_TEAM_DOMAIN"):
+        create_app(_base_settings(knowgate_status_page_enabled=True))
+
+    # server 모드에서는 allow_demo_bypass=True여도 절대 우회되지 않는다
+    with pytest.raises(RuntimeError):
+        create_app(
+            _base_settings(
+                knowgate_deployment="server",
+                knowgate_auth_mode="token",
+                knowgate_status_page_enabled=True,
+                knowgate_status_allow_demo_bypass=True,
+            )
+        )
+
+
+def test_team_domain_and_email_normalization() -> None:
+    assert normalize_team_domain("https://Shaul1991.cloudflareaccess.com/") == "shaul1991.cloudflareaccess.com"
+    with pytest.raises(ValueError):
+        normalize_team_domain("evil.example.com")
+    assert parse_allowed_emails("Shaul1991@gmail.com, ") == frozenset({"shaul1991@gmail.com"})
+    with pytest.raises(ValueError):
+        parse_allowed_emails("not-an-email")
+
+
+def test_cf_access_jwt_verification_and_key_rotation() -> None:
+    priv1, jwk1 = _make_rsa_keypair("kid-1")
+    priv2, jwk2 = _make_rsa_keypair("kid-2")
+    current_jwks = {"keys": [jwk1]}
+    fetches = 0
+
+    def _fetch(url: str) -> dict[str, Any]:
+        nonlocal fetches
+        fetches += 1
+        assert url == "https://shaul1991.cloudflareaccess.com/cdn-cgi/access/certs"
+        return current_jwks
+
+    verifier = CloudflareAccessVerifier(
+        team_domain="shaul1991.cloudflareaccess.com",
+        aud="aud-status-1",
+        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        min_refresh_interval_seconds=0.0,
+        jwks_fetcher=_fetch,
+    )
+
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_deployed_commit="703bee7",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+
+    # 1) 헤더 누락 -> 401
+    assert client.get("/status").status_code == 401
+    assert client.get("/status/api").status_code == 401
+    assert client.get("/status/api?live=invalid").status_code == 401
+
+    # 2) 만료 토큰 -> 401
+    expired = _sign_cf_jwt(priv1, kid="kid-1", email="shaul1991@gmail.com", aud="aud-status-1", exp_offset=-120)
+    assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": expired}).status_code == 401
+
+    # 3) AUD 불일치 -> 401
+    wrong_aud = _sign_cf_jwt(priv1, kid="kid-1", email="shaul1991@gmail.com", aud="wrong-aud")
+    assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": wrong_aud}).status_code == 401
+
+    # 4) ISS 불일치 -> 401
+    wrong_iss = _sign_cf_jwt(
+        priv1, kid="kid-1", email="shaul1991@gmail.com", aud="aud-status-1", iss="https://other.cloudflareaccess.com"
+    )
+    assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": wrong_iss}).status_code == 401
+
+    # 5) 알고리즘 혼동(HS256) -> 401
+    hs_tok = jwt.encode(
+        {"email": "shaul1991@gmail.com", "aud": ["aud-status-1"], "iss": "https://shaul1991.cloudflareaccess.com", "iat": int(time.time()), "exp": int(time.time()) + 300},
+        "a-sufficiently-long-32-byte-secret-key!",
+        algorithm="HS256",
+        headers={"kid": "kid-1"},
+    )
+    assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": hs_tok}).status_code == 401
+
+    # 6) 서명 유효하지만 비허용 구글 이메일 -> 403
+    other_user = _sign_cf_jwt(priv1, kid="kid-1", email="intruder@gmail.com", aud="aud-status-1")
+    assert client.get("/status", headers={"Cf-Access-Jwt-Assertion": other_user}).status_code == 403
+    assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": other_user}).status_code == 403
+
+    # 7) 정상 허용 이메일 -> 200 HTML + 보안 헤더 + JSON
+    valid1 = _sign_cf_jwt(priv1, kid="kid-1", email="shaul1991@gmail.com", aud="aud-status-1")
+    html_resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": valid1})
+    assert html_resp.status_code == 200
+    assert "KnowGate Personal Status" in html_resp.text
+    assert html_resp.headers["cache-control"] == "no-store, max-age=0"
+    assert html_resp.headers["x-frame-options"] == "DENY"
+
+    api_resp = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": valid1})
+    assert api_resp.status_code == 200
+    body = api_resp.json()
+    assert body["viewer"]["email"] == "shaul1991@gmail.com"
+    assert body["mode"] == "passive"
+    assert body["runtime"]["deployed_commit"] == "703bee7"
+    assert "save_memory" in body["mcp"]["tools"]
+
+    # 8) CF_Authorization 쿠키 폴백도 정상 동작
+    cookie_client = TestClient(app)
+    cookie_client.cookies.set("CF_Authorization", valid1)
+    cookie_resp = cookie_client.get("/status/api")
+    assert cookie_resp.status_code == 200
+
+    # 9) Cloudflare 키 로테이션(kid-2) 시 JWKS 1회 재조회 후 정상 검증
+    fetches_before = fetches
+    current_jwks = {"keys": [jwk1, jwk2]}
+    valid2 = _sign_cf_jwt(priv2, kid="kid-2", email="shaul1991@gmail.com", aud="aud-status-1")
+    rot_resp = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": valid2})
+    assert rot_resp.status_code == 200
+    assert fetches == fetches_before + 1
+
+
+def test_status_live_probes_jev_jira_db_and_redacts_secrets() -> None:
+    priv, jwk_pub = _make_rsa_keypair("kid-live")
+    verifier = CloudflareAccessVerifier(
+        team_domain="shaul1991.cloudflareaccess.com",
+        aud="aud-live",
+        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
+    )
+
+    class _FakeTracker:
+        def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+            return [TaskItem(key="HUB-17", summary="Status page")]
+
+        def get_issue(self, key: str) -> TaskItem:
+            return TaskItem(key=key, summary="Status page")
+
+        def create_issue(self, **kwargs: Any) -> TaskItem:
+            return TaskItem(key="HUB-18", summary=kwargs["summary"])
+
+        def transition_issue(self, key: str, target_names: tuple[str, ...]) -> str | None:
+            return target_names[0]
+
+        def add_comment(self, key: str, text: str) -> None:
+            return None
+
+    fake_hub = TaskHubService(
+        tracker=_FakeTracker(),
+        state_store=InMemoryTaskStateStore(),
+        allowed_tenant="personal",
+    )
+    app = create_app(
+        _base_settings(knowgate_status_page_enabled=True),
+        task_hub=fake_hub,
+        status_verifier=verifier,
+    )
+
+    # Jev 스텁 연결 + 문서 1건 적재
+    class _StubJev(JevSystemOneClient):
+        def __init__(self) -> None:
+            super().__init__(api_key="stub-key")
+
+        def decide(self, state: str, questions: dict[str, Any]) -> JevDecisionResult:
+            return JevDecisionResult(
+                ok=True,
+                answers={
+                    "target_workspace": JevAnswer(choice="ops", confidence=0.93),
+                    "personal_intent": JevAnswer(choice="FACT_LOOKUP", confidence=0.90),
+                },
+            )
+
+    app.state.status_service.jev_classifier = KnowGateJevClassifier(_StubJev(), profile="personal")
+    app.state.knowledge_service.ingest_document(
+        DocumentCreateRequest(
+            title="테스트 문서",
+            content="내용",
+            tier=KnowledgeTier.PERSONAL,
+            owner_id="shaul1991",
+            tags=["ops"],
+            workspace_id="ops",
+            tenant_id="personal",
+            source_filename="ops.md",
+        )
+    )
+
+    client = TestClient(app)
+    tok = _sign_cf_jwt(priv, kid="kid-live", email="shaul1991@gmail.com", aud="aud-live")
+    resp = client.get("/status/api?live=true", headers={"Cf-Access-Jwt-Assertion": tok})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall"] == "ok"
+    assert data["mode"] == "live"
+    by_id = {c["id"]: c for c in data["ai_components"]}
+    assert by_id["embedding"]["status"] == "ok"
+    assert by_id["chat"]["status"] == "ok"
+    assert by_id["reranker"]["status"] == "ok"
+    assert by_id["jev"]["status"] == "ok"
+    assert "workspace=ops" in by_id["jev"]["detail"]
+
+    int_by_id = {c["id"]: c for c in data["integrations"]}
+    assert int_by_id["jira_task_hub"]["status"] == "ok"
+    assert "open_tasks=1" in int_by_id["jira_task_hub"]["detail"]
+
+    # 2번째 호출은 5초 캐시 히트
+    resp2 = client.get("/status/api?live=true", headers={"Cf-Access-Jwt-Assertion": tok})
+    assert resp2.json()["cached"] is True
+
+    # 오류 메시지에 시크릿이 포함돼도 마스킹된다
+    app.state.status_service.live_cache_ttl = 0
+    app.state.status_service.chat_model.complete = lambda _req: (_ for _ in ()).throw(
+        RuntimeError("failed calling https://api.example?key=AIzaSySecretKey123456789012345")
+    )
+    resp3 = client.get("/status/api?live=true", headers={"Cf-Access-Jwt-Assertion": tok})
+    d3 = resp3.json()
+    assert d3["overall"] == "degraded"
+    chat_detail = {c["id"]: c for c in d3["ai_components"]}["chat"]["detail"]
+    assert "AIzaSySecretKey" not in chat_detail
+
+
+def test_status_gemini_reranker_probe_fails_truthfully_and_kid_cooldown() -> None:
+    from knowgate.adapters.ai.reranker import GeminiRerankerAdapter
+
+    priv, jwk_pub = _make_rsa_keypair("kid-cd")
+    fetches = 0
+
+    def _fetch(_url: str) -> dict[str, Any]:
+        nonlocal fetches
+        fetches += 1
+        return {"keys": [jwk_pub]}
+
+    verifier = CloudflareAccessVerifier(
+        team_domain="shaul1991.cloudflareaccess.com",
+        aud="aud-cd",
+        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        min_refresh_interval_seconds=60.0,
+        jwks_fetcher=_fetch,
+    )
+    # 1) 정상 토큰으로 초기 JWKS 로드 (fetches=1)
+    good = _sign_cf_jwt(priv, kid="kid-cd", email="shaul1991@gmail.com", aud="aud-cd")
+    verifier.verify_token(good)
+    assert fetches == 1
+    # 2) 쿨다운(60s) 이내 미등록 kid 요청은 원격 JWKS 재조회 없이 거부
+    bad_kid = _sign_cf_jwt(priv, kid="unknown-kid-999", email="shaul1991@gmail.com", aud="aud-cd")
+    with pytest.raises(ValueError, match="Unknown Cloudflare Access signing key"):
+        verifier.verify_token(bad_kid)
+    assert fetches == 1
+
+    # 3) GeminiRerankerAdapter가 실패하면 fallback으로 숨기지 않고 status=fail 반환
+    app = create_app(_base_settings(knowgate_status_page_enabled=True), status_verifier=verifier)
+    broken_reranker = GeminiRerankerAdapter(api_key="dummy-key", model="gemini-2.5-flash")
+    broken_reranker._call_gemini_scores = lambda _q, _c: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        RuntimeError("HTTP 429 quota exceeded?key=AIzaSyHiddenKey1234567890123456")
+    )
+    app.state.status_service.reranker = broken_reranker
+    app.state.status_service.live_cache_ttl = 0
+    client = TestClient(app)
+    resp = client.get("/status/api?live=true", headers={"Cf-Access-Jwt-Assertion": good})
+    assert resp.status_code == 200
+    body = resp.json()
+    rr = {c["id"]: c for c in body["ai_components"]}["reranker"]
+    assert rr["status"] == "fail"
+    assert "AIzaSyHiddenKey" not in rr["detail"]
+    assert body["overall"] == "degraded"
