@@ -11,8 +11,8 @@ This playbook is written so **AI coding agents** (Claude Code, OpenAI Codex CLI,
 - **A. 30-Second Local Demo (No API Key, No Docker)**
   > Install https://github.com/shaul1991/knowgate following `docs/install-with-ai.md` (Mode A: Local Demo), run the test suite & 80-case benchmark, start the local server on `127.0.0.1:8000`, and verify `/health` and `/demo`.
 
-- **B. Local PostgreSQL 16 (`pgvector` + Forced RLS) + Gemini/OpenAI + MCP Registration**
-  > Install https://github.com/shaul1991/knowgate following `docs/install-with-ai.md` (Mode B: Docker PG16 + MCP), ask me securely for my LLM API key without echoing or committing it, start Docker Compose, verify `/health` and `/mcp`, and register KnowGate in my MCP client.
+- **B. Zero-Key Docker PG16 (`pgvector` + Forced RLS) Onboarding + Optional Modular Swap-In**
+  > Install https://github.com/shaul1991/knowgate following `docs/install-with-ai.md` (Mode B: Zero-Key Docker PG16), start Docker Compose with zero API keys first, verify `/health`, `/demo`, and Forced RLS `/api/v1/ask`, then ask me which modules (Gemini/OpenAI/Ollama, local notes folder, MCP client) I want to swap in.
 
 - **C. Personal MCP Second Brain (Sync My Obsidian / Markdown Folder)**
   > Install https://github.com/shaul1991/knowgate following `docs/install-with-ai.md` (Mode C: Personal Second Brain), index my notes folder at `~/notes` using `knowgate sync --dry-run` first and then live sync, and connect KnowGate as my MCP server.
@@ -25,8 +25,8 @@ This playbook is written so **AI coding agents** (Claude Code, OpenAI Codex CLI,
 - **A. 30초 로컬 데모 (API 키·Docker 불필요)**
   > `https://github.com/shaul1991/knowgate` 의 `docs/install-with-ai.md` (Mode A: Local Demo)를 따라 설치하고, 테스트와 80문항 벤치마크를 실행한 뒤 `127.0.0.1:8000`에서 `/health`와 `/demo` 동작까지 검증해 줘.
 
-- **B. 로컬 PostgreSQL 16 (`pgvector` + Forced RLS) + Gemini/OpenAI + MCP 자동 등록**
-  > `https://github.com/shaul1991/knowgate` 의 `docs/install-with-ai.md` (Mode B: Docker PG16 + MCP)를 따라 설치하고, API 키는 채팅에 평문 노출 없이 안전하게 입력받아 실행한 뒤 내 AI 클라이언트(Claude/Codex/Gemini)에 MCP 서버까지 등록해 줘.
+- **B. 클라우드·API 키 없는 Docker PG16 (`pgvector` + Forced RLS) 온보딩 + 모듈 교체**
+  > `https://github.com/shaul1991/knowgate` 의 `docs/install-with-ai.md` (Mode B: Zero-Key Docker PG16)를 따라 API 키 없이 먼저 Docker Compose로 띄우고 `/health`·`/demo`·Forced RLS 질의를 검증한 뒤, 내가 원하는 모듈(Gemini/OpenAI/Ollama, 로컬 노트 폴더, MCP 등록)을 안전하게 교체해 줘.
 
 - **C. 내 Obsidian / Markdown 폴더를 개인 MCP 세컨드브레인으로 연결**
   > `https://github.com/shaul1991/knowgate` 의 `docs/install-with-ai.md` (Mode C)를 따라 설치하고, 내 노트 폴더(`~/notes`)를 `--dry-run` 확인 후 동기화한 다음 MCP로 바로 검색할 수 있게 연결해 줘.
@@ -74,44 +74,51 @@ uv run uvicorn knowgate.api.app:app --host 127.0.0.1 --port 8000
 - `curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/demo` returns `200`
 - Report `http://127.0.0.1:8000/demo` to the user.
 
-### Mode B: Docker Compose (PostgreSQL 16 `pgvector` + Forced RLS + LLM + MCP)
+### Mode B: Zero-Key Docker Compose Onboarding (PostgreSQL 16 `pgvector` + Forced RLS)
 
 1. Confirm `docker compose version` works.
-2. Create `.env` from `.env.example` (`chmod 600 .env`).
-3. Ask the user which LLM/embedding provider they want (`gemini` default, or `openai_compat` / `deterministic`) and obtain the API key securely (never echo it).
-4. Start the stack and verify:
+2. Start the full stack immediately with **zero `.env` file and zero API keys** (real PostgreSQL 16 Forced RLS + 10 auto-seeded engineering/ops docs + `/demo` + `/mcp`):
 
 ```bash
-cp .env.example .env
-chmod 600 .env
-# Write user's GEMINI_API_KEY (or OPENAI_API_KEY) into .env safely
-docker compose up -d --build
+docker compose up -d --build --wait
 curl -fsS http://127.0.0.1:8000/health
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/demo
+docker compose exec -T api knowgate status
 ```
 
-5. Register KnowGate as an MCP server for the user's client (see **Step: Register MCP Client** below).
+3. Verify Forced RLS access isolation on live PostgreSQL 16:
+   - `dev_general` asking about `"쿠폰 정책 v2 환불 규칙 알려줘"` → `abstained: false` with citations
+   - `dev_general` asking about `"정산 수동 복구 런북 절차 알려줘"` → `abstained: true` (neutral abstention, no existence leak)
+   - `ops_oncall` asking about `"정산 수동 복구 런북 절차 알려줘"` → `abstained: false` with citations
+4. **Optional Modular Swap-In** (only after confirming the baseline works): copy `.env.example` to `.env` (`chmod 600 .env`) and ask the user which modules they want to upgrade:
+   - **LLM / Embeddings**: swap `deterministic` → `gemini` (`GEMINI_API_KEY`, `GEMINI_CHAT_MODEL=gemini-3.5-flash-lite`), `openai_compat` (OpenAI / OpenRouter / local Ollama at `http://host.docker.internal:11434/v1`)
+   - **Local Notes Folder**: set `KNOWGATE_NOTES_DIR=/abs/path/to/notes`, run `docker compose up -d`, then `docker compose exec api knowgate sync /data/notes --dry-run`
+   - **Auth**: flip `KNOWGATE_AUTH_MODE=token` + `KNOWGATE_API_TOKENS` or MIT-free OIDC/SSO
+   - **MCP Client**: register `http://127.0.0.1:8000/mcp` (see **Step: Register MCP Client** below).
 
 ### Mode C: Personal MCP Second Brain (Local / Obsidian Markdown Folder)
 
-1. Complete Mode B (or point `KNOWGATE_DATABASE_URL` to PostgreSQL 16 `pgvector`).
-2. Create a local profile file `.env.personal` (`chmod 600`, git-ignored):
+1. Complete Mode B (Docker PG16) or point `KNOWGATE_DATABASE_URL` to PostgreSQL 16 `pgvector`.
+2. Either mount your folder directly in Docker (`.env` with `chmod 600`):
 
 ```bash
-KNOWGATE_STORAGE_BACKEND=postgres
-KNOWGATE_DATABASE_URL=postgresql://knowgate_app:knowgate_app@127.0.0.1:5439/knowgate
+KNOWGATE_NOTES_DIR=/absolute/path/to/your/notes
 KNOWGATE_DEFAULT_TENANT=personal
 KNOWGATE_DEFAULT_WORKSPACE=main
 KNOWGATE_DEFAULT_USER=me
 KNOWGATE_JEV_PROFILE=personal
 ```
 
-3. Preview first (`--dry-run`), confirm count with the user, then run live sync:
+3. Preview first (`--dry-run`), confirm document count with the user, then run live sync:
 
 ```bash
-KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync /path/to/notes --dry-run
-KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync /path/to/notes --prune
-KNOWGATE_ENV_FILE=.env.personal uv run knowgate status
+docker compose up -d
+docker compose exec api knowgate sync /data/notes --dry-run
+docker compose exec api knowgate sync /data/notes --prune
+docker compose exec api knowgate status
 ```
+
+> Or run via host CLI using an instance profile `.env.personal` (`KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync /path/to/notes --dry-run`).
 
 ### Mode D: Production Team Server + MIT-Free OIDC/SSO
 

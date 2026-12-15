@@ -351,11 +351,32 @@ def create_app(
     verify_db_on_startup = (
         serve_http and cfg.knowgate_deployment == "server" and cfg.knowgate_storage_backend == "postgres"
     )
+    # 로컬 Docker 온보딩(local + demo + default/eng-ops) 전용 멱등 자동 시딩:
+    # server 모드나 token 모드, 또는 커스텀 테넌트/워크스페이스에서는 절대 실행하지 않는다.
+    should_seed_postgres = (
+        serve_http
+        and cfg.knowgate_auto_seed
+        and cfg.knowgate_storage_backend == "postgres"
+        and cfg.knowgate_deployment == "local"
+        and str(cfg.knowgate_auth_mode).strip().lower() == "demo"
+        and default_tenant == "default"
+        and default_workspace == "eng-ops"
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if verify_db_on_startup:
             await run_in_threadpool(verify_repository_on_startup, repo)
+        if should_seed_postgres:
+            def _seed_postgres_if_empty() -> None:
+                if not repo.list_documents(tenant_id="default", workspace_id="eng-ops"):
+                    seed_dir = Path(__file__).resolve().parents[3] / "seed" / "eng_ops"
+                    loaded = load_seed_pack(knowledge_svc, seed_dir)
+                    logging.getLogger(__name__).info(
+                        "Auto-seeded %d eng_ops demo documents into PostgreSQL", loaded
+                    )
+
+            await run_in_threadpool(_seed_postgres_if_empty)
         if member_store is not None:
             await run_in_threadpool(member_store.initialize, evaluation_admins)
         yield

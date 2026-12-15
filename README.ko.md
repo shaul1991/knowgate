@@ -200,15 +200,28 @@ knowgate/
 
 ### 방법 0. Claude Code · Codex · Gemini에게 한 줄로 설치 맡기기 (AI 원프롬프트)
 
-아래 문구를 **Claude Code**, **Codex CLI**, **Gemini CLI**, **Antigravity**에 그대로 붙여넣으면 설치·테스트·검증·MCP 등록까지 자동으로 진행합니다.
+아래 문구를 **Claude Code**, **Codex CLI**, **Gemini CLI**, **Antigravity**에 그대로 붙여넣으면 설치·검증·모듈 교체 안내까지 자동으로 진행합니다.
 
 ```text
-https://github.com/shaul1991/knowgate 의 docs/install-with-ai.md (Mode A: Local Demo)를 따라 설치하고, 테스트와 80문항 벤치마크를 실행한 뒤 127.0.0.1:8000에서 /health와 /demo 동작까지 검증해 줘.
+https://github.com/shaul1991/knowgate 의 docs/install-with-ai.md (Mode B: Zero-Key Docker PG16)를 따라 설치하고, /health·/demo·Forced RLS 질의까지 검증한 뒤 내 LLM이나 로컬 노트 폴더로 갈아끼우는 방법도 안내해 줘.
 ```
 
-> Docker PG16 + Gemini/OpenAI, Obsidian 폴더 동기화, MIT 무료 OIDC/SSO, MCP 자동 등록용 프롬프트와 에이전트 실행 플레이북 전체는 **[docs/install-with-ai.md](docs/install-with-ai.md)**에 정리되어 있습니다.
+> Docker 없이 30초 Python 데모, Gemini/OpenAI/Ollama 교체, Obsidian 폴더 동기화, MIT 무료 OIDC/SSO, MCP 자동 등록 프롬프트 전체는 **[docs/install-with-ai.md](docs/install-with-ai.md)**에 정리되어 있습니다.
 
-### 방법 1. 30초 로컬 데모 & `/demo` 콘솔 (API 키·Docker 없이 즉시 실행)
+### 방법 1. Docker Compose 1줄 온보딩 (추천 — 클라우드·API 키·`.env` 없이 즉시 실행)
+
+클라우드 계정이나 LLM API 키 없이도 **실제 PostgreSQL 16 (`pgvector` + Forced RLS)** + 시드 문서 10종 + `/demo` 3화면 콘솔 + `/mcp`를 명령어 한 줄로 바로 체험할 수 있습니다:
+
+```bash
+git clone https://github.com/shaul1991/knowgate.git
+cd knowgate
+docker compose up --build
+# 브라우저에서 http://127.0.0.1:8000/demo 열기 (API: 127.0.0.1:8000, PG16: 127.0.0.1:5439)
+```
+
+> 루트 `docker-compose.yml`은 로컬 온보딩 전용(`KNOWGATE_DEPLOYMENT=local`, `KNOWGATE_AUTH_MODE=demo`, `127.0.0.1` 루프백 바인딩)입니다. 로컬 `knowgate_app` 비밀번호 기본값(`knowgate_app`)은 새 볼륨 초기화 시에만 쓰이며, 운영 배포는 반드시 엄격 Fail-Closed(`server` + `token`)인 `deploy/docker-compose.selfhost.yml` 또는 `deploy/docker-compose.server.yml`을 사용합니다.
+
+### 방법 2. 30초 로컬 Python 데모 & `/demo` 콘솔 (Docker·API 키 없이 즉시 실행)
 
 ```bash
 # 1. 가상환경 구성 및 의존성 설치
@@ -228,15 +241,47 @@ uv run uvicorn knowgate.api.app:app --reload
 2. **지식 관리 & Git Drift**: 문서 생성·보관·`active`/`deprecated` 실시간 전환 + Git Drift 시그널 시뮬레이션(`stale_suspected`) + 담당자 `verify` 승인
 3. **Trace & 벤치마크**: 최근 감사 트레이스 및 Naive vs KnowGate 80문항 비교표 실시간 확인
 
-### 방법 2. Docker Compose (PostgreSQL 16 + `pgvector` + Forced RLS + Gemini)
+---
+
+## 필요한 부분만 갈아끼우기 (모듈형 확장 가이드)
+
+먼저 위 **방법 1(`docker compose up --build`)**로 전체 구조를 1분 만에 체험한 뒤, `.env.example`을 `.env`로 복사(`chmod 600 .env`)해서 **원하는 계층만 하나씩 갈아끼우고** `docker compose up -d`로 반영하세요(코드 수정 0줄):
+
+| 계층 | 기본 Docker 온보딩 값 (키 0개) | 갈아끼울 수 있는 대상 | 교체 방법 (`.env` 수정 후 `docker compose up -d`) |
+| --- | --- | --- | --- |
+| **1. LLM · 임베딩** | `deterministic` (무료·오프라인) | **Gemini**, **OpenAI**, **OpenRouter**, **로컬 Ollama / vLLM**, Jev | `KNOWGATE_CHAT_PROVIDER` / `KNOWGATE_EMBED_PROVIDER` + API 키 (Ollama는 `OPENAI_BASE_URL=http://host.docker.internal:11434/v1`) |
+| **2. 지식 소스** | `eng_ops` 시드 문서 10종 자동 적재 | **내 Markdown / Obsidian 폴더**, **PDF 업로드**, **Notion · Confluence · Drive · Slack** | `KNOWGATE_NOTES_DIR=/절대경로/notes` 지정 후 `docker compose exec api knowgate sync /data/notes` |
+| **3. 클라이언트 · 채널** | 웹 `/demo` + 로컬 `/mcp` | **Claude Code · Codex · Gemini · Antigravity MCP**, **Slack**, **MS Teams** | `http://127.0.0.1:8000/mcp` 등록 (또는 `KNOWGATE_SLACK_BOT_ENABLED=true` / `KNOWGATE_TEAMS_BOT_ENABLED=true`) |
+| **4. 인증 · SSO** | `KNOWGATE_AUTH_MODE=demo` (로컬 전용) | **Bearer 토큰**, **이메일 OTP**, **MIT 무료 OIDC/SSO** (Google · Okta · Entra ID) | `KNOWGATE_AUTH_MODE=token` + `KNOWGATE_API_TOKENS` 또는 `KNOWGATE_AUTH_OIDC_ENABLED=true` (`/demo` 자동 404 차단) |
+| **5. 멀티 기기 · 운영 배포** | 단일 머신 `docker-compose.yml` | **서버 셀프호스팅 + HTTPS** (`deploy/docker-compose.selfhost.yml` / `.server.yml`) | `deploy/` 컴포즈로 전환 (`KNOWGATE_DEPLOYMENT=server`, 강력한 DB 비밀번호·TLS 적용) |
+
+### 자주 쓰는 `.env` 교체 레시피
 
 ```bash
-cp .env.example .env
-# .env에 GEMINI_API_KEY 입력 후 기동 (API: 127.0.0.1:8000, PG: 127.0.0.1:5439)
-docker compose up --build
-```
+# 레시피 A. Gemini LLM + 임베딩으로 교체 (빠르고 저비용)
+KNOWGATE_EMBED_PROVIDER=gemini
+KNOWGATE_RERANK_PROVIDER=gemini
+KNOWGATE_CHAT_PROVIDER=gemini
+GEMINI_API_KEY=<발급받은-Gemini-키>
+GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
+# 참고: 임베딩 프로바이더를 바꾼 뒤에는 데모 볼륨 초기화(`docker compose down -v && docker compose up -d`) 또는 노트 재동기화가 필요합니다.
 
-> 로컬 `docker compose`의 앱 롤(`knowgate_app`) 비밀번호는 `KNOWGATE_APP_DB_PASSWORD`(기본값 `knowgate_app`, 로컬 개발 전용)로 초기화되며, 새 볼륨 생성 시 적용됩니다. 운영 서버에서는 절대 개발 기본값을 사용하지 않습니다.
+# 레시피 B. 클라우드 키 없이 100% 로컬 Ollama로 교체
+KNOWGATE_CHAT_PROVIDER=openai_compat
+OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+OPENAI_API_KEY=ollama
+OPENAI_CHAT_MODEL=qwen2.5:7b
+
+# 레시피 C. 내 로컬 Markdown / Obsidian 폴더를 개인 세컨드브레인으로 연결
+KNOWGATE_NOTES_DIR=/absolute/path/to/your/notes
+KNOWGATE_DEFAULT_TENANT=personal
+KNOWGATE_DEFAULT_WORKSPACE=main
+KNOWGATE_DEFAULT_USER=me
+# 적용 및 동기화:
+#   docker compose up -d
+#   docker compose exec api knowgate sync /data/notes --dry-run
+#   docker compose exec api knowgate sync /data/notes --prune
+```
 
 ---
 
