@@ -1008,3 +1008,49 @@ def test_company_membership_complete_task_respects_workspace_grants() -> None:
     assert payload["completed"] is True
     assert payload["knowledge_indexed"] is False
     assert svc.list_documents("acme", "ws-private") == []
+
+    # 접근 역할이 아닌 capability 역할(manager@ws-private)도 worklog 적재 거부
+    cap_only = MembershipSnapshot(
+        tenant_id="acme",
+        email="mgr@acme.test",
+        status="active",
+        grants=(RoleGrant(role="manager", workspace_id="ws-private"),),
+    )
+    resp_cap = adapter.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "complete_task", "arguments": {"task_key": "HUB-56", "summary": "완료"}},
+        },
+        caller_user="mgr@acme.test",
+        caller_roles=[],
+        caller_tenant="acme",
+        caller_membership=cap_only,
+    )
+    assert resp_cap is not None and resp_cap["result"]["isError"] is False
+    assert json.loads(resp_cap["result"]["content"][0]["text"])["knowledge_indexed"] is False
+    assert svc.list_documents("acme", "ws-private") == []
+
+    # 정상 와일드카드 접근 역할(dev@*)은 worklog 적재 허용
+    wildcard_member = MembershipSnapshot(
+        tenant_id="acme",
+        email="dev@acme.test",
+        status="active",
+        grants=(RoleGrant(role="dev", workspace_id="*"),),
+    )
+    resp_ok = adapter.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "complete_task", "arguments": {"task_key": "HUB-57", "summary": "정상 완료"}},
+        },
+        caller_user="dev@acme.test",
+        caller_roles=[],
+        caller_tenant="acme",
+        caller_membership=wildcard_member,
+    )
+    assert resp_ok is not None and resp_ok["result"]["isError"] is False
+    assert json.loads(resp_ok["result"]["content"][0]["text"])["knowledge_indexed"] is True
+    assert len(svc.list_documents("acme", "ws-private")) == 1

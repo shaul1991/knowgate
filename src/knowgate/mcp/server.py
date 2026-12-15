@@ -10,7 +10,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from knowgate.auth.membership import MembershipSnapshot, require_workspace
+from knowgate.auth.membership import MembershipSnapshot, access_roles_for, require_workspace
 from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal, SearchFilters
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
@@ -410,12 +410,19 @@ class KnowGateMCPAdapter:
                             if not isinstance(ws, str):
                                 raise ValueError("workspace_id must be a string")
                             task_roles_list = require_workspace(caller_membership, ws)
-                        membership_ws = sorted({g.workspace_id for g in caller_membership.grants})
-                        effective_task_allowed_ws: list[str] | None = (
-                            [w for w in membership_ws if w in caller_allowed_workspaces]
-                            if caller_allowed_workspaces is not None
-                            else membership_ws
-                        )
+                            effective_task_allowed_ws: list[str] | None = (
+                                [ws] if (caller_allowed_workspaces is None or ws in caller_allowed_workspaces) else []
+                            )
+                        elif tool_name == "complete_task":
+                            worklog_ws = self.task_hub.worklog_workspace
+                            worklog_roles = access_roles_for(caller_membership, worklog_ws)
+                            can_access_worklog = bool(worklog_roles) and (
+                                caller_allowed_workspaces is None or worklog_ws in caller_allowed_workspaces
+                            )
+                            effective_task_allowed_ws = [worklog_ws] if can_access_worklog else []
+                            task_roles_list = worklog_roles if can_access_worklog else []
+                        else:
+                            effective_task_allowed_ws = caller_allowed_workspaces
                     else:
                         task_roles_list = list(caller_roles if caller_roles is not None else self.defaults.roles)
                         effective_task_allowed_ws = caller_allowed_workspaces
