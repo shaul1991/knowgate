@@ -97,3 +97,72 @@ def test_demo_console_fail_closed_in_server_and_token_modes() -> None:
     assert c_srv.get("/demo/app.css").status_code == 404
     # server 모드에서 일반 사용자 토큰은 /api/v1/evals/latest 접근 불가(403)
     assert c_srv.get("/api/v1/evals/latest", headers={"Authorization": f"Bearer {api_tok}"}).status_code == 403
+
+
+def test_postgres_local_demo_auto_seeds_once_idempotently(monkeypatch) -> None:
+    from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
+    from knowgate.api import app as app_mod
+
+    shared_repo = InMemoryKnowledgeRepository()
+    monkeypatch.setattr(app_mod, "_build_postgres_repo", lambda *_args, **_kwargs: shared_repo)
+
+    cfg = Settings(
+        _env_file=None,
+        knowgate_deployment="local",
+        knowgate_storage_backend="postgres",
+        knowgate_embed_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+        knowgate_auth_mode="demo",
+        knowgate_auto_seed=True,
+    )
+
+    with TestClient(create_app(cfg)) as client:
+        assert client.get("/health").status_code == 200
+        first_count = len(shared_repo.list_documents(tenant_id="default", workspace_id="eng-ops"))
+        assert first_count == 10
+
+    # 두 번째 기동(컨테이너 재시작) 시 기존 문서가 있으면 중복 적재하지 않는다.
+    with TestClient(create_app(cfg)) as client:
+        assert client.get("/health").status_code == 200
+        second_count = len(shared_repo.list_documents(tenant_id="default", workspace_id="eng-ops"))
+        assert second_count == first_count
+
+
+def test_postgres_auto_seed_blocked_in_token_or_custom_workspace(monkeypatch) -> None:
+    from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
+    from knowgate.api import app as app_mod
+
+    repo_token = InMemoryKnowledgeRepository()
+    monkeypatch.setattr(app_mod, "_build_postgres_repo", lambda *_args, **_kwargs: repo_token)
+    with TestClient(
+        create_app(
+            Settings(
+                _env_file=None,
+                knowgate_deployment="local",
+                knowgate_storage_backend="postgres",
+                knowgate_embed_provider="deterministic",
+                knowgate_chat_provider="deterministic",
+                knowgate_auth_mode="token",
+                knowgate_auto_seed=True,
+            )
+        )
+    ):
+        assert repo_token.list_documents(tenant_id="default", workspace_id="eng-ops") == []
+
+    repo_custom = InMemoryKnowledgeRepository()
+    monkeypatch.setattr(app_mod, "_build_postgres_repo", lambda *_args, **_kwargs: repo_custom)
+    with TestClient(
+        create_app(
+            Settings(
+                _env_file=None,
+                knowgate_deployment="local",
+                knowgate_storage_backend="postgres",
+                knowgate_embed_provider="deterministic",
+                knowgate_chat_provider="deterministic",
+                knowgate_auth_mode="demo",
+                knowgate_default_workspace="main",
+                knowgate_auto_seed=True,
+            )
+        )
+    ):
+        assert repo_custom.list_documents(tenant_id="default", workspace_id="eng-ops") == []

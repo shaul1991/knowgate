@@ -1,22 +1,30 @@
+# KnowGate Zero-Friction Local Docker Onboarding (PostgreSQL 16 pgvector + Forced RLS)
+#
+# Quickstart (no .env, no cloud account, no API keys required):
+#   docker compose up --build
+#   Open http://127.0.0.1:8000/demo
+#
+# Upgrade any component later by copying .env.example -> .env and swapping one module at a time
+# (LLM/Embeddings/Ollama, your local notes folder, Bearer token / OIDC SSO, Slack / Teams bots).
+# Production deployments MUST use deploy/docker-compose.selfhost.yml or deploy/docker-compose.server.yml
+# (strict server + token fail-closed defaults).
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: knowgate-postgres
     environment:
       POSTGRES_USER: knowgate
       POSTGRES_PASSWORD: knowgate
       POSTGRES_DB: knowgate
-      # 앱 롤(knowgate_app) 비밀번호. 로컬 개발 전용 기본값이며 서버 배포에는 쓰지 않는다(deploy/README.md).
-      # 새 볼륨 초기화 때만 db/dev/zz_dev_app_password.sh가 적용한다. URL 예약 문자는 피한다(아래 api URL에 그대로 들어감).
+      # Non-privileged app role (knowgate_app) password for local onboarding only (never use in production).
+      # Applied on fresh volume init by db/dev/zz_dev_app_password.sh. Avoid URL-reserved chars.
       KNOWGATE_APP_DB_PASSWORD: ${KNOWGATE_APP_DB_PASSWORD:-knowgate_app}
     ports:
-      # 기본은 이 머신 안에서만 접속(127.0.0.1). 외부 공개가 필요하면 KNOWGATE_PG_BIND로 명시한다
+      # Bound to loopback (127.0.0.1) by default. Override KNOWGATE_PG_BIND only if intentionally exposing.
       - "${KNOWGATE_PG_BIND:-127.0.0.1}:${KNOWGATE_PG_PORT:-5439}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      # 새 볼륨 초기화 순서: 10_apply_migrations.sh(db/migrations/*.sql 순서대로) → zz_dev_app_password.sh
-      # /docker-entrypoint-initdb.d 전체를 읽기 전용 마운트하면 그 안에 파일을 추가 마운트할 수 없으므로
-      # 마이그레이션은 /knowgate/migrations에 따로 마운트한다.
+      # Fresh volume init order: 10_apply_migrations.sh (db/migrations/*.sql) -> zz_dev_app_password.sh
       - ./db/migrations:/knowgate/migrations:ro
       - ./db/dev/10_apply_migrations.sh:/docker-entrypoint-initdb.d/10_apply_migrations.sh:ro
       - ./db/dev/zz_dev_app_password.sh:/docker-entrypoint-initdb.d/zz_dev_app_password.sh:ro
@@ -28,23 +36,82 @@ services:
 
   api:
     build: .
-    container_name: knowgate-api
     depends_on:
       postgres:
         condition: service_healthy
+    extra_hosts:
+      # Enables connecting to a local Ollama / vLLM server on the host via http://host.docker.internal:11434/v1
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Optional read-only local Markdown / Obsidian vault mount for `docker compose exec api knowgate sync /data/notes`
+      - "${KNOWGATE_NOTES_DIR:-./seed/eng_ops}:/data/notes:ro"
     environment:
+      # --- Core local onboarding defaults (zero-key ready, real PG16 Forced RLS) ---
+      KNOWGATE_DEPLOYMENT: ${KNOWGATE_DEPLOYMENT:-local}
       KNOWGATE_STORAGE_BACKEND: postgres
       KNOWGATE_DATABASE_URL: postgresql://knowgate_app:${KNOWGATE_APP_DB_PASSWORD:-knowgate_app}@postgres:5432/knowgate
-      KNOWGATE_AUTH_MODE: ${KNOWGATE_AUTH_MODE:-token}
+      KNOWGATE_AUTH_MODE: ${KNOWGATE_AUTH_MODE:-demo}
       KNOWGATE_API_TOKENS: ${KNOWGATE_API_TOKENS:-{}}
-      KNOWGATE_EMBED_PROVIDER: ${KNOWGATE_EMBED_PROVIDER:-gemini}
-      KNOWGATE_CHAT_PROVIDER: ${KNOWGATE_CHAT_PROVIDER:-gemini}
+      KNOWGATE_AUTO_SEED: ${KNOWGATE_AUTO_SEED:-true}
+
+      # --- Module 1: Swappable AI Providers (deterministic -> Gemini / OpenAI / Ollama / OpenRouter) ---
+      KNOWGATE_EMBED_PROVIDER: ${KNOWGATE_EMBED_PROVIDER:-deterministic}
+      KNOWGATE_RERANK_PROVIDER: ${KNOWGATE_RERANK_PROVIDER:-deterministic}
+      KNOWGATE_CHAT_PROVIDER: ${KNOWGATE_CHAT_PROVIDER:-deterministic}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
-      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-2.5-flash}
+      GEMINI_CHAT_MODEL: ${GEMINI_CHAT_MODEL:-gemini-3.5-flash-lite}
       GEMINI_EMBED_MODEL: ${GEMINI_EMBED_MODEL:-gemini-embedding-001}
+      GEMINI_EMBED_TASK_TYPES: ${GEMINI_EMBED_TASK_TYPES:-true}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_CHAT_MODEL: ${OPENAI_CHAT_MODEL:-gpt-4o-mini}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      JEV_API_KEY: ${JEV_API_KEY:-}
+      JEV_API_URL: ${JEV_API_URL:-https://api.typesafe.ai/v1/systemone}
+      JEV_MODEL: ${JEV_MODEL:-jev-latest}
+      KNOWGATE_JEV_PROFILE: ${KNOWGATE_JEV_PROFILE:-company}
+
+      # --- Module 2: Tenant / Workspace Identity Defaults (CLI sync & local /mcp) ---
+      KNOWGATE_DEFAULT_TENANT: ${KNOWGATE_DEFAULT_TENANT:-default}
+      KNOWGATE_DEFAULT_WORKSPACE: ${KNOWGATE_DEFAULT_WORKSPACE:-eng-ops}
+      KNOWGATE_DEFAULT_USER: ${KNOWGATE_DEFAULT_USER:-dev_minsu}
+      KNOWGATE_DEFAULT_ROLES: ${KNOWGATE_DEFAULT_ROLES:-dev_general}
+      KNOWGATE_PERSONAL_WORKSPACES: ${KNOWGATE_PERSONAL_WORKSPACES:-main,family,personal,ops}
+      KNOWGATE_MEMORY_WRITE_ENABLED: ${KNOWGATE_MEMORY_WRITE_ENABLED:-false}
+
+      # --- Module 3: Opt-in Auth & MIT-Free OIDC / SSO (swap demo -> token + OIDC) ---
+      KNOWGATE_PUBLIC_BASE_URL: ${KNOWGATE_PUBLIC_BASE_URL:-http://127.0.0.1:8000}
+      KNOWGATE_AUTH_PEPPER: ${KNOWGATE_AUTH_PEPPER:-}
+      KNOWGATE_AUTH_EMAIL_DOMAINS: ${KNOWGATE_AUTH_EMAIL_DOMAINS:-}
+      KNOWGATE_AUTH_OIDC_ENABLED: ${KNOWGATE_AUTH_OIDC_ENABLED:-false}
+      KNOWGATE_AUTH_OIDC_PROVIDER_NAME: ${KNOWGATE_AUTH_OIDC_PROVIDER_NAME:-SSO}
+      KNOWGATE_AUTH_OIDC_ISSUER: ${KNOWGATE_AUTH_OIDC_ISSUER:-}
+      KNOWGATE_AUTH_OIDC_CLIENT_ID: ${KNOWGATE_AUTH_OIDC_CLIENT_ID:-}
+      KNOWGATE_AUTH_OIDC_CLIENT_SECRET: ${KNOWGATE_AUTH_OIDC_CLIENT_SECRET:-}
+      KNOWGATE_AUTH_OIDC_REDIRECT_URI: ${KNOWGATE_AUTH_OIDC_REDIRECT_URI:-}
+      KNOWGATE_AUTH_OIDC_GROUP_ROLES_JSON: ${KNOWGATE_AUTH_OIDC_GROUP_ROLES_JSON:-{}}
+
+      # --- Module 4: Opt-in Team Chat Bots (disabled / 404 fail-closed by default) ---
+      KNOWGATE_SLACK_BOT_ENABLED: ${KNOWGATE_SLACK_BOT_ENABLED:-false}
+      KNOWGATE_SLACK_SIGNING_SECRET: ${KNOWGATE_SLACK_SIGNING_SECRET:-}
+      KNOWGATE_SLACK_BOT_TOKEN: ${KNOWGATE_SLACK_BOT_TOKEN:-}
+      KNOWGATE_SLACK_USER_ROLES_JSON: ${KNOWGATE_SLACK_USER_ROLES_JSON:-{}}
+      KNOWGATE_TEAMS_BOT_ENABLED: ${KNOWGATE_TEAMS_BOT_ENABLED:-false}
+      KNOWGATE_TEAMS_APP_ID: ${KNOWGATE_TEAMS_APP_ID:-}
+      KNOWGATE_TEAMS_USER_ROLES_JSON: ${KNOWGATE_TEAMS_USER_ROLES_JSON:-{}}
     ports:
-      # API도 기본은 127.0.0.1. 서버에서는 TLS 역프록시 뒤에 두고 필요할 때만 KNOWGATE_API_BIND로 연다
-      - "${KNOWGATE_API_BIND:-127.0.0.1}:8000:8000"
+      # Bound to loopback (127.0.0.1) by default. Override KNOWGATE_API_BIND/PORT only if needed.
+      - "${KNOWGATE_API_BIND:-127.0.0.1}:${KNOWGATE_API_PORT:-8000}:8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 15
 
 volumes:
   pgdata:

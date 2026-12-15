@@ -157,12 +157,25 @@ Every query is filtered **before retrieval** in PostgreSQL Forced RLS across bot
 Paste this prompt directly into **Claude Code**, **Codex CLI**, **Gemini CLI**, or **Antigravity**:
 
 ```text
-Install https://github.com/shaul1991/knowgate following docs/install-with-ai.md (Mode A: Local Demo), run the tests and 80-case benchmark, start the server on 127.0.0.1:8000, and verify /health and /demo for me.
+Install https://github.com/shaul1991/knowgate following docs/install-with-ai.md (Mode B: Zero-Key Docker PG16), verify /health, /demo, and Forced RLS /api/v1/ask, and show me how to swap in my LLM or local notes folder later.
 ```
 
-> Want Docker PG16 + Gemini/OpenAI, Obsidian vault sync, OIDC/SSO, or automatic MCP client registration? See all copy-paste prompts and agent steps in **[docs/install-with-ai.md](docs/install-with-ai.md)**.
+> Want pure Python without Docker, Gemini/OpenAI/Ollama, Obsidian vault sync, MIT-free OIDC/SSO, or automatic MCP client registration? See all copy-paste prompts and agent steps in **[docs/install-with-ai.md](docs/install-with-ai.md)**.
 
-### Option 1: 30-Second Local Demo & Test Suite (No API Key, No Docker)
+### Option 1: 1-Command Docker Onboarding (Recommended — Zero Cloud, Zero API Keys)
+
+Run real **PostgreSQL 16 (`pgvector` + Forced RLS)** + auto-seeded engineering/ops docs + `/demo` console + `/mcp` with **no cloud account, no `.env` file, and no LLM API keys**:
+
+```bash
+git clone https://github.com/shaul1991/knowgate.git
+cd knowgate
+docker compose up --build
+# Open http://127.0.0.1:8000/demo  (API: 127.0.0.1:8000, PG16: 127.0.0.1:5439)
+```
+
+> Root `docker-compose.yml` is strictly for local onboarding (`KNOWGATE_DEPLOYMENT=local`, `KNOWGATE_AUTH_MODE=demo`, loopback-only `127.0.0.1`). Production compose files under `deploy/` enforce strict fail-closed `server` + `token` defaults.
+
+### Option 2: 30-Second Local Python Demo & Test Suite (No Docker, No API Key)
 
 ```bash
 # 1. Install dependencies
@@ -178,22 +191,56 @@ uv run uvicorn knowgate.api.app:app --reload
 # Open http://127.0.0.1:8000/demo
 ```
 
-### Option 2: Docker Compose (PostgreSQL 16 `pgvector` + Forced RLS + Gemini)
-
-```bash
-cp .env.example .env
-# Add GEMINI_API_KEY in .env
-docker compose up --build
-```
-
 ### Option 3: Production Self-Hosting & Team Server
 
 | Topology | Compose & Env Files | Best For |
 | --- | --- | --- |
-| **Team Server + Managed PG** | `deploy/docker-compose.server.yml`, `deploy/env.server.example` | External PostgreSQL (e.g., Supabase) + built-in Caddy auto-TLS + email login or static tokens |
+| **Team Server + Managed PG** | `deploy/docker-compose.server.yml`, `deploy/env.server.example` | External PostgreSQL (e.g., Supabase) + built-in Caddy auto-TLS + email login / OIDC SSO or static tokens |
 | **Single-Host Self-Hosted** | `deploy/docker-compose.selfhost.yml`, `deploy/env.selfhost.example` | KnowGate API + PG16 `pgvector` together behind an existing reverse proxy (ideal for small teams or personal second brain) |
 
 See [deploy/README.md](deploy/README.md) for migrations, backups, token management, and TLS setup.
+
+---
+
+## Modular Swap-In Guide (Start Simple → Upgrade One Piece at a Time)
+
+Start with the 1-command zero-key Docker stack above, then copy `.env.example` to `.env` (`chmod 600 .env`) and **swap only the layer you want** — zero code changes required:
+
+| Layer | Out-of-the-Box Docker Default | Swap-In Options | How to Swap (`.env` + `docker compose up -d`) |
+| --- | --- | --- | --- |
+| **1. LLM & Embeddings** | `deterministic` (free, $0, offline) | **Gemini**, **OpenAI**, **OpenRouter**, **Local Ollama / vLLM**, Jev | Set `KNOWGATE_CHAT_PROVIDER` / `KNOWGATE_EMBED_PROVIDER` + API key (or `OPENAI_BASE_URL=http://host.docker.internal:11434/v1` for Ollama) |
+| **2. Knowledge Sources** | 10 auto-seeded `eng_ops` docs | **Your Markdown / Obsidian folder**, **PDFs**, **Notion · Confluence · Drive · Slack** | Set `KNOWGATE_NOTES_DIR=/abs/path/to/notes` and run `docker compose exec api knowgate sync /data/notes` |
+| **3. Clients & Channels** | Web `/demo` + local `/mcp` | **Claude Code · Codex · Gemini · Antigravity MCP**, **Slack**, **MS Teams** | Register `http://127.0.0.1:8000/mcp` (or enable `KNOWGATE_SLACK_BOT_ENABLED=true` / `KNOWGATE_TEAMS_BOT_ENABLED=true`) |
+| **4. Auth & SSO** | `KNOWGATE_AUTH_MODE=demo` (local only) | **Bearer Tokens**, **Email OTP**, **MIT-Free OIDC/SSO** (Google · Okta · Entra ID) | Set `KNOWGATE_AUTH_MODE=token` + `KNOWGATE_API_TOKENS` or `KNOWGATE_AUTH_OIDC_ENABLED=true` (`/demo` auto-locks to 404) |
+| **5. Multi-Device / Prod** | Single-machine `docker-compose.yml` | **Self-hosted server + HTTPS** (`deploy/docker-compose.selfhost.yml` or `.server.yml`) | Switch to `deploy/` compose with `KNOWGATE_DEPLOYMENT=server`, strong DB password, and TLS proxy |
+
+### Copy-Paste `.env` Swap Recipes
+
+```bash
+# Recipe A: Swap in Gemini LLM + Embeddings (fast & low-cost)
+KNOWGATE_EMBED_PROVIDER=gemini
+KNOWGATE_RERANK_PROVIDER=gemini
+KNOWGATE_CHAT_PROVIDER=gemini
+GEMINI_API_KEY=<your-gemini-key>
+GEMINI_CHAT_MODEL=gemini-3.5-flash-lite
+# Tip: After switching embedding providers, reset demo volume once (`docker compose down -v && docker compose up -d`) or re-sync your notes.
+
+# Recipe B: Swap in 100% Local Ollama (zero cloud API calls)
+KNOWGATE_CHAT_PROVIDER=openai_compat
+OPENAI_BASE_URL=http://host.docker.internal:11434/v1
+OPENAI_API_KEY=ollama
+OPENAI_CHAT_MODEL=qwen2.5:7b
+
+# Recipe C: Swap in Your Local Markdown / Obsidian Folder
+KNOWGATE_NOTES_DIR=/absolute/path/to/your/notes
+KNOWGATE_DEFAULT_TENANT=personal
+KNOWGATE_DEFAULT_WORKSPACE=main
+KNOWGATE_DEFAULT_USER=me
+# Then run:
+#   docker compose up -d
+#   docker compose exec api knowgate sync /data/notes --dry-run
+#   docker compose exec api knowgate sync /data/notes --prune
+```
 
 ---
 
