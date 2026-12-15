@@ -552,6 +552,20 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     assert "HeaderLeakSecret" not in raw_status
     assert "UaLeakSecret" not in raw_status
 
+    # 한국어 조사가 붙은 시크릿과 콜론 구분 password: 도 마스킹된다
+    from knowgate.status.activity import sanitize_summary
+
+    for sample in (
+        "sk-proj-AbCdEf1234567890AbCdEf1234567890를 확인해줘",
+        "키ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 확인",
+        "키는 AIzaSya1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2입니다",
+        "password: hunter2secret",
+    ):
+        redacted = sanitize_summary(sample)
+        assert "AbCdEf" not in redacted
+        assert "a1B2a1B2" not in redacted
+        assert "hunter2secret" not in redacted
+
     # 6) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
     app.state.activity_store.record = lambda _ev: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]
     r_ok = client.post("/mcp", headers=mcp_headers_m4, json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"})

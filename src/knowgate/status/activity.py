@@ -15,10 +15,30 @@ from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 logger = logging.getLogger(__name__)
 
 _CLIENT_LABEL_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
-_SECRET_URL_RE = re.compile(r"(key|token|password|secret)=[^&\s]+", re.IGNORECASE)
+_SECRET_KV_RE = re.compile(
+    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|bearer)\s*[:=]\s*\S+",
+    re.IGNORECASE,
+)
+_ASCII_SECRET_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|ATATT3x[A-Za-z0-9_-]{20,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{16,}"
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r")"
+)
 _IP_RE = re.compile(r"^[0-9a-fA-F:.]{2,64}$")
 _RETENTION_DAYS = 30
 _MAX_INMEM_EVENTS = 2000
+
+
+def _has_any_secret(text: str) -> bool:
+    return bool(_contains_secret(text) or _ASCII_SECRET_RE.search(text))
 
 
 def sanitize_client_label(raw: str | None) -> str:
@@ -26,10 +46,10 @@ def sanitize_client_label(raw: str | None) -> str:
     if not raw:
         return ""
     raw_str = str(raw).strip()
-    if _contains_secret(raw_str) or _SECRET_URL_RE.search(raw_str):
+    if _has_any_secret(raw_str) or _SECRET_KV_RE.search(raw_str):
         return "redacted"
     cleaned = _CLIENT_LABEL_RE.sub("", raw_str)[:64]
-    if _contains_secret(cleaned):
+    if _has_any_secret(cleaned):
         return "redacted"
     return cleaned
 
@@ -39,9 +59,9 @@ def sanitize_summary(raw: str | None, *, max_len: int = 100) -> str:
     if not raw:
         return ""
     text = " ".join(str(raw).split())
-    text = _SECRET_URL_RE.sub(r"\1=***", text)
-    if _contains_secret(text):
+    if _has_any_secret(text):
         return "(redacted)"
+    text = _SECRET_KV_RE.sub("(redacted)", text)
     return text[:max_len]
 
 
