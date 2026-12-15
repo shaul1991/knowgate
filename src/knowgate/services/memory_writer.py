@@ -85,6 +85,10 @@ class GitHubContentsMemorySink:
         clean_path = rel_path.lstrip("/")
         if "\\" in clean_path or ".." in clean_path.split("/"):
             raise ValueError("Invalid relative path for GitHub sink")
+        # 여러 워크스페이스가 같은 저장소를 공유하면 mcp/<workspace_id>/ 하위로 격리해 파일 충돌을 방지한다
+        shared_repo_ws = [ws for ws, r in self.workspace_repos.items() if r == repo]
+        if len(shared_repo_ws) > 1 and clean_path.startswith("mcp/") and not clean_path.startswith(f"mcp/{workspace_id}/"):
+            clean_path = f"mcp/{workspace_id}/{clean_path[len('mcp/'):]}"
 
         url = f"{self.api_base}/repos/{repo}/contents/{clean_path}"
         headers = {

@@ -1132,3 +1132,245 @@ def test_memory_key_auto_pins_existing_workspace_type_preserves_tags_and_blocks_
         writer.save_memory(p, SaveMemoryInput(title="jira", content="ATATT3xFfGF01234567890abcdef"))
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(p, SaveMemoryInput(title="jwt", content="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890"))
+
+
+def test_personal_ask_defaults_to_auto_and_broadens_on_unsupported_claim(tmp_path: Path) -> None:
+    """personal 프로필에서 workspace_id 생략 시 auto로 라우팅하고, 단일 WS가 UNSUPPORTED_CLAIM 기권 시 1회 자동 확장한다."""
+    from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+    from knowgate.domain.models import ChatRequest, ChatResponse
+    from knowgate.mcp.server import IdentityDefaults, KnowGateMCPAdapter
+    from knowgate.services.ask_service import AskService
+    from knowgate.services.jev_classifier import PersonalQueryIntent, PersonalQueryRoutingResult
+
+    repo = InMemoryKnowledgeRepository()
+    embedder = DeterministicEmbeddingAdapter()
+    svc = KnowledgeService(repo=repo, connector=MarkdownFileConnector(), embedder=embedder, freshness=GitHashFreshnessAdapter())
+
+    # main에는 관련은 낮지만 키워드가 겹치는 문서, ops에는 실제 배포 정답 문서 적재
+    svc.ingest_document(
+        DocumentCreateRequest(
+            title="커리어 회고",
+            content="oci-server에 대한 일반적인 회고만 있고 포트 정보는 없습니다.",
+            tier=KnowledgeTier.PERSONAL,
+            owner_id="shaul1991",
+            workspace_id="main",
+            tenant_id="personal",
+            source_filename="career.md",
+        )
+    )
+    ops_doc, _ = svc.ingest_document(
+        DocumentCreateRequest(
+            title="oci-server 배포 문서",
+            content="oci-server에서 knowgate-personal API는 포트 8000으로 구동되며 Caddy가 프록시합니다.",
+            tier=KnowledgeTier.PERSONAL,
+            owner_id="shaul1991",
+            workspace_id="ops",
+            tenant_id="personal",
+            source_filename="knowgate.md",
+        )
+    )
+    ops_chunk_id = str(next(ch.id for ch in repo._chunks.values() if ch.document_id == ops_doc.id))
+
+    class _WrongFirstRouteJev(KnowGateJevClassifier):
+        def __init__(self) -> None:
+            super().__init__(JevSystemOneClient(api_key=""), profile="personal")
+
+        def classify_personal_query(self, query: str, allowed_workspaces: list[str] | None = None) -> PersonalQueryRoutingResult:
+            return PersonalQueryRoutingResult(
+                target_workspace="main",
+                intent=PersonalQueryIntent.FACT_LOOKUP,
+                workspace_confidence=0.92,
+                intent_confidence=0.95,
+                source="jev",
+            )
+
+    class _SelectiveChat:
+        provider = "test"
+        model_id = "test-chat"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, req: ChatRequest) -> ChatResponse:
+            self.calls += 1
+            if ops_chunk_id in req.user_prompt:
+                return ChatResponse(
+                    text=f"포트 8000으로 구동됩니다 [{ops_chunk_id}].",
+                    provider=self.provider,
+                    model_id=self.model_id,
+                    input_tokens=100,
+                    output_tokens=20,
+                    cost_usd=0.001,
+                )
+            return ChatResponse(
+                text="INSUFFICIENT_EVIDENCE",
+                provider=self.provider,
+                model_id=self.model_id,
+                input_tokens=80,
+                output_tokens=5,
+                cost_usd=0.0005,
+            )
+
+    chat = _SelectiveChat()
+    ask_svc = AskService(
+        repo=repo,
+        embedder=embedder,
+        reranker=DeterministicRerankerAdapter(),
+        chat_model=chat,
+        tools=EmptyToolRegistry(),
+        rerank_threshold=0.01,
+        jev_classifier=_WrongFirstRouteJev(),
+        jev_profile="personal",
+        personal_workspaces=["main", "ops"],
+    )
+    mcp = KnowGateMCPAdapter(
+        ask_service=ask_svc,
+        knowledge_service=svc,
+        defaults=IdentityDefaults(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main"),
+        personal_workspaces=["main", "ops"],
+        allow_multi_workspace=True,
+    )
+
+    # workspace_id를 생략해도 personal 모드에서는 auto 라우팅 + UNSUPPORTED_CLAIM 시 ops로 1회 확장해 정답 반환
+    rpc = mcp.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "ask_knowgate", "arguments": {"query": "oci-server knowgate-personal API 포트"}},
+        },
+        caller_user="shaul1991",
+        caller_roles=["owner"],
+        caller_tenant="personal",
+    )
+    assert rpc is not None
+    payload = json.loads(rpc["result"]["content"][0]["text"])
+    assert payload["abstained"] is False
+    assert ops_chunk_id in payload["answer"]
+    assert set(payload["routed_workspaces"]) == {"main", "ops"}
+    assert chat.calls == 2
+
+    # caller_allowed_workspaces=["main"] 토큰은 workspace_id 생략 시에도 ops로 확장되지 않고 기권 유지
+    chat.calls = 0
+    rpc_scoped = mcp.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "ask_knowgate", "arguments": {"query": "oci-server knowgate-personal API 포트"}},
+        },
+        caller_user="shaul1991",
+        caller_roles=["owner"],
+        caller_tenant="personal",
+        caller_allowed_workspaces=["main"],
+    )
+    assert rpc_scoped is not None
+    scoped_payload = json.loads(rpc_scoped["result"]["content"][0]["text"])
+    assert scoped_payload["abstained"] is True
+    assert scoped_payload["routed_workspaces"] == ["main"]
+    assert chat.calls == 1
+
+
+def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_path: Path) -> None:
+    """GitHub write-through로 생성된 mcp/ 파일은 중복 색인되지 않으며, DB에 없을 때(복구 시)는 정상 색인된다."""
+    from knowgate.domain.models import DocumentStatus
+    from knowgate.services.folder_sync import sync_markdown_folder
+
+    repo = InMemoryKnowledgeRepository()
+    embedder = DeterministicEmbeddingAdapter()
+    svc = KnowledgeService(repo=repo, connector=MarkdownFileConnector(), embedder=embedder, freshness=GitHashFreshnessAdapter())
+    writer = PersonalMemoryWriter(svc, allowed_tenant="personal", allowed_workspaces=["main", "ops"])
+    p = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
+
+    saved = writer.save_memory(
+        p,
+        SaveMemoryInput(
+            title="중복 방지 메모",
+            content="세컨드브레인 write-through 테스트",
+            workspace_id="main",
+            memory_type="ssot",
+            memory_key="dedup-test",
+            effective_date="2026-12-15",
+        ),
+    )
+    assert saved["source_filename"] == "mcp/ssot/dedup-test.md"
+
+    # 공유 레포 구조 시뮬레이션: mcp/main/ssot/dedup-test.md (활성 mcp_memory 존재) + mcp/ops/ssot/ops-only.md (다른 WS) + 일반 파일
+    (tmp_path / "mcp" / "main" / "ssot").mkdir(parents=True)
+    (tmp_path / "mcp" / "main" / "ssot" / "dedup-test.md").write_text(
+        "---\ntitle: 중복 방지 메모\nworkspace: main\n---\n\n본문\n", encoding="utf-8"
+    )
+    (tmp_path / "mcp" / "ops" / "ssot").mkdir(parents=True)
+    (tmp_path / "mcp" / "ops" / "ssot" / "ops-only.md").write_text(
+        "---\ntitle: 운영 전용\nworkspace: ops\n---\n\n운영 본문\n", encoding="utf-8"
+    )
+    (tmp_path / "regular.md").write_text("# 일반 노트\n정상 색인 대상\n", encoding="utf-8")
+
+    rep = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="shaul1991")
+    assert rep.created == 1
+    assert rep.skipped == 2
+    active_main = [d for d in svc.list_documents("personal", "main") if d.status == DocumentStatus.ACTIVE]
+    assert len(active_main) == 2  # mcp_memory 1 + regular.md 1 (중복 0건!)
+
+    # 재해 복구 시나리오: 빈 DB에서 sync_markdown_folder 실행 시 main용 mcp/main/... 파일은 정상 복구 색인되고 ops용은 스킵
+    fresh_svc = KnowledgeService(
+        repo=InMemoryKnowledgeRepository(),
+        connector=MarkdownFileConnector(),
+        embedder=embedder,
+        freshness=GitHashFreshnessAdapter(),
+    )
+    rep_dr = sync_markdown_folder(fresh_svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="shaul1991")
+    assert rep_dr.created == 2
+    assert rep_dr.skipped == 1
+
+    # 공유 레포 GitHubContentsMemorySink 경로 네임스페이스 검증
+    captured: list[str] = []
+
+    class _FakeResp:
+        def __init__(self, code: int, payload: dict[str, Any]) -> None:
+            self.status_code = code
+            self._payload = payload
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+    class _FakeClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> _FakeClient:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def get(self, url: str, **kwargs: Any) -> _FakeResp:
+            captured.append(url)
+            return _FakeResp(404, {})
+
+        def put(self, url: str, **kwargs: Any) -> _FakeResp:
+            captured.append(url)
+            return _FakeResp(201, {"content": {"html_url": url}})
+
+    import knowgate.services.memory_writer as mw_mod
+
+    orig_client = mw_mod.httpx.Client
+    mw_mod.httpx.Client = _FakeClient  # type: ignore[misc]
+    try:
+        shared_sink = GitHubContentsMemorySink(
+            token="ghp_test",
+            workspace_repos={"main": "shaul1991/knowledge", "ops": "shaul1991/knowledge", "family": "shaul1991/family-assistant"},
+        )
+        u_ops = shared_sink.write_markdown(
+            workspace_id="ops", rel_path="mcp/ssot/server.md", markdown_text="# s", commit_message="m"
+        )
+        u_fam = shared_sink.write_markdown(
+            workspace_id="family", rel_path="mcp/event_log/visit.md", markdown_text="# f", commit_message="m"
+        )
+        assert u_ops is not None and "/contents/mcp/ops/ssot/server.md" in u_ops
+        assert u_fam is not None and "/contents/mcp/event_log/visit.md" in u_fam
+    finally:
+        mw_mod.httpx.Client = orig_client  # type: ignore[misc]

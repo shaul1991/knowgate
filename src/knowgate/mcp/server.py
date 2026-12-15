@@ -365,10 +365,14 @@ class KnowGateMCPAdapter:
                             raise PermissionError("Multi-workspace routing requires explicit workspace membership")
                         args["roles"] = require_workspace(caller_membership, workspace_id)
                 if caller_allowed_workspaces is not None and tool_name in ("ask_knowgate", "list_knowgate_documents"):
-                    ws_req = args.get("workspace_id", self.defaults.workspace_id)
+                    allow_special = tool_name == "ask_knowgate" and self.allow_multi_workspace and caller_membership is None
+                    raw_ws_req = args.get("workspace_id")
+                    if raw_ws_req is None or raw_ws_req == "":
+                        ws_req = "auto" if allow_special else self.defaults.workspace_id
+                    else:
+                        ws_req = raw_ws_req
                     if not isinstance(ws_req, str):
                         raise ValueError("workspace_id must be a string")
-                    allow_special = tool_name == "ask_knowgate" and self.allow_multi_workspace
                     if (not allow_special or ws_req not in ("auto", "all")) and ws_req not in caller_allowed_workspaces:
                         raise PermissionError(f"Workspace '{ws_req}' access denied for this token")
                 if tool_name == "report_knowgate_wrong_answer":
@@ -470,6 +474,7 @@ class KnowGateMCPAdapter:
                         tool_name,
                         args,
                         caller_allowed_workspaces=caller_allowed_workspaces,
+                        caller_membership=caller_membership,
                     )
                 return self._ok(
                     req_id,
@@ -566,6 +571,7 @@ class KnowGateMCPAdapter:
         args: dict[str, Any],
         *,
         caller_allowed_workspaces: list[str] | None = None,
+        caller_membership: MembershipSnapshot | None = None,
     ) -> dict[str, Any]:
         d = self.defaults
         tenant_id = str(args.get("tenant_id", d.tenant_id))
@@ -608,7 +614,11 @@ class KnowGateMCPAdapter:
             date_from = _opt_date("date_from")
             date_to = _opt_date("date_to")
 
-            ws_id = str(args.get("workspace_id", d.workspace_id))
+            raw_ws_arg = args.get("workspace_id")
+            if raw_ws_arg is None or raw_ws_arg == "":
+                ws_id = "auto" if (self.allow_multi_workspace and caller_membership is None) else d.workspace_id
+            else:
+                ws_id = str(raw_ws_arg)
             scoped_ws_list: list[str] = []
             if ws_id in ("auto", "all"):
                 if not self.allow_multi_workspace:
