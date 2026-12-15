@@ -529,7 +529,7 @@ def create_app(
                             request.headers,
                             request.client.host if request.client else None,
                         ),
-                        user_agent=(request.headers.get("user-agent") or "")[:160],
+                        user_agent=request.headers.get("user-agent") or "",
                         summary=summary,
                     )
                 )

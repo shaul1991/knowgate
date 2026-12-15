@@ -536,13 +536,13 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     assert len(act["recent_queries"]) == 1
     assert "sk-proj-SecretValue" not in act["recent_queries"][0]["query_preview"]
 
-    # 5) X-KnowGate-Client / User-Agent / clientInfo에 시크릿이 들어와도 /status/api에 절대 노출되지 않는다
+    # 5) X-KnowGate-Client / User-Agent(160자 경계 포함) / clientInfo에 시크릿이 들어와도 /status/api에 절대 노출되지 않는다
     r_leak_hdr = client.post(
         "/mcp",
         headers={
             "Authorization": "Bearer tok",
             "X-KnowGate-Client": "sk-proj-HeaderLeakSecret1234567890123456",
-            "User-Agent": "bot/1.0?token=AIzaSyUaLeakSecret123456789012345678",
+            "User-Agent": ("x" * 150) + " sk-proj-BoundaryLeak123456789012345678",
         },
         json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
     )
@@ -550,7 +550,7 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     st2 = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
     raw_status = json.dumps(st2.json())
     assert "HeaderLeakSecret" not in raw_status
-    assert "UaLeakSecret" not in raw_status
+    assert "BoundaryLeak" not in raw_status
 
     # 한국어 조사가 붙은 시크릿과 콜론 구분 password: 도 마스킹된다
     from knowgate.status.activity import sanitize_summary
