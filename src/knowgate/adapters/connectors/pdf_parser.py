@@ -153,14 +153,14 @@ def _extract_with_pdfplumber(raw_bytes: bytes, *, max_pages: int) -> PdfExtractR
 def extract_pdf_to_markdown(
     raw_bytes: bytes,
     *,
-    engine: PdfEngine = "auto",
+    engine: PdfEngine = "pdfplumber",
     max_bytes: int = DEFAULT_MAX_PDF_BYTES,
     max_pages: int = DEFAULT_MAX_PDF_PAGES,
 ) -> PdfExtractResult:
     """PDF 바이너리를 페이지·표 구조를 보존한 Markdown으로 변환한다.
 
-    - engine='auto': docling이 설치되어 있으면 docling, 아니면 경량 내장 pdfplumber 사용
-    - engine='pdfplumber': 기본 경량 파서(GFM 표 추출 포함)
+    - engine='pdfplumber'(기본): 경량 내장 파서(GFM 표 추출 포함)
+    - engine='auto': docling extra가 설치되어 있으면 docling, 아니면 pdfplumber 사용
     - engine='docling': 선택적 Docling 백엔드 강제
     """
     if not raw_bytes:

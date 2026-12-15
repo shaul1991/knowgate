@@ -102,7 +102,10 @@ def test_pdf_parser_extracts_prose_and_gfm_table_and_validates_limits() -> None:
     from unittest.mock import patch
 
     fake_large = PdfExtractResult(markdown="# synthetic", page_count=201, table_count=0, engine="docling")
+    # 기본 엔진은 docling 설치 여부와 무관하게 경량 pdfplumber 유지
     with patch.object(pdf_parser_mod, "_extract_with_docling", return_value=fake_large):
+        res_default = extract_pdf_to_markdown(pdf_bytes)
+        assert res_default.engine == "pdfplumber"
         for eng in ("auto", "docling"):
             with pytest.raises(ValueError, match="exceeds limit"):
                 extract_pdf_to_markdown(pdf_bytes, engine=eng, max_pages=200)  # type: ignore[arg-type]
@@ -462,3 +465,37 @@ def test_saas_connectors_pagination_and_truncated_prune_safety() -> None:
     assert rep.archived == 0
     active_count = sum(d.status == DocumentStatus.ACTIVE for d in ks.list_documents("default", "eng-ops"))
     assert active_count == 2
+
+
+def test_pinned_transport_blocks_dns_rebinding_without_second_lookup() -> None:
+    """DNS 리바인딩(1차 공인 IP -> 2차 루프백 IP) 시 connect_tcp가 1차 검증 IP로만 연결하고 2차 조회하지 않음을 검증한다."""
+    import socket
+    from unittest.mock import patch
+
+    from knowgate.adapters.connectors.saas import _build_pinned_transport
+
+    dns_calls: list[str] = []
+    connect_targets: list[tuple[str, int]] = []
+
+    def _rebinding_getaddrinfo(host, port, *args, **kwargs):
+        dns_calls.append(host)
+        ip = "93.184.216.34" if len(dns_calls) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port or 443)))]
+
+    def _fake_connect_tcp(self, host, port, *args, **kwargs):
+        connect_targets.append((host, port))
+        raise OSError("synthetic-stop-before-network")
+
+    import httpcore
+
+    transport = _build_pinned_transport()
+    backend = transport._pool._network_backend
+    with (
+        patch.object(socket, "getaddrinfo", side_effect=_rebinding_getaddrinfo),
+        patch.object(httpcore.SyncBackend, "connect_tcp", _fake_connect_tcp),
+    ):
+        with pytest.raises(OSError, match="synthetic-stop-before-network"):
+            backend.connect_tcp("rebind.example", 443)
+
+    assert dns_calls == ["rebind.example"]  # DNS는 단 1회만 조회
+    assert connect_targets == [("93.184.216.34", 443)]  # 검증된 공인 IP로만 직접 연결 (127.0.0.1 시도 불가)
