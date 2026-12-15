@@ -1012,3 +1012,51 @@ def test_operating_rules_tag_matching_mcp_and_runtime_enforcement() -> None:
     )
     assert g_on.status_code == 200
     assert g_on.json()["drift_status"] == "no_match"
+
+
+def test_status_usage_auth_and_request_tenant(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    private, jwk = _make_rsa_keypair("usage")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com", aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}), jwks_fetcher=lambda url: {"keys": [jwk]},
+    )
+    cfg = _base_settings(
+        knowgate_status_page_enabled=True, jev_api_key="test",
+        knowgate_api_tokens=json.dumps({k: {"tenant_id": k, "user_id": "viewer"} for k in ("personal", "other")}),
+    )
+    app = create_app(cfg, status_verifier=verifier)
+    client = TestClient(app)
+    path = "/status/api/usage"
+    assert TestClient(create_app(_base_settings())).get(path).status_code == 404
+    assert TestClient(create_app(cfg)).get(path).status_code == 404
+    assert client.get(path).status_code == 401
+    headers = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(private, kid="usage", email="owner@example.com")}
+    assert client.get(path + "?window=all", headers=headers).status_code == 400
+    assert client.get(path, headers=headers).json()["models"] == []
+
+    def fake_post(self: Any, url: str, **kwargs: Any) -> httpx.Response:
+        return httpx.Response(200, request=httpx.Request("POST", url),
+                              json={"answers": {}, "usage": {"input_tokens": 10, "output_tokens": 5}})
+
+    monkeypatch.setattr(httpx.Client, "post", fake_post)
+    for tenant in ("other", "personal", "other"):
+        result = client.request(
+            "POST", "/api/v1/classify/query-intent", json={"query": "sample"},
+            headers={"Authorization": f"Bearer {tenant}", "X-Demo-Tenant": "personal"},
+        )
+        assert result.status_code == 200
+    for window in ("24h", "7d", "30d"):
+        res = client.get(path + f"?window={window}&tenant_id=other", headers=headers)
+        assert res.status_code == 200 and "no-store" in res.headers["cache-control"]
+        assert res.json()["totals"]["total_tokens"] == 15
+        assert res.json()["totals"]["cost_usd"] is None
+    assert app.state.usage_store.summary("other", "24h")["totals"]["total_tokens"] == 30
+
+    def unavailable(*args: Any) -> None:
+        raise RuntimeError("private connection details")
+
+    monkeypatch.setattr(app.state.usage_store, "summary", unavailable)
+    res = client.get(path, headers=headers)
+    assert res.status_code == 503 and "private" not in res.text

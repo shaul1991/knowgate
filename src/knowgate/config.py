@@ -1,9 +1,11 @@
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+UsageRate = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False, strict=True)]
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _PROJECT_ENV_FILE = _PROJECT_ROOT / ".env"
@@ -147,6 +149,8 @@ class Settings(BaseSettings):
 
     # Personal Status Dashboard (/status, /status/api — 기본 꺼짐: 회사 인스턴스 미노출)
     knowgate_status_page_enabled: bool = False
+    # 공급자/모델 → 입력·출력 100만 토큰당 USD. 미설정 시 비용은 미상이다.
+    knowgate_usage_rates: dict[str, tuple[UsageRate, UsageRate]] = Field(default_factory=dict)
     knowgate_status_cf_access_team_domain: str = ""  # 예: example.cloudflareaccess.com
     knowgate_status_cf_access_aud: str = ""          # Cloudflare Access Application AUD 태그
     knowgate_status_allowed_emails: str = ""         # 쉼표 구분 허용 Google 이메일 목록

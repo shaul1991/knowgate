@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from knowgate.adapters.ai.usage import Recorder, track
+
 DEFAULT_JEV_API_URL = "https://api.typesafe.ai/v1/systemone"
 MAX_STATE_CHARS = 2000
 
@@ -73,7 +75,9 @@ class JevSystemOneClient:
         api_url: str = DEFAULT_JEV_API_URL,
         model: str = "jev-latest",
         timeout: float = 5.0,
+        recorder: Recorder | None = None,
     ) -> None:
+        self.recorder = recorder
         self.api_key = api_key.strip()
         self.api_url = api_url
         self.model = model
@@ -104,15 +108,16 @@ class JevSystemOneClient:
             "Content-Type": "application/json",
         }
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with track(self.recorder, "jev", self.model, "classify") as call, httpx.Client(timeout=self.timeout) as client:
                 resp = client.post(self.api_url, headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+                call.read(data)
+                if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+                    call.failed = True
+                    return JevDecisionResult(ok=False, reason="invalid_response")
         except Exception:
             return JevDecisionResult(ok=False, reason="request_error")
-
-        if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
-            return JevDecisionResult(ok=False, reason="invalid_response")
 
         parsed: dict[str, JevAnswer] = {}
         for q_key, raw_ans in data["answers"].items():

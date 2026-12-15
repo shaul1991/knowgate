@@ -39,14 +39,19 @@ def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassif
         )
     else:
         repo = InMemoryKnowledgeRepository()
-    embedder, _, _ = build_ai_ports(cfg)
+    recorder = None
+    if cfg.knowgate_status_page_enabled and isinstance(repo, PostgresKnowledgeRepository):
+        from knowgate.status.usage import UsageStore
+
+        recorder = UsageStore(cfg, repo).record
+    embedder, _, _ = build_ai_ports(cfg, recorder)
     knowledge_svc = KnowledgeService(
         repo=repo,
         connector=MarkdownFileConnector(),
         embedder=embedder,
         freshness=GitHashFreshnessAdapter(),
     )
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg), profile=cfg.knowgate_jev_profile)
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg, recorder), profile=cfg.knowgate_jev_profile)
     return knowledge_svc, jev_classifier
 
 
@@ -619,6 +624,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         return _run_tokens(args, cfg)
 
     try:
+        # sync --tenant 재정의도 사용량에 동일하게 반영한다.
+        if args.command == "sync" and args.tenant != cfg.knowgate_default_tenant:
+            cfg = cfg.model_copy(update={"knowgate_default_tenant": args.tenant})
         knowledge_svc, jev_classifier = _build_services(cfg)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

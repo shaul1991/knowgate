@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
 from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
 from knowgate.status.service import StatusService
+from knowgate.status.usage import WINDOWS, UsageStore
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
 
@@ -54,6 +55,7 @@ def register_status_routes(
     status_service: StatusService,
     *,
     verifier: CloudflareAccessVerifier,
+    usage_store: UsageStore,
     rules_store: OperatingRulesStore | None = None,
 ) -> None:
     """옵트인 /status HTML 대시보드, /status/api 및 /status/api/rules CRUD 엔드포인트를 등록한다."""
@@ -86,6 +88,17 @@ def register_status_routes(
         data = await run_in_threadpool(status_service.collect, live=live)
         payload = {**data, "viewer": {"email": identity.email, "issuer": identity.issuer}}
         return JSONResponse(content=payload, headers=_SECURITY_HEADERS)
+
+    @app.get("/status/api/usage")
+    async def status_usage(request: Request, window: str = "24h") -> JSONResponse:
+        await run_in_threadpool(_authenticate, request)
+        if window not in WINDOWS:
+            raise HTTPException(status_code=400, detail="window must be 24h, 7d or 30d")
+        try:
+            data = await run_in_threadpool(usage_store.summary, tenant_id, window)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="Usage temporarily unavailable") from exc
+        return JSONResponse(content=data, headers=_SECURITY_HEADERS)
 
     if rules_store is not None:
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from contextvars import ContextVar
 from datetime import date
 import hashlib
 import json
@@ -200,7 +201,9 @@ class KnowGateMCPAdapter:
         personal_workspaces: list[str] | None = None,
         allow_multi_workspace: bool = False,
         server_version: str | None = None,
+        usage_tenant: ContextVar[str] | None = None,
     ) -> None:
+        self.usage_tenant = usage_tenant
         self.ask_service = ask_service
         self.capture_answer = capture_answer
         self.knowledge_service = knowledge_service
@@ -396,6 +399,13 @@ class KnowGateMCPAdapter:
                 args["roles"] = list(caller_roles)
             if caller_tenant is not None:
                 args["tenant_id"] = caller_tenant
+            # stdio와 HTTP 모두 인증된 호출자 우선. 도구가 끝나면 이전 컨텍스트를 복원한다.
+            usage_token = None
+            if self.usage_tenant is not None:
+                tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
+                if caller_tenant is None and tool_name == "ask_knowgate":
+                    tenant = str(args.get("tenant_id", tenant))
+                usage_token = self.usage_tenant.set(tenant)
             try:
                 if caller_membership is not None:
                     args["roles"] = []
@@ -572,6 +582,9 @@ class KnowGateMCPAdapter:
                         "isError": True,
                     },
                 )
+            finally:
+                if self.usage_tenant is not None and usage_token is not None:
+                    self.usage_tenant.reset(usage_token)
 
         return {
             "jsonrpc": "2.0",

@@ -74,6 +74,7 @@ from knowgate.status.activity import (
     sanitize_client_label,
 )
 from knowgate.status.cf_access import parse_allowed_emails
+from knowgate.status.usage import UsageStore
 from knowgate.status.service import _read_deployed_commit
 from knowgate.tasks import (
     InMemoryTaskStateStore,
@@ -217,7 +218,9 @@ def create_app(
         else InMemoryOperatingRulesStore()
     )
 
-    embedder, reranker, chat_model = build_ai_ports(cfg)
+    usage_store = UsageStore(cfg, repo)
+    recorder = usage_store.record if cfg.knowgate_status_page_enabled else None
+    embedder, reranker, chat_model = build_ai_ports(cfg, recorder)
 
     connector = MarkdownFileConnector()
     freshness = GitHashFreshnessAdapter()
@@ -228,7 +231,7 @@ def create_app(
         if cfg.knowgate_jev_profile == "personal"
         else [default_workspace]
     )
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg), profile=cfg.knowgate_jev_profile)
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg, recorder), profile=cfg.knowgate_jev_profile)
     knowledge_svc = KnowledgeService(repo=repo, connector=connector, embedder=embedder, freshness=freshness)
     trace_svc = TraceService(repo)
     ask_svc = AskService(
@@ -347,6 +350,7 @@ def create_app(
     mcp_server_version = f"0.1.0+{deployed_commit}" if deployed_commit and deployed_commit != "unknown" else "0.1.0"
 
     mcp_adapter = KnowGateMCPAdapter(
+        usage_tenant=usage_store.tenant if recorder is not None else None,
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
         defaults=identity_defaults,
@@ -493,6 +497,7 @@ def create_app(
         if isinstance(repo, PostgresKnowledgeRepository)
         else InMemoryMcpActivityStore()
     )
+    app.state.usage_store = usage_store
     app.state.activity_store = activity_store
     app.state.rules_store = rules_store
     # initialize 때 전달된 clientInfo(name/version)를 후속 tools/call·tools/list 로그에 이어주기 위한 경량 TTL 캐시
@@ -545,6 +550,7 @@ def create_app(
                 app,
                 status_svc,
                 verifier=effective_status_verifier,
+                usage_store=usage_store,
                 rules_store=rules_store,
             )
             app.state.status_service = status_svc
@@ -760,7 +766,7 @@ def create_app(
     def _parse_roles(raw_roles: str) -> list[str]:
         return [r.strip() for r in raw_roles.split(",") if r.strip()]
 
-    def _resolve_identity(
+    def _authenticate_identity(
         authorization: str | None,
         x_demo_user: str,
         x_demo_roles: str,
@@ -802,6 +808,14 @@ def create_app(
                     )
             return user_id, [str(r) for r in bound.get("roles", [])], tenant_id, None
         return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant, None
+
+    def _resolve_identity(
+        authorization: str | None, x_demo_user: str, x_demo_roles: str, x_demo_tenant: str,
+    ) -> tuple[str, list[str], str, MembershipSnapshot | None]:
+        identity = _authenticate_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        # FastAPI 요청 컨텍스트 안에서 인증 후 결정한 테넌트만 사용한다.
+        usage_store.tenant.set(identity[2])
+        return identity
 
     def _workspace_roles(
         roles: list[str], membership: MembershipSnapshot | None, workspace_id: str,
@@ -1047,11 +1061,12 @@ def create_app(
             source_type="upload",
             source_filename=file.filename or "upload.md",
         )
-        doc, chunk_count = knowledge_svc.ingest_document(req)
+        doc, chunk_count = await run_in_threadpool(knowledge_svc.ingest_document, req)
         recommendation: DocumentClassificationRecommendation | None = None
         if recommend_classification:
             try:
-                recommendation = jev_classifier.recommend_document_classification(
+                recommendation = await run_in_threadpool(
+                    jev_classifier.recommend_document_classification,
                     title=title,
                     excerpt=content,
                     source_hint=file.filename or "",
