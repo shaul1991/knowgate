@@ -830,8 +830,33 @@ def create_app(
                 raise ValueError("scope_labels must be a JSON object of string key-values")
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        raw_bytes = await file.read()
-        content = raw_bytes.decode("utf-8", errors="replace")
+        from knowgate.adapters.connectors.pdf_parser import (
+            DEFAULT_MAX_PDF_BYTES,
+            extract_pdf_to_markdown,
+            is_pdf_payload,
+        )
+
+        raw_bytes = await file.read(DEFAULT_MAX_PDF_BYTES + 1)
+        if len(raw_bytes) > DEFAULT_MAX_PDF_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Upload exceeds maximum size ({DEFAULT_MAX_PDF_BYTES} bytes)",
+            )
+        pdf_meta: dict[str, object] | None = None
+
+        if is_pdf_payload(file.filename, raw_bytes):
+            try:
+                parsed_pdf = extract_pdf_to_markdown(raw_bytes)
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid PDF upload: {exc}") from exc
+            content = parsed_pdf.markdown
+            pdf_meta = {
+                "engine": parsed_pdf.engine,
+                "page_count": parsed_pdf.page_count,
+                "table_count": parsed_pdf.table_count,
+            }
+        else:
+            content = raw_bytes.decode("utf-8", errors="replace")
         req = DocumentCreateRequest(
             title=title,
             content=content,
@@ -858,11 +883,14 @@ def create_app(
                 recommendation = DocumentClassificationRecommendation(
                     source="fallback:classifier_error",
                 )
-        return {
+        result: dict[str, object] = {
             "document": doc,
             "chunk_count": chunk_count,
             "classification_recommendation": recommendation,
         }
+        if pdf_meta is not None:
+            result["pdf_meta"] = pdf_meta
+        return result
 
     eval_cache: dict[str, dict] = {}
 
