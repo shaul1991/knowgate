@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,7 +9,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
-from knowgate.status.rules import OperatingRulesStore
+from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
 from knowgate.status.service import StatusService
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
@@ -35,6 +34,8 @@ class OperatingRuleCreateBody(BaseModel):
     enabled: bool = True
     priority: int = Field(default=100, ge=1, le=999)
     rule_key: str | None = Field(default=None, max_length=64)
+    tags: list[str] | str = Field(default_factory=list)
+    match_mode: str = Field(default="any", max_length=16)
 
 
 class OperatingRulePatchBody(BaseModel):
@@ -44,6 +45,8 @@ class OperatingRulePatchBody(BaseModel):
     target: str | None = Field(default=None, max_length=32)
     enabled: bool | None = None
     priority: int | None = Field(default=None, ge=1, le=999)
+    tags: list[str] | str | None = None
+    match_mode: str | None = Field(default=None, max_length=16)
 
 
 def register_status_routes(
@@ -94,10 +97,45 @@ def register_status_routes(
                 "true",
                 "yes",
             )
-            items = await run_in_threadpool(rules_store.list_rules, tenant_id, enabled_only=enabled_only)
+            raw_tags = (request.query_params.get("tags") or "").strip()
+            raw_target = (request.query_params.get("target") or "").strip() or None
+            include_global = (request.query_params.get("include_global") or "true").strip().lower() not in (
+                "0",
+                "false",
+                "no",
+            )
+            all_items = await run_in_threadpool(rules_store.list_rules, tenant_id, enabled_only=False)
+            available_tags = sorted({t for r in all_items for t in r.tags})
             summary = await run_in_threadpool(rules_store.summary, tenant_id)
+            if raw_tags:
+                try:
+                    matched = await run_in_threadpool(
+                        rules_store.match_rules,
+                        tenant_id,
+                        context_tags=raw_tags,
+                        target=raw_target,
+                        include_global=include_global,
+                    )
+                    applied_tags = normalize_rule_tags(raw_tags)
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                return JSONResponse(
+                    content={
+                        "rules": matched,
+                        "summary": summary,
+                        "available_tags": available_tags,
+                        "applied_tags": applied_tags,
+                    },
+                    headers=_SECURITY_HEADERS,
+                )
+            items = [r for r in all_items if (not enabled_only or r.enabled)]
             return JSONResponse(
-                content={"rules": [r.to_dict() for r in items], "summary": summary},
+                content={
+                    "rules": [r.to_dict() for r in items],
+                    "summary": summary,
+                    "available_tags": available_tags,
+                    "applied_tags": [],
+                },
                 headers=_SECURITY_HEADERS,
             )
 
@@ -115,6 +153,8 @@ def register_status_routes(
                     enabled=body.enabled,
                     priority=body.priority,
                     rule_key=body.rule_key,
+                    tags=body.tags,
+                    match_mode=body.match_mode,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -138,6 +178,8 @@ def register_status_routes(
                     target=body.target,
                     enabled=body.enabled,
                     priority=body.priority,
+                    tags=body.tags,
+                    match_mode=body.match_mode,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc

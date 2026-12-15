@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 import time
 from uuid import UUID
@@ -68,6 +69,7 @@ class AskService:
         *,
         jev_profile: str = "company",
         personal_workspaces: list[str] | None = None,
+        bracket_group_citations_fn: Callable[[str], bool] | None = None,
     ) -> None:
         self.repo = repo
         self.embedder = embedder
@@ -79,6 +81,7 @@ class AskService:
         self.jev_classifier = jev_classifier
         self.jev_profile = jev_profile
         self.personal_workspaces = list(personal_workspaces or ["main", "family", "personal", "ops"])
+        self.bracket_group_citations_fn = bracket_group_citations_fn
 
     def _call_hybrid_search(
         self,
@@ -391,11 +394,20 @@ class AskService:
             a_map: dict[UUID, RetrievedChunk] = {item.chunk.id: item for item in target_ranked}
             c_ids: list[UUID] = []
             hallucinated = False
-            # 표준 [uuid] 뿐 아니라 [uuid1, uuid2] / [chunk_id=uuid] 등 대괄호 묶음도 안전 파싱하되,
-            # allowed_map에 없는 UUID가 하나라도 나오면 즉시 hallucinated로 차단한다.
+            # 표준 [uuid] 뿐 아니라 /status 규칙(quality-citation-abstention)이 ON이면
+            # [uuid1, uuid2] / [chunk_id=uuid] 등 대괄호 묶음도 안전 파싱한다.
+            # 어느 모드에서든 allowed_map에 없는 UUID가 하나라도 나오면 즉시 hallucinated로 차단한다.
+            use_group_parse = (
+                self.bracket_group_citations_fn(principal.tenant_id)
+                if self.bracket_group_citations_fn is not None
+                else True
+            )
             raw_cited: list[str] = []
-            for bm in _BRACKET_GROUP_RE.finditer(c_res.text):
-                raw_cited.extend(_RAW_UUID_RE.findall(bm.group(1)))
+            if use_group_parse:
+                for bm in _BRACKET_GROUP_RE.finditer(c_res.text):
+                    raw_cited.extend(_RAW_UUID_RE.findall(bm.group(1)))
+            else:
+                raw_cited.extend(m.group(1) for m in UUID_CITE_RE.finditer(c_res.text))
             for raw_uuid in raw_cited:
                 cid = UUID(raw_uuid)
                 if cid in a_map:

@@ -748,7 +748,7 @@ def test_status_operating_rules_crud_and_security() -> None:
     r0 = client.get("/status/api/rules", headers=hdrs)
     assert r0.status_code == 200
     assert r0.json()["rules"] == []
-    assert r0.json()["summary"] == {"total": 0, "enabled": 0, "disabled": 0}
+    assert r0.json()["summary"] == {"total": 0, "enabled": 0, "disabled": 0, "global": 0, "tagged": 0}
 
     # Secret pattern rejected (400)
     bad = client.post(
@@ -780,7 +780,7 @@ def test_status_operating_rules_crud_and_security() -> None:
     # /status/api includes rules_summary
     st = client.get("/status/api", headers=hdrs)
     assert st.status_code == 200
-    assert st.json()["rules_summary"] == {"total": 1, "enabled": 1, "disabled": 0}
+    assert st.json()["rules_summary"] == {"total": 1, "enabled": 1, "disabled": 0, "global": 1, "tagged": 0}
 
     # Toggle OFF & edit
     r2 = client.patch(
@@ -904,3 +904,111 @@ def test_ask_service_accepts_bracketed_multi_uuid_and_blocks_hallucinated_uuid()
     res_bad = svc_bad.ask(p, "쿠폰 환불 비례 정산")
     assert res_bad.abstained is True
     assert res_bad.abstain_reason == "UNSUPPORTED_CLAIM"
+
+
+def test_operating_rules_tag_matching_mcp_and_runtime_enforcement() -> None:
+    priv, jwk = _make_rsa_keypair("tags-kid-1")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="example.cloudflareaccess.com",
+            knowgate_status_cf_access_aud="test-aud-123",
+            knowgate_status_allowed_emails="owner@example.com",
+            knowgate_api_tokens=json.dumps(
+                {"tok": {"user_id": "owner_demo", "roles": ["owner", "sec_admin"], "tenant_id": "personal"}}
+            ),
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    cf_hdrs = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(priv, kid="tags-kid-1", email="owner@example.com")}
+    mcp_hdrs = {"Authorization": "Bearer tok", "Accept": "application/json, text/event-stream"}
+
+    # 1) Create global, ANY-tag, ALL-tag, frontend-tag, and runtime-bound drift rules
+    r_global = client.post(
+        "/status/api/rules",
+        headers=cf_hdrs,
+        json={"title": "공통 작업 규칙", "category": "workflow", "priority": 10},
+    ).json()["rule"]
+    r_py_any = client.post(
+        "/status/api/rules",
+        headers=cf_hdrs,
+        json={"title": "Python/FastAPI 규칙", "category": "quality", "priority": 20, "tags": "python, fastapi", "match_mode": "any"},
+    ).json()["rule"]
+    r_py_pg_all = client.post(
+        "/status/api/rules",
+        headers=cf_hdrs,
+        json={"title": "Python+Postgres RLS 규칙", "category": "security", "priority": 30, "tags": ["python", "postgres"], "match_mode": "all"},
+    ).json()["rule"]
+    r_react = client.post(
+        "/status/api/rules",
+        headers=cf_hdrs,
+        json={"title": "React 규칙", "category": "workflow", "priority": 40, "tags": ["react", "nextjs"], "match_mode": "any"},
+    ).json()["rule"]
+    r_drift = client.post(
+        "/status/api/rules",
+        headers=cf_hdrs,
+        json={"title": "GitHub Drift", "rule_key": "ci-github-drift-signal", "category": "quality", "target": "ci", "priority": 50},
+    ).json()["rule"]
+    assert r_drift["enforcement"] == "runtime"
+    assert r_py_any["enforcement"] == "ai_mcp"
+    assert r_global["scope_type"] == "global"
+    assert r_py_any["scope_type"] == "tagged"
+
+    # 2) /status/api/rules?tags=python -> global + r_py_any + r_drift (NOT ALL-mode r_py_pg_all, NOT r_react)
+    sim1 = client.get("/status/api/rules?tags=python", headers=cf_hdrs)
+    assert sim1.status_code == 200
+    sim1_ids = [r["id"] for r in sim1.json()["rules"]]
+    assert r_global["id"] in sim1_ids
+    assert r_py_any["id"] in sim1_ids
+    assert r_py_pg_all["id"] not in sim1_ids
+    assert r_react["id"] not in sim1_ids
+
+    # 3) MCP get_operating_rules(tags=["python", "postgres"], target="mcp") -> global + r_py_any + r_py_pg_all (NOT ci-only r_drift, NOT r_react)
+    mcp_res = client.post(
+        "/mcp",
+        headers=mcp_hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "get_operating_rules",
+                "arguments": {"tags": ["python", "postgres"], "target": "mcp"},
+            },
+        },
+    )
+    assert mcp_res.status_code == 200
+    parsed = json.loads(mcp_res.json()["result"]["content"][0]["text"])
+    matched_ids = [r["id"] for r in parsed["rules"]]
+    assert matched_ids == [r_global["id"], r_py_any["id"], r_py_pg_all["id"]]
+    assert parsed["global_count"] == 1
+    assert parsed["tag_matched_count"] == 2
+
+    # 4) Live runtime toggle: disable ci-github-drift-signal -> git-sync becomes disabled_by_rule immediately!
+    off_resp = client.patch(f"/status/api/rules/{r_drift['id']}", headers=cf_hdrs, json={"enabled": False})
+    assert off_resp.status_code == 200
+    g_off = client.post(
+        "/api/v1/signals/git-sync?workspace_id=main",
+        headers={"Authorization": "Bearer tok"},
+        json={"repo": "org/repo", "commit_sha": "abc1234", "changed_paths": ["src/a.py"]},
+    )
+    assert g_off.status_code == 200
+    assert g_off.json()["drift_status"] == "disabled_by_rule"
+
+    # Re-enable -> normal behavior restored
+    on_resp = client.patch(f"/status/api/rules/{r_drift['id']}", headers=cf_hdrs, json={"enabled": True})
+    assert on_resp.status_code == 200
+    g_on = client.post(
+        "/api/v1/signals/git-sync?workspace_id=main",
+        headers={"Authorization": "Bearer tok"},
+        json={"repo": "org/repo", "commit_sha": "abc1234", "changed_paths": ["src/a.py"]},
+    )
+    assert g_on.status_code == 200
+    assert g_on.json()["drift_status"] == "no_match"

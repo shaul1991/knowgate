@@ -78,6 +78,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "015_mcp_activity.sql",
         "016_mcp_activity_versions.sql",
         "017_operating_rules.sql",
+        "018_operating_rules_tags.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -931,31 +932,59 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
         assert rep_with_act["activity"]["version_summary"]["stale_schema_clients"] == 1
         assert len(rep_with_act["activity"]["recent_events"]) == 2
 
-        # 017_operating_rules.sql Forced RLS 테넌트 격리 검증
+        # 017 + 018 operating_rules Forced RLS 테넌트 격리 & 태그 매칭·실시간 플래그 검증
         from knowgate.status.rules import PostgresOperatingRulesStore
 
         rules_store = PostgresOperatingRulesStore(repo)
         r_personal = rules_store.create_rule(
             tenant_id="personal",
+            rule_key="ops-archive-purge",
             title="아카이브 청크 정리",
             description="14일 경과 archived 정리",
             category="ops",
             target="sync",
             priority=10,
         )
+        r_py_pg = rules_store.create_rule(
+            tenant_id="personal",
+            title="Python + Postgres Forced RLS 규칙",
+            category="security",
+            target="mcp",
+            priority=20,
+            tags=["python", "postgres"],
+            match_mode="all",
+        )
+        r_react = rules_store.create_rule(
+            tenant_id="personal",
+            title="React 프론트엔드 규칙",
+            category="workflow",
+            target="mcp",
+            priority=30,
+            tags=["react", "typescript"],
+            match_mode="any",
+        )
         r_other = rules_store.create_rule(
             tenant_id="other-tenant",
             title="타 테넌트 규칙",
             category="security",
+            tags=["python"],
         )
-        assert [r.id for r in rules_store.list_rules("personal")] == [r_personal.id]
+        assert {r.id for r in rules_store.list_rules("personal")} == {r_personal.id, r_py_pg.id, r_react.id}
         assert [r.id for r in rules_store.list_rules("other-tenant")] == [r_other.id]
+        # 태그 매칭(공통 + ALL 일치만 포함, react/타 테넌트 제외)
+        matched_py = rules_store.match_rules("personal", context_tags=["python"])
+        assert [m["id"] for m in matched_py] == [str(r_personal.id)]
+        matched_py_pg = rules_store.match_rules("personal", context_tags=["python", "postgres"])
+        assert [m["id"] for m in matched_py_pg] == [str(r_personal.id), str(r_py_pg.id)]
+        assert rules_store.is_rule_enabled("personal", "ops-archive-purge") is True
         # 크로스 테넌트 수정/삭제 불가 (Forced RLS 차단)
         assert rules_store.update_rule(tenant_id="personal", rule_id=r_other.id, enabled=False) is None
         assert rules_store.delete_rule(tenant_id="personal", rule_id=r_other.id) is False
-        # 본인 테넌트 토글 및 삭제 정상
+        # 본인 테넌트 토글 시 캐시 즉시 무효화 및 반영
         toggled = rules_store.update_rule(tenant_id="personal", rule_id=r_personal.id, enabled=False)
         assert toggled is not None and toggled.enabled is False
-        assert rules_store.delete_rule(tenant_id="personal", rule_id=r_personal.id) is True
+        assert rules_store.is_rule_enabled("personal", "ops-archive-purge") is False
+        for rid in (r_personal.id, r_py_pg.id, r_react.id):
+            assert rules_store.delete_rule(tenant_id="personal", rule_id=rid) is True
         assert rules_store.list_rules("personal") == []
         assert len(rules_store.list_rules("other-tenant")) == 1
