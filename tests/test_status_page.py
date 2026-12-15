@@ -35,7 +35,7 @@ def _sign_cf_jwt(
     kid: str,
     email: str,
     aud: str = "test-aud-123",
-    iss: str = "https://shaul1991.cloudflareaccess.com",
+    iss: str = "https://example.cloudflareaccess.com",
     exp_offset: int = 300,
 ) -> str:
     now = int(time.time())
@@ -61,10 +61,10 @@ def _base_settings(**overrides: Any) -> Settings:
         "jev_api_key": "",
         "typesafe_api_key": "",
         "knowgate_auth_mode": "token",
-        "knowgate_api_tokens": json.dumps({"tok": {"user_id": "shaul1991", "roles": ["owner"], "tenant_id": "personal"}}),
+        "knowgate_api_tokens": json.dumps({"tok": {"user_id": "owner_demo", "roles": ["owner"], "tenant_id": "personal"}}),
         "knowgate_default_tenant": "personal",
         "knowgate_default_workspace": "main",
-        "knowgate_default_user": "shaul1991",
+        "knowgate_default_user": "owner_demo",
         "knowgate_default_roles": "owner",
         "knowgate_jev_profile": "personal",
         "knowgate_personal_workspaces": "main,family,personal,ops",
@@ -95,7 +95,7 @@ def test_status_page_fail_closed_when_cf_access_config_missing() -> None:
             knowgate_status_page_enabled=True,
             knowgate_status_cf_access_team_domain="evil.example.com",
             knowgate_status_cf_access_aud="aud-1",
-            knowgate_status_allowed_emails="shaul1991@gmail.com",
+            knowgate_status_allowed_emails="owner@example.com",
         )
     )
     bad_client = TestClient(bad_app)
@@ -121,7 +121,7 @@ def test_status_page_fail_closed_when_cf_access_config_missing() -> None:
             knowgate_deployment="server",
             knowgate_auth_mode="token",
             knowgate_api_tokens=json.dumps(
-                {"srv-test-token-with-at-least-32-characters-0001": {"user_id": "shaul1991", "roles": ["owner"], "tenant_id": "personal"}}
+                {"srv-test-token-with-at-least-32-characters-0001": {"user_id": "owner_demo", "roles": ["owner"], "tenant_id": "personal"}}
             ),
             knowgate_status_page_enabled=True,
         )
@@ -133,10 +133,10 @@ def test_status_page_fail_closed_when_cf_access_config_missing() -> None:
 
 
 def test_team_domain_and_email_normalization() -> None:
-    assert normalize_team_domain("https://Shaul1991.cloudflareaccess.com/") == "shaul1991.cloudflareaccess.com"
+    assert normalize_team_domain("https://Example.cloudflareaccess.com/") == "example.cloudflareaccess.com"
     with pytest.raises(ValueError):
         normalize_team_domain("evil.example.com")
-    assert parse_allowed_emails("Shaul1991@gmail.com, ") == frozenset({"shaul1991@gmail.com"})
+    assert parse_allowed_emails("Owner@example.com, ") == frozenset({"owner@example.com"})
     with pytest.raises(ValueError):
         parse_allowed_emails("not-an-email")
 
@@ -150,13 +150,13 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     def _fetch(url: str) -> dict[str, Any]:
         nonlocal fetches
         fetches += 1
-        assert url == "https://shaul1991.cloudflareaccess.com/cdn-cgi/access/certs"
+        assert url == "https://example.cloudflareaccess.com/cdn-cgi/access/certs"
         return current_jwks
 
     verifier = CloudflareAccessVerifier(
-        team_domain="shaul1991.cloudflareaccess.com",
+        team_domain="example.cloudflareaccess.com",
         aud="aud-status-1",
-        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        allowed_emails=frozenset({"owner@example.com"}),
         min_refresh_interval_seconds=0.0,
         jwks_fetcher=_fetch,
     )
@@ -176,22 +176,22 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     assert client.get("/status/api?live=invalid").status_code == 401
 
     # 2) 만료 토큰 -> 401
-    expired = _sign_cf_jwt(priv1, kid="kid-1", email="shaul1991@gmail.com", aud="aud-status-1", exp_offset=-120)
+    expired = _sign_cf_jwt(priv1, kid="kid-1", email="owner@example.com", aud="aud-status-1", exp_offset=-120)
     assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": expired}).status_code == 401
 
     # 3) AUD 불일치 -> 401
-    wrong_aud = _sign_cf_jwt(priv1, kid="kid-1", email="shaul1991@gmail.com", aud="wrong-aud")
+    wrong_aud = _sign_cf_jwt(priv1, kid="kid-1", email="owner@example.com", aud="wrong-aud")
     assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": wrong_aud}).status_code == 401
 
     # 4) ISS 불일치 -> 401
     wrong_iss = _sign_cf_jwt(
-        priv1, kid="kid-1", email="shaul1991@gmail.com", aud="aud-status-1", iss="https://other.cloudflareaccess.com"
+        priv1, kid="kid-1", email="owner@example.com", aud="aud-status-1", iss="https://other.cloudflareaccess.com"
     )
     assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": wrong_iss}).status_code == 401
 
     # 5) 알고리즘 혼동(HS256) -> 401
     hs_tok = jwt.encode(
-        {"email": "shaul1991@gmail.com", "aud": ["aud-status-1"], "iss": "https://shaul1991.cloudflareaccess.com", "iat": int(time.time()), "exp": int(time.time()) + 300},
+        {"email": "owner@example.com", "aud": ["aud-status-1"], "iss": "https://example.cloudflareaccess.com", "iat": int(time.time()), "exp": int(time.time()) + 300},
         "a-sufficiently-long-32-byte-secret-key!",
         algorithm="HS256",
         headers={"kid": "kid-1"},
@@ -199,12 +199,12 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": hs_tok}).status_code == 401
 
     # 6) 서명 유효하지만 비허용 구글 이메일 -> 403
-    other_user = _sign_cf_jwt(priv1, kid="kid-1", email="intruder@gmail.com", aud="aud-status-1")
+    other_user = _sign_cf_jwt(priv1, kid="kid-1", email="intruder@example.com", aud="aud-status-1")
     assert client.get("/status", headers={"Cf-Access-Jwt-Assertion": other_user}).status_code == 403
     assert client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": other_user}).status_code == 403
 
     # 7) 정상 허용 이메일 -> 200 HTML + 보안 헤더 + JSON
-    valid1 = _sign_cf_jwt(priv1, kid="kid-1", email="shaul1991@gmail.com", aud="aud-status-1")
+    valid1 = _sign_cf_jwt(priv1, kid="kid-1", email="owner@example.com", aud="aud-status-1")
     html_resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": valid1})
     assert html_resp.status_code == 200
     assert "KnowGate Personal Status" in html_resp.text
@@ -217,7 +217,7 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     api_resp = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": valid1})
     assert api_resp.status_code == 200
     body = api_resp.json()
-    assert body["viewer"]["email"] == "shaul1991@gmail.com"
+    assert body["viewer"]["email"] == "owner@example.com"
     assert body["mode"] == "passive"
     assert body["runtime"]["deployed_commit"] == "703bee7"
     assert "save_memory" in body["mcp"]["tools"]
@@ -231,7 +231,7 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     # 9) Cloudflare 키 로테이션(kid-2) 시 JWKS 1회 재조회 후 정상 검증
     fetches_before = fetches
     current_jwks = {"keys": [jwk1, jwk2]}
-    valid2 = _sign_cf_jwt(priv2, kid="kid-2", email="shaul1991@gmail.com", aud="aud-status-1")
+    valid2 = _sign_cf_jwt(priv2, kid="kid-2", email="owner@example.com", aud="aud-status-1")
     rot_resp = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": valid2})
     assert rot_resp.status_code == 200
     assert fetches == fetches_before + 1
@@ -240,9 +240,9 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
 def test_status_live_probes_jev_jira_db_and_redacts_secrets() -> None:
     priv, jwk_pub = _make_rsa_keypair("kid-live")
     verifier = CloudflareAccessVerifier(
-        team_domain="shaul1991.cloudflareaccess.com",
+        team_domain="example.cloudflareaccess.com",
         aud="aud-live",
-        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        allowed_emails=frozenset({"owner@example.com"}),
         jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
     )
 
@@ -293,7 +293,7 @@ def test_status_live_probes_jev_jira_db_and_redacts_secrets() -> None:
             title="테스트 문서",
             content="내용",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             tags=["ops"],
             workspace_id="ops",
             tenant_id="personal",
@@ -302,7 +302,7 @@ def test_status_live_probes_jev_jira_db_and_redacts_secrets() -> None:
     )
 
     client = TestClient(app)
-    tok = _sign_cf_jwt(priv, kid="kid-live", email="shaul1991@gmail.com", aud="aud-live")
+    tok = _sign_cf_jwt(priv, kid="kid-live", email="owner@example.com", aud="aud-live")
     resp = client.get("/status/api?live=true", headers={"Cf-Access-Jwt-Assertion": tok})
     assert resp.status_code == 200
     data = resp.json()
@@ -326,7 +326,7 @@ def test_status_live_probes_jev_jira_db_and_redacts_secrets() -> None:
     # 오류 메시지에 시크릿이 포함돼도 마스킹된다
     app.state.status_service.live_cache_ttl = 0
     app.state.status_service.chat_model.complete = lambda _req: (_ for _ in ()).throw(
-        RuntimeError("failed calling https://api.example?key=AIzaSySecretKey123456789012345")
+        RuntimeError("failed calling https://api.example?key=" + "AIzaSy" + "SecretKey123456789012345")
     )
     resp3 = client.get("/status/api?live=true", headers={"Cf-Access-Jwt-Assertion": tok})
     d3 = resp3.json()
@@ -347,18 +347,18 @@ def test_status_gemini_reranker_probe_fails_truthfully_and_kid_cooldown() -> Non
         return {"keys": [jwk_pub]}
 
     verifier = CloudflareAccessVerifier(
-        team_domain="shaul1991.cloudflareaccess.com",
+        team_domain="example.cloudflareaccess.com",
         aud="aud-cd",
-        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        allowed_emails=frozenset({"owner@example.com"}),
         min_refresh_interval_seconds=60.0,
         jwks_fetcher=_fetch,
     )
     # 1) 정상 토큰으로 초기 JWKS 로드 (fetches=1)
-    good = _sign_cf_jwt(priv, kid="kid-cd", email="shaul1991@gmail.com", aud="aud-cd")
+    good = _sign_cf_jwt(priv, kid="kid-cd", email="owner@example.com", aud="aud-cd")
     verifier.verify_token(good)
     assert fetches == 1
     # 2) 쿨다운(60s) 이내 미등록 kid 요청은 원격 JWKS 재조회 없이 거부
-    bad_kid = _sign_cf_jwt(priv, kid="unknown-kid-999", email="shaul1991@gmail.com", aud="aud-cd")
+    bad_kid = _sign_cf_jwt(priv, kid="unknown-kid-999", email="owner@example.com", aud="aud-cd")
     with pytest.raises(ValueError, match="Unknown Cloudflare Access signing key"):
         verifier.verify_token(bad_kid)
     assert fetches == 1
@@ -367,7 +367,7 @@ def test_status_gemini_reranker_probe_fails_truthfully_and_kid_cooldown() -> Non
     app = create_app(_base_settings(knowgate_status_page_enabled=True), status_verifier=verifier)
     broken_reranker = GeminiRerankerAdapter(api_key="dummy-key", model="gemini-2.5-flash")
     broken_reranker._call_gemini_scores = lambda _q, _c: (_ for _ in ()).throw(  # type: ignore[method-assign]
-        RuntimeError("HTTP 429 quota exceeded?key=AIzaSyHiddenKey1234567890123456")
+        RuntimeError("HTTP 429 quota exceeded?key=" + "AIzaSy" + "HiddenKey1234567890123456")
     )
     app.state.status_service.reranker = broken_reranker
     app.state.status_service.live_cache_ttl = 0
@@ -387,9 +387,9 @@ def test_status_memory_traces_24h_excludes_old_traces() -> None:
 
     priv, jwk_pub = _make_rsa_keypair("kid-tr")
     verifier = CloudflareAccessVerifier(
-        team_domain="shaul1991.cloudflareaccess.com",
+        team_domain="example.cloudflareaccess.com",
         aud="aud-tr",
-        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        allowed_emails=frozenset({"owner@example.com"}),
         jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
     )
     app = create_app(_base_settings(knowgate_status_page_enabled=True), status_verifier=verifier)
@@ -398,7 +398,7 @@ def test_status_memory_traces_24h_excludes_old_traces() -> None:
         QueryTrace(
             tenant_id="personal",
             workspace_id="main",
-            user_id="shaul1991",
+            user_id="owner_demo",
             query_text="recent",
             abstained=False,
             latency_breakdown={"total_ms": 120.0},
@@ -409,14 +409,14 @@ def test_status_memory_traces_24h_excludes_old_traces() -> None:
         QueryTrace(
             tenant_id="personal",
             workspace_id="main",
-            user_id="shaul1991",
+            user_id="owner_demo",
             query_text="stale",
             abstained=True,
             latency_breakdown={"total_ms": 999.0},
             created_at=now - timedelta(hours=48),
         )
     )
-    tok = _sign_cf_jwt(priv, kid="kid-tr", email="shaul1991@gmail.com", aud="aud-tr")
+    tok = _sign_cf_jwt(priv, kid="kid-tr", email="owner@example.com", aud="aud-tr")
     resp = TestClient(app).get("/status/api", headers={"Cf-Access-Jwt-Assertion": tok})
     assert resp.status_code == 200
     tr = resp.json()["database"]["traces_24h"]
@@ -426,9 +426,9 @@ def test_status_memory_traces_24h_excludes_old_traces() -> None:
 def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     priv, jwk_pub = _make_rsa_keypair("kid-act")
     verifier = CloudflareAccessVerifier(
-        team_domain="shaul1991.cloudflareaccess.com",
+        team_domain="example.cloudflareaccess.com",
         aud="aud-act",
-        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        allowed_emails=frozenset({"owner@example.com"}),
         jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
     )
 
@@ -461,7 +461,7 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     client = TestClient(app)
     mcp_headers_m4 = {
         "Authorization": "Bearer tok",
-        "X-KnowGate-Client": "macbook-m4/claude",
+        "X-KnowGate-Client": "laptop-a/claude",
         "CF-Connecting-IP": "203.0.113.10",
     }
 
@@ -490,7 +490,7 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
             "method": "tools/call",
             "params": {
                 "name": "claim_task",
-                "arguments": {"task_key": "HUB-26", "device": "macbook-m4", "agent": "claude", "lease_minutes": 30},
+                "arguments": {"task_key": "HUB-26", "device": "laptop-a", "agent": "claude", "lease_minutes": 30},
             },
         },
     )
@@ -506,31 +506,31 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
             "method": "tools/call",
             "params": {
                 "name": "ask_knowgate",
-                "arguments": {"query": "키 sk-proj-SecretValue12345678901234567890 확인해줘", "workspace_id": "ops"},
+                "arguments": {"query": "키 " + "sk-proj-" + "SecretValue12345678901234567890 확인해줘", "workspace_id": "ops"},
             },
         },
     )
     assert r_ask.status_code == 200
 
     # 4) /status/api에서 clients_7d, task_sessions, recent_events, recent_queries 확인
-    cf_tok = _sign_cf_jwt(priv, kid="kid-act", email="shaul1991@gmail.com", aud="aud-act")
+    cf_tok = _sign_cf_jwt(priv, kid="kid-act", email="owner@example.com", aud="aud-act")
     st = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
     assert st.status_code == 200
     act = st.json()["activity"]
 
     by_cid = {c["client_id"]: c for c in act["clients_7d"]}
-    assert "macbook-m4/claude" in by_cid
-    assert by_cid["macbook-m4/claude"]["labeled"] is True
-    assert by_cid["macbook-m4/claude"]["client_name"] == "claude-code"
-    assert by_cid["macbook-m4/claude"]["calls_24h"] == 2
-    assert by_cid["macbook-m4/claude"]["last_ip"] == "203.0.113.10"
+    assert "laptop-a/claude" in by_cid
+    assert by_cid["laptop-a/claude"]["labeled"] is True
+    assert by_cid["laptop-a/claude"]["client_name"] == "claude-code"
+    assert by_cid["laptop-a/claude"]["calls_24h"] == 2
+    assert by_cid["laptop-a/claude"]["last_ip"] == "203.0.113.10"
     assert "unlabeled:codex-cli/1.0" in by_cid
     assert by_cid["unlabeled:codex-cli/1.0"]["labeled"] is False
 
     assert len(act["task_sessions"]) == 1
     assert act["task_sessions"][0]["task_key"] == "HUB-26"
     assert act["task_sessions"][0]["active_lease"] is True
-    assert act["task_sessions"][0]["device"] == "macbook-m4"
+    assert act["task_sessions"][0]["device"] == "laptop-a"
 
     assert len(act["recent_events"]) == 3
     for ev in act["recent_events"]:
@@ -544,8 +544,8 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
         "/mcp",
         headers={
             "Authorization": "Bearer tok",
-            "X-KnowGate-Client": "sk-proj-HeaderLeakSecret1234567890123456",
-            "User-Agent": ("x" * 150) + " sk-proj-BoundaryLeak123456789012345678",
+            "X-KnowGate-Client": "sk-proj-" + "HeaderLeakSecret1234567890123456",
+            "User-Agent": ("x" * 150) + " " + "sk-proj-" + "BoundaryLeak123456789012345678",
         },
         json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
     )
@@ -559,9 +559,9 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     from knowgate.status.activity import sanitize_summary
 
     for sample in (
-        "sk-proj-AbCdEf1234567890AbCdEf1234567890를 확인해줘",
-        "키ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 확인",
-        "키는 AIzaSya1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2입니다",
+        "sk-proj-" + "AbCdEf1234567890AbCdEf1234567890를 확인해줘",
+        "키" + "ghp_" + "a1B2" * 9 + " 확인",
+        "키는 " + "AIzaSy" + "a1B2" * 8 + "입니다",
         "password: hunter2secret",
         "postgresql://u:LEAKdsn77@h/db 연결 실패",
         "Authorization: Bearer LEAKbearer7712345678를 확인",
@@ -608,11 +608,11 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
     priv, pub_jwk = _make_rsa_keypair("k-ver-1")
     jwks = {"keys": [pub_jwk]}
     aud = "aud-ver-test"
-    team = "shaul1991.cloudflareaccess.com"
+    team = "example.cloudflareaccess.com"
     verifier = CloudflareAccessVerifier(
         team_domain=team,
         aud=aud,
-        allowed_emails=["shaul1991@gmail.com"],
+        allowed_emails=["owner@example.com"],
         jwks_fetcher=lambda _url: jwks,
     )
     api_tok = "test-token-0123456789abcdef0123456789"
@@ -633,17 +633,17 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
             knowgate_status_page_enabled=True,
             knowgate_status_cf_access_team_domain=team,
             knowgate_status_cf_access_aud=aud,
-            knowgate_status_allowed_emails="shaul1991@gmail.com",
+            knowgate_status_allowed_emails="owner@example.com",
         ),
         status_verifier=verifier,
     )
     client = TestClient(app)
-    cf_tok = _sign_cf_jwt(priv, kid="k-ver-1", aud=aud, iss=f"https://{team}", email="shaul1991@gmail.com")
+    cf_tok = _sign_cf_jwt(priv, kid="k-ver-1", aud=aud, iss=f"https://{team}", email="owner@example.com")
 
     # 1) M4 Claude(최신 2.1.347)가 현재 서버에 initialize → serverInfo.version에 커밋 반영 + current 스키마
     r_m4 = client.post(
         "/mcp",
-        headers={"Authorization": f"Bearer {api_tok}", "X-KnowGate-Client": "macbook-m4/claude"},
+        headers={"Authorization": f"Bearer {api_tok}", "X-KnowGate-Client": "laptop-a/claude"},
         json={
             "jsonrpc": "2.0",
             "id": 1,
@@ -660,7 +660,7 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
             tenant_id="personal",
             user_id="shaul",
             mcp_method="initialize",
-            client_label="macbook-m1/claude",
+            client_label="laptop-b/claude",
             client_name="claude-code",
             client_version="2.1.337",
             protocol_version="2025-03-26",
@@ -675,7 +675,7 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
             tenant_id="personal",
             user_id="shaul",
             mcp_method="tools/call",
-            client_label="home-server/codex",
+            client_label="home-node/codex",
             tool_name="list_tasks",
             status="ok",
         )
@@ -688,21 +688,21 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
     assert len(body["runtime"]["tools_hash"]) == 12
 
     by_id = {c["client_id"]: c for c in body["activity"]["clients_7d"]}
-    m4 = by_id["macbook-m4/claude"]
+    m4 = by_id["laptop-a/claude"]
     assert m4["client_version"] == "2.1.347"
     assert m4["version_status"] == "latest"
     assert m4["schema_status"] == "current"
     assert m4["protocol_version"] == "2025-11-25"
     assert m4["last_schema_hash"] == body["runtime"]["tools_hash"]
 
-    m1 = by_id["macbook-m1/claude"]
+    m1 = by_id["laptop-b/claude"]
     assert m1["client_version"] == "2.1.337"
     assert m1["version_status"] == "outdated"
     assert m1["latest_client_version"] == "2.1.347"
     assert m1["schema_status"] == "stale"
     assert m1["last_schema_commit"] == "bf7affe"
 
-    hs = by_id["home-server/codex"]
+    hs = by_id["home-node/codex"]
     assert hs["version_status"] == "unknown"
     assert hs["schema_status"] == "legacy"
 

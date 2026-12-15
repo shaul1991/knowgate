@@ -129,7 +129,7 @@ _PERSONAL_WORKSPACE_DESCRIPTIONS: dict[str, str] = {
         "(일기, 저널, 개인 프로필, 선호, 개인 결정 기록)."
     ),
     "ops": (
-        "Devices (MacBook M1/M4, home-server, oci-server), SSH/Docker/Caddy/Cloudflare Access/MCP configuration, "
+        "Devices (workstations, home-lab, cloud-servers), SSH/Docker/Caddy/Cloudflare Access/MCP configuration, "
         "KnowGate server deployment, backup/sync cron, monitoring status, and server infrastructure "
         "(서버 배포, 맥북, 도커, 설정, 인프라, 모니터링)."
     ),

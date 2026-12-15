@@ -147,7 +147,7 @@ class Settings(BaseSettings):
 
     # Personal Status Dashboard (/status, /status/api — 기본 꺼짐: 회사 인스턴스 미노출)
     knowgate_status_page_enabled: bool = False
-    knowgate_status_cf_access_team_domain: str = ""  # 예: shaul1991.cloudflareaccess.com
+    knowgate_status_cf_access_team_domain: str = ""  # 예: example.cloudflareaccess.com
     knowgate_status_cf_access_aud: str = ""          # Cloudflare Access Application AUD 태그
     knowgate_status_allowed_emails: str = ""         # 쉼표 구분 허용 Google 이메일 목록
     knowgate_deployed_commit: str = ""

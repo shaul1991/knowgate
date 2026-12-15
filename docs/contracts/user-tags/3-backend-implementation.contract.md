@@ -18,8 +18,8 @@
 ## 검증과 남은 조건
 
 - Python 3.12.15 원본 venv 재사용.
-- `/Users/atms/workspace/shaul1991/knowgate/.venv/bin/python -m pytest -q`: **478 passed, 37 skipped, 1 warning in 3.67s**. 새 입력/CLI/경계/마이그레이션 스캐너 테스트 30개 포함. 경고는 기존 Starlette/httpx TestClient deprecation이며 pytest-asyncio의 fixture loop scope 설정 경고도 시작 시 출력된다.
-- `/Users/atms/workspace/shaul1991/knowgate/.venv/bin/python -m pytest tests/test_live_pg_user_tags.py -q -rs`: **8 skipped**, `KNOWGATE_LIVE_PG_ADMIN_URL` 미설정. 앞선 진행 안내의 신규 PG 테스트 9개는 계수 오류이며 실제 수는 8개다.
+- `.venv/bin/python -m pytest -q`: **478 passed, 37 skipped, 1 warning in 3.67s**. 새 입력/CLI/경계/마이그레이션 스캐너 테스트 30개 포함. 경고는 기존 Starlette/httpx TestClient deprecation이며 pytest-asyncio의 fixture loop scope 설정 경고도 시작 시 출력된다.
+- `.venv/bin/python -m pytest tests/test_live_pg_user_tags.py -q -rs`: **8 skipped**, `KNOWGATE_LIVE_PG_ADMIN_URL` 미설정. 앞선 진행 안내의 신규 PG 테스트 9개는 계수 오류이며 실제 수는 8개다.
 - `git diff --check`: exit 0. `git diff --exit-code b489ee7 -- db/migrations/001_init.sql db/migrations/002_supabase_hardening.sql db/migrations/003_auth.sql`: exit 0, 기존 migration 변경 없음.
 - 실제 PG 테스트는 준비했으나 Docker 소켓이 샌드박스에서 거부되었고, `require_escalated` 요청도 `approval request failed`로 거절되었다. 로컬 PostgreSQL 서버 실행 파일은 확인되지 않았다. 기존 DB에는 접속하지 않았다.
 - 상태: 코드/단위 회귀 검증, 실제 PG 검증·독립 검수 전. 004는 기존 DB에 적용하지 않았다.

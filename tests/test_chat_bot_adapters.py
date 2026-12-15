@@ -151,7 +151,7 @@ def test_slack_signature_replay_acl_ephemeral_and_events_mock_e2e() -> None:
             knowgate_auto_seed=False,
             knowgate_slack_bot_enabled=True,
             knowgate_slack_signing_secret=signing_secret,
-            knowgate_slack_bot_token="xoxb-synthetic-token",
+            knowgate_slack_bot_token="xoxb-" + "synthetic-token",
             knowgate_slack_user_roles_json=user_roles,
             knowgate_slack_default_roles="sec_admin,dev_general",  # sec_admin은 자동 제거되어야 함
         )

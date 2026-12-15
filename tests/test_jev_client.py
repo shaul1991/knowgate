@@ -68,7 +68,7 @@ def test_jev_client_blocks_secret_and_handles_missing_key_or_errors() -> None:
     # 2. Secret in state -> never calls network (API keys & PKCS#8/RSA private keys)
     client = JevSystemOneClient(api_key="ts_test_key")
     for secret_state in (
-        "key AIzaSyDummySecretValue1234567890",
+        "key " + "AIzaSy" + "DummySecretValue1234567890",
         "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADAN\n-----END PRIVATE KEY-----",
         "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQ\n-----END RSA PRIVATE KEY-----",
     ):

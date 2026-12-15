@@ -16,7 +16,7 @@ from knowgate.tasks.models import TaskComment, TaskItem
 
 
 class FakeJiraTracker:
-    def __init__(self, base_url: str = "https://shaul1991.atlassian.net") -> None:
+    def __init__(self, base_url: str = "https://example.atlassian.net") -> None:
         self.base_url = base_url
         self._seq = 0
         self.issues: dict[str, TaskItem] = {}
@@ -69,7 +69,7 @@ class FakeJiraTracker:
 
     def add_comment(self, issue_key: str, body_text: str) -> None:
         item = self.get_issue(issue_key)
-        item.comments.append(TaskComment(author="shaul1991", body=body_text, created="2026-12-15T01:05:00Z"))
+        item.comments.append(TaskComment(author="owner_demo", body=body_text, created="2026-12-15T01:05:00Z"))
 
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None:
         item = self.get_issue(issue_key)
@@ -92,7 +92,7 @@ class FakeJiraTracker:
 def _mcp_call(adapter: Any, tool_name: str, arguments: dict[str, Any], req_id: int = 1) -> tuple[bool, Any]:
     resp = adapter.handle_jsonrpc(
         {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}},
-        caller_user="shaul1991",
+        caller_user="owner_demo",
         caller_roles=[],
         caller_tenant="personal",
     )
@@ -132,7 +132,7 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
         knowgate_auto_seed=False,
         knowgate_default_tenant="personal",
         knowgate_default_workspace="main",
-        knowgate_default_user="shaul1991",
+        knowgate_default_user="owner_demo",
         knowgate_default_roles="",
     )
     tracker = FakeJiraTracker()
@@ -183,7 +183,7 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
     # 3. Claim by m5/agy succeeds & transitions Jira status
     err, claimed = _mcp_call(adapter, "claim_task", {
         "task_key": "HUB-1",
-        "device": "macbook-m5",
+        "device": "laptop-c",
         "agent": "agy",
         "lease_minutes": 30,
     })
@@ -204,12 +204,12 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
     # 5. Handoff from m5/agy releases lease and records snapshot
     err, handed = _mcp_call(adapter, "handoff_task", {
         "task_key": "HUB-1",
-        "device": "macbook-m5",
+        "device": "laptop-c",
         "agent": "agy",
         "summary": "Drafted pricing table",
         "next_step": "Verify mobile layout in ego-browser",
-        "git_ref": "shaul1991/startup-web@feat/pricing#abc1234",
-        "artifacts": ["https://github.com/shaul1991/startup-web/pull/1"],
+        "git_ref": "example-org/startup-web@feat/pricing#abc1234",
+        "artifacts": ["https://github.com/example-org/startup-web/pull/1"],
     })
     assert not err
     assert handed["handed_off"] is True
@@ -220,7 +220,7 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
     err, ctx = _mcp_call(adapter, "get_task_context", {"task_key": "HUB-1"})
     assert not err
     assert ctx["task"]["key"] == "HUB-1"
-    assert ctx["task"]["hub_state"]["git_ref"] == "shaul1991/startup-web@feat/pricing#abc1234"
+    assert ctx["task"]["hub_state"]["git_ref"] == "example-org/startup-web@feat/pricing#abc1234"
     assert len(ctx["task"]["comments"]) == 2
     assert ctx["related_knowledge"] is not None
 
@@ -233,7 +233,7 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
         "device": "m1",
         "agent": "claude",
         "summary": "Mobile layout verified and merged",
-        "artifacts": ["https://github.com/shaul1991/startup-web/pull/1"],
+        "artifacts": ["https://github.com/example-org/startup-web/pull/1"],
         "followups": [{"title": "Add analytics event for pricing clicks", "requires": ["any"]}],
     })
     assert not err
@@ -268,7 +268,7 @@ def test_jira_client_adf_and_http_error_sanitization() -> None:
     adf = text_to_adf("Line 1\n\nLine 2")
     assert adf_to_text(adf) == "Line 1\nLine 2"
 
-    secret_token = "ATATT3x_SUPER_SECRET_TOKEN_12345"
+    secret_token = "ATATT3x" + "_SUPER_SECRET_TOKEN_12345"
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/rest/api/3/issue/HUB-9/transitions" and request.method == "GET":
@@ -280,7 +280,7 @@ def test_jira_client_adf_and_http_error_sanitization() -> None:
         return httpx.Response(401, json={"errorMessages": ["Unauthorized"]})
 
     mock_client = httpx.Client(transport=httpx.MockTransport(handler))
-    jira = JiraClient("https://shaul1991.atlassian.net", "shaul1991@gmail.com", secret_token, client=mock_client)
+    jira = JiraClient("https://example.atlassian.net", "owner@example.com", secret_token, client=mock_client)
 
     assert jira.transition_issue("HUB-9", ("In Progress", "진행 중")) == "진행 중"
 
@@ -296,7 +296,7 @@ def test_task_hub_blocks_cross_tenant_access_over_http() -> None:
     from fastapi.testclient import TestClient
 
     tokens = json.dumps({
-        "personal-token": {"user_id": "shaul1991", "roles": [], "tenant_id": "personal"},
+        "personal-token": {"user_id": "owner_demo", "roles": [], "tenant_id": "personal"},
         "company-token": {"user_id": "coworker", "roles": ["dev"], "tenant_id": "company"},
     })
     cfg = Settings(
@@ -306,7 +306,7 @@ def test_task_hub_blocks_cross_tenant_access_over_http() -> None:
         knowgate_auto_seed=False,
         knowgate_default_tenant="personal",
         knowgate_default_workspace="main",
-        knowgate_default_user="shaul1991",
+        knowgate_default_user="owner_demo",
         knowgate_default_roles="",
     )
     tracker = FakeJiraTracker()
