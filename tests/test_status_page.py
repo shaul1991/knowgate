@@ -568,12 +568,24 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
         "DB_PASSWORD_PROD=LEAKenv 오류",
         "비밀번호: LEAKko1 로그인 오류",
         "sk_live_LEAK1234567890abcdef 결제",
+        "키ASIAIOSFODNN7EXAMPLE를 확인",
+        "glpat-Ab12Cd34Ef56Gh78Ij90 GitLab 토큰 만료 확인",
+        "kg_H3bNnAuzDFCBR0zPa5QwGbUAyDeNcwQ9XTSm9fVC7js 토큰이 왜 401인가요",
     ):
         redacted = sanitize_summary(sample)
         assert "AbCdEf" not in redacted
         assert "a1B2a1B2" not in redacted
         assert "hunter2secret" not in redacted
         assert "LEAK" not in redacted
+        assert "ASIAIOSFODNN7EXAMPLE" not in redacted
+        assert "glpat-Ab12" not in redacted
+        assert "H3bNnAuz" not in redacted
+
+    # ReDoS 방어: 비정상 장문 입력에서도 50ms 이내 완료
+    t_redos = time.perf_counter()
+    assert sanitize_summary("a" * 20000 + "key" * 100)
+    assert sanitize_summary("a_key_" * 600)
+    assert (time.perf_counter() - t_redos) < 0.1
 
     # 6) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
     app.state.activity_store.record = lambda _ev: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]
