@@ -594,17 +594,75 @@ def _apply_security_headers(response: Response) -> Response:
     return response
 
 
+def _render_oidc_only_login_html(
+    *,
+    provider_name: str,
+    signed_in_email: str | None = None,
+    expires_at: str | None = None,
+) -> str:
+    esc_provider = html.escape(provider_name)
+    if signed_in_email:
+        esc_email = html.escape(signed_in_email)
+        esc_exp = html.escape(expires_at or "")
+        body = (
+            f'<p class="notice strong">Signed in as {esc_email} via {esc_provider}.</p>'
+            f'<p class="hint">Session expires: {esc_exp}</p>'
+            '<div class="actions">'
+            f'<a class="btn-link" href="/auth/oidc/login?purpose=token">Issue New MCP Token ({esc_provider})</a>'
+            '</div>'
+        )
+    else:
+        body = (
+            '<p class="lead">Sign in with your organization SSO to start a session or issue a personal MCP/API token.</p>'
+            '<div class="actions">'
+            f'<a class="btn-link" href="/auth/oidc/login">Sign in with {esc_provider}</a>'
+            f'<a class="btn-link secondary" href="/auth/oidc/login?purpose=token">Sign in &amp; Issue MCP Token</a>'
+            '</div>'
+        )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>KnowGate SSO Login</title>
+<link rel="stylesheet" href="/auth/oidc/style.css">
+</head>
+<body>
+<main>
+  <h1>KnowGate SSO</h1>
+  {body}
+</main>
+</body>
+</html>
+"""
+
+
 def register_oidc_routes(
     app: FastAPI,
     oidc_service: OidcSsoService,
     *,
     register_verified: Callable[[str, Any], bool] | None = None,
+    register_login_page: bool = False,
 ) -> None:
     """옵트인 OIDC/SSO 라우트(`/auth/oidc/login`, `/auth/oidc/callback`, `/auth/oidc/style.css`)를 등록한다."""
 
     @app.get("/auth/oidc/style.css", include_in_schema=False)
     def oidc_style() -> Response:
         return _apply_security_headers(Response(content=LOGIN_CSS, media_type="text/css; charset=utf-8"))
+
+    if register_login_page:
+        @app.get("/login", include_in_schema=False)
+        def oidc_only_login_page(request: Request) -> Response:
+            managed = oidc_service.auth_service.resolve_browser_session(
+                request.cookies.get(BROWSER_SESSION_COOKIE)
+            )
+            page_html = _render_oidc_only_login_html(
+                provider_name=oidc_service.provider_name,
+                signed_in_email=managed.email if managed is not None else None,
+                expires_at=managed.expires_at.isoformat() if managed is not None else None,
+            )
+            return _apply_security_headers(HTMLResponse(content=page_html, status_code=200))
 
     @app.get("/auth/oidc/login", include_in_schema=False)
     async def oidc_login(request: Request, purpose: str = "session", next: str = "/login") -> Response:

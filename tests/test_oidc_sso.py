@@ -190,6 +190,12 @@ def test_oidc_full_pkce_jwks_group_roles_token_and_security_rejections() -> None
 
     client = TestClient(app, base_url="https://knowgate.example.com")
 
+    # 0) OIDC 단독 모드(email auth 꺼짐)에서도 /login이 200으로 SSO 버튼을 렌더링한다
+    r_sso_page = client.get("/login")
+    assert r_sso_page.status_code == 200
+    assert "/auth/oidc/login" in r_sso_page.text
+    assert "Okta SSO" in r_sso_page.text
+
     # 1) 세션 로그인 플로우 + 오픈 리다이렉트 차단 확인
     r_login = client.get("/auth/oidc/login?next=https://evil.example/steal", follow_redirects=False)
     assert r_login.status_code == 302

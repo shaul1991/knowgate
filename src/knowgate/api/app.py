@@ -422,6 +422,7 @@ def create_app(
                     app,
                     oidc_service,
                     register_verified=member_store.register_verified if member_store is not None else None,
+                    register_login_page=(not cfg.knowgate_auth_email_enabled),
                 )
                 app.state.oidc_service = oidc_service
             except ValueError as exc:
