@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import date
 import json
 import logging
 import sys
@@ -9,10 +10,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from knowgate.auth.membership import MembershipSnapshot, require_workspace
-from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal
+from knowgate.auth.membership import MembershipSnapshot, access_roles_for, require_workspace
+from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal, SearchFilters
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import PersonalMemoryWriter, SaveMemoryInput
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
 from knowgate.tasks.jira_client import JiraClientError
@@ -86,7 +88,30 @@ _BASE_TOOLS_SPEC: list[dict[str, Any]] = [
                     "description": "AND scope matching context (e.g. {'env': 'prod', 'project': 'bigsmile-2026'})",
                     "default": {},
                 },
-                "workspace_id": {"type": "string", "default": "eng-ops"},
+                "workspace_id": {
+                    "type": "string",
+                    "default": "eng-ops",
+                    "description": "Workspace ID, or 'auto'/'all' for personal multi-workspace routing",
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional normalized tag filter (frontmatter tags/stack/domain/topics)",
+                },
+                "tag_match": {
+                    "type": "string",
+                    "enum": ["any", "all"],
+                    "default": "any",
+                    "description": "Match any or all provided tags",
+                },
+                "date_from": {
+                    "type": "string",
+                    "description": "Optional start date filter (YYYY-MM-DD)",
+                },
+                "date_to": {
+                    "type": "string",
+                    "description": "Optional end date filter (YYYY-MM-DD)",
+                },
             },
             "required": ["query"],
         },
@@ -165,6 +190,9 @@ class KnowGateMCPAdapter:
         capture_answer: Callable[[Principal, AskResponse], None] | None = None,
         resolve_skills: Callable[[Principal, SkillContext], dict[str, Any]] | None = None,
         task_hub: TaskHubService | None = None,
+        memory_writer: PersonalMemoryWriter | None = None,
+        personal_workspaces: list[str] | None = None,
+        allow_multi_workspace: bool = False,
     ) -> None:
         self.ask_service = ask_service
         self.capture_answer = capture_answer
@@ -174,6 +202,9 @@ class KnowGateMCPAdapter:
         self._tools_spec = build_tools_spec(self.defaults)
         self.resolve_skills = resolve_skills
         self.task_hub = task_hub
+        self.memory_writer = memory_writer
+        self.personal_workspaces = list(personal_workspaces or [self.defaults.workspace_id])
+        self.allow_multi_workspace = allow_multi_workspace
         if resolve_skills is not None:
             self._tools_spec.append({
                 "name": "get_knowgate_skills",
@@ -236,6 +267,15 @@ class KnowGateMCPAdapter:
                     "inputSchema": CompleteTaskInput.model_json_schema(),
                 },
             ])
+        if memory_writer is not None:
+            self._tools_spec.append({
+                "name": "save_memory",
+                "description": (
+                    "Record a curated note, decision, career log, or family/personal event into the personal second brain. "
+                    "Applies secret guard, optional Jev workspace/type classification, immediate RAG indexing, and optional GitHub SSoT write-through."
+                ),
+                "inputSchema": SaveMemoryInput.model_json_schema(),
+            })
 
     def handle_jsonrpc(
         self,
@@ -245,6 +285,7 @@ class KnowGateMCPAdapter:
         caller_tenant: str | None = None,
         *,
         caller_membership: MembershipSnapshot | None = None,
+        caller_allowed_workspaces: list[str] | None = None,
     ) -> dict[str, Any] | None:
         if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
             return {
@@ -320,7 +361,16 @@ class KnowGateMCPAdapter:
                         workspace_id = args.get("workspace_id", self.defaults.workspace_id)
                         if not isinstance(workspace_id, str):
                             raise ValueError("workspace_id must be a string")
+                        if workspace_id in ("auto", "all"):
+                            raise PermissionError("Multi-workspace routing requires explicit workspace membership")
                         args["roles"] = require_workspace(caller_membership, workspace_id)
+                if caller_allowed_workspaces is not None and tool_name in ("ask_knowgate", "list_knowgate_documents"):
+                    ws_req = args.get("workspace_id", self.defaults.workspace_id)
+                    if not isinstance(ws_req, str):
+                        raise ValueError("workspace_id must be a string")
+                    allow_special = tool_name == "ask_knowgate" and self.allow_multi_workspace
+                    if (not allow_special or ws_req not in ("auto", "all")) and ws_req not in caller_allowed_workspaces:
+                        raise PermissionError(f"Workspace '{ws_req}' access denied for this token")
                 if tool_name == "report_knowgate_wrong_answer":
                     # Unlike legacy demo query tools, reports never accept identity from arguments.
                     report_roles = caller_roles if caller_roles is not None else self.defaults.roles
@@ -360,17 +410,67 @@ class KnowGateMCPAdapter:
                             if not isinstance(ws, str):
                                 raise ValueError("workspace_id must be a string")
                             task_roles_list = require_workspace(caller_membership, ws)
+                            effective_task_allowed_ws: list[str] | None = (
+                                [ws] if (caller_allowed_workspaces is None or ws in caller_allowed_workspaces) else []
+                            )
+                        elif tool_name == "complete_task":
+                            worklog_ws = self.task_hub.worklog_workspace
+                            worklog_roles = access_roles_for(caller_membership, worklog_ws)
+                            can_access_worklog = bool(worklog_roles) and (
+                                caller_allowed_workspaces is None or worklog_ws in caller_allowed_workspaces
+                            )
+                            effective_task_allowed_ws = [worklog_ws] if can_access_worklog else []
+                            task_roles_list = worklog_roles if can_access_worklog else []
+                        else:
+                            effective_task_allowed_ws = caller_allowed_workspaces
                     else:
                         task_roles_list = list(caller_roles if caller_roles is not None else self.defaults.roles)
+                        effective_task_allowed_ws = caller_allowed_workspaces
+                    if (
+                        effective_task_allowed_ws is not None
+                        and tool_name == "get_task_context"
+                        and raw_args.get("include_knowledge", True)
+                    ):
+                        ws_check = raw_args.get("workspace_id") or self.defaults.workspace_id
+                        if not isinstance(ws_check, str):
+                            raise ValueError("workspace_id must be a string")
+                        if ws_check not in effective_task_allowed_ws:
+                            raise PermissionError(f"Workspace '{ws_check}' access denied for this token")
                     principal = Principal(
                         user_id=caller_user if caller_user is not None else self.defaults.user_id,
                         roles=task_roles_list,
                         tenant_id=effective_tenant,
                         workspace_id=self.defaults.workspace_id,
                     )
-                    result = self._dispatch_task_tool(tool_name, raw_args, principal)
+                    result = self._dispatch_task_tool(
+                        tool_name,
+                        raw_args,
+                        principal,
+                        caller_allowed_workspaces=effective_task_allowed_ws,
+                    )
+                elif self.memory_writer is not None and tool_name == "save_memory":
+                    effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
+                    if effective_tenant != self.defaults.tenant_id:
+                        raise PermissionError("Memory write access denied for this tenant")
+                    if caller_membership is not None:
+                        raise PermissionError("Memory write is not available in company membership mode")
+                    principal = Principal(
+                        user_id=caller_user if caller_user is not None else self.defaults.user_id,
+                        roles=list(caller_roles if caller_roles is not None else self.defaults.roles),
+                        tenant_id=effective_tenant,
+                        workspace_id=self.defaults.workspace_id,
+                    )
+                    result = self.memory_writer.save_memory(
+                        principal,
+                        SaveMemoryInput.model_validate(raw_args),
+                        scoped_workspaces=caller_allowed_workspaces,
+                    )
                 else:
-                    result = self._dispatch_tool(tool_name, args)
+                    result = self._dispatch_tool(
+                        tool_name,
+                        args,
+                        caller_allowed_workspaces=caller_allowed_workspaces,
+                    )
                 return self._ok(
                     req_id,
                     {
@@ -404,7 +504,14 @@ class KnowGateMCPAdapter:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def _dispatch_task_tool(self, name: str, raw_args: dict[str, Any], principal: Principal) -> dict[str, Any]:
+    def _dispatch_task_tool(
+        self,
+        name: str,
+        raw_args: dict[str, Any],
+        principal: Principal,
+        *,
+        caller_allowed_workspaces: list[str] | None = None,
+    ) -> dict[str, Any]:
         assert self.task_hub is not None
         try:
             if name == "list_tasks":
@@ -418,7 +525,11 @@ class KnowGateMCPAdapter:
             if name == "handoff_task":
                 return self.task_hub.handoff_task(principal, HandoffTaskInput.model_validate(raw_args))
             if name == "complete_task":
-                return self.task_hub.complete_task(principal, CompleteTaskInput.model_validate(raw_args))
+                return self.task_hub.complete_task(
+                    principal,
+                    CompleteTaskInput.model_validate(raw_args),
+                    allowed_workspaces=caller_allowed_workspaces,
+                )
         except LookupError as exc:
             raise ValueError(str(exc)) from None
         except JiraClientError as exc:
@@ -449,7 +560,13 @@ class KnowGateMCPAdapter:
             raise ValueError("Trace not found") from None
         return {"reported": True, "trace_id": str(trace_id)}
 
-    def _dispatch_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch_tool(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        caller_allowed_workspaces: list[str] | None = None,
+    ) -> dict[str, Any]:
         d = self.defaults
         tenant_id = str(args.get("tenant_id", d.tenant_id))
 
@@ -465,14 +582,66 @@ class KnowGateMCPAdapter:
             roles = args.get("roles", list(d.roles))
             if not isinstance(roles, list) or not all(isinstance(r, str) for r in roles):
                 raise ValueError("roles must be a list of strings")
+
+            raw_tags = args.get("tags")
+            parsed_tags: list[str] = []
+            if raw_tags is not None:
+                if not isinstance(raw_tags, list) or not all(isinstance(t, str) for t in raw_tags):
+                    raise ValueError("tags must be a list of strings")
+                parsed_tags = [t.strip().lower() for t in raw_tags if t.strip()]
+
+            tag_match = args.get("tag_match", "any")
+            if tag_match not in ("any", "all"):
+                raise ValueError("tag_match must be 'any' or 'all'")
+
+            def _opt_date(field_name: str) -> date | None:
+                raw_val = args.get(field_name)
+                if raw_val is None or raw_val == "":
+                    return None
+                if not isinstance(raw_val, str):
+                    raise ValueError(f"{field_name} must be a YYYY-MM-DD string")
+                try:
+                    return date.fromisoformat(raw_val.strip())
+                except ValueError:
+                    raise ValueError(f"{field_name} must be a valid YYYY-MM-DD date") from None
+
+            date_from = _opt_date("date_from")
+            date_to = _opt_date("date_to")
+
+            ws_id = str(args.get("workspace_id", d.workspace_id))
+            scoped_ws_list: list[str] = []
+            if ws_id in ("auto", "all"):
+                if not self.allow_multi_workspace:
+                    raise PermissionError("Multi-workspace routing is only enabled in personal profile")
+                base_ws = list(self.personal_workspaces)
+                if caller_allowed_workspaces is not None:
+                    base_ws = [w for w in base_ws if w in caller_allowed_workspaces]
+                    if not base_ws:
+                        raise PermissionError("Token has no authorized workspaces for search")
+                scoped_ws_list = base_ws
+
+            filters: SearchFilters | None = None
+            if parsed_tags or date_from is not None or date_to is not None or scoped_ws_list:
+                filters = SearchFilters(
+                    tags=parsed_tags,
+                    tag_match=tag_match,
+                    date_from=date_from,
+                    date_to=date_to,
+                    workspaces=scoped_ws_list,
+                )
+
             principal = Principal(
                 user_id=str(args.get("user_id", d.user_id)),
                 roles=roles,
                 tenant_id=tenant_id,
-                workspace_id=str(args.get("workspace_id", d.workspace_id)),
+                workspace_id=ws_id,
                 context=context,
             )
-            res = self.ask_service.ask(principal, query)
+            res = (
+                self.ask_service.ask(principal, query, filters=filters)
+                if filters is not None
+                else self.ask_service.ask(principal, query)
+            )
             if self.capture_answer is not None:
                 self.capture_answer(principal, res)
             return res.model_dump(mode="json")
@@ -517,6 +686,8 @@ class KnowGateMCPAdapter:
                 existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id
             ):
                 raise ValueError("Document not found")
+            if caller_allowed_workspaces is not None and existing.workspace_id not in caller_allowed_workspaces:
+                raise PermissionError(f"Workspace '{existing.workspace_id}' access denied for this token")
             updated = self.knowledge_service.verify_document(
                 doc_uuid, commit_sha=args.get("commit_sha")
             )
@@ -546,6 +717,7 @@ def run_stdio() -> None:
     caller_roles: list[str] | None = None
     caller_tenant: str | None = None
     caller_membership: MembershipSnapshot | None = None
+    caller_allowed_workspaces: list[str] | None = None
     issued_token: str | None = None  # 이메일 인증 발급 토큰이면 요청마다 다시 확인한다
     if str(cfg.knowgate_auth_mode).strip().lower() != "demo":
         tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
@@ -556,7 +728,17 @@ def run_stdio() -> None:
             caller_roles = [str(r) for r in bound.get("roles", [])]
             # 토큰에 tenant가 없으면 인스턴스 기본 tenant
             caller_tenant = str(bound.get("tenant_id") or cfg.knowgate_default_tenant)
+            if "allowed_workspaces" in bound and bound["allowed_workspaces"] is not None:
+                raw_ws = bound.get("allowed_workspaces")
+                caller_allowed_workspaces = (
+                    [str(w).strip() for w in raw_ws if isinstance(w, str) and w.strip()]
+                    if isinstance(raw_ws, list)
+                    else []
+                )
+            else:
+                caller_allowed_workspaces = None
         else:
+            caller_allowed_workspaces = None
             # 정적 토큰에 없으면 이메일 인증으로 발급한 개인 토큰을 확인한다(HTTP와 같은 경로, 기동 시 1회)
             identity = None
             if raw_tok and cfg.knowgate_auth_email_enabled:
@@ -646,6 +828,7 @@ def run_stdio() -> None:
             caller_roles=caller_roles,
             caller_tenant=caller_tenant,
             caller_membership=caller_membership,
+            caller_allowed_workspaces=caller_allowed_workspaces,
         )
         if resp is not None:
             sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")

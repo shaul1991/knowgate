@@ -11,6 +11,8 @@ service_role, BYPASSRLS 확인용 롤과 그 멤버 롤)을 만들고, 끝나면
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 import json
 import os
 import secrets
@@ -39,8 +41,10 @@ from knowgate.domain.models import (
     DocumentStatus,
     KnowledgeTier,
     Principal,
+    SearchFilters,
 )
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import PersonalMemoryWriter, SaveMemoryInput
 
 ADMIN_URL = os.getenv("KNOWGATE_LIVE_PG_ADMIN_URL", "")
 
@@ -66,7 +70,8 @@ def _apply(conn: psycopg.Connection[Any], name: str) -> None:
 
 
 def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
-    for name in ("001_init.sql", "002_supabase_hardening.sql", "001_init.sql", "002_supabase_hardening.sql"):
+    order = ("001_init.sql", "002_supabase_hardening.sql", "014_second_brain_search.sql")
+    for name in order + order:
         _apply(conn, name)
 
 
@@ -606,3 +611,167 @@ def test_purge_removes_only_archived_documents(live: LiveEnv, capsys: pytest.Cap
     assert (out["documents"], out["chunks"], out["dry_run"]) == (1, n_dep, False)
     assert _chunk_count(admin, deprecated) == 0
     assert _chunk_count(admin, active) > 0
+
+
+# ---------------------------------------------------------------------------
+# 6. 014_second_brain_search: pg_trgm, 태그/기간 필터, 다중 워크스페이스 RLS, 무손실 append
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("db_kind", ["plain", "supa"])
+def test_second_brain_live_pg_search_rls_and_lossless_append(live: LiveEnv, db_kind: str) -> None:
+    db = live.plain_db if db_kind == "plain" else live.supa_db
+    ws_main = f"sb-main-{uuid4().hex[:6]}"
+    ws_fam = f"sb-fam-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=1) as repo:
+        svc = _svc(repo)
+        embedder = DeterministicEmbeddingAdapter()
+        svc.ingest_document(
+            DocumentCreateRequest(
+                title="세컨드 브레인 검색",
+                content="PostgreSQL pg_trgm 하이브리드 검색 엔진 구축",
+                tier=KnowledgeTier.PERSONAL,
+                owner_id="shaul",
+                tags=["Career", "Postgres"],
+                effective_date=date(2026, 12, 15),
+                workspace_id=ws_main,
+                tenant_id="personal",
+                source_filename="career.md",
+            )
+        )
+        svc.ingest_document(
+            DocumentCreateRequest(
+                title="바다 해열제 기록",
+                content="바다 체온 38.5도 맥시부펜 복용",
+                tier=KnowledgeTier.PERSONAL,
+                owner_id="shaul",
+                tags=["family", "health"],
+                effective_date=date(2026, 12, 6),
+                workspace_id=ws_fam,
+                tenant_id="personal",
+                source_filename="med.md",
+            )
+        )
+
+        owner = Principal(user_id="shaul", roles=["owner"], tenant_id="personal", workspace_id=ws_main)
+        intruder = Principal(user_id="intruder", roles=["owner"], tenant_id="personal", workspace_id=ws_main)
+
+        # 1) 다중 워크스페이스 + 한국어 복합어 trigram 검색
+        multi = repo.hybrid_search(
+            owner,
+            "세컨드브레인",
+            embedder.embed("세컨드브레인"),
+            filters=SearchFilters(workspaces=[ws_main, ws_fam]),
+        )
+        assert any(h.document.workspace_id == ws_main and h.trigram_score > 0 for h in multi)
+
+        # 2) 다중 워크스페이스 조회 직후 단일 연결 풀 재사용 시 app.workspace_ids가 누출되지 않는다
+        single = repo.hybrid_search(owner, "맥시부펜", embedder.embed("맥시부펜"))
+        assert all(h.document.workspace_id == ws_main for h in single)
+
+        # 3) 태그(대소문자 무관 정규화) + 기간 필터
+        filtered_upper = repo.hybrid_search(
+            owner,
+            "검색",
+            embedder.embed("검색"),
+            filters=SearchFilters(workspaces=[ws_main, ws_fam], tags=["Career"]),
+        )
+        assert len(filtered_upper) == 1 and filtered_upper[0].document.workspace_id == ws_main
+
+        filtered = repo.hybrid_search(
+            owner,
+            "복용",
+            embedder.embed("복용"),
+            filters=SearchFilters(
+                workspaces=[ws_main, ws_fam],
+                tags=["family"],
+                date_from=date(2026, 12, 1),
+                date_to=date(2026, 12, 10),
+            ),
+        )
+        assert len(filtered) == 1 and filtered[0].document.workspace_id == ws_fam
+
+        # 4) 타 사용자 RLS 차단
+        assert (
+            repo.hybrid_search(
+                intruder,
+                "세컨드브레인",
+                embedder.embed("세컨드브레인"),
+                filters=SearchFilters(workspaces=[ws_main, ws_fam]),
+            )
+            == []
+        )
+
+        # 5) raw_content 무손실 append 검증
+        writer = PersonalMemoryWriter(svc, allowed_tenant="personal", allowed_workspaces=[ws_main, ws_fam])
+        writer.save_memory(
+            owner,
+            SaveMemoryInput(
+                title="가족 일지",
+                content="### 아침\n해열제 5ml",
+                workspace_id=ws_fam,
+                memory_type="event_log",
+                mode="append",
+                memory_key="fam-log",
+                effective_date="2026-12-14",
+                source_agent="muse",
+            ),
+        )
+        writer.save_memory(
+            owner,
+            SaveMemoryInput(
+                title="가족 일지",
+                content="정상 회복",
+                workspace_id=ws_fam,
+                memory_type="event_log",
+                mode="append",
+                memory_key="fam-log",
+                effective_date="2026-12-15",
+                source_agent="claude",
+            ),
+        )
+        active = [
+            d
+            for d in svc.list_documents("personal", ws_fam)
+            if d.source_type == "mcp_memory" and d.status == DocumentStatus.ACTIVE
+        ]
+        assert len(active) == 1
+        assert "## 2026-12-14 (muse)" in (active[0].raw_content or "")
+        assert "### 아침" in (active[0].raw_content or "")
+        assert "## 2026-12-15 (claude)" in (active[0].raw_content or "")
+
+    # 6) 다중 스레드 동시 append 시 pg_advisory_xact_lock으로 유실 0건 보장
+    ws_conc = f"sb-conc-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=6) as conc_repo:
+        conc_svc = _svc(conc_repo)
+        conc_writer = PersonalMemoryWriter(conc_svc, allowed_tenant="personal", allowed_workspaces=[ws_conc])
+        owner_conc = Principal(user_id="shaul", roles=["owner"], tenant_id="personal", workspace_id=ws_conc)
+
+        def _ap(tag: str) -> bool:
+            return bool(
+                conc_writer.save_memory(
+                    owner_conc,
+                    SaveMemoryInput(
+                        title="동시 로그",
+                        content=f"ENTRY-{tag}.",
+                        workspace_id=ws_conc,
+                        memory_type="event_log",
+                        mode="append",
+                        memory_key="conc-k",
+                        effective_date="2026-12-15",
+                    ),
+                )["saved"]
+            )
+
+        assert _ap("base") is True
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            assert all(ex.map(_ap, [str(i) for i in range(6)]))
+        assert _ap("final") is True
+
+        active_conc = [
+            d for d in conc_svc.list_documents("personal", ws_conc) if d.status == DocumentStatus.ACTIVE
+        ]
+        assert len(active_conc) == 1
+        body = active_conc[0].raw_content or ""
+        for k in ["base", "0", "1", "2", "3", "4", "5", "final"]:
+            assert f"ENTRY-{k}." in body

@@ -9,6 +9,7 @@ from knowgate.adapters.ai.gemini import GeminiChatAdapter, GeminiEmbeddingAdapte
 from knowgate.adapters.ai.jev_client import JevSystemOneClient
 from knowgate.adapters.ai.local_cli import AntigravityCLIChatAdapter, ClaudeCLIChatAdapter
 from knowgate.adapters.ai.openai_compat import OpenAICompatibleChatAdapter
+from knowgate.adapters.ai.reranker import GeminiRerankerAdapter
 from knowgate.config import Settings
 from knowgate.domain.ports import ChatModelPort, EmbeddingPort, RerankerPort
 
@@ -37,7 +38,13 @@ def build_ai_ports(cfg: Settings) -> tuple[EmbeddingPort, RerankerPort, ChatMode
         embedder = DeterministicEmbeddingAdapter(dim=cfg.gemini_embed_dim)
 
     # 2. Reranker Port
-    reranker: RerankerPort = DeterministicRerankerAdapter()
+    if cfg.knowgate_rerank_provider == "gemini" and cfg.gemini_api_key.strip():
+        reranker: RerankerPort = GeminiRerankerAdapter(
+            api_key=cfg.gemini_api_key,
+            model=cfg.gemini_chat_model,
+        )
+    else:
+        reranker = DeterministicRerankerAdapter()
 
     # 3. Chat LLM Port
     if cfg.knowgate_chat_provider == "gemini":

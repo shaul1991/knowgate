@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,9 @@ DEFAULT_SKIP_DIRS = frozenset(
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----")
 _H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
+_ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_WIKILINK_RE = re.compile(r"^\[\[(.+?)\]\]$")
+MAX_DOC_TAGS = 40
 
 
 class SyncFileResult(BaseModel):
@@ -122,6 +126,81 @@ def _extract_scope_labels(meta: dict[str, Any], default_scope: dict[str, str]) -
     return merged
 
 
+def _normalize_doc_tag(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, (dict, list, bool)):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    wiki = _WIKILINK_RE.match(text)
+    if wiki:
+        text = wiki.group(1).split("|", 1)[0].strip()
+    text = text.lstrip("#").strip().lower()
+    if not text or len(text) > 64:
+        return None
+    return text
+
+
+def _extract_doc_tags(meta: dict[str, Any]) -> list[str]:
+    """YAML frontmatter의 tags, stack, domain, topics, aliases, type, role을 정규화 태그 배열로 수집한다."""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        norm = _normalize_doc_tag(val)
+        if norm and norm not in seen and len(collected) < MAX_DOC_TAGS:
+            seen.add(norm)
+            collected.append(norm)
+
+    for key in ("tags", "stack", "domain", "topics", "aliases"):
+        raw = meta.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                _add(item)
+        elif isinstance(raw, str):
+            for part in raw.split(","):
+                _add(part)
+
+    for key in ("type", "role", "scope"):
+        raw = meta.get(key)
+        if isinstance(raw, str):
+            _add(raw)
+
+    return collected
+
+
+def _parse_date_value(raw: Any) -> date | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        m = _ISO_DATE_RE.search(raw.strip())
+        if m:
+            try:
+                return date.fromisoformat(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _extract_effective_date(meta: dict[str, Any], rel_posix: str) -> date | None:
+    for key in ("effective_date", "date", "updated"):
+        parsed = _parse_date_value(meta.get(key))
+        if parsed is not None:
+            return parsed
+    # 파일명·경로에 포함된 YYYY-MM-DD (예: personal/journal/2026-12-15.md, health/bada-2026-12-06.md)
+    m = _ISO_DATE_RE.search(rel_posix)
+    if m:
+        try:
+            return date.fromisoformat(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
 def _compute_sync_sha(
     *,
     title: str,
@@ -129,12 +208,15 @@ def _compute_sync_sha(
     owner_id: str,
     allowed_roles: list[str],
     scope_labels: dict[str, str],
+    tags: list[str] | None = None,
+    effective_date: date | None = None,
+    valid_until: date | None = None,
     status: DocumentStatus,
     doc_version: str,
     body: str,
     embedding_model: str = "",
 ) -> str:
-    # 임베딩 모델(공간)이 바뀌면 내용이 같아도 다시 임베딩하도록 판정 해시에 포함한다.
+    # 임베딩 모델(공간)과 메타데이터(태그·날짜)가 바뀌면 재색인하도록 판정 해시에 포함한다.
     payload = json.dumps(
         {
             "embedding_model": embedding_model,
@@ -143,6 +225,9 @@ def _compute_sync_sha(
             "owner_id": owner_id,
             "allowed_roles": sorted(allowed_roles),
             "scope_labels": dict(sorted(scope_labels.items())),
+            "tags": list(tags or []),
+            "effective_date": effective_date.isoformat() if effective_date else None,
+            "valid_until": valid_until.isoformat() if valid_until else None,
             "status": status.value,
             "doc_version": doc_version,
             "body": body,
@@ -305,6 +390,9 @@ def sync_markdown_folder(
             )
             continue
         doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
+        tags = _extract_doc_tags(meta)
+        effective_date = _extract_effective_date(meta, rel_posix)
+        valid_until = _parse_date_value(meta.get("valid_until"))
 
         status = DocumentStatus.ACTIVE
         if isinstance(meta.get("status"), str):
@@ -334,6 +422,9 @@ def sync_markdown_folder(
             owner_id=owner_id,
             allowed_roles=roles,
             scope_labels=scope_labels,
+            tags=tags,
+            effective_date=effective_date,
+            valid_until=valid_until,
             status=status,
             doc_version=doc_version,
             body=body,
@@ -373,8 +464,11 @@ def sync_markdown_folder(
                 owner_id=owner_id,
                 allowed_roles=roles,
                 scope_labels=scope_labels,
+                tags=tags,
                 status=status,
                 doc_version=doc_version,
+                effective_date=effective_date,
+                valid_until=valid_until,
                 workspace_id=workspace_id,
                 tenant_id=tenant_id,
                 source_type="local_sync",

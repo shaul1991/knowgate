@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
-from knowgate.domain.models import Principal
+from knowgate.domain.models import (
+    DocumentCreateRequest,
+    DocumentPatchRequest,
+    DocumentStatus,
+    KnowledgeTier,
+    Principal,
+)
 from knowgate.services.ask_service import AskService
+from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.tasks.jira_client import TaskTrackerPort
 from knowgate.tasks.models import (
     ClaimTaskInput,
@@ -94,6 +101,9 @@ class TaskHubService:
         state_store: TaskStateStore,
         ask_service: AskService | None = None,
         *,
+        knowledge_service: KnowledgeService | None = None,
+        record_to_knowledge: bool = True,
+        worklog_workspace: str = "main",
         default_project: str = "HUB",
         allowed_tenant: str | None = None,
         allowed_users: frozenset[str] | None = None,
@@ -101,6 +111,9 @@ class TaskHubService:
         self.tracker = tracker
         self.state_store = state_store
         self.ask_service = ask_service
+        self.knowledge_service = knowledge_service
+        self.record_to_knowledge = record_to_knowledge
+        self.worklog_workspace = worklog_workspace.strip() or "main"
         self.default_project = default_project.strip().upper() or "HUB"
         self.allowed_tenant = allowed_tenant.strip() if isinstance(allowed_tenant, str) and allowed_tenant.strip() else None
         self.allowed_users = frozenset(u.strip() for u in (allowed_users or ()) if u.strip())
@@ -269,7 +282,13 @@ class TaskHubService:
             "hub_state": _format_lease(state),
         }
 
-    def complete_task(self, principal: Principal, params: CompleteTaskInput) -> dict[str, Any]:
+    def complete_task(
+        self,
+        principal: Principal,
+        params: CompleteTaskInput,
+        *,
+        allowed_workspaces: list[str] | None = None,
+    ) -> dict[str, Any]:
         self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
         state = self.state_store.complete(
@@ -311,6 +330,22 @@ class TaskHubService:
         self.tracker.add_comment(issue.key, "\n".join(lines))
         new_status = self.tracker.transition_issue(issue.key, _DONE_STATUSES)
 
+        knowledge_indexed = False
+        knowledge_document_id: str | None = None
+        can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
+        if self.knowledge_service is not None and self.record_to_knowledge and can_write_worklog:
+            try:
+                knowledge_document_id = self._index_completed_worklog(
+                    principal=principal,
+                    issue=issue,
+                    parent_area=parent_area,
+                    params=params,
+                    created_followups=created_followups,
+                )
+                knowledge_indexed = True
+            except Exception:
+                logger.warning("Failed to auto-index completed worklog for %s", issue.key)
+
         return {
             "completed": True,
             "task_key": issue.key,
@@ -318,4 +353,80 @@ class TaskHubService:
             "transitioned_to": new_status,
             "followups_created": created_followups,
             "hub_state": _format_lease(state),
+            "knowledge_indexed": knowledge_indexed,
+            "knowledge_document_id": knowledge_document_id,
         }
+
+    def _index_completed_worklog(
+        self,
+        *,
+        principal: Principal,
+        issue: TaskItem,
+        parent_area: str,
+        params: CompleteTaskInput,
+        created_followups: list[dict[str, Any]],
+    ) -> str:
+        assert self.knowledge_service is not None
+        today = date.today()
+        source_filename = f"worklog/{issue.key}.md"
+
+        body_lines = [
+            f"# {issue.key}: {issue.summary}",
+            "",
+            f"- 완료일: {today.isoformat()}",
+            f"- 영역: {parent_area}",
+        ]
+        if params.device or params.agent:
+            body_lines.append(f"- 수행 주체: {params.device or '-'} / {params.agent or '-'}")
+        if issue.url:
+            body_lines.append(f"- Jira: {issue.url}")
+        body_lines.extend(["", "## 요약", params.summary.strip()])
+        if params.artifacts:
+            body_lines.extend(["", "## 산출물", *(f"- {a}" for a in params.artifacts)])
+        if created_followups:
+            body_lines.extend(
+                ["", "## 후속 작업", *(f"- {f['key']}: {f['summary']}" for f in created_followups)]
+            )
+
+        tags: list[str] = ["worklog", parent_area.lower(), issue.key.lower()]
+        for lb in issue.labels:
+            norm = lb.strip().lower()
+            if norm and norm not in tags:
+                tags.append(norm)
+
+        prev_docs = [
+            d
+            for d in self.knowledge_service.list_documents(
+                tenant_id=principal.tenant_id,
+                workspace_id=self.worklog_workspace,
+            )
+            if d.source_type == "task_hub_worklog"
+            and d.source_filename == source_filename
+            and d.status == DocumentStatus.ACTIVE
+            and d.owner_id == principal.user_id
+        ]
+
+        saved_doc, _ = self.knowledge_service.ingest_document(
+            DocumentCreateRequest(
+                title=f"[Worklog] {issue.key}: {issue.summary}",
+                content="\n".join(body_lines),
+                tier=KnowledgeTier.PERSONAL,
+                owner_id=principal.user_id,
+                allowed_roles=list(principal.roles),
+                scope_labels={},
+                tags=tags,
+                status=DocumentStatus.ACTIVE,
+                doc_version=today.isoformat(),
+                effective_date=today,
+                source_type="task_hub_worklog",
+                source_filename=source_filename,
+                workspace_id=self.worklog_workspace,
+                tenant_id=principal.tenant_id,
+            )
+        )
+        for old_doc in prev_docs:
+            self.knowledge_service.patch_document(
+                old_doc.id,
+                DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+            )
+        return str(saved_doc.id)
