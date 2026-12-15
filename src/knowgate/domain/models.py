@@ -177,6 +177,7 @@ class AskResponse(BaseModel):
     routed_workspaces: list[str] = Field(default_factory=list)
     applied_filters: dict[str, Any] = Field(default_factory=dict)
     knowledge_layers_used: list[str] = Field(default_factory=list)
+    context_layers_seen: list[str] = Field(default_factory=list)  # LLM 프롬프트 컨텍스트에 실제 투입된 모든 계층(미인용 포함)
     citations: list[Citation] = Field(default_factory=list)
     drift_warnings: list[str] = Field(default_factory=list)
     latency_ms: dict[str, float] = Field(default_factory=dict)

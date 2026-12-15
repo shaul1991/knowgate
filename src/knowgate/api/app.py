@@ -462,6 +462,69 @@ def create_app(
             skill_store=skill_store,
         )
 
+    # Opt-in Slack 챗봇 어댑터 (/integrations/slack/commands, /events — 미설정 시 404 fail-closed)
+    if cfg.knowgate_slack_bot_enabled:
+        slack_secret = cfg.knowgate_slack_signing_secret.get_secret_value().strip()
+        if not slack_secret:
+            logger.warning(
+                "Slack 봇이 활성화되었으나 KNOWGATE_SLACK_SIGNING_SECRET이 비어 있어 "
+                "/integrations/slack/* 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+        else:
+            try:
+                from knowgate.integrations.slack import SlackBotAdapter, register_slack_routes
+
+                slack_adapter = SlackBotAdapter(
+                    ask_service=ask_svc,
+                    signing_secret=slack_secret,
+                    tenant_id=default_tenant,
+                    workspace_id=cfg.knowgate_slack_workspace_id.strip() or default_workspace,
+                    bot_token=cfg.knowgate_slack_bot_token.get_secret_value().strip(),
+                    api_base_url=cfg.knowgate_slack_api_base_url,
+                    user_roles_json=cfg.knowgate_slack_user_roles_json,
+                    default_roles=cfg.knowgate_slack_default_roles,
+                )
+                register_slack_routes(app, slack_adapter)
+                app.state.slack_adapter = slack_adapter
+            except ValueError as exc:
+                logger.warning(
+                    "Slack 봇 설정이 유효하지 않아 /integrations/slack/* 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+
+    # Opt-in Microsoft Teams 챗봇 어댑터 (/integrations/teams/messages — 미설정 시 404 fail-closed)
+    if cfg.knowgate_teams_bot_enabled:
+        teams_app_id = cfg.knowgate_teams_app_id.strip()
+        if not teams_app_id:
+            logger.warning(
+                "Teams 봇이 활성화되었으나 KNOWGATE_TEAMS_APP_ID가 비어 있어 "
+                "/integrations/teams/messages 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+        else:
+            try:
+                from knowgate.integrations.teams import TeamsBotAdapter, TeamsTokenVerifier, register_teams_routes
+
+                teams_verifier = TeamsTokenVerifier(
+                    app_id=teams_app_id,
+                    jwks_url=cfg.knowgate_teams_jwks_url,
+                    issuer=cfg.knowgate_teams_issuer,
+                )
+                teams_adapter = TeamsBotAdapter(
+                    ask_service=ask_svc,
+                    verifier=teams_verifier,
+                    tenant_id=default_tenant,
+                    workspace_id=cfg.knowgate_teams_workspace_id.strip() or default_workspace,
+                    user_roles_json=cfg.knowgate_teams_user_roles_json,
+                    default_roles=cfg.knowgate_teams_default_roles,
+                )
+                register_teams_routes(app, teams_adapter)
+                app.state.teams_adapter = teams_adapter
+            except ValueError as exc:
+                logger.warning(
+                    "Teams 봇 설정이 유효하지 않아 /integrations/teams/messages 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+
     @app.middleware("http")
     async def mcp_transport_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
         """MCP Streamable HTTP 전송 규격 검사(라우팅·본문 해석 전, 모든 메서드).
