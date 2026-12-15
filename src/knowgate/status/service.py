@@ -5,7 +5,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -311,7 +311,22 @@ class StatusService:
                     "last_updated_at": max((d.updated_at for d in active), default=None).isoformat() if active else None,
                 }
             )
-        traces = [t for t in self.repo.list_traces(limit=200) if t.tenant_id == self.cfg.knowgate_default_tenant]
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+        raw_traces = getattr(self.repo, "_traces", None)
+        trace_iter = raw_traces.values() if isinstance(raw_traces, dict) else self.repo.list_traces(limit=10000)
+        traces = []
+        for t in trace_iter:
+            if t.tenant_id != self.cfg.knowgate_default_tenant:
+                continue
+            ts = t.created_at if t.created_at.tzinfo is not None else t.created_at.replace(tzinfo=timezone.utc)
+            if ts >= cutoff:
+                traces.append(t)
+        total_ms_vals = [
+            float(ms)
+            for t in traces
+            if isinstance((ms := (t.latency_breakdown or {}).get("total_ms")), (int, float)) and float(ms) > 0
+        ]
+        avg_total_ms = round(sum(total_ms_vals) / len(total_ms_vals), 1) if total_ms_vals else None
         return {
             "backend": "memory",
             "status": "ok",
@@ -324,7 +339,7 @@ class StatusService:
                 "total": len(traces),
                 "answered": sum(1 for t in traces if not t.abstained),
                 "abstained": sum(1 for t in traces if t.abstained),
-                "avg_total_ms": None,
+                "avg_total_ms": avg_total_ms,
             },
         }
 

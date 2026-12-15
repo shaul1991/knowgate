@@ -376,3 +376,45 @@ def test_status_gemini_reranker_probe_fails_truthfully_and_kid_cooldown() -> Non
     assert rr["status"] == "fail"
     assert "AIzaSyHiddenKey" not in rr["detail"]
     assert body["overall"] == "degraded"
+
+
+def test_status_memory_traces_24h_excludes_old_traces() -> None:
+    from datetime import datetime, timedelta, timezone
+    from knowgate.domain.models import QueryTrace
+
+    priv, jwk_pub = _make_rsa_keypair("kid-tr")
+    verifier = CloudflareAccessVerifier(
+        team_domain="shaul1991.cloudflareaccess.com",
+        aud="aud-tr",
+        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
+    )
+    app = create_app(_base_settings(knowgate_status_page_enabled=True), status_verifier=verifier)
+    now = datetime.now(timezone.utc)
+    app.state.repo.save_trace(
+        QueryTrace(
+            tenant_id="personal",
+            workspace_id="main",
+            user_id="shaul1991",
+            query_text="recent",
+            abstained=False,
+            latency_breakdown={"total_ms": 120.0},
+            created_at=now - timedelta(hours=1),
+        )
+    )
+    app.state.repo.save_trace(
+        QueryTrace(
+            tenant_id="personal",
+            workspace_id="main",
+            user_id="shaul1991",
+            query_text="stale",
+            abstained=True,
+            latency_breakdown={"total_ms": 999.0},
+            created_at=now - timedelta(hours=48),
+        )
+    )
+    tok = _sign_cf_jwt(priv, kid="kid-tr", email="shaul1991@gmail.com", aud="aud-tr")
+    resp = TestClient(app).get("/status/api", headers={"Cf-Access-Jwt-Assertion": tok})
+    assert resp.status_code == 200
+    tr = resp.json()["database"]["traces_24h"]
+    assert tr == {"total": 1, "answered": 1, "abstained": 0, "avg_total_ms": 120.0}
