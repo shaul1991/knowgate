@@ -108,18 +108,22 @@ class MarkdownFileConnector:
         buf: list[str] = []
         in_fence = False
         fence_char = ""
+        fence_len = 0
 
         for line in raw_content.splitlines():
             stripped = line.strip()
             fence_match = FENCE_RE.match(stripped)
             if fence_match:
                 marker = fence_match.group(1)
+                rest = stripped[len(marker) :].strip()
                 if not in_fence:
                     in_fence = True
                     fence_char = marker[0]
-                elif marker[0] == fence_char:
+                    fence_len = len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len and not rest:
                     in_fence = False
                     fence_char = ""
+                    fence_len = 0
                 buf.append(line)
                 continue
 

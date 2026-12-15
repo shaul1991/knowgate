@@ -1054,3 +1054,38 @@ def test_company_membership_complete_task_respects_workspace_grants() -> None:
     assert resp_ok is not None and resp_ok["result"]["isError"] is False
     assert json.loads(resp_ok["result"]["content"][0]["text"])["knowledge_indexed"] is True
     assert len(svc.list_documents("acme", "ws-private")) == 1
+
+
+def test_memory_key_auto_pins_existing_workspace_type_preserves_tags_and_blocks_nested_fence_heading() -> None:
+    # 1) 4-backtick 코드 블록 내부의 3-backtick과 # 주석이 헤딩으로 오인되지 않는다
+    embedder = DeterministicEmbeddingAdapter()
+    connector = MarkdownFileConnector()
+    doc = DocumentRecord(title="Fence", tier=KnowledgeTier.PERSONAL, owner_id="u", source_filename="f.md")
+    md = "# A\n````markdown\n```\n# not heading\n```\n````\n## B\n본문\n"
+    chunks = connector.parse_and_chunk(doc, md, embedder)
+    assert all("not heading" not in ch.section_path for ch in chunks)
+
+    # 2) memory_key + auto append 시 Jev 분류가 흔들려도 기존 문서에 누적되고 이전 태그도 보존된다
+    repo = InMemoryKnowledgeRepository()
+    svc = KnowledgeService(repo=repo, connector=connector, embedder=embedder, freshness=GitHashFreshnessAdapter())
+
+    class _ShiftingJev(KnowGateJevClassifier):
+        def __init__(self) -> None:
+            super().__init__(JevSystemOneClient(api_key=""), profile="personal")
+            self.seq = [("family", PersonalMemoryType.EVENT_LOG), ("main", PersonalMemoryType.SSOT)]
+
+        def classify_personal_document(self, *args: Any, **kwargs: Any) -> Any:
+            from knowgate.services.jev_classifier import PersonalDocumentClassification
+
+            ws, mt = self.seq.pop(0)
+            return PersonalDocumentClassification(workspace=ws, memory_type=mt, suggested_tags=[mt.value, ws], source="jev")
+
+    writer = PersonalMemoryWriter(svc, jev_classifier=_ShiftingJev(), allowed_tenant="personal", allowed_workspaces=["main", "family"])
+    p = Principal(user_id="u", roles=["owner"], tenant_id="personal", workspace_id="main")
+    r1 = writer.save_memory(p, SaveMemoryInput(title="일지", content="첫 항목", memory_key="bada-log", mode="append", tags=["health"]))
+    r2 = writer.save_memory(p, SaveMemoryInput(title="일지", content="둘째 항목", memory_key="bada-log", mode="append", tags=["fever"]))
+    assert r1["workspace_id"] == "family" and r1["memory_type"] == "event_log"
+    assert r2["workspace_id"] == "family" and r2["memory_type"] == "event_log"
+    assert r2["archived_previous"] == 1
+    assert "health" in r2["tags"] and "fever" in r2["tags"]
+    assert svc.list_documents("personal", "main") == []

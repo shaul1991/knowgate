@@ -105,7 +105,7 @@ class InMemoryKnowledgeRepository:
         owner_id: str,
         source_filename: str,
         archive_previous: bool,
-        builder: Callable[[str | None], tuple[DocumentRecord, list[ChunkRecord]]],
+        builder: Callable[[str | None, list[str]], tuple[DocumentRecord, list[ChunkRecord]]],
     ) -> tuple[DocumentRecord, int, int]:
         """동일 (tenant, workspace, owner, source_filename)에 대해 읽기·적재·아카이브를 원자적으로 직렬화한다."""
         with self._memory_lock:
@@ -124,7 +124,8 @@ class InMemoryKnowledgeRepository:
                 reverse=True,
             )
             prev_raw = existing_docs[0].raw_content if existing_docs else None
-            new_doc, new_chunks = builder(prev_raw)
+            prev_tags = list(existing_docs[0].tags) if existing_docs else []
+            new_doc, new_chunks = builder(prev_raw, prev_tags)
             self.save_document(new_doc, new_chunks)
             archived = 0
             if archive_previous:

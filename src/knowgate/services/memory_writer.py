@@ -305,8 +305,30 @@ class PersonalMemoryWriter:
                 "classification": jev_cls.model_dump(mode="json"),
             }
 
+        # memory_key가 지정된 append/upsert에서 workspace/memory_type이 auto이면
+        # 기존 활성 문서를 우선 찾아 고정해 Jev 분류 변동으로 중복 문서가 갈라지지 않도록 한다.
+        pinned_ws: str | None = None
+        pinned_type: str | None = None
+        if (
+            params.memory_key
+            and params.mode in ("upsert", "append")
+            and (params.workspace_id == "auto" or params.memory_type == "auto")
+        ):
+            pinned = self._find_existing_by_memory_key(
+                tenant_id=principal.tenant_id,
+                owner_id=principal.user_id,
+                memory_key=params.memory_key,
+                search_workspaces=(
+                    effective_allowed if params.workspace_id == "auto" else [params.workspace_id]
+                ),
+            )
+            if pinned is not None:
+                pinned_ws, pinned_type = pinned
+
         if params.workspace_id != "auto":
             target_ws = params.workspace_id
+        elif pinned_ws is not None and pinned_ws in effective_allowed:
+            target_ws = pinned_ws
         elif jev_cls is not None and jev_cls.workspace in effective_allowed:
             target_ws = jev_cls.workspace
         else:
@@ -314,29 +336,36 @@ class PersonalMemoryWriter:
 
         if params.memory_type != "auto":
             resolved_type = params.memory_type
+        elif pinned_type is not None:
+            resolved_type = pinned_type
         elif jev_cls is not None and jev_cls.memory_type != PersonalMemoryType.RAW_SKIP:
             resolved_type = jev_cls.memory_type.value
         else:
             resolved_type = "event_log"
 
-        merged_tags: list[str] = []
+        base_tags: list[str] = []
         seen_tags: set[str] = set()
-        for raw_tag in [*params.tags, resolved_type, *(jev_cls.suggested_tags if jev_cls else [])]:
+        for raw_tag in [*params.tags, resolved_type, target_ws, *(jev_cls.suggested_tags if jev_cls else [])]:
             t = raw_tag.strip().lower()
             if t and t not in seen_tags:
                 seen_tags.add(t)
-                merged_tags.append(t)
+                base_tags.append(t)
         if params.source_agent.strip():
             agent_tag = f"agent:{params.source_agent.strip().lower()}"
             if agent_tag not in seen_tags:
-                merged_tags.append(agent_tag)
+                seen_tags.add(agent_tag)
+                base_tags.append(agent_tag)
 
         canonical = _canonical_path(resolved_type, eff_date, params.title, params.memory_key, params.mode)
 
         # 3. 원자적 읽기 → 본문 결합 → 청킹/임베딩 → 저장 → 이전 버전 아카이브 (동시 append 유실 차단)
         final_body_holder: list[str] = []
+        final_tags_holder: list[str] = []
 
-        def _build_doc_and_chunks(prev_raw: str | None) -> tuple[DocumentRecord, list[ChunkRecord]]:
+        def _build_doc_and_chunks(
+            prev_raw: str | None,
+            prev_tags: list[str],
+        ) -> tuple[DocumentRecord, list[ChunkRecord]]:
             body = params.content.strip()
             if params.mode == "append":
                 agent_suffix = f" ({params.source_agent.strip()})" if params.source_agent.strip() else ""
@@ -345,8 +374,18 @@ class PersonalMemoryWriter:
                     body = f"{prev_raw.strip()}\n\n{entry}"
                 else:
                     body = entry
+            merged_tags = list(base_tags)
+            if params.mode == "append" and prev_tags:
+                seen = set(merged_tags)
+                for pt in prev_tags:
+                    norm = pt.strip().lower()
+                    if norm and norm not in seen and len(merged_tags) < 40:
+                        seen.add(norm)
+                        merged_tags.append(norm)
             final_body_holder.clear()
             final_body_holder.append(body)
+            final_tags_holder.clear()
+            final_tags_holder.extend(merged_tags)
             content_sha = "mcp-sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
             doc = DocumentRecord(
                 tenant_id=principal.tenant_id,
@@ -380,6 +419,7 @@ class PersonalMemoryWriter:
                 builder=_build_doc_and_chunks,
             )
             final_body = final_body_holder[0]
+            merged_tags = list(final_tags_holder)
         else:
             existing_docs = [
                 d
@@ -390,12 +430,14 @@ class PersonalMemoryWriter:
                 and d.owner_id == principal.user_id
             ]
             prev_raw = existing_docs[0].raw_content if existing_docs else None
+            prev_tags = list(existing_docs[0].tags) if existing_docs else []
             if params.mode == "append" and existing_docs and not (isinstance(prev_raw, str) and prev_raw.strip()):
                 prev_raw = self._reconstruct_existing_body(existing_docs[0].id)
-            doc_obj, chunks_obj = _build_doc_and_chunks(prev_raw)
+            doc_obj, chunks_obj = _build_doc_and_chunks(prev_raw, prev_tags)
             saved_doc = self.knowledge_service.repo.save_document(doc_obj, chunks_obj)
             chunk_count = len(chunks_obj)
             final_body = final_body_holder[0]
+            merged_tags = list(final_tags_holder)
             archived_previous = 0
             if params.mode in ("upsert", "append"):
                 for old_doc in existing_docs:
@@ -444,6 +486,40 @@ class PersonalMemoryWriter:
             "github_url": github_url,
             "classification": jev_cls.model_dump(mode="json") if jev_cls is not None else None,
         }
+
+    def _find_existing_by_memory_key(
+        self,
+        *,
+        tenant_id: str,
+        owner_id: str,
+        memory_key: str,
+        search_workspaces: list[str],
+    ) -> tuple[str, str | None] | None:
+        cleaned = memory_key.strip().lower().lstrip("/")
+        if ".." in cleaned.split("/") or not _SAFE_KEY_RE.match(cleaned):
+            raise ValueError("Invalid memory_key format")
+        stem = cleaned[:-3] if cleaned.endswith(".md") else cleaned
+        valid_types = ("ssot", "event_log", "career_note", "research")
+        if "/" in stem:
+            candidate_filenames = {f"mcp/{stem}.md": None}
+        else:
+            candidate_filenames = {f"mcp/{mt}/{stem}.md": mt for mt in valid_types}
+
+        matches: list[tuple[Any, str, str | None]] = []
+        for ws in search_workspaces:
+            for d in self.knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=ws):
+                if (
+                    d.source_type == "mcp_memory"
+                    and d.status == DocumentStatus.ACTIVE
+                    and d.owner_id == owner_id
+                    and d.source_filename in candidate_filenames
+                ):
+                    matches.append((d.updated_at, ws, candidate_filenames[d.source_filename]))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: item[0], reverse=True)
+        _, ws, mem_type = matches[0]
+        return ws, mem_type
 
     def _reconstruct_existing_body(self, doc_id: Any) -> str:
         """InMemory/Postgres 저장소에서 이전 mcp_memory 문서 본문을 복원한다."""
