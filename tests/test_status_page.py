@@ -418,3 +418,126 @@ def test_status_memory_traces_24h_excludes_old_traces() -> None:
     assert resp.status_code == 200
     tr = resp.json()["database"]["traces_24h"]
     assert tr == {"total": 1, "answered": 1, "abstained": 0, "avg_total_ms": 120.0}
+
+
+def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
+    priv, jwk_pub = _make_rsa_keypair("kid-act")
+    verifier = CloudflareAccessVerifier(
+        team_domain="shaul1991.cloudflareaccess.com",
+        aud="aud-act",
+        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
+    )
+
+    class _FakeTracker:
+        def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+            return []
+
+        def get_issue(self, key: str) -> TaskItem:
+            return TaskItem(key=key, summary="Activity tracking")
+
+        def create_issue(self, **kwargs: Any) -> TaskItem:
+            return TaskItem(key="HUB-26", summary=kwargs["summary"])
+
+        def transition_issue(self, key: str, target_names: tuple[str, ...]) -> str | None:
+            return target_names[0]
+
+        def add_comment(self, key: str, text: str) -> None:
+            return None
+
+    fake_hub = TaskHubService(
+        tracker=_FakeTracker(),
+        state_store=InMemoryTaskStateStore(),
+        allowed_tenant="personal",
+    )
+    app = create_app(
+        _base_settings(knowgate_status_page_enabled=True),
+        task_hub=fake_hub,
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    mcp_headers_m4 = {
+        "Authorization": "Bearer tok",
+        "X-KnowGate-Client": "macbook-m4/claude",
+        "CF-Connecting-IP": "203.0.113.10",
+    }
+
+    # 1) 미인증 요청은 401이며 활동 로그에 남지 않는다
+    assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 0, "method": "tools/list"}).status_code == 401
+
+    # 2) X-KnowGate-Client 헤더 포함 initialize + claim_task + save_memory(시크릿 본문 미노출)
+    r_init = client.post(
+        "/mcp",
+        headers=mcp_headers_m4,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code", "version": "2.1"}},
+        },
+    )
+    assert r_init.status_code == 200
+
+    r_claim = client.post(
+        "/mcp",
+        headers=mcp_headers_m4,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "claim_task",
+                "arguments": {"task_key": "HUB-26", "device": "macbook-m4", "agent": "claude", "lease_minutes": 30},
+            },
+        },
+    )
+    assert r_claim.status_code == 200
+
+    # 3) 헤더 없는 클라이언트에서 ask_knowgate(질의에 시크릿 포함 -> 마스킹)
+    r_ask = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer tok", "User-Agent": "codex-cli/1.0"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ask_knowgate",
+                "arguments": {"query": "키 sk-proj-SecretValue12345678901234567890 확인해줘", "workspace_id": "ops"},
+            },
+        },
+    )
+    assert r_ask.status_code == 200
+
+    # 4) /status/api에서 clients_7d, task_sessions, recent_events, recent_queries 확인
+    cf_tok = _sign_cf_jwt(priv, kid="kid-act", email="shaul1991@gmail.com", aud="aud-act")
+    st = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    assert st.status_code == 200
+    act = st.json()["activity"]
+
+    by_cid = {c["client_id"]: c for c in act["clients_7d"]}
+    assert "macbook-m4/claude" in by_cid
+    assert by_cid["macbook-m4/claude"]["labeled"] is True
+    assert by_cid["macbook-m4/claude"]["client_name"] == "claude-code"
+    assert by_cid["macbook-m4/claude"]["calls_24h"] == 2
+    assert by_cid["macbook-m4/claude"]["last_ip"] == "203.0.113.10"
+    assert "unlabeled:codex-cli/1.0" in by_cid
+    assert by_cid["unlabeled:codex-cli/1.0"]["labeled"] is False
+
+    assert len(act["task_sessions"]) == 1
+    assert act["task_sessions"][0]["task_key"] == "HUB-26"
+    assert act["task_sessions"][0]["active_lease"] is True
+    assert act["task_sessions"][0]["device"] == "macbook-m4"
+
+    assert len(act["recent_events"]) == 3
+    for ev in act["recent_events"]:
+        assert "sk-proj-SecretValue" not in ev["summary"]
+
+    assert len(act["recent_queries"]) == 1
+    assert "sk-proj-SecretValue" not in act["recent_queries"][0]["query_preview"]
+
+    # 5) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
+    app.state.activity_store.record = lambda _ev: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]
+    r_ok = client.post("/mcp", headers=mcp_headers_m4, json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+    assert r_ok.status_code == 200
+    assert "result" in r_ok.json()

@@ -28,6 +28,7 @@ from knowgate.domain.ports import (
     embed_for_query,
 )
 from knowgate.services.jev_classifier import KnowGateJevClassifier
+from knowgate.status.activity import McpActivityStore, sanitize_summary
 from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
@@ -75,6 +76,7 @@ class StatusService:
         memory_write_enabled: bool,
         github_sink_enabled: bool,
         personal_workspaces: list[str],
+        activity_store: McpActivityStore | None = None,
         live_cache_ttl: float = 5.0,
     ) -> None:
         self.cfg = cfg
@@ -88,6 +90,7 @@ class StatusService:
         self.memory_write_enabled = memory_write_enabled
         self.github_sink_enabled = github_sink_enabled
         self.personal_workspaces = list(personal_workspaces)
+        self.activity_store = activity_store
         self.live_cache_ttl = live_cache_ttl
         self._lock = threading.Lock()
         self._live_cache: tuple[float, dict[str, Any]] | None = None
@@ -163,6 +166,7 @@ class StatusService:
                 "tool_count": len(self.mcp_tools),
                 "tools": self.mcp_tools,
             },
+            "activity": self._collect_activity(),
         }
         if live and self.live_cache_ttl > 0:
             with self._lock:
@@ -547,3 +551,97 @@ class StatusService:
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
                 "detail": _safe_error(exc),
             }
+
+    def _collect_activity(self) -> dict[str, Any]:
+        tenant_id = self.cfg.knowgate_default_tenant
+        clients_7d: list[dict[str, Any]] = []
+        recent_events: list[dict[str, Any]] = []
+        if self.activity_store is not None:
+            try:
+                clients_7d = self.activity_store.summarize_clients(tenant_id, days=7, limit=30)
+                recent_events = self.activity_store.recent_events(tenant_id, limit=20)
+            except Exception as exc:
+                logger.warning("Status activity log query failed: %s", type(exc).__name__)
+
+        task_sessions: list[dict[str, Any]] = []
+        if self.task_hub is not None:
+            try:
+                now = datetime.now(timezone.utc)
+                for st in self.task_hub.state_store.list_recent_states(tenant_id, limit=12):
+                    lease = st.lease_until
+                    if lease is not None and lease.tzinfo is None:
+                        lease = lease.replace(tzinfo=timezone.utc)
+                    active_lease = bool(lease is not None and lease > now)
+                    task_sessions.append(
+                        {
+                            "task_key": st.task_key,
+                            "active_lease": active_lease,
+                            "device": st.claimed_by_device or "",
+                            "agent": st.claimed_by_agent or "",
+                            "lease_until": lease.isoformat() if lease is not None else None,
+                            "updated_at": st.updated_at.isoformat() if st.updated_at is not None else None,
+                            "summary_preview": sanitize_summary(st.handoff_summary, max_len=90),
+                        }
+                    )
+            except Exception as exc:
+                logger.warning("Status task_sessions query failed: %s", type(exc).__name__)
+
+        recent_queries: list[dict[str, Any]] = []
+        try:
+            if isinstance(self.repo, PostgresKnowledgeRepository):
+                with self.repo._connect() as conn, conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT created_at, workspace_id, query_text, abstained, abstain_reason,
+                               (latency_breakdown->>'total_ms')::double precision AS total_ms
+                        FROM query_traces
+                        WHERE tenant_id = %s
+                        ORDER BY created_at DESC
+                        LIMIT 10
+                        """,
+                        (tenant_id,),
+                    )
+                    for r in cur.fetchall():
+                        recent_queries.append(
+                            {
+                                "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+                                "workspace_id": str(r.get("workspace_id") or ""),
+                                "abstained": bool(r.get("abstained")),
+                                "abstain_reason": str(r.get("abstain_reason") or "") if r.get("abstain_reason") else None,
+                                "total_ms": round(float(r["total_ms"]), 1) if r.get("total_ms") is not None else None,
+                                "query_preview": sanitize_summary(r.get("query_text"), max_len=90),
+                            }
+                        )
+            else:
+                raw_traces = getattr(self.repo, "_traces", None)
+                trace_iter = list(raw_traces.values()) if isinstance(raw_traces, dict) else self.repo.list_traces(limit=50)
+                mine = [t for t in trace_iter if t.tenant_id == tenant_id]
+                mine.sort(
+                    key=lambda t: t.created_at if t.created_at.tzinfo is not None else t.created_at.replace(tzinfo=timezone.utc),
+                    reverse=True,
+                )
+                for t in mine[:10]:
+                    ms = (t.latency_breakdown or {}).get("total_ms")
+                    recent_queries.append(
+                        {
+                            "created_at": t.created_at.isoformat(),
+                            "workspace_id": t.workspace_id,
+                            "abstained": bool(t.abstained),
+                            "abstain_reason": (
+                                getattr(t.abstain_reason, "value", str(t.abstain_reason))
+                                if t.abstain_reason is not None
+                                else None
+                            ),
+                            "total_ms": round(float(ms), 1) if isinstance(ms, (int, float)) else None,
+                            "query_preview": sanitize_summary(t.query_text, max_len=90),
+                        }
+                    )
+        except Exception as exc:
+            logger.warning("Status recent_queries query failed: %s", type(exc).__name__)
+
+        return {
+            "clients_7d": clients_7d,
+            "recent_events": recent_events,
+            "task_sessions": task_sessions,
+            "recent_queries": recent_queries,
+        }

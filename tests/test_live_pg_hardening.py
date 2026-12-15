@@ -70,7 +70,13 @@ def _apply(conn: psycopg.Connection[Any], name: str) -> None:
 
 
 def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
-    order = ("001_init.sql", "002_supabase_hardening.sql", "014_second_brain_search.sql")
+    order = (
+        "001_init.sql",
+        "002_supabase_hardening.sql",
+        "013_task_hub.sql",
+        "014_second_brain_search.sql",
+        "015_mcp_activity.sql",
+    )
     for name in order + order:
         _apply(conn, name)
 
@@ -836,3 +842,58 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
         assert ws_entry["dated_docs"] == 1
         assert ws_entry["active_chunks"] >= 1
         assert db_sec["traces_24h"]["total"] >= 0
+
+        # 015_mcp_activity.sql + Forced RLS 테넌트 격리 + 013 task_hub_state 최근 세션 조회 검증
+        from knowgate.status.activity import McpActivityEvent, PostgresMcpActivityStore
+        from knowgate.tasks.store import PostgresTaskStateStore
+
+        act_store = PostgresMcpActivityStore(repo)
+        act_store.record(
+            McpActivityEvent(
+                tenant_id="personal",
+                user_id="shaul",
+                mcp_method="initialize",
+                client_label="macbook-m4/agy",
+                client_name="antigravity",
+                status="ok",
+                latency_ms=12.4,
+                client_ip="198.51.100.7",
+                summary="proto=2025-11-25",
+            )
+        )
+        act_store.record(
+            McpActivityEvent(
+                tenant_id="other-tenant",
+                user_id="other",
+                mcp_method="tools/call",
+                client_label="other-dev/claude",
+                tool_name="ask_knowgate",
+                status="ok",
+                latency_ms=50.0,
+            )
+        )
+        clients = act_store.summarize_clients("personal", days=7)
+        assert [c["client_id"] for c in clients] == ["macbook-m4/agy"]
+        assert clients[0]["calls_24h"] == 1
+        assert clients[0]["last_ip"] == "198.51.100.7"
+        assert act_store.recent_events("other-tenant")[0]["client_id"] == "other-dev/claude"
+        assert len(act_store.recent_events("personal")) == 1
+
+        task_store = PostgresTaskStateStore(repo)
+        task_store.claim(
+            tenant_id="personal",
+            task_key="HUB-26",
+            device="macbook-m4",
+            agent="agy",
+            user_id="shaul",
+            lease_minutes=30,
+        )
+        recent_tasks = task_store.list_recent_states("personal", limit=5)
+        assert len(recent_tasks) == 1
+        assert recent_tasks[0].task_key == "HUB-26"
+        assert task_store.list_recent_states("other-tenant", limit=5) == []
+
+        status_svc.activity_store = act_store
+        rep_with_act = status_svc.collect(live=False)
+        assert rep_with_act["activity"]["clients_7d"][0]["client_id"] == "macbook-m4/agy"
+        assert len(rep_with_act["activity"]["recent_events"]) == 1

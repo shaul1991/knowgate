@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import date
@@ -55,7 +56,19 @@ from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
 from knowgate.skills.store import CompanySkillStore
-from knowgate.status import CloudflareAccessVerifier, StatusService, register_status_routes
+from knowgate.status import (
+    CloudflareAccessVerifier,
+    InMemoryMcpActivityStore,
+    McpActivityEvent,
+    PostgresMcpActivityStore,
+    StatusService,
+    register_status_routes,
+)
+from knowgate.status.activity import (
+    extract_client_ip,
+    parse_mcp_payload_metadata,
+    sanitize_client_label,
+)
 from knowgate.status.cf_access import parse_allowed_emails
 from knowgate.tasks import (
     InMemoryTaskStateStore,
@@ -375,6 +388,12 @@ def create_app(
             register_verified=member_store.register_verified if member_store is not None else None,
         )
     app.state.auth_service = auth_service
+    activity_store = (
+        PostgresMcpActivityStore(repo)
+        if isinstance(repo, PostgresKnowledgeRepository)
+        else InMemoryMcpActivityStore()
+    )
+    app.state.activity_store = activity_store
     if cfg.knowgate_status_page_enabled and serve_http:
         effective_status_verifier = status_verifier
         if effective_status_verifier is None:
@@ -411,6 +430,7 @@ def create_app(
                 memory_write_enabled=(memory_writer_svc is not None),
                 github_sink_enabled=(memory_writer_svc is not None and memory_writer_svc.sink is not None),
                 personal_workspaces=personal_workspaces,
+                activity_store=activity_store,
             )
             register_status_routes(
                 app,
@@ -467,6 +487,7 @@ def create_app(
 
     @app.post("/mcp", response_model=None)
     def mcp_endpoint(
+        request: Request,
         payload: dict,
         authorization: str | None = Header(default=None),
         x_demo_user: str = Header(default=demo_user_default),
@@ -475,6 +496,7 @@ def create_app(
     ) -> dict | Response:
         user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         allowed_ws = _token_allowed_workspaces(authorization)
+        t0 = time.perf_counter()
         resp = mcp_adapter.handle_jsonrpc(
             payload,
             caller_user=user_id,
@@ -483,6 +505,36 @@ def create_app(
             caller_membership=membership,
             caller_allowed_workspaces=allowed_ws,
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        method, tool_name, ws_id, c_name, c_ver, summary = parse_mcp_payload_metadata(payload)
+        if method in ("initialize", "tools/call", "tools/list"):
+            is_err = isinstance(resp, dict) and (
+                "error" in resp
+                or (isinstance(resp.get("result"), dict) and bool(resp["result"].get("isError")))
+            )
+            try:
+                activity_store.record(
+                    McpActivityEvent(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        mcp_method=method,
+                        client_label=sanitize_client_label(request.headers.get("x-knowgate-client")),
+                        client_name=c_name,
+                        client_version=c_ver,
+                        tool_name=tool_name,
+                        workspace_id=ws_id,
+                        status="error" if is_err else "ok",
+                        latency_ms=elapsed_ms,
+                        client_ip=extract_client_ip(
+                            request.headers,
+                            request.client.host if request.client else None,
+                        ),
+                        user_agent=(request.headers.get("user-agent") or "")[:160],
+                        summary=summary,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("MCP activity log write failed: %s", type(exc).__name__)
         if resp is None:
             # JSON-RPC 2.0 Notification 규격: 알림에는 RPC 응답 본문을 반환하지 않음 (HTTP 202 Accepted)
             return Response(status_code=202)
