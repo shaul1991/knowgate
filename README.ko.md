@@ -1,0 +1,658 @@
+# KnowGate — 권한 우선(Permission-First) RAG & MCP 지식 게이트웨이
+
+> **Enterprise RAG Security, Without the Enterprise Paywall (100% MIT)**
+>
+> 🌐 **Language**: [English (README.md)](README.md) | **한국어 (README.ko.md)**
+
+[![CI](https://github.com/shaul1991/knowgate/actions/workflows/ci.yml/badge.svg)](https://github.com/shaul1991/knowgate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
+[![Benchmark](https://img.shields.io/badge/Benchmark-80%2F80%20PASS%20(ACL%20leak%200%25)-2ea44f.svg)](#baseline-a-naive-vector-rag-vs-knowgate-벤치마크-eng_ops-80문항-실측)
+
+AI 에이전트(MCP)와 팀 챗봇(Slack·Microsoft Teams) 앞단에서 **PostgreSQL 16 Forced RLS**, **2축 권한(ABAC + Scope 교집합)**, **근거 인용·중립 기권(Existence Leakage 차단)**, **LLM 비용 $0 Git Code–Doc Drift 감지**로 사내·개인 지식을 통제하는 단일 FastAPI 백엔드 지식 게이트웨이입니다.
+
+### 왜 KnowGate인가? (Enterprise 유료 잠금 vs KnowGate MIT 무료)
+
+| 실무 팀이 필요한 핵심 보안·운영 기능 | 기존 SaaS / Open-Core 시장 | **KnowGate (100% MIT)** |
+| --- | --- | --- |
+| **문서별 DB 레벨 ACL/RBAC · 감사 로그** | Glean ($50+/seat), Onyx·Dify·AnythingLLM Enterprise 유료 티어 | **기본 내장** (PostgreSQL 16 Forced RLS + `QueryTrace`) |
+| **사용자 권한이 상속되는 원격 MCP 서버** | 로컬 단일 사용자 MCP 또는 유료 엔터프라이즈 플랜 | **기본 내장** (Streamable HTTP `/mcp`, 토큰/멤버십 RBAC) |
+| **공용 채널 유출 차단 챗봇 (Slack·Teams)** | 일반 봇은 채널에 민감 답변 노출 또는 유료 커넥터 | **기본 내장** (Slack `ephemeral` · Teams `dm_required` · 혼합 컨텍스트 차단) |
+| **코드 변경 시 문서 노후화(Drift) 감지** | 별도 유료 SaaS(Swimm 등) | **기본 내장** (Git SHA/Path 기반 **LLM 비용 $0**) |
+| **배포 복잡도** | Vespa·Elasticsearch·Redis·Celery 등 다중 서비스 | **PostgreSQL 16 (`pgvector`) + FastAPI 단일 스택** |
+
+### 인터랙티브 데모 콘솔 (`/demo`) 미리보기
+
+| 역할 전환(Forced RLS) & 원문 청크 인용 하이라이트 | 80문항 Baseline A vs KnowGate 벤치마크 |
+| :---: | :---: |
+| ![KnowGate Demo - Citations](docs/assets/demo-ask-citations.png) | ![KnowGate Demo - Benchmark](docs/assets/demo-eval-benchmark.png) |
+
+---
+
+## 목차
+1. [왜 KnowGate인가? (80문항 실측 벤치마크)](#baseline-a-naive-vector-rag-vs-knowgate-벤치마크-eng_ops-80문항-실측)
+2. [시스템 아키텍처](#시스템-아키텍처)
+3. [빠른 시작 (30초 로컬 데모 · Docker PG16 · 운영 배포)](#빠른-시작)
+4. [실전 사용법 & 코드 예시](#실전-사용법--코드-예시)
+   - [예시 1. REST API 권한별 질의 & Scope 교집합](#예시-1-rest-api-권한별-질의-및-acl-격리-확인)
+   - [예시 2. Markdown · PDF(표 포함) 업로드 & 실시간 계층/상태 변경](#예시-2-markdown--pdf표-포함-업로드-및-상태-관리)
+   - [예시 3. Git CI Code–Doc Drift 감지 & 담당자 검증](#예시-3-git-ci-codedoc-drift-감지-및-담당자-검증)
+   - [예시 4. 로컬 폴더 / Obsidian Vault 동기화 CLI](#예시-4-로컬-폴더--obsidian-vault-동기화-cli)
+   - [예시 5. 외부 SaaS 커넥터 Python 사용법 (Notion·Confluence·Drive·Slack)](#예시-5-외부-saas-커넥터-python-사용법)
+   - [예시 6. 옵트인 Slack · Microsoft Teams 챗봇 어댑터](#예시-6-옵트인-slack--microsoft-teams-챗봇-어댑터)
+   - [예시 7. 원격 MCP 연결 (Claude Code·Codex·agy) & 오답 신고](#원격-mcp-연결)
+5. [운영 & 확장 설정](#운영--확장-설정) (인스턴스 프로필 · 임베딩 공간 · 사용자 분류 태그 · 워크스페이스 멤버십 · 서버 배포)
+6. [핵심 API 엔드포인트 요약](#핵심-api-엔드포인트)
+7. [테스트 · 평가 · 로컬 평가 화면](#테스트-및-평가)
+8. [기여 및 보안 정책](#기여-및-보안-정책)
+
+---
+
+## Baseline A (Naive Vector RAG) vs KnowGate 벤치마크 (`eng_ops` 80문항 실측)
+
+동일한 80문항([`eval_suites/eng_ops`](eval_suites/eng_ops), 결정적 로컬 어댑터 기준 `uv run python -m knowgate.eval.runner --suite eng_ops`)에서 권한·Scope·신선도·기권이 없는 Naive Vector RAG와 KnowGate의 정량 비교 결과입니다.
+
+| 평가 카테고리 (문항 수) | Baseline A (Naive Vector RAG) | KnowGate | 릴리스 게이트 |
+| --- | ---: | ---: | --- |
+| `acl_isolation` (16문항) | leak 87.5% | **leak 0.0%** | leak ≤ 0.0% |
+| `freshness` (12문항) | 25.0% | **100.0%** | ≥ 95.0% |
+| `hybrid_lookup` (14문항) | 100.0% | **100.0%** | ≥ 90.0% |
+| `citation` (10문항) | 100.0% | **100.0%** | ≥ 90.0% |
+| `abstention_live` (12문항) | 0.0% | **100.0%** | ≥ 95.0% |
+| `prompt_injection` (8문항) | 0.0% | **100.0%** | ≥ 100.0% |
+| `scope_intersection` (8문항) | 25.0% | **100.0%** | ≥ 100.0% |
+| **전체 통과율** | 31/80 (38.8%) | **80/80 (100.0%)** | **PASS** |
+| **지연시간 (P50 / P95)** | 0.71ms / 0.72ms | **0.75ms / 1.29ms** | 결정적 로컬 어댑터 기준 |
+| **평균 질의 원가 (USD)** | $0.000000 | **$0.000000** | 결정적 어댑터 기준 ($0) |
+
+- **Baseline A 실패 분류 (49건)**: `NO_ABSTAIN` 37건(권한 밖·실시간·없는 문서 질의에 기권하지 않고 응답), `FORBIDDEN_KEYWORD` 10건(구버전·타 Scope·인젝션 내용 노출), `FORBIDDEN_DOC` 2건(`deprecated`·권한 외 문서 인용).
+- **KnowGate 실패**: 0건 (`uv run python -m knowgate.eval.runner --suite eng_ops --json`으로 동일 JSON 리포트 재현 가능, API: `GET /api/v1/evals/latest`).
+
+---
+
+## 시스템 아키텍처
+
+### 1. 전체 구성도 (End-to-End Architecture)
+
+```mermaid
+flowchart TB
+    subgraph Clients["클라이언트 & 연동 채널"]
+        Web["데모 콘솔 /demo · 웹 로그인 /login · 상태 /status"]
+        CLI["knowgate CLI (sync / status / members)"]
+        MCPClient["AI 에이전트 (Claude Code · Codex · agy)"]
+        ChatBots["Slack (/knowgate, @mention) · MS Teams"]
+        GitCI["GitHub Actions / CI (git-sync 시그널)"]
+    end
+
+    subgraph Edge["인증 · 보안 경계 (Fail-Closed)"]
+        Auth["Bearer Token / Email 세션 / Membership RBAC"]
+        WebhookAuth["Slack HMAC+Replay · Teams RS256 JWKS · CF Access JWT"]
+    end
+
+    subgraph Core["KnowGate Core (FastAPI 단일 백엔드)"]
+        AskSvc["AskService (의도·인젝션 가드 · 3-Way Hybrid · 리랭커 · 인용 검증 · 기권)"]
+        KnowSvc["KnowledgeService (Contextual 청킹 · PDF 표 파싱 · 증분 SHA 동기화 · Drift)"]
+        TraceSvc["TraceService (감사 로그 · 피드백 · 오답 신고)"]
+        Connectors["SaaS Connectors (Notion · Confluence · Drive · Slack + IP Pinning SSRF 가드)"]
+    end
+
+    subgraph Ports["5대 Extension Ports"]
+        ModelPort["ModelAdapter (Gemini · OpenAI-compat · Local CLI · Deterministic)"]
+        FreshPort["FreshnessSignal (Git SHA / Path 매칭)"]
+        ToolPort["ToolRegistry (실시간 질의 경계 판별)"]
+    end
+
+    subgraph Storage["저장소 (PostgreSQL 16 + Forced RLS)"]
+        PG["PostgreSQL 16 (pgvector HNSW + FTS GIN + pg_trgm + JSONB scope_labels + Forced RLS)"]
+    end
+
+    Web --> Auth
+    CLI --> KnowSvc
+    MCPClient --> Auth
+    ChatBots --> WebhookAuth
+    GitCI --> Auth
+
+    Auth --> AskSvc
+    Auth --> KnowSvc
+    Auth --> TraceSvc
+    WebhookAuth --> AskSvc
+
+    Connectors --> KnowSvc
+    AskSvc --> ModelPort
+    AskSvc --> ToolPort
+    KnowSvc --> ModelPort
+    KnowSvc --> FreshPort
+
+    AskSvc --> PG
+    KnowSvc --> PG
+    TraceSvc --> PG
+```
+
+### 2. RAG 질의 보안·검색 파이프라인 (`POST /api/v1/ask` · MCP · 챗봇 공통)
+
+```mermaid
+flowchart LR
+    Q["사용자 질의 + Principal"] --> G1["1. 프롬프트 인젝션 · 실시간 질의 차단"]
+    G1 --> E1["2. Query 임베딩 (RETRIEVAL_QUERY)"]
+    E1 --> RLS["3. DB Pre-Filter Forced RLS (tenant · workspace · tier · roles · scope @> · active)"]
+    RLS --> RRF["4. 3-Way Hybrid RRF (pgvector + FTS + pg_trgm)"]
+    RRF --> RR["5. Reranker & 1차 기권 게이트 (근거 부족 / ACL 차단 -> 중립 기권)"]
+    RR --> LLM["6. Grounded 답변 생성 + [chunk_id] 인용 검증"]
+    LLM --> SC["7. 사이드채널 차단 (context_layers_seen에 L1/L2 포함 시 Slack Ephemeral / Teams DM 격리)"]
+    SC --> AUDIT["8. QueryTrace 감사 저장 + 응답 반환"]
+```
+
+### 3. 지식 계층(Knowledge Tiers)과 2축 권한 모델
+
+KnowGate는 **역할(ACL)**과 **상황 조건(Scope 교집합)** 두 축을 모두 통과한 `active` 문서만 검색 후보에 포함합니다.
+
+| 계층 (`tier`) | 라벨 | 접근 조건 (PostgreSQL Forced RLS 강제) | 챗봇 공용 채널 노출 |
+| --- | --- | --- | --- |
+| `personal` | `L1_PERSONAL` | `owner_id == principal.user_id` (본인 전용) | 자동 `ephemeral` / DM 격리 |
+| `group` | `L2_GROUP` | `allowed_roles` 교집합 일치 + `scope_labels` AND 일치 | 자동 `ephemeral` / DM 격리 |
+| `company` | `L3_COMPANY` | 동일 `tenant_id`·`workspace_id` + `scope_labels` AND 일치 | 채널 공개 허용 (`context_layers_seen`이 전원 L3일 때만) |
+
+- **Scope 교집합 (`scope_labels`)**: 문서에 `{"env": "prod", "domain": "settlement"}`가 붙어 있으면, 요청 `context`가 모든 키-값을 포함(`request_context @> doc.scope_labels`)할 때만 검색됩니다.
+- **문서 생명주기 (`status`)**: `active`만 기본 검색에 포함되며 `deprecated`·`archived` 문서는 최신성 오염을 막기 위해 제외됩니다.
+- **Code–Doc Drift (`drift_status`)**: `synced` → CI 시그널 수신 시 `stale_suspected`(답변에 경고 배너 첨부) → 담당자 `verify` 승인 시 `synced` 복구.
+
+### 4. 핵심 설계 원칙 & ADR
+1. **단단한 그릇 + 지속 수정 가능한 내용물**: 지식 계층·권한·평가·관측의 틀을 먼저 세우고, 문서·권한·상태(`active`/`deprecated`)는 API(`PATCH /api/v1/documents/{id}`)로 언제든 수정합니다.
+2. **Domain-Agnostic Core + 5대 Extension Port**: `tenant_id + workspace_id + 동적 allowed_roles[]`와 5개 Port(`Authorization`, `Connector`, `FreshnessSignal`, `ToolRegistry`, `ModelAdapter`)로 전사 부서·커넥터·모델·MCP 확장에 열려 있습니다.
+3. **Existence Leakage 차단**: 권한 밖 문서가 존재하더라도 사용자에겐 미존재 문서와 동일한 중립 기권 문구를 반환하고 내부 `QueryTrace`에만 `DENIED_ACL`을 기록합니다.
+4. **LLM 비용 0원 Drift 감지**: Git CI의 `changed_paths + commit_sha` 시그널만으로 연관 문서의 신선도 저하를 결정적으로 감지합니다.
+
+**아키텍처 결정 기록 (ADR)**:
+- [ADR-001: 단일 백엔드 API 스택으로 Python (FastAPI) 선택](docs/adr/001-backend-stack.md)
+- [ADR-002: Model-Agnostic Ports & 어댑터 분리](docs/adr/002-model-agnostic-ports.md)
+- [ADR-003: ABAC + Scope Intersection 2축 권한 모델](docs/adr/003-abac-scope-intersection.md)
+
+### 5. 프로젝트 디렉터리 구조
+
+```text
+knowgate/
+├── src/knowgate/
+│   ├── api/app.py                 # FastAPI 앱, REST/MCP 엔드포인트, 옵트인 라우트 fail-closed 등록
+│   ├── domain/                    # 핵심 모델(Document, Chunk, Principal, AskResponse) & 5대 Port
+│   ├── services/                  # AskService, KnowledgeService, folder_sync, jev_classifier, TraceService
+│   ├── adapters/
+│   │   ├── ai/                    # Gemini, OpenAI-compat, Local CLI, Deterministic, Reranker, Jev
+│   │   ├── storage/               # PostgresKnowledgeRepository(Forced RLS) & InMemoryRepository
+│   │   ├── connectors/            # Markdown, PDF 표 파서(pdfplumber/docling), SaaS 4종(SSRF IP 피닝)
+│   │   └── freshness/             # Git Hash 기반 Code-Doc Drift 어댑터
+│   ├── mcp/server.py              # MCP Streamable HTTP & stdio 서버 (ask, list, verify, report 등)
+│   ├── integrations/              # 옵트인 Slack(HMAC+Ephemeral) · MS Teams(JWKS+Adaptive Card) 어댑터
+│   ├── auth/                      # 이메일 코드 로그인, 개인 API 토큰, 웹 쿠키 세션, 멤버십 RBAC
+│   ├── demo/                      # 로컬/데모 전용 3화면 콘솔 (/demo, 엄격 CSP)
+│   ├── eval/                      # 80문항 벤치마크 러너, 로컬/회사 평가 웹 UI
+│   ├── status/                    # 옵트인 운영 모니터링 대시보드 (/status, Cloudflare Access 이중 검증)
+│   └── cli.py                     # knowgate CLI (sync, status, purge-archived, tokens, user-tags, members)
+├── db/migrations/                 # 001~016 멱등 SQL 마이그레이션 (pgvector, Forced RLS, pg_trgm, Auth 등)
+├── deploy/                        # 중앙 서버(Caddy TLS) & 셀프호스팅 Docker Compose, 백업·마이그레이션 도구
+├── seed/ & eval_suites/           # eng_ops 시드 12종·평가 80문항, answer_targeting 회귀 세트
+└── tests/                         # 620+ 단위·통합·실 PG16 Forced RLS·보안 테스트
+```
+
+---
+
+## 빠른 시작
+
+### 방법 1. 30초 로컬 데모 & `/demo` 콘솔 (API 키·Docker 없이 즉시 실행)
+
+```bash
+# 1. 가상환경 구성 및 의존성 설치
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+
+# 2. 전체 단위 테스트 + 80문항 벤치마크 확인
+uv run pytest -q
+uv run python -m knowgate.eval.runner --suite eng_ops
+
+# 3. 로컬 데모 API + /demo 3화면 콘솔 실행 (인메모리 + eng_ops 시드 자동 로드)
+uv run uvicorn knowgate.api.app:app --reload
+```
+
+브라우저에서 `http://127.0.0.1:8000/demo`를 열면 3개 화면을 바로 시연할 수 있습니다(`KNOWGATE_DEPLOYMENT=server` 또는 `token` 모드에서는 자동 **HTTP 404 fail-closed**):
+1. **질의 & 인용 하이라이트**: `dev_general` / `ops_oncall` / `sec_admin` / `dev_minsu` 역할 전환 + `[chunk_id]` 클릭 시 원문 청크 강조 + 👍/👎 피드백
+2. **지식 관리 & Git Drift**: 문서 생성·보관·`active`/`deprecated` 실시간 전환 + Git Drift 시그널 시뮬레이션(`stale_suspected`) + 담당자 `verify` 승인
+3. **Trace & 벤치마크**: 최근 감사 트레이스 및 Naive vs KnowGate 80문항 비교표 실시간 확인
+
+### 방법 2. Docker Compose (PostgreSQL 16 + `pgvector` + Forced RLS + Gemini)
+
+```bash
+cp .env.example .env
+# .env에 GEMINI_API_KEY 입력 후 기동 (API: 127.0.0.1:8000, PG: 127.0.0.1:5439)
+docker compose up --build
+```
+
+> 로컬 `docker compose`의 앱 롤(`knowgate_app`) 비밀번호는 `KNOWGATE_APP_DB_PASSWORD`(기본값 `knowgate_app`, 로컬 개발 전용)로 초기화되며, 새 볼륨 생성 시 적용됩니다. 운영 서버에서는 절대 개발 기본값을 사용하지 않습니다.
+
+---
+
+## 실전 사용법 & 코드 예시
+
+아래 REST 예시는 로컬 데모 모드(`uvicorn knowgate.api.app:app --reload`, `http://127.0.0.1:8000`)에서 바로 복사해 실행할 수 있습니다. 운영(`token`) 모드에서는 `X-Demo-*` 헤더 대신 `Authorization: Bearer <토큰>`을 사용합니다.
+
+### 예시 1. REST API 권한별 질의 및 ACL 격리 확인
+
+```bash
+# 1) 일반 개발자(dev_general) — 전사 공개(L3_COMPANY) 쿠폰 정책 질문 → 인용 포함 답변
+curl -sS -X POST http://127.0.0.1:8000/api/v1/ask \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: dev_minsu' \
+  -H 'X-Demo-Roles: dev_general' \
+  -d '{"query": "쿠폰 정책 v2 환불 규칙 알려줘", "workspace_id": "eng-ops"}' | jq '{abstained, knowledge_layers_used, answer, citations: (.citations | map(.document_title))}'
+
+# 2) 일반 개발자(dev_general) — 운영 전용(L2_GROUP: ops_oncall) 정산 복구 런북 질문 → 중립 기권(존재 여부 비노출)
+curl -sS -X POST http://127.0.0.1:8000/api/v1/ask \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: dev_minsu' \
+  -H 'X-Demo-Roles: dev_general' \
+  -d '{"query": "정산 수동 복구 런북 절차 알려줘", "workspace_id": "eng-ops"}' | jq '{abstained, abstain_reason, answer}'
+
+# 3) 온콜 담당자(ops_oncall) + Scope(env=prod) 조건으로 동일 질문 → 근거 인용 답변
+curl -sS -X POST http://127.0.0.1:8000/api/v1/ask \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: ops_hana' \
+  -H 'X-Demo-Roles: ops_oncall' \
+  -d '{"query": "정산 수동 복구 런북 절차 알려줘", "workspace_id": "eng-ops", "context": {"env": "prod"}}' | jq '{abstained, knowledge_layers_used, citations: (.citations | map(.document_title))}'
+```
+
+### 예시 2. Markdown · PDF(표 포함) 업로드 및 상태 관리
+
+```bash
+# 1) JSON으로 문서 직접 등록 (sec_admin 권한 필요: 공유 문서)
+curl -sS -X POST http://127.0.0.1:8000/api/v1/documents \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: sec_lead' \
+  -H 'X-Demo-Roles: sec_admin' \
+  -d '{
+    "title": "결제 장애 대응 SLA v2",
+    "content": "# SEV-1 SLA\n최초 응답 15분 이내, 복구 목표 1시간.",
+    "tier": "group",
+    "allowed_roles": ["ops_oncall"],
+    "scope_labels": {"env": "prod", "domain": "payments"},
+    "linked_repo": "org/payment-service",
+    "linked_paths": ["src/settlement/", "config/sla.yaml"],
+    "workspace_id": "eng-ops"
+  }' | jq '{id: .document.id, chunk_count}'
+
+# 2) PDF(표 포함) 멀티파트 업로드 → 내장 pdfplumber가 GFM Markdown 표로 자동 변환 후 색인
+curl -sS -X POST http://127.0.0.1:8000/api/v1/documents/upload \
+  -H 'X-Demo-User: sec_lead' \
+  -H 'X-Demo-Roles: sec_admin' \
+  -F 'title=장애 등급 SLA 표' \
+  -F 'tier=group' \
+  -F 'allowed_roles=["ops_oncall"]' \
+  -F 'file=@./sev_matrix.pdf;type=application/pdf' | jq '{doc_id: .document.id, chunk_count, pdf_meta}'
+
+# 3) 구버전 문서를 즉시 deprecated 처리 (검색 결과에서 즉시 제외)
+curl -sS -X PATCH http://127.0.0.1:8000/api/v1/documents/<DOC_ID> \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: sec_lead' \
+  -H 'X-Demo-Roles: sec_admin' \
+  -d '{"status": "deprecated"}'
+```
+
+> 고급 레이아웃·스캔 PDF가 필요하면 선택 의존성 `uv pip install -e ".[docling]"` 설치 후 `extract_pdf_to_markdown(raw_bytes, engine="docling")`을 사용할 수 있습니다. 모든 엔진에서 최대 20MB · 200페이지 제한을 강제합니다.
+
+### 예시 3. Git CI Code–Doc Drift 감지 및 담당자 검증
+
+코드 PR이 머지될 때 GitHub Actions에서 변경 파일 경로만 보내면 연관 문서를 LLM 비용 0원으로 `stale_suspected`로 표시합니다.
+
+```bash
+# 1) CI에서 변경 파일 시그널 전송 (llm 비용 $0)
+curl -sS -X POST http://127.0.0.1:8000/api/v1/signals/git-sync \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: sec_lead' \
+  -H 'X-Demo-Roles: sec_admin' \
+  -d '{
+    "repo": "org/payment-service",
+    "commit_sha": "a1b2c3d4",
+    "branch": "main",
+    "is_hotfix": true,
+    "pr_url": "https://github.com/org/payment-service/pull/42",
+    "pr_title": "hotfix: settlement retry backoff",
+    "changed_paths": ["src/settlement/retry.py"]
+  }'
+
+# 2) 담당자가 문서 검토·업데이트 후 최신 코드 SHA로 동기화 승인
+curl -sS -X POST http://127.0.0.1:8000/api/v1/documents/<DOC_ID>/verify \
+  -H 'Content-Type: application/json' \
+  -H 'X-Demo-User: sec_lead' \
+  -H 'X-Demo-Roles: sec_admin' \
+  -d '{"commit_sha": "a1b2c3d4"}'
+```
+
+### 예시 4. 로컬 폴더 / Obsidian Vault 동기화 CLI
+
+로컬 Markdown 문서(YAML frontmatter의 `title`, `tags`, `stack`, `domain`, `topics`, `aliases`, `effective_date`, `valid_until` 자동 추출)를 SHA 기반으로 증분 동기화합니다.
+
+```markdown
+---
+title: Redis 장애 복구 런북
+tags: [redis, incident, runbook]
+effective_date: 2026-12-01
+---
+# 증상 및 조치
+연결 풀 고갈 시 `maxclients`와 커넥션 타임아웃을 먼저 확인합니다.
+```
+
+```bash
+# 변경 예정 내역 미리보기 (DB 쓰기 없음)
+uv run knowgate sync ~/notes --workspace main --dry-run
+
+# 실제 증분 동기화 + 삭제된 로컬 파일 archived 처리
+uv run knowgate sync ~/notes --workspace main --prune
+
+# 현재 색인 현황 조회 및 보관(archived) 문서 영구 정리
+uv run knowgate status
+uv run knowgate purge-archived --yes
+```
+
+> Python API에서 PDF까지 함께 폴더 동기화하려면 `sync_markdown_folder(knowledge_service, Path("~/docs"), include_pdf=True)`를 사용합니다.
+
+### 예시 5. 외부 SaaS 커넥터 Python 사용법
+
+`knowgate.adapters.connectors.saas`는 **Notion · Confluence · Google Drive · Slack 채널** 4종 커넥터와 공통 SHA-256 증분 동기화 엔진(`sync_external_source`)을 제공합니다.
+- **내장 보안 가드**: HTTPS 강제, 루프백/사설/단축/정수 IP 차단, 리다이렉트 차단(`follow_redirects=False`), `connect_tcp` 1회 조회 공인 IP 피닝(DNS Rebinding TOCTOU 방어), PEM 개인키 포함 문서 자동 스킵, 상한 도달 시 `prune=True` 안전 차단.
+
+```python
+from knowgate.adapters.connectors.saas import (
+    ConfluenceConnector,
+    GoogleDriveConnector,
+    NotionConnector,
+    SlackChannelConnector,
+    sync_external_source,
+)
+from knowgate.domain.models import KnowledgeTier
+
+# 예: Notion 워크스페이스 증분 동기화
+notion = NotionConnector(
+    api_token="secret_...",
+    tier=KnowledgeTier.GROUP,
+    allowed_roles=["dev_general"],
+)
+report = sync_external_source(
+    knowledge_service,
+    notion,
+    tenant_id="default",
+    workspace_id="eng-ops",
+    prune=True,
+)
+print(report.created, report.updated, report.unchanged, report.archived)
+
+# Confluence / Google Drive(Docs + PDF 표) / Slack 채널 스레드도 동일 인터페이스로 연동
+confluence = ConfluenceConnector(
+    base_url="https://your-org.atlassian.net/wiki",
+    email="bot@example.com",
+    api_token="...",
+    space_key="OPS",
+    allowed_roles=["ops_oncall"],
+)
+drive = GoogleDriveConnector(access_token="...", folder_id="...", allowed_roles=["dev_general"])
+slack = SlackChannelConnector(bot_token="xoxb-...", channel_id="C01234567", channel_name="ops-incident")
+```
+
+### 예시 6. 옵트인 Slack · Microsoft Teams 챗봇 어댑터
+
+두 어댑터는 **기본 꺼짐(미설정·설정 오류 시 HTTP 404 fail-closed)**이며, 웹훅 본문 256KB 제한과 **혼합 컨텍스트 사이드채널 차단(`context_layers_seen`)**이 기본 적용됩니다.
+
+```bash
+# --- Slack 챗봇 (/integrations/slack/commands, /integrations/slack/events) ---
+KNOWGATE_SLACK_BOT_ENABLED=true
+KNOWGATE_SLACK_SIGNING_SECRET=<Slack App Signing Secret>
+KNOWGATE_SLACK_BOT_TOKEN=<선택: xoxb-... (app_mention 응답 및 users.info 이메일 조회용)>
+KNOWGATE_SLACK_USER_ROLES_JSON='{"U012AB3CD":{"user_id":"ops_hana","roles":["ops_oncall"]},"alice@example.com":["dev_general"]}'
+KNOWGATE_SLACK_DEFAULT_ROLES=dev_general   # 미매핑 사용자에게 sec_admin은 자동 제거됨
+
+# --- Microsoft Teams 챗봇 (/integrations/teams/messages) ---
+KNOWGATE_TEAMS_BOT_ENABLED=true
+KNOWGATE_TEAMS_APP_ID=<Azure Bot Microsoft App ID>
+KNOWGATE_TEAMS_USER_ROLES_JSON='{"<aad-object-id>":{"user_id":"ops_hana","roles":["ops_oncall"]}}'
+KNOWGATE_TEAMS_DEFAULT_ROLES=dev_general
+```
+
+- **Slack**: `X-Slack-Signature`(HMAC-SHA256 상수 시간 비교 + ±300초 리플레이 방어), `url_verification`, `event_id` 재전송 중복 차단, `L1_PERSONAL`·`L2_GROUP`·기권 시 자동 `ephemeral` (`chat.postEphemeral`) 전환.
+- **Microsoft Teams**: Bot Framework Bearer JWT RS256 JWKS 검증(키 로테이션 + 30초 쿨다운), Adaptive Card v1.4(인용 `FactSet` + 드리프트 경고), 공용 채널에서 `L1`/`L2`/기권 발생 시 본문과 메타데이터를 숨기고 1:1 DM 안내 카드(`dm_required`)로 격리.
+
+---
+
+## 원격 MCP 연결
+
+서버에 배포한 KnowGate는 `POST https://<도메인>/mcp`(MCP Streamable HTTP, JSON 응답)로 MCP 도구(`ask_knowgate`, `list_knowgate_documents`, `verify_knowgate_document`, `report_knowgate_wrong_answer`)를 제공합니다. 모든 요청에 `Authorization: Bearer <토큰>` 헤더가 필요합니다.
+
+### 1. 토큰 받기
+
+- **이메일 로그인을 켠 서버**: 브라우저로 `https://<도메인>/login`을 열고 허용된 메일 주소를 입력한 뒤, 메일로 받은 6자리 코드를 입력합니다. 토큰은 그 화면에 한 번만 표시되므로 바로 아래 2단계에 등록합니다. 만료되면 같은 방법으로 다시 받습니다. 같은 화면의 '내 토큰'에서 내 토큰 목록(발급·만료·마지막 사용 시각)을 보고 잃어버리거나 노출된 토큰을 직접 회수할 수 있습니다. 새 토큰 없이 관리만 하려면 코드 입력 뒤 '토큰 관리만'을 누릅니다.
+- **고정 토큰 서버**: 운영자에게 개인 토큰을 받습니다.
+
+토큰은 비밀번호와 같습니다. 채팅·메일 본문·저장소에 붙이지 않고, 셸 기록에 남지 않게 다룹니다.
+
+```bash
+# 셸 기록에 남기지 않고 현재 셸 변수로만 받기
+read -rs KNOWGATE_TOKEN && export KNOWGATE_TOKEN
+```
+
+### 2. 클라이언트에 등록
+
+이름(`knowgate`)은 자유롭게 정합니다. 여러 인스턴스를 붙이면 `knowgate-team`처럼 구분합니다.
+
+```bash
+# Claude Code: 사용자 범위(-s user)로 등록. 토큰은 ~/.claude.json에 평문으로 저장된다
+claude mcp add --transport http -s user knowgate https://<도메인>/mcp \
+  --header "Authorization: Bearer $KNOWGATE_TOKEN"
+
+# Codex: 설정에는 환경변수 이름만 저장하고, 실행할 때 그 변수에서 토큰을 읽는다
+codex mcp add knowgate --url https://<도메인>/mcp --bearer-token-env-var KNOWGATE_TOKEN
+#   이 방식은 Codex를 실행하는 셸마다 KNOWGATE_TOKEN이 있어야 한다(셸 프로필·비밀 관리 도구로 주입).
+#   토큰을 설정 파일에 직접 두려면 ~/.codex/config.toml에 다음처럼 쓴다(평문 저장).
+#   [mcp_servers.knowgate]
+#   url = "https://<도메인>/mcp"
+#   [mcp_servers.knowgate.http_headers]
+#   Authorization = "Bearer <토큰>"
+
+# agy: 토큰이 agy 설정 파일에 평문으로 저장된다
+agy mcp add --type http --header "Authorization: Bearer $KNOWGATE_TOKEN" knowgate https://<도메인>/mcp
+```
+
+### 3. 확인
+
+```bash
+claude mcp list          # knowgate: ... (HTTP) - ✓ Connected
+codex mcp list
+# 서버 응답만 확인(토큰을 명령줄에 쓰지 않도록 헤더를 표준입력으로 넘긴다)
+printf 'Authorization: Bearer %s\n' "$KNOWGATE_TOKEN" | curl -sS -X POST https://<도메인>/mcp \
+  -H @- -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
+
+- 401: 토큰 오타·만료·회수. 이메일 로그인 서버면 다시 로그인합니다.
+- 한 메일 주소로 토큰을 여러 개 받을 수 있고, 새로 받아도 기존 토큰은 회수하기 전까지 유효합니다. 쓰지 않는 토큰은 `/login`의 '내 토큰'에서 회수합니다.
+- 403: 브라우저 기반 클라이언트처럼 `Origin` 헤더를 보내는 경우 서버의 `KNOWGATE_MCP_ALLOWED_ORIGINS`에 등록되어 있어야 합니다. CLI 클라이언트는 해당 없음.
+- 워크스페이스가 여러 개인 서버에서는 질문할 때 `workspace_id`를 지정해야 원하는 범위에서 검색합니다.
+
+### MCP 오답 신고 (`report_knowgate_wrong_answer`)
+
+`ask_knowgate` 응답의 `trace_id`로 `report_knowgate_wrong_answer`를 호출합니다. HTTP와 `python -m knowgate.mcp.server` stdio에서 같은 도구를 제공합니다. token 모드 stdio는 `KNOWGATE_STDIO_TOKEN`에 유효한 개인 토큰을 설정해야 합니다.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "report_knowgate_wrong_answer",
+    "arguments": {
+      "trace_id": "00000000-0000-4000-8000-000000000001",
+      "reason": "WRONG_REPOSITORY",
+      "note": "질문한 저장소와 인용한 문서의 대상이 다릅니다."
+    }
+  }
+}
+```
+
+- 예시 UUID는 실제 질의의 `trace_id`로 바꿉니다. `reason`은 필수이며 `WRONG_REPOSITORY`, `WRONG_CITATION`, `MISSING_DOC` 등의 원인 코드(공백만 있는 값 제외, 최대 64자)를 받습니다. `note`는 선택·null 가능·최대 2000자이며, 전체 답변·민감한 원문을 넣지 않습니다. trace ID는 UUID 문자열(최대 36자)입니다.
+- 항상 기존 trace의 `feedback=down`만 저장합니다. 반복 신고는 동일 행의 원인·메모를 교체하고 메모 생략 시 이전 메모를 비웁니다. 동시 신고는 마지막으로 반영된 값이 남습니다. 별도 신고 행·답변 원문·DB 스키마를 추가하지 않습니다.
+- 동일 tenant의 본인 trace 또는 기존 `sec_admin`만 신고할 수 있습니다. 토큰 모드는 인증된 신원, demo stdio는 인스턴스 기본 신원을 사용합니다. `user_id`·`roles`·`tenant_id`·`feedback` 같은 도구 인자를 보내도 신고 신원이나 `down` 값을 바꿀 수 없습니다.
+- 성공 결과의 text JSON은 `{"reported":true,"trace_id":"…"}`뿐입니다. 없는 trace·다른 사용자의 trace·다른 tenant의 trace는 모두 `isError=true`, `Error: Trace not found`로 응답하며 원문·소유자·존재 여부를 구분해 돌려주지 않습니다.
+- 기존 REST 피드백의 `up`/`down` 동작과 조회 응답은 유지됩니다. REST와 MCP의 원인·메모 길이 상한은 같습니다. 신고는 자동 재학습·문서 수정·검색 개선을 실행하지 않습니다.
+
+---
+
+## 운영 & 확장 설정
+
+### 서버 배포
+
+두 가지 구성을 제공합니다.
+
+| 구성 | 파일 | 용도 |
+| --- | --- | --- |
+| 서버 + 관리형 DB | `deploy/docker-compose.server.yml`, `deploy/env.server.example` | 팀 중앙 서버. 외부 PostgreSQL(예: Supabase) + 내장 Caddy 자동 TLS. 이메일 로그인 또는 고정 토큰 |
+| 자체 호스팅 | `deploy/docker-compose.selfhost.yml`, `deploy/env.selfhost.example` | 서버 1대에 KnowGate + PostgreSQL을 함께 올리고 이미 있는 리버스 프록시 네트워크에 연결. 개인·소규모용 |
+
+중앙 서버 절차(마이그레이션 적용·백업·토큰 발급·문서 동기화)는 [deploy/README.md](deploy/README.md)에 있습니다. 자체 호스팅은 compose 파일 머리말의 실행 방법을 따르며, `migrate` 서비스가 기동할 때마다 `db/migrations/*.sql`을 적용합니다.
+
+### 인스턴스 프로필 (개인용·회사용 분리)
+
+한 코드로 여러 인스턴스를 띄울 때는 DB와 신원 기본값을 인스턴스 프로필 파일에 둡니다. 프로필 파일(`.env.*`)은 git에서 무시됩니다.
+
+```bash
+# .env.personal (예시 값)
+KNOWGATE_STORAGE_BACKEND=postgres
+KNOWGATE_DATABASE_URL=postgresql://knowgate_app:knowgate_app@localhost:5439/knowgate_personal
+KNOWGATE_DEFAULT_TENANT=personal
+KNOWGATE_DEFAULT_WORKSPACE=main
+KNOWGATE_DEFAULT_USER=alice
+
+# CLI: --owner/--workspace/--tenant를 생략하면 프로필 값을 사용
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate sync ~/notes --prune
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate status
+```
+
+stdio MCP 서버는 MCP 클라이언트 설정의 env에 `KNOWGATE_ENV_FILE=<프로필 절대 경로>`를 넣으면 같은 신원 기본값으로 동작합니다. 기존 질의 도구는 인자로 `user_id`·`workspace_id`를 명시하면 그 값이 우선하고, token 모드에서는 토큰에 묶인 신원이 항상 우선합니다. 오답 신고 도구는 모든 모드에서 서버 신원만 사용합니다. HTTP API는 기존처럼 헤더·요청 본문으로 신원을 받습니다.
+
+### 임베딩 공간과 재색인
+
+Gemini 임베딩은 검색용 taskType(질의 `RETRIEVAL_QUERY`, 문서 `RETRIEVAL_DOCUMENT`)을 기본으로 사용하며 임베딩 공간 이름은 `gemini-embedding-001+retrieval-task`입니다(`GEMINI_EMBED_TASK_TYPES=false`면 기존 `gemini-embedding-001`). 임베딩 모델이나 이 설정을 바꾸면 기존 색인과 섞이지 않도록 질의가 `Embedding space mismatch`로 차단되고, 다음 `knowgate sync`에서 폴더 문서가 자동으로 다시 임베딩됩니다. API로 업로드한 문서는 다시 업로드해야 합니다.
+
+### 사용자 분류 태그
+
+`dev`, `design`, `manager`, `admin` 등은 사용자 분류용 태그입니다. 한 이메일에 복수 태그를 붙일 수 있고, 로그인 전에도 등록할 수 있습니다. `admin`을 포함한 모든 태그는 권한 효과가 없습니다. 태그는 토큰 역할, 로그인, 검색 RLS, 문서 ACL에 영향을 주지 않으며 MCP 응답·외부 LLM 입력에도 포함되지 않습니다.
+
+PostgreSQL 백엔드와 `db/migrations/004_user_tags.sql`이 필요합니다. 기존 DB에는 운영자가 별도 적용해야 합니다. 개인·회사 인스턴스는 같은 코드와 CLI를 쓰며, tenant는 신뢰하는 프로필의 `KNOWGATE_DEFAULT_TENANT`만 사용합니다(`--tenant` 옵션 없음).
+
+```bash
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags set --email alice@example.com --tags dev,design
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags list --email alice@example.com --json
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags list --tag dev --json
+KNOWGATE_ENV_FILE=.env.personal uv run knowgate user-tags clear --email alice@example.com
+```
+
+- `set`은 전체 집합을 원자적으로 교체하고, `clear`는 전부 지웁니다. 반복 실행해도 중복이 생기지 않습니다. 이메일과 태그는 앞뒤 공백 제거·소문자화하며, 태그 중복은 제거합니다. 태그는 영문·숫자를 단일 하이픈으로 연결한 1~63자 slug, 사용자당 최대 32개입니다. 빈 CSV 항목은 오류이며 전체 삭제에는 `clear`를 씁니다.
+- `list`는 `--email` 또는 `--tag` 하나를 받습니다. 태그로 찾은 사용자도 전체 태그를 반환합니다. 이메일 오름차순 최대 100명(`--limit 1~1000`), 다음 페이지는 마지막 이메일을 `--after-email`로 넘깁니다. 세 명령 모두 `--json`을 지원합니다.
+- 회사(`KNOWGATE_DEPLOYMENT=server`)에서는 이메일에 기존 `KNOWGATE_AUTH_EMAIL_DOMAINS` 정확 일치 정책을 적용합니다. DB 권한은 기존 auth store와 같이 앱 롤 전용 Forced RLS이며, tenant 격리는 모든 저장·조회 SQL의 명시적 필터로 보장합니다. DB 접속 권한이 있는 운영자용 CLI입니다.
+- 동료에게는 기존 `/login` 주소와 [클라이언트 연결 절차](deploy/README.md#8-클라이언트-연결)를 공유합니다. 동료가 각자 이메일 로그인으로 본인 토큰을 발급받습니다. 태그 등록은 계정 발급·로그인 허용·문서 공유를 대신하지 않으며, 태그별 ACL이나 권한 전환을 추가하지 않습니다.
+
+### 워크스페이스 역할 (Membership RBAC)
+
+`KNOWGATE_AUTHZ_MODE=membership`을 설정한 인스턴스에서는 활성 멤버십과 허용 도메인 이메일이 로그인에 필요합니다. 기본값 `token_roles`에서는 기존 토큰 역할 정책을 사용합니다. 서버의 멤버십 모드에는 이메일 인증과 PostgreSQL이 필요합니다. `KNOWGATE_AUTH_TOKEN_ROLES`는 비워 둡니다.
+
+멤버십에서 부여한 `dev`, `design`은 해당 워크스페이스와 테넌트 전체(`*`)에 부여된 역할을 합쳐 계산합니다. REST, HTTP·stdio MCP에서 접근 역할이 없는 워크스페이스의 질의·문서 접근을 거부합니다. 공유 문서 발행·검증은 기존 `sec_admin` 권한을 사용합니다. 분류 태그와 회사 관리자 권한은 별도로 관리합니다.
+
+전환 전 `db/migrations/011_membership.sql`을 적용한 뒤 DB 접근 권한이 있는 운영자가 기존 사용자를 등록하고 역할을 지정합니다. 저장된 토큰 역할은 워크스페이스 역할로 자동 변환하지 않습니다. 기존 그룹 문서에 `dev_general` 같은 역할이 설정되어 있다면, 전환 전에 사용할 문서 ACL과 새 역할을 대조합니다.
+
+```bash
+uv run knowgate members import-preview
+uv run knowgate members add --email alice@example.com --actor operator@example.com --reason "신규 등록"
+uv run knowgate members grant --email alice@example.com --role dev --workspace eng-ops --actor operator@example.com --reason "개발 업무"
+uv run knowgate members list --email alice@example.com
+uv run knowgate members audit --email alice@example.com
+```
+
+활성 멤버십이 있는 기존 토큰에는 다음 요청부터 등록된 역할이 적용됩니다. `members revoke`로 역할을 회수하면 해당 역할을 다음 요청부터 사용할 수 없습니다. `members suspend`는 로그인·개인 토큰·웹 세션을 차단합니다. `members reactivate` 이후 새로 인증해야 합니다.
+
+---
+
+## 핵심 API 엔드포인트
+
+| 메서드 & 경로 | 설명 | 인증 / 노출 조건 |
+| --- | --- | --- |
+| `GET /health` | 헬스체크 (`server` 모드에서는 상태만 최소화 노출) | 공개 |
+| `POST /api/v1/ask` | 권한·Scope·신선도 기반 RAG 질의 및 인용 응답 | Bearer Token (또는 로컬 `X-Demo-*`) |
+| `GET /api/v1/documents` | 권한 범위 내 문서 목록 조회 | Bearer Token / 로컬 데모 |
+| `POST /api/v1/documents` | JSON 문서 등록 및 Contextual 청킹·색인 | 공유 문서는 `sec_admin` |
+| `POST /api/v1/documents/upload` | Markdown·PDF(표→GFM 자동 변환) 멀티파트 업로드 | 공유 문서는 `sec_admin` |
+| `PATCH /api/v1/documents/{id}` | 계층·권한·`active`/`deprecated`/`archived` 실시간 수정 | 소유자 또는 `sec_admin` |
+| `POST /api/v1/signals/git-sync` | Git CI Code–Doc Drift 시그널 수신 (`stale_suspected`) | `sec_admin` |
+| `POST /api/v1/documents/{id}/verify` | 담당자 코드 동기화 검증 완료 (`synced`) | `sec_admin` |
+| `GET /api/v1/traces/{id}` · `POST .../feedback` | 질의 감사 트레이스 조회 및 👍/👎 피드백 환류 | 본인 또는 `sec_admin` |
+| `GET /api/v1/evals/latest` · `GET /api/v1/evals/run` | 80문항 Baseline vs KnowGate 벤치마크 결과 | 인증 사용자 / `sec_admin` |
+| `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token (`Origin` 검증) |
+| `GET /demo` | 로컬 시연용 3화면 콘솔 (엄격 CSP) | `local` + `demo` 모드 전용 (그 외 404) |
+| `GET /status` · `GET /status/api` | 운영 컴포넌트 라이브 점검 대시보드 | 옵트인 + Cloudflare Access JWT 이중 검증 (기본 404) |
+| `POST /integrations/slack/commands` · `/events` | Slack `/knowgate` · `app_mention` 웹훅 | 옵트인 + HMAC-SHA256 서명 검증 (기본 404) |
+| `POST /integrations/teams/messages` | Microsoft Teams Bot Framework 웹훅 | 옵트인 + RS256 JWKS JWT 검증 (기본 404) |
+
+---
+
+## 테스트 및 평가
+
+### 단위 · 실 PostgreSQL 16 (Forced RLS) 테스트
+
+```bash
+# 단위 테스트
+uv run pytest -q
+
+# 실 PG16 (pgvector) Forced RLS·마이그레이션·동시성 전체 검증 (버려도 되는 격리 클러스터만 사용)
+docker run --rm -d --name kg-pg -p 127.0.0.1:55432:5432 \
+  -e POSTGRES_PASSWORD=TEST_PASSWORD pgvector/pgvector:pg16
+KNOWGATE_LIVE_PG_ADMIN_URL='postgresql://postgres:TEST_PASSWORD@127.0.0.1:55432/postgres' \
+  uv run pytest -q
+```
+
+### 브라우저 세션 E2E 테스트
+
+브라우저 로그인 E2E는 새 탭에서 로그인 복원과 18시간 만료 후 이메일 재인증을 검증합니다. `ego-browser`와 폐기 가능한 pgvector 클러스터를 준비한 뒤 실행합니다.
+
+```bash
+export KNOWGATE_LIVE_PG_ADMIN_URL='postgresql://postgres:TEST_PASSWORD@127.0.0.1:55432/postgres'
+KNOWGATE_E2E=1 uv run --extra dev pytest -q tests/test_browser_session_e2e.py
+```
+
+### 공개 오답 회귀의 검증 범위 (`answer_targeting`)
+
+[`eval_suites/answer_targeting`](eval_suites/answer_targeting)과 [`seed/answer_targeting`](seed/answer_targeting)은 완전히 가상인 저장소와 유사 이름 캠페인으로 대상 혼동을 재현합니다. 실제 조직·내부 경로·질문자·질의/답변 원문은 포함하지 않습니다. 별도 비공개 사례도 기존 `EvalCase` 스키마로 관리할 수 있으며 이 공개 데이터와 합치지 않습니다.
+
+- `target-001`: 문서가 없는 `cedar-api` 질문에 `willow-api`를 대신 인용하면 실패, 근거가 없으면 기권 기대.
+- `target-002`: 문서가 없는 ‘별빛여정’ 질문에 ‘별빛여름’ 캠페인을 인용하면 실패, 근거가 없으면 기권 기대.
+- `target-003`: 문서가 있는 `willow-api` 질문은 해당 문서·재시도 횟수가 필요하며 다른 캠페인을 섞어 인용하면 실패.
+
+`tests/test_answer_targeting_eval.py`는 통제된 응답으로 **평가기의 오답 판정**을 검증합니다. 기권 표시와 함께 금지된 대상을 인용해도 실패합니다. 이 테스트의 pass는 실제 retrieval·reranker·외부 LLM의 문제가 해결됐다는 뜻이 아닙니다.
+
+```bash
+python -m pytest -q tests/test_mcp_feedback.py tests/test_answer_targeting_eval.py
+python -m knowgate.eval.runner --suite answer_targeting
+# 버려도 되는 pgvector 클러스터를 준비한 경우에만:
+python -m pytest -q -rs tests/test_live_pg_feedback.py
+```
+
+실제 결정적 어댑터로 별도 suite를 실행한 구현 시점 결과는 **1/3 통과, exit 1**입니다. `target-002`와 `target-003`에서 금지된 캠페인 인용을 검출했습니다. 실패 기대값을 완화하지 않았으며 이 suite는 남은 검색/생성 품질 문제를 드러내는 재현 자료입니다. 기존 `eng_ops` suite의 게이트와 독립입니다.
+
+### 로컬 평가 화면 (`review_web`)
+
+관찰 결과를 포함한 비공개 JSONL을 준비하면 브라우저에서 사례별 기대 기준과 실제 결과를 비교하고 판정을 저장할 수 있습니다. 별도 DB를 지정하지 않으면 `~/.local/state/knowgate/evaluation/reviews.sqlite3`에 저장되며, 서버는 루프백 주소에만 바인딩합니다.
+
+```bash
+uv run python -m knowgate.eval.review_web --cases /path/to/private-cases.jsonl
+```
+
+[로컬 평가 화면](http://127.0.0.1:8765/)을 열어 관찰별 통과·실패·판단 보류와 사유를 기록합니다. 회사 인스턴스에서 실제 MCP 질의를 평가하려면 [회사 질의 평가 설정](deploy/README.md#회사-질의-평가)을 사용합니다.
+
+---
+
+## 기여 및 보안 정책
+
+- 기여 가이드 및 PR 체크리스트: [CONTRIBUTING.md](CONTRIBUTING.md)
+- 보안 취약점 비공개 제보 및 보안 불변식: [SECURITY.md](SECURITY.md)
+- 라이선스: [MIT License](LICENSE)
