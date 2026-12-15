@@ -151,6 +151,10 @@ class Settings(BaseSettings):
     knowgate_status_page_enabled: bool = False
     # 공급자/모델 → 입력·출력 100만 토큰당 USD. 미설정 시 비용은 미상이다.
     knowgate_usage_rates: dict[str, tuple[UsageRate, UsageRate]] = Field(default_factory=dict)
+    # 기기별 전용 수집 키의 SHA-256. 평문 키와 테넌트는 요청 본문에서 받지 않는다.
+    knowgate_orchestration_devices: dict[str, str] = Field(default_factory=dict)
+    # 일반 입력, 캐시 읽기, 캐시 쓰기, 출력 순 (USD/1M)
+    knowgate_orchestration_rates: dict[str, tuple[UsageRate, UsageRate, UsageRate, UsageRate]] = Field(default_factory=dict)
     knowgate_status_cf_access_team_domain: str = ""  # 예: example.cloudflareaccess.com
     knowgate_status_cf_access_aud: str = ""          # Cloudflare Access Application AUD 태그
     knowgate_status_allowed_emails: str = ""         # 쉼표 구분 허용 Google 이메일 목록

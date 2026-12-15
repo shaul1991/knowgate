@@ -348,8 +348,26 @@
       padding: 7px 10px;
       font-size: 13px;
     }
-    #usage-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 14px; }
-    #usage-summary strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    #usage-views[hidden] { display: none; }
+    #agent-view section { margin-top: 14px; scroll-margin-top: 72px; }
+    #agent-view .table-wrap { scrollbar-width: thin; scrollbar-color: #506084 var(--bg); }
+    #agent-view .table-wrap:focus-visible { outline: 2px solid #93c5fd; }
+    #agent-view .agent-scroll { display: none; }
+    @media (max-width: 960px) {
+      #agent-view .agent-scroll { display: block; }
+      #agent-view :is(th, td):first-child { position: sticky; left: 0; background: var(--panel); box-shadow: 1px 0 var(--border); }
+      #agent-view td:first-child { min-width: 116px; max-width: 125px; }
+    }
+    #agent-search { display: flex; flex-wrap: wrap; gap: 6px; }
+    #agent-search input { width: 125px; border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 6px; padding: 5px 8px; }
+    #agent-view .agent-link { background: none; border: none; color: #93c5fd; cursor: pointer; padding: 0; font-weight: bold; }
+    #agent-view .agent-link:hover { text-decoration: underline; }
+    #agent-view button:disabled { opacity: .55; cursor: default; }
+    #agent-view .result-success { color: #6ee7b7; }
+    #agent-view .result-failed, #agent-view .result-interrupted { color: #fda4af; }
+    #agent-view .meta { line-height: 1.45; }
+    #agent-metrics, #usage-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 14px; }
+    #agent-metrics strong, #usage-summary strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     #panel-usage td, #panel-usage th { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
     #panel-usage :is(td,th):first-child { text-align: left; }
     #panel-usage td:first-child { white-space: normal; min-width: 160px; overflow-wrap: anywhere; }
@@ -357,8 +375,8 @@
     .usage-detail td:first-child { padding-left: 24px; }
     .usage-bar { display: block; margin-top: 6px; height: 4px; background: #60a5fa; border-radius: 3px; }
     @media (max-width: 760px) {
-      #usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      #usage-summary strong { font-size: 17px; }
+      #agent-metrics, #usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #agent-metrics strong, #usage-summary strong { font-size: 17px; }
     }
   </style>
 </head>
@@ -523,27 +541,87 @@
 
     <div id="panel-usage" class="tab-panel" role="tabpanel" aria-labelledby="tab-usage" hidden>
       <div class="card-head">
-        <div class="card-title">모델별 사용량</div>
+        <div class="card-title" id="usage-heading">모델별 사용량</div>
+        <div id="usage-views" class="filter-bar" role="group" aria-label="사용량 출처" data-orchestration="off" hidden>
+          <button type="button" class="filter-btn" data-view="server" aria-pressed="true">KnowGate 호출</button>
+          <button type="button" class="filter-btn" data-view="agents" aria-pressed="false">에이전트 작업</button>
+        </div>
         <div class="filter-bar" role="group" aria-label="집계 기간" id="usage-window">
           <button type="button" class="filter-btn" data-window="24h" aria-pressed="true">최근 24시간</button>
           <button type="button" class="filter-btn" data-window="7d" aria-pressed="false">7일</button>
           <button type="button" class="filter-btn" data-window="30d" aria-pressed="false">30일</button>
         </div>
       </div>
-      <div id="usage-summary" class="grid"></div>
-      <div class="card">
-        <div id="usage-message" role="status"></div>
-        <div class="table-wrap" id="usage-table" hidden>
-          <table aria-label="모델별 토큰 사용량과 예상 비용">
-            <thead><tr>
-              <th>모델 / 공급자</th><th>호출</th><th>실패</th><th>토큰 집계</th>
-              <th>입력</th><th>출력</th><th>총 토큰</th><th>예상 비용 (USD)</th>
-            </tr></thead>
-            <tbody id="usage-body"></tbody>
-          </table>
+      <div id="server-view">
+        <div id="usage-summary" class="grid"></div>
+        <div class="card">
+          <div id="usage-message" role="status"></div>
+          <div class="table-wrap" id="usage-table" hidden>
+            <table aria-label="모델별 토큰 사용량과 예상 비용">
+              <thead><tr>
+                <th>모델 / 공급자</th><th>호출</th><th>실패</th><th>토큰 집계</th>
+                <th>입력</th><th>출력</th><th>총 토큰</th><th>예상 비용 (USD)</th>
+              </tr></thead>
+              <tbody id="usage-body"></tbody>
+            </table>
+          </div>
+          <div class="meta">KnowGate가 보낸 요청만 포함합니다. 토큰 수가 없는 호출은 합계에서 제외하며, 총 토큰은 공급자 보고값을 우선합니다.</div>
+          <div class="meta">예상 비용은 호출 당시 설정한 단가 기준입니다. 할인·무료 한도에 따라 청구액과 다를 수 있습니다.</div>
         </div>
-        <div class="meta">KnowGate가 보낸 요청만 포함합니다. 토큰 수가 없는 호출은 합계에서 제외하며, 총 토큰은 공급자 보고값을 우선합니다.</div>
-        <div class="meta">예상 비용은 호출 당시 설정한 단가 기준입니다. 할인·무료 한도에 따라 청구액과 다를 수 있습니다.</div>
+      </div>
+      <div id="agent-view" hidden>
+        <div class="card-head">
+          <div id="agent-groups" class="filter-bar" role="group" aria-label="비교 기준"></div>
+          <form id="agent-search">
+            <input type="search" aria-label="HUB 작업 키" placeholder="HUB 번호" maxlength="16" autocomplete="off">
+            <button class="filter-btn">조회</button>
+            <button class="filter-btn" type="reset">전체 작업</button>
+          </form>
+        </div>
+        <div role="status" id="agent-message"></div>
+        <div id="agent-report" hidden>
+          <div id="agent-metrics" class="grid"></div>
+          <section class="card">
+            <div class="card-title" id="agent-heading">작업별 비교</div>
+            <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
+            <div class="table-wrap" tabindex="0">
+              <table aria-label="에이전트 실행 비교">
+                <thead><tr>
+                  <th id="agent-dimension">작업</th><th>총 토큰<br>입력 / 출력 · 추론</th><th>캐시 적중률<br>읽기 / 쓰기</th>
+                  <th>산정 비용<br>산정 / 실행</th><th>시도 성공률<br>실패 / 중단</th>
+                  <th>최종 단계 성공률<br>성공 / 확정</th><th>재시도 토큰<br>재시도 비용</th>
+                  <th>실행 시간 합<br>경과 시간</th>
+                </tr></thead>
+                <tbody id="agent-summary"></tbody>
+              </table>
+            </div>
+            <div class="meta">캐시 읽기·쓰기는 입력에, 추론은 출력에 포함됩니다. — 는 기록이 없는 값입니다. 합계는 측정된 실행만 포함합니다.</div>
+            <div class="meta">비용은 CLI 추정값 또는 등록 단가로 계산합니다. 실제 청구액과 구독 한도 차감량은 별도입니다.</div>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title">실행 내역</div>
+              <div id="agent-paging">
+                <span id="agent-range" class="meta"></span>
+                <button class="filter-btn" id="agent-prev" type="button">이전</button>
+                <button class="filter-btn" id="agent-next" type="button">다음</button>
+              </div>
+            </div>
+            <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
+            <div class="table-wrap" tabindex="0">
+              <table aria-label="작업별 실행 내역">
+                <thead><tr>
+                  <th>작업 · 역할<br>단계 / 시도</th><th>실행 모델<br>추론 설정</th><th>결과<br>검수 판정</th>
+                  <th>총 토큰<br>산정 비용</th><th>입력<br>읽기 / 쓰기</th><th>출력<br>추론</th>
+                  <th>기기<br>도구</th><th>종료 시각<br>소요 시간</th>
+                </tr></thead>
+                <tbody id="agent-events"></tbody>
+              </table>
+            </div>
+            <div class="meta">연결된 기기의 실행만 표시합니다. 작업 성공률은 조회한 작업에서 각 단계의 마지막 시도가 모두 성공한 비율입니다. 상위 실행이나 결과가 누락된 작업은 제외합니다.</div>
+            <div class="meta">↳ 표시는 연결된 하위 실행입니다. 메인 턴의 성공은 정상 종료를 뜻합니다. 병렬 실행의 시간을 더한 값과 첫 시작부터 마지막 종료까지의 경과 시간은 다를 수 있습니다.</div>
+          </section>
+        </div>
       </div>
     </div>
 
@@ -1387,9 +1465,193 @@
       return node;
     }
 
+    const agentEl = id => document.getElementById("agent-" + id);
+    const agentDimensions = {task_key:"작업", model:"모델", role:"역할", effort:"추론 레벨", device:"기기", source:"도구"};
+    const agentPhases = {implementation:"구현", deployment:"배포", analysis:"분석", verification:"검증", review:"검수"};
+    const agentResults = {success:"성공", failed:"실패", interrupted:"중단", unknown:"미확인"};
+    const shown = value => !value || value === "unknown" ? "—" : value;
+    const percent = ratio => ratio == null ? "—" : (100 * ratio).toFixed(1) + "%";
+    const fraction = (a,b) => usageNumber(a) + " / " + usageNumber(b);
+    const successRate = (a,b) => percent(b ? a / b : null);
+    const duration = ms => {
+      if (ms == null) return "—";
+      if (ms < 1000) return ms + "ms";
+      const seconds = Math.round(ms / 1000);
+      return (seconds >= 3600 ? Math.floor(seconds / 3600) + "시간 " : "") +
+        (seconds >= 60 ? Math.floor(seconds % 3600 / 60) + "분 " : "") + seconds % 60 + "초";
+    };
+    const agentSearch = agentEl("search");
+    const agentInput = agentSearch.querySelector("input");
+    const viewSwitch = document.getElementById("usage-views");
+    let agentView = false, agentGroup = "task_key", agentTask = "", agentOffset = 0;
+
+    function viewUsage(agents) {
+      agentView = agents;
+      document.getElementById("server-view").hidden = agents;
+      agentEl("view").hidden = !agents;
+      document.getElementById("usage-heading").textContent = agents ? "오케스트레이션 사용량" : "모델별 사용량";
+      for (const b of viewSwitch.children) b.setAttribute("aria-pressed", String((b.dataset.view === "agents") === agents));
+    }
+
+    function filterAgents(task, group) {
+      agentOffset = 0;
+      agentTask = task;
+      agentInput.value = task;
+      agentGroup = group;
+      agentInput.setCustomValidity("");
+      for (const b of agentEl("groups").children) b.setAttribute("aria-pressed", String(b.dataset.group === group));
+      loadUsage();
+    }
+
+    function initAgentUsage() {
+      if (viewSwitch.dataset.orchestration !== "on") return;
+      viewSwitch.hidden = false;
+      for (const b of viewSwitch.children) b.addEventListener("click", () => {
+        viewUsage(b.dataset.view === "agents");
+        loadUsage();
+      });
+      for (const [key,label] of Object.entries(agentDimensions)) {
+        const b = usageNode(agentEl("groups"), "button", label, "filter-btn");
+        b.type = "button";
+        b.dataset.group = key;
+        b.setAttribute("aria-pressed", String(key === agentGroup));
+        b.addEventListener("click", () => filterAgents(agentTask, key));
+      }
+      agentSearch.addEventListener("submit", e => {
+        e.preventDefault();
+        let key = agentInput.value.trim().toUpperCase();
+        if (/^[0-9]+$/.test(key)) key = "HUB-" + key;
+        if (key && !/^HUB-[1-9][0-9]{0,11}$/.test(key)) {
+          agentInput.setCustomValidity("HUB-123 형태로 입력하세요.");
+          agentInput.reportValidity();
+          return;
+        }
+        filterAgents(key, key ? "role" : "task_key");
+      });
+      agentInput.addEventListener("input", () => agentInput.setCustomValidity(""));
+      agentSearch.addEventListener("reset", e => {
+        e.preventDefault();
+        agentInput.setCustomValidity("");
+        filterAgents("", "task_key");
+      });
+      for (const [id, delta] of [["prev",-50], ["next",50]]) agentEl(id).addEventListener("click", () => {
+        agentOffset = Math.max(0, agentOffset + delta);
+        loadUsage();
+      });
+      viewUsage(new URLSearchParams(location.search).get("view") === "agents");
+    }
+
+    function agentCell(row, value, detail) {
+      const cell = usageNode(row, "td", value);
+      if (detail) usageNode(cell, "div", detail, "meta");
+      return cell;
+    }
+
+    function taskLink(cell, task) {
+      const b = usageNode(cell, "button", task, "agent-link");
+      b.type = "button";
+      b.addEventListener("click", () => filterAgents(task, "role"));
+    }
+
+    function renderAgents(data) {
+      const t = data.totals, n = usageNumber;
+      const metrics = agentEl("metrics");
+      metrics.replaceChildren();
+      const cards = [
+        ["총 토큰", n(t.total_tokens), fraction(t.measured,t.runs) + "회 측정"],
+        ["캐시 적중률", percent(t.cache_ratio), n(t.cached_tokens) + " 읽기 · " + n(t.cache_known) + "회 기록"],
+        ["산정 비용", usageCost(t.cost_usd), fraction(t.priced,t.runs) + "회 산정"],
+        ["작업 성공률", successRate(t.task_success,t.task_known),
+          fraction(t.task_success,t.task_known) + "건 성공 · 미확정 " + (t.tasks-t.task_known) + "건"],
+        ["시도 성공률", successRate(t.success,t.known), fraction(t.success,t.known) + "회 성공 · 미확정 " + (t.runs-t.known) + "회"],
+        ["재시도 " + n(t.retries) + "회", n(t.retry_tokens), "토큰 · " + fraction(t.retry_measured,t.retries) + "회 측정"],
+        ["재시도 비용", usageCost(t.retry_cost_usd), fraction(t.retry_priced,t.retries) + "회 산정"],
+        ["실행 시간 합", duration(t.duration_ms), "경과 " + duration(t.elapsed_ms)]
+      ];
+      for (const [label, value, detail] of cards) {
+        const card = usageNode(metrics, "div", "", "card");
+        usageNode(card, "span", label, "meta");
+        usageNode(card, "strong", value);
+        usageNode(card, "span", detail, "meta");
+      }
+      const title = agentDimensions[data.group];
+      agentEl("heading").textContent = (data.task || "전체 작업") + " · " + title + "별 비교";
+      agentEl("dimension").textContent = title;
+      const groups = agentEl("summary");
+      groups.replaceChildren();
+      for (const g of data.groups) {
+        const row = usageNode(groups, "tr", "");
+        const cell = agentCell(row, data.group === "task_key" ? "" : shown(g.label));
+        if (data.group === "task_key") taskLink(cell, g.label);
+        usageNode(cell, "div", fraction(g.measured,g.runs) + "회 측정 · 재시도 " + g.retries, "meta");
+        if (g.total_tokens && t.total_tokens) {
+          const bar = usageNode(cell, "span", "", "usage-bar");
+          bar.style.width = 100 * g.total_tokens / t.total_tokens + "%";
+        }
+        const amount = agentCell(row, n(g.total_tokens), fraction(g.input_tokens,g.output_tokens));
+        usageNode(amount, "div", "추론 " + n(g.reasoning_tokens), "meta");
+        agentCell(row, percent(g.cache_ratio), fraction(g.cached_tokens,g.cache_write_tokens));
+        agentCell(row, usageCost(g.cost_usd), fraction(g.priced,g.runs));
+        agentCell(row, successRate(g.success,g.known), fraction(g.failed,g.interrupted));
+        agentCell(row, successRate(g.final_success,g.final_known), fraction(g.final_success,g.final_known));
+        const retry = agentCell(row, n(g.retry_tokens), usageCost(g.retry_cost_usd));
+        if (g.retries) usageNode(retry, "div", fraction(g.retry_priced,g.retries) + "회 산정", "meta");
+        agentCell(row, duration(g.duration_ms), duration(g.elapsed_ms));
+      }
+      const body = agentEl("events");
+      body.replaceChildren();
+      for (const r of data.events) {
+        const row = usageNode(body, "tr", "");
+        const cell = agentCell(row, "");
+        taskLink(cell, r.task_key);
+        cell.append((r.parent_id ? " ↳ " : " · ") + r.role);
+        usageNode(cell, "div", [agentPhases[r.phase], r.attempt + "차"].filter(Boolean).join(" · "), "meta");
+        const model = agentCell(row, shown(r.model), shown(r.effort));
+        if (r.requested_model !== "unknown") usageNode(model, "div", "요청 " + r.requested_model, "meta");
+        agentCell(row, agentResults[r.result], r.verdict).className = "result-" + r.result;
+        agentCell(row, n(r.total_tokens), usageCost(r.cost_usd));
+        agentCell(row, n(r.input_tokens), fraction(r.cached_tokens,r.cache_write_tokens));
+        agentCell(row, n(r.output_tokens), n(r.reasoning_tokens));
+        agentCell(row, r.device, r.source);
+        agentCell(row, new Date(r.ended_at).toLocaleString("ko-KR", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}), duration(r.duration_ms));
+      }
+      agentEl("range").textContent = (data.offset + 1) + "–" + (data.offset + data.events.length) + " / " + n(t.runs);
+      agentEl("prev").disabled = !data.offset;
+      agentEl("next").disabled = data.offset + data.events.length >= t.runs;
+    }
+
+    async function loadAgents(request) {
+      const message = agentEl("message"), report = agentEl("report");
+      report.hidden = true;
+      message.textContent = "실행 기록을 불러오는 중…";
+      const params = new URLSearchParams({window:usageWindow, group:agentGroup, offset:String(agentOffset)});
+      if (agentTask) params.set("task", agentTask);
+      try {
+        const res = await fetch("/status/api/orchestration?" + params, {cache:"no-store"});
+        if (!res.ok) throw new Error(String(res.status));
+        const data = await res.json();
+        if (request !== usageRequest) return;
+        if (!data.totals.runs) {
+          message.textContent = (agentTask || "선택 기간") + "에 연결된 실행 기록이 없습니다.";
+          return;
+        }
+        if (!data.events.length && agentOffset) {
+          agentOffset = 0;
+          return loadUsage();
+        }
+        renderAgents(data);
+        message.textContent = "";
+        report.hidden = false;
+      } catch (e) {
+        if (request === usageRequest) message.textContent = e.message === "413" ?
+          "기간을 줄이거나 HUB 번호로 조회하세요." : "실행 기록 조회 실패. 새로고침으로 다시 시도하세요.";
+      }
+    }
+
     async function loadUsage() {
       if (document.getElementById("panel-usage").hidden) return;
       const request = ++usageRequest;
+      if (agentView) return loadAgents(request);
       const summary = document.getElementById("usage-summary");
       const body = document.getElementById("usage-body");
       const table = document.getElementById("usage-table");
@@ -1449,11 +1711,13 @@
 
     const usageButtons = document.querySelectorAll("#usage-window button");
     for (const button of usageButtons) button.addEventListener("click", () => {
+      agentOffset = 0;
       usageWindow = button.dataset.window;
       for (const b of usageButtons) b.setAttribute("aria-pressed", String(b === button));
       loadUsage();
     });
 
+    initAgentUsage();
     initTabs();
     initRulesUi();
     document.getElementById("btn-passive").addEventListener("click", () => { loadStatus(false); loadRules(); loadUsage(); });

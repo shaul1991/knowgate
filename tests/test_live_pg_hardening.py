@@ -80,6 +80,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "017_operating_rules.sql",
         "018_operating_rules_tags.sql",
         "019_llm_token_usage.sql",
+        "020_orchestration_usage.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1023,5 +1024,68 @@ def test_model_usage_pg_rls_and_windows(live: LiveEnv) -> None:
             conn.execute("SELECT set_config('app.tenant_id', 'alpha', true)")
             conn.execute("INSERT INTO public.llm_token_usage (tenant_id, provider, model, operation, failed) "
                          "VALUES ('beta','gemini','demo','chat',false)")
+    finally:
+        repo.close()
+
+
+def test_orchestration_pg_concurrency_and_rls(live: LiveEnv) -> None:
+    from datetime import datetime, timezone
+    from knowgate.domain.run_usage import RunUsage
+    from knowgate.status.orchestration import DuplicateConflict, OrchestrationStore
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4)
+    store = OrchestrationStore(Settings(_env_file=None), repo)
+    now = datetime.now(timezone.utc)
+    sample = RunUsage(
+        task_key="HUB-1",
+        event_id="a" * 64,
+        step_id="a" * 64,
+        role="main",
+        source="claude",
+        result="success",
+        started_at=now,
+        ended_at=now,
+        input_tokens=123,
+        output_tokens=10,
+        reported_cost_usd=0.0123,
+    )
+    try:
+        repo.open()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            assert sum(pool.map(lambda _: store.ingest("alpha", "desktop", [sample]), range(12))) == 1
+        assert store.ingest("beta", "laptop", [sample]) == 1
+        extra = sample.model_copy(update={"event_id": "0" * 64, "step_id": "0" * 64})
+        with pytest.raises(DuplicateConflict):
+            store.ingest("alpha", "desktop", [extra, sample.model_copy(update={"input_tokens": 0})])
+        with pytest.raises(DuplicateConflict):
+            store.ingest("alpha", "desktop", [sample.model_copy(update={"event_id": "d" * 64})])
+        data = store.summary("alpha", "24h", "HUB-1", "role")
+        assert data["totals"]["total_tokens"] == 133 and data["totals"]["cost_usd"] == pytest.approx(0.0123)
+        assert data["storage"] == "postgres" and data["events"][0]["device"] == "desktop"
+        with _admin(live.supa_db) as db:
+            flags = db.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                "WHERE oid='public.orchestration_usage'::regclass"
+            ).fetchone()
+            assert flags and all(flags.values())
+            for role in API_ROLES:
+                denied = db.execute(
+                    "SELECT has_table_privilege(%s,'public.orchestration_usage',%s) AS allowed",
+                    (role, ALL_TABLE_PRIVS),
+                ).fetchone()
+                assert denied and not denied["allowed"]
+        with repo._connect() as conn:
+            assert not conn.execute("SELECT * FROM public.orchestration_usage").fetchall()
+            conn.execute("SELECT set_config('app.tenant_id','alpha',true)")
+            assert len(conn.execute("SELECT * FROM public.orchestration_usage").fetchall()) == 1
+            assert conn.execute("DELETE FROM public.orchestration_usage WHERE tenant_id='beta'").rowcount == 0
+        for query in (
+            "UPDATE public.orchestration_usage SET device='test'",
+            "INSERT INTO public.orchestration_usage (tenant_id,event_id,task_key,device,ended_at,metrics) "
+            "VALUES ('beta',repeat('b',64),'HUB-2','laptop',now(),'{}')",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), repo._connect() as conn:
+                conn.execute("SELECT set_config('app.tenant_id','alpha',true)")
+                conn.execute(query)
     finally:
         repo.close()

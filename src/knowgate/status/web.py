@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
+import re
 from pathlib import Path
 from uuid import UUID
 
@@ -8,7 +12,14 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+from knowgate.domain.run_usage import RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
+from knowgate.status.orchestration import (
+    DIMENSIONS,
+    DuplicateConflict,
+    OrchestrationStore,
+    UsageLimit,
+)
 from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
 from knowgate.status.service import StatusService
 from knowgate.status.usage import WINDOWS, UsageStore
@@ -77,7 +88,9 @@ def register_status_routes(
     @app.get("/status", response_class=HTMLResponse)
     async def status_page(request: Request) -> HTMLResponse:
         await run_in_threadpool(_authenticate, request)
-        html = _TEMPLATE_PATH.read_text(encoding="utf-8")
+        html = await run_in_threadpool(_TEMPLATE_PATH.read_text, encoding="utf-8")
+        if hasattr(app.state, "orchestration_store"):
+            html = html.replace('data-orchestration="off"', 'data-orchestration="on"')
         return HTMLResponse(content=html, headers=_SECURITY_HEADERS)
 
     @app.get("/status/api")
@@ -99,6 +112,114 @@ def register_status_routes(
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Usage temporarily unavailable") from exc
         return JSONResponse(content=data, headers=_SECURITY_HEADERS)
+
+    devices = status_service.cfg.knowgate_orchestration_devices
+    reserved = set()
+    if devices:
+        tokens = json.loads(status_service.cfg.knowgate_api_tokens.strip() or "{}")
+        if isinstance(tokens, dict):
+            reserved = {hashlib.sha256(k.encode()).hexdigest() for k in tokens}
+    if (
+        devices
+        and status_service.cfg.knowgate_auth_mode.strip().lower() != "demo"
+        and all(
+            re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) and re.fullmatch(r"[0-9a-f]{64}", digest)
+            for name, digest in devices.items()
+        )
+        and len(set(devices.values())) == len(devices)
+        and reserved.isdisjoint(devices.values())
+    ):
+        run_store = OrchestrationStore(status_service.cfg, status_service.repo)
+        app.state.orchestration_store = run_store
+
+        @app.post(
+            "/api/v1/orchestration",
+            responses={
+                401: {"description": "기기 전용 키 필요"},
+                409: {"description": "같은 실행 또는 단계의 시도와 값이 다름"},
+                413: {"description": "요청 크기 초과"},
+                415: {"description": "JSON 형식 필요"},
+                422: {"description": "잘못된 측정값 또는 수집 기간 초과"},
+                503: {"description": "저장 불가"},
+            },
+            openapi_extra={
+                "requestBody": {
+                    "required": True,
+                    "content": {
+                        "application/json": {
+                            "schema": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": ["events"],
+                                "properties": {
+                                    "events": {
+                                        "type": "array",
+                                        "minItems": 1,
+                                        "maxItems": 100,
+                                        "items": RunUsage.model_json_schema(),
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+        )
+        async def ingest_runs(request: Request) -> JSONResponse:
+            """기기별 전용 Bearer 키로 실행 수치만 수집한다. 본문 파싱 전에 인증한다."""
+            auth = request.headers.get("authorization", "")
+            device = None
+            if re.fullmatch(r"Bearer kgu_[A-Za-z0-9_-]{43,90}", auth):
+                digest = hashlib.sha256(auth[7:].encode()).hexdigest()
+                for name, expected in devices.items():
+                    if hmac.compare_digest(digest, expected):
+                        device = name
+            if not device:
+                raise HTTPException(401, "Usage writer token required")
+            if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+                raise HTTPException(415, "Expected JSON")
+            body = bytearray()
+            async for part in request.stream():
+                if len(body) + len(part) > 131072:
+                    raise HTTPException(413, "Batch too large")
+                body.extend(part)
+            try:
+                batch = RunBatch.model_validate_json(body)
+                inserted = await run_in_threadpool(run_store.ingest, tenant_id, device, batch.events)
+            except ValueError:
+                raise HTTPException(422, "Invalid usage batch or timestamp") from None
+            except DuplicateConflict:
+                raise HTTPException(409, "Conflicting usage record") from None
+            except Exception:  # noqa: BLE001 - DB 오류에 포함된 인자도 반환하지 않는다.
+                raise HTTPException(503, "Usage storage unavailable") from None
+            return JSONResponse(
+                {"inserted": inserted, "duplicates": len(batch.events) - inserted}, headers=_SECURITY_HEADERS
+            )
+
+        @app.get("/status/api/orchestration")
+        async def run_summary(
+            request: Request,
+            window: str = "24h",
+            group: str = "task_key",
+            task: str | None = None,
+            offset: str = "0",
+        ) -> JSONResponse:
+            """기본 테넌트의 기간별 집계와 최근 실행을 조회한다."""
+            await run_in_threadpool(_authenticate, request)
+            if (
+                window not in WINDOWS
+                or group not in DIMENSIONS
+                or not re.fullmatch(r"[0-9]{1,5}", offset)
+                or (task is not None and not re.fullmatch(r"HUB-[1-9][0-9]{0,11}", task))
+            ):
+                raise HTTPException(400, "Invalid usage filter")
+            try:
+                data = await run_in_threadpool(run_store.summary, tenant_id, window, task, group, int(offset))
+            except UsageLimit:
+                raise HTTPException(413, "Narrow the window or select a task") from None
+            except Exception:  # noqa: BLE001 - 상세 정보 노출 방지
+                raise HTTPException(503, "Usage temporarily unavailable") from None
+            return JSONResponse(data, headers=_SECURITY_HEADERS)
 
     if rules_store is not None:
 
