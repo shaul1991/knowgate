@@ -68,7 +68,7 @@ def test_hierarchical_markdown_chunking_preserves_heading_path_ignores_fences_an
         title="세컨드브레인 운영 기준",
         workspace_id="main",
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
         tags=["second-brain", "career"],
         effective_date=date(2026, 12, 15),
         source_filename="career/second-brain.md",
@@ -133,7 +133,7 @@ def test_folder_sync_extracts_rich_frontmatter_tags_and_filename_date(tmp_path: 
         encoding="utf-8",
     )
 
-    report = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="shaul1991")
+    report = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="owner_demo")
     assert report.created == 2
 
     docs = {d.source_filename: d for d in svc.list_documents(tenant_id="personal", workspace_id="main")}
@@ -155,7 +155,7 @@ def test_folder_sync_extracts_rich_frontmatter_tags_and_filename_date(tmp_path: 
         "## 핵심 구현\npg_trgm과 RRF를 결합했습니다.\n",
         encoding="utf-8",
     )
-    report2 = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="shaul1991")
+    report2 = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="owner_demo")
     assert report2.updated == 1
     assert report2.unchanged == 1
 
@@ -171,7 +171,7 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         title="세컨드 브레인 아키텍처",
         workspace_id="main",
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
         tags=["second-brain", "이력서"],
         effective_date=today - timedelta(days=3),
         source_filename="a.md",
@@ -180,7 +180,7 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         title="세컨드 브레인 구버전",
         workspace_id="main",
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
         effective_date=today - timedelta(days=300),
         valid_until=today - timedelta(days=10),
         source_filename="b.md",
@@ -194,7 +194,7 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         contextual_text="[문서: 세컨드 브레인 아키텍처] 세컨드 브레인 기반 이력서 자동 정리",
         embedding=[],
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
     )
     c_expired = ChunkRecord(
         document_id=expired_doc.id,
@@ -204,7 +204,7 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         contextual_text="[문서: 세컨드 브레인 구버전] 세컨드 브레인 기반 이력서 자동 정리",
         embedding=[],
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
     )
 
     ranked = reranker.rerank(
@@ -222,7 +222,7 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         title="바다 투약 가이드",
         workspace_id="family",
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
         source_filename="med.md",
     )
     sem_chunk = ChunkRecord(
@@ -233,7 +233,7 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         contextual_text="[문서: 바다 투약 가이드] 아세트아미노펜과 이부프로펜 교차 복용 간격은 2~3시간입니다.",
         embedding=[],
         tier=KnowledgeTier.PERSONAL,
-        owner_id="shaul1991",
+        owner_id="owner_demo",
     )
     sem_ranked = reranker.rerank(
         "아이 열날 때 약 먹이는 간격",
@@ -299,7 +299,7 @@ def test_memory_repo_filters_tags_dates_and_multi_workspace() -> None:
             title="커리어 검색 최적화",
             content="PostgreSQL pgvector 하이브리드 검색을 구축했습니다.",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             tags=["career", "backend", "postgres"],
             effective_date=date(2026, 12, 10),
             workspace_id="main",
@@ -312,7 +312,7 @@ def test_memory_repo_filters_tags_dates_and_multi_workspace() -> None:
             title="바다 응급실 진료",
             content="서울아산병원 소아응급실 처방과 실비 청구 내역입니다.",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             tags=["family", "health", "claim"],
             effective_date=date(2026, 12, 6),
             workspace_id="family",
@@ -321,7 +321,7 @@ def test_memory_repo_filters_tags_dates_and_multi_workspace() -> None:
         )
     )
 
-    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="all")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="all")
     q_vec = embedder.embed("실비 청구")
 
     # 다중 워크스페이스 통합 검색
@@ -385,7 +385,7 @@ def test_postgres_repo_multi_workspace_and_filter_sql_generation() -> None:
     repo = PostgresKnowledgeRepository("postgresql://knowgate_app:x@localhost/kg")
     repo._connect = lambda: _FakeConn()  # type: ignore[method-assign]
 
-    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="auto")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="auto")
     repo.hybrid_search(
         principal,
         "세컨드브레인",
@@ -438,7 +438,7 @@ def test_jev_personal_query_routing_and_auto_fallback() -> None:
             title="바다 해열제 기록",
             content="바다 체온 38.5도, 맥시부펜 복용 후 3시간 간격으로 관찰했습니다.",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             tags=["family", "health"],
             workspace_id="family",
             tenant_id="personal",
@@ -448,9 +448,9 @@ def test_jev_personal_query_routing_and_auto_fallback() -> None:
     knowledge_svc.ingest_document(
         DocumentCreateRequest(
             title="OCI 서버 배포 절차",
-            content="oci-server /opt/knowgate에서 docker compose up -d --build로 배포합니다.",
+            content="cloud-node /opt/knowgate에서 docker compose up -d --build로 배포합니다.",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             tags=["ops", "oci"],
             workspace_id="ops",
             tenant_id="personal",
@@ -478,7 +478,7 @@ def test_jev_personal_query_routing_and_auto_fallback() -> None:
         jev_profile="personal",
         personal_workspaces=["main", "family", "personal", "ops"],
     )
-    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="auto")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="auto")
     res = ask_svc.ask(principal, "바다 맥시부펜 복용 기록 알려줘")
     assert res.abstained is False
     assert res.routed_workspaces == ["family"]
@@ -505,7 +505,7 @@ def test_jev_personal_query_routing_and_auto_fallback() -> None:
         jev_profile="personal",
         personal_workspaces=["main", "family", "personal", "ops"],
     )
-    res_fb = ask_svc_fb.ask(principal, "oci-server docker compose 배포 방법")
+    res_fb = ask_svc_fb.ask(principal, "cloud-node docker compose 배포 방법")
     assert res_fb.abstained is False
     assert res_fb.routed_workspaces == ["main", "family", "personal", "ops"]
     assert res_fb.citations[0].document_title == "OCI 서버 배포 절차"
@@ -541,7 +541,7 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
     class _FakeSink:
         def write_markdown(self, *, workspace_id: str, rel_path: str, markdown_text: str, commit_message: str) -> str:
             written_sink.append((workspace_id, rel_path, markdown_text))
-            return f"https://github.com/shaul1991/family-assistant/blob/main/{rel_path}"
+            return f"https://github.com/example-org/family-assistant/blob/main/{rel_path}"
 
     writer = PersonalMemoryWriter(
         knowledge_svc,
@@ -550,33 +550,33 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
         allowed_workspaces=["main", "family", "personal", "ops"],
         sink=_FakeSink(),
     )
-    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="main")
 
     # 1) 시크릿 패턴은 title/content/tags/source_agent/memory_key 전 필드에서 Fail-Closed 차단
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(
             principal,
-            SaveMemoryInput(title="키 메모", content="API KEY is sk-1234567890abcdef1234567890"),
+            SaveMemoryInput(title="키 메모", content="API KEY is " + "sk-" + "1234567890abcdef1234567890"),
         )
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(
             principal,
-            SaveMemoryInput(title="PAT", content="token github_pat_1234567890abcdef1234"),
+            SaveMemoryInput(title="PAT", content="token " + "github_pat_" + "1234567890abcdef1234"),
         )
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(
             principal,
-            SaveMemoryInput(title="태그 유출", content="정상 본문", tags=["ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]),
+            SaveMemoryInput(title="태그 유출", content="정상 본문", tags=["ghp_" + "a" * 30]),
         )
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(
             principal,
-            SaveMemoryInput(title="에이전트 유출", content="정상 본문", source_agent="ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            SaveMemoryInput(title="에이전트 유출", content="정상 본문", source_agent="ghp_" + "a" * 30),
         )
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(
             principal,
-            SaveMemoryInput(title="키 필드 유출", content="정상 본문", memory_key="ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            SaveMemoryInput(title="키 필드 유출", content="정상 본문", memory_key="ghp_" + "a" * 30),
         )
 
     # 2) 정상 저장 + Jev 자동 라우팅(family/event_log) + GitHub sink write-through + 즉시 RAG 검색 가능
@@ -758,14 +758,14 @@ def test_complete_task_auto_indexes_worklog_into_rag() -> None:
         worklog_workspace="main",
         allowed_tenant="personal",
     )
-    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="main")
     res = hub.complete_task(
         principal,
         CompleteTaskInput(
             task_key="HUB-13",
             summary="pg_trgm 3-way 하이브리드 검색과 Jev 개인 라우터를 적용했습니다.",
-            artifacts=["https://github.com/shaul1991/knowgate/pull/7"],
-            device="macbook-m4",
+            artifacts=["https://github.com/example-org/knowgate/pull/7"],
+            device="laptop-a",
             agent="agy",
         ),
     )
@@ -792,15 +792,15 @@ def test_complete_task_auto_indexes_worklog_into_rag() -> None:
 
 def test_mcp_http_token_scoped_workspaces_and_company_multi_workspace_isolation() -> None:
     tokens = {
-        "tok-owner": {"user_id": "shaul1991", "roles": ["owner"], "tenant_id": "personal"},
+        "tok-owner": {"user_id": "owner_demo", "roles": ["owner"], "tenant_id": "personal"},
         "tok-family": {
-            "user_id": "shaul1991",
+            "user_id": "owner_demo",
             "roles": ["owner"],
             "tenant_id": "personal",
             "allowed_workspaces": ["family"],
         },
         "tok-empty": {
-            "user_id": "shaul1991",
+            "user_id": "owner_demo",
             "roles": ["owner"],
             "tenant_id": "personal",
             "allowed_workspaces": [],
@@ -819,7 +819,7 @@ def test_mcp_http_token_scoped_workspaces_and_company_multi_workspace_isolation(
         knowgate_api_tokens=json.dumps(tokens),
         knowgate_default_tenant="personal",
         knowgate_default_workspace="main",
-        knowgate_default_user="shaul1991",
+        knowgate_default_user="owner_demo",
         knowgate_default_roles="owner",
         knowgate_jev_profile="personal",
         knowgate_personal_workspaces="main,family,personal,ops",
@@ -920,7 +920,7 @@ def test_mcp_http_token_scoped_workspaces_and_company_multi_workspace_isolation(
 
 
 def test_github_contents_memory_sink_path_traversal_blocked() -> None:
-    sink = GitHubContentsMemorySink(token="ghp_test", workspace_repos={"main": "shaul1991/knowledge"})
+    sink = GitHubContentsMemorySink(token="ghp_test", workspace_repos={"main": "example-org/knowledge"})
     with pytest.raises(ValueError, match="Invalid relative path"):
         sink.write_markdown(workspace_id="main", rel_path="../secret.md", markdown_text="x", commit_message="m")
     with pytest.raises(ValueError, match="Invalid relative path"):
@@ -936,7 +936,7 @@ def test_concurrent_memory_append_has_zero_lost_updates() -> None:
         freshness=GitHashFreshnessAdapter(),
     )
     writer = PersonalMemoryWriter(svc, allowed_tenant="personal", allowed_workspaces=["main"])
-    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="main")
 
     def _ap(tag: str) -> bool:
         return bool(
@@ -1129,7 +1129,7 @@ def test_memory_key_auto_pins_existing_workspace_type_preserves_tags_and_blocks_
 
     # 4) Atlassian API 토큰·JWT 패턴도 차단
     with pytest.raises(ValueError, match="secret"):
-        writer.save_memory(p, SaveMemoryInput(title="jira", content="ATATT3xFfGF01234567890abcdef"))
+        writer.save_memory(p, SaveMemoryInput(title="jira", content="ATATT3x" + "FfGF01234567890abcdef"))
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(p, SaveMemoryInput(title="jwt", content="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890"))
 
@@ -1150,9 +1150,9 @@ def test_personal_ask_defaults_to_auto_and_broadens_on_unsupported_claim(tmp_pat
     svc.ingest_document(
         DocumentCreateRequest(
             title="커리어 회고",
-            content="oci-server에 대한 일반적인 회고만 있고 포트 정보는 없습니다.",
+            content="cloud-node에 대한 일반적인 회고만 있고 포트 정보는 없습니다.",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             workspace_id="main",
             tenant_id="personal",
             source_filename="career.md",
@@ -1160,10 +1160,10 @@ def test_personal_ask_defaults_to_auto_and_broadens_on_unsupported_claim(tmp_pat
     )
     ops_doc, _ = svc.ingest_document(
         DocumentCreateRequest(
-            title="oci-server 배포 문서",
-            content="oci-server에서 knowgate-personal API는 포트 8000으로 구동되며 Caddy가 프록시합니다.",
+            title="cloud-node 배포 문서",
+            content="cloud-node에서 knowgate-personal API는 포트 8000으로 구동되며 Caddy가 프록시합니다.",
             tier=KnowledgeTier.PERSONAL,
-            owner_id="shaul1991",
+            owner_id="owner_demo",
             workspace_id="ops",
             tenant_id="personal",
             source_filename="knowgate.md",
@@ -1226,7 +1226,7 @@ def test_personal_ask_defaults_to_auto_and_broadens_on_unsupported_claim(tmp_pat
     mcp = KnowGateMCPAdapter(
         ask_service=ask_svc,
         knowledge_service=svc,
-        defaults=IdentityDefaults(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main"),
+        defaults=IdentityDefaults(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="main"),
         personal_workspaces=["main", "ops"],
         allow_multi_workspace=True,
     )
@@ -1237,9 +1237,9 @@ def test_personal_ask_defaults_to_auto_and_broadens_on_unsupported_claim(tmp_pat
             "jsonrpc": "2.0",
             "id": 1,
             "method": "tools/call",
-            "params": {"name": "ask_knowgate", "arguments": {"query": "oci-server knowgate-personal API 포트"}},
+            "params": {"name": "ask_knowgate", "arguments": {"query": "cloud-node knowgate-personal API 포트"}},
         },
-        caller_user="shaul1991",
+        caller_user="owner_demo",
         caller_roles=["owner"],
         caller_tenant="personal",
     )
@@ -1257,9 +1257,9 @@ def test_personal_ask_defaults_to_auto_and_broadens_on_unsupported_claim(tmp_pat
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": {"name": "ask_knowgate", "arguments": {"query": "oci-server knowgate-personal API 포트"}},
+            "params": {"name": "ask_knowgate", "arguments": {"query": "cloud-node knowgate-personal API 포트"}},
         },
-        caller_user="shaul1991",
+        caller_user="owner_demo",
         caller_roles=["owner"],
         caller_tenant="personal",
         caller_allowed_workspaces=["main"],
@@ -1280,7 +1280,7 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
     embedder = DeterministicEmbeddingAdapter()
     svc = KnowledgeService(repo=repo, connector=MarkdownFileConnector(), embedder=embedder, freshness=GitHashFreshnessAdapter())
     writer = PersonalMemoryWriter(svc, allowed_tenant="personal", allowed_workspaces=["main", "ops"])
-    p = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
+    p = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal", workspace_id="main")
 
     saved = writer.save_memory(
         p,
@@ -1306,7 +1306,7 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
     )
     (tmp_path / "regular.md").write_text("# 일반 노트\n정상 색인 대상\n", encoding="utf-8")
 
-    rep = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="shaul1991")
+    rep = sync_markdown_folder(svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="owner_demo")
     assert rep.created == 1
     assert rep.skipped == 2
     active_main = [d for d in svc.list_documents("personal", "main") if d.status == DocumentStatus.ACTIVE]
@@ -1319,7 +1319,7 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
         embedder=embedder,
         freshness=GitHashFreshnessAdapter(),
     )
-    rep_dr = sync_markdown_folder(fresh_svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="shaul1991")
+    rep_dr = sync_markdown_folder(fresh_svc, tmp_path, tenant_id="personal", workspace_id="main", owner_id="owner_demo")
     assert rep_dr.created == 2
     assert rep_dr.skipped == 1
 
@@ -1388,7 +1388,7 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
     try:
         shared_sink = GitHubContentsMemorySink(
             token="ghp_test",
-            workspace_repos={"main": "shaul1991/knowledge", "ops": "shaul1991/knowledge", "family": "shaul1991/family-assistant"},
+            workspace_repos={"main": "example-org/knowledge", "ops": "example-org/knowledge", "family": "example-org/family-assistant"},
         )
         u_ops = shared_sink.write_markdown(
             workspace_id="ops", rel_path="mcp/ssot/server.md", markdown_text="# s", commit_message="m"
@@ -1421,7 +1421,7 @@ def test_personal_vs_company_default_workspace_in_schema_and_rest() -> None:
                 knowgate_jev_profile=profile,
                 knowgate_default_tenant="personal",
                 knowgate_default_workspace="main",
-                knowgate_default_user="shaul1991",
+                knowgate_default_user="owner_demo",
             )
         )
         adapter = app.state.mcp_adapter

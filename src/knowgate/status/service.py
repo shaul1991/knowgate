@@ -505,7 +505,7 @@ class StatusService:
         try:
             if self.cfg.knowgate_jev_profile == "personal":
                 res = self.jev_classifier.classify_personal_query(
-                    "oci-server knowgate status check",
+                    "cloud-server knowgate status check",
                     allowed_workspaces=self.personal_workspaces,
                 )
                 ms = round((time.perf_counter() - t0) * 1000, 1)

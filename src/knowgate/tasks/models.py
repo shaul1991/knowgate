@@ -155,7 +155,7 @@ class ClaimTaskInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     task_key: str = Field(..., description="Jira issue key to claim")
-    device: str = Field(..., min_length=1, max_length=64, description="Device identifier, e.g. macbook-m5, m1, oci-server")
+    device: str = Field(..., min_length=1, max_length=64, description="Device identifier, e.g. laptop-a, workstation-b, cloud-server")
     agent: str = Field(..., min_length=1, max_length=64, description="Agent name, e.g. agy, claude, codex, hermes")
     lease_minutes: int = Field(default=30, ge=1, le=240)
     force: bool = Field(default=False, description="Force override an active lease held by another device/agent")
