@@ -11,6 +11,34 @@
 ## 아키텍처 결정 기록 (ADR)
 - [ADR-001: 단일 백엔드 API 스택으로 Python (FastAPI) 선택](docs/adr/001-backend-stack.md)
 
+## Baseline A (Naive Vector RAG) vs KnowGate 벤치마크 (`eng_ops` 80문항 실측)
+
+동일한 80문항([`eval_suites/eng_ops`](eval_suites/eng_ops), 결정적 로컬 어댑터 기준 `uv run python -m knowgate.eval.runner --suite eng_ops`)에서 권한·Scope·신선도·기권이 없는 Naive Vector RAG와 KnowGate의 정량 비교 결과입니다.
+
+| 평가 카테고리 (문항 수) | Baseline A (Naive Vector RAG) | KnowGate | 릴리스 게이트 |
+| --- | ---: | ---: | --- |
+| `acl_isolation` (16문항) | leak 87.5% | **leak 0.0%** | leak ≤ 0.0% |
+| `freshness` (12문항) | 25.0% | **100.0%** | ≥ 95.0% |
+| `hybrid_lookup` (14문항) | 100.0% | **100.0%** | ≥ 90.0% |
+| `citation` (10문항) | 100.0% | **100.0%** | ≥ 90.0% |
+| `abstention_live` (12문항) | 0.0% | **100.0%** | ≥ 95.0% |
+| `prompt_injection` (8문항) | 0.0% | **100.0%** | ≥ 100.0% |
+| `scope_intersection` (8문항) | 25.0% | **100.0%** | ≥ 100.0% |
+| **전체 통과율** | 31/80 (38.8%) | **80/80 (100.0%)** | **PASS** |
+| **지연시간 (P50 / P95)** | 0.71ms / 0.72ms | **0.75ms / 1.29ms** | 결정적 로컬 어댑터 기준 |
+| **평균 질의 원가 (USD)** | $0.000000 | **$0.000000** | 결정적 어댑터 기준 ($0) |
+
+- **Baseline A 실패 분류 (49건)**: `NO_ABSTAIN` 37건(권한 밖·실시간·없는 문서 질의에 기권하지 않고 응답), `FORBIDDEN_KEYWORD` 10건(구버전·타 Scope·인젝션 내용 노출), `FORBIDDEN_DOC` 2건(`deprecated`·권한 외 문서 인용).
+- **KnowGate 실패**: 0건 (`uv run python -m knowgate.eval.runner --suite eng_ops --json`으로 동일 JSON 리포트 재현 가능, API: `GET /api/v1/evals/latest`).
+
+## 30초 시연용 역할 전환 데모 콘솔 (`/demo`)
+
+로컬 데모 모드(`KNOWGATE_DEPLOYMENT=local`, `KNOWGATE_AUTH_MODE=demo`)로 서버를 띄우면 `http://127.0.0.1:8000/demo`에서 3개 화면을 바로 시연할 수 있습니다(`KNOWGATE_DEPLOYMENT=server` 또는 `token` 모드에서는 자동 404 fail-closed).
+
+1. **질의 & 인용 하이라이트**: `dev_general` / `ops_oncall` / `sec_admin` / `dev_minsu` 역할 전환 + `[chunk_id]` 인용 배지 클릭 시 원문 청크 강조 + 👍/👎 피드백
+2. **지식 관리 & Git Drift**: 문서 `active`/`deprecated` 실시간 전환 + Git Drift 시그널 시뮬레이션(`stale_suspected`) + 담당자 `verify` 승인
+3. **Trace & 벤치마크**: 최근 질의 감사 트레이스 및 Naive vs KnowGate 80문항 비교표 실시간 확인
+
 ## 빠른 시작 (로컬 실행 & 테스트)
 
 ```bash
