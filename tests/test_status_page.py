@@ -563,7 +563,11 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
         "postgresql://u:LEAKdsn77@h/db 연결 실패",
         "Authorization: Bearer LEAKbearer7712345678를 확인",
         "AWS_SECRET_ACCESS_KEY=LEAKaws77 오류",
-        '설정 {"password": "LEAKjson77"} 확인',
+        '설정 {"password": "LEAKa LEAKb"} 확인',
+        "redis://:LEAKredis1@cache:6379/0 연결 실패 원인",
+        "DB_PASSWORD_PROD=LEAKenv 오류",
+        "비밀번호: LEAKko1 로그인 오류",
+        "sk_live_LEAK1234567890abcdef 결제",
     ):
         redacted = sanitize_summary(sample)
         assert "AbCdEf" not in redacted

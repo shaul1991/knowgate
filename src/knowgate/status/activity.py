@@ -15,24 +15,29 @@ from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 logger = logging.getLogger(__name__)
 
 _CLIENT_LABEL_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
-_DSN_SECRET_RE = re.compile(r"[a-z][a-z0-9+.-]{1,20}://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
+_DSN_SECRET_RE = re.compile(r"[a-z][a-z0-9+.-]{1,20}://[^/\s:@]*:[^/\s@]+@", re.IGNORECASE)
 _BEARER_SECRET_RE = re.compile(
     r"(?:authorization\s*[:=]\s*)?(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}",
     re.IGNORECASE,
 )
 _SECRET_KV_RE = re.compile(
-    r"""["']?[A-Za-z0-9_.-]*(?:key|token|password|passwd|pwd|secret|credential)["']?\s*[:=]\s*["']?[^\s,"'&;\]}]+["']?""",
+    r"""(?:["']?[A-Za-z0-9_.-]*(?:key|token|password|passwd|pwd|secret|credential)[A-Za-z0-9_.-]*["']?"""
+    r"""|(?:비밀번호|패스워드|암호|시크릿|토큰|인증키|액세스키))"""
+    r"""\s*[:=]\s*(?:"[^"\n]+"|'[^'\n]+'|[^\s,&;\]}]+)""",
     re.IGNORECASE,
 )
 _ASCII_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9_-])("
     r"sk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}"
+    r"|[srp]k_(?:live|test)_[A-Za-z0-9]{12,}"
     r"|gh[pousr]_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|AIza[0-9A-Za-z_-]{20,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|ATATT3x[A-Za-z0-9_-]{20,}"
     r"|xox[baprs]-[A-Za-z0-9-]{16,}"
+    r"|(?:npm|hf|glpat|dop_v1|sg)_[A-Za-z0-9_-]{16,}"
+    r"|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
     r")"
@@ -48,6 +53,7 @@ def _has_any_secret(text: str) -> bool:
         or _ASCII_SECRET_RE.search(text)
         or _DSN_SECRET_RE.search(text)
         or _BEARER_SECRET_RE.search(text)
+        or _SECRET_KV_RE.search(text)
     )
 
 
@@ -56,10 +62,10 @@ def sanitize_client_label(raw: str | None) -> str:
     if not raw:
         return ""
     raw_str = str(raw).strip()
-    if _has_any_secret(raw_str) or _SECRET_KV_RE.search(raw_str):
+    if _has_any_secret(raw_str):
         return "redacted"
     cleaned = _CLIENT_LABEL_RE.sub("", raw_str)[:64]
-    if _has_any_secret(cleaned) or _SECRET_KV_RE.search(cleaned):
+    if _has_any_secret(cleaned):
         return "redacted"
     return cleaned
 
@@ -71,7 +77,6 @@ def sanitize_summary(raw: str | None, *, max_len: int = 100) -> str:
     text = " ".join(str(raw).split())
     if _has_any_secret(text):
         return "(redacted)"
-    text = _SECRET_KV_RE.sub("(redacted)", text)
     return text[:max_len]
 
 
