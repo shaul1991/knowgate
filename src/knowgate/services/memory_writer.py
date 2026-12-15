@@ -12,8 +12,10 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from knowgate.adapters.ai.jev_client import _contains_secret
 from knowgate.domain.models import (
+    ChunkRecord,
     DocumentCreateRequest,
     DocumentPatchRequest,
+    DocumentRecord,
     DocumentStatus,
     KnowledgeTier,
     Principal,
@@ -331,59 +333,77 @@ class PersonalMemoryWriter:
 
         canonical = _canonical_path(resolved_type, eff_date, params.title, params.memory_key, params.mode)
 
-        # 3. 기존 활성 mcp_memory 문서 확인 (upsert/append 멱등 처리)
-        existing_docs = [
-            d
-            for d in self.knowledge_service.list_documents(tenant_id=principal.tenant_id, workspace_id=target_ws)
-            if d.source_type == "mcp_memory"
-            and d.source_filename == canonical
-            and d.status == DocumentStatus.ACTIVE
-            and d.owner_id == principal.user_id
-        ]
+        # 3. 원자적 읽기 → 본문 결합 → 청킹/임베딩 → 저장 → 이전 버전 아카이브 (동시 append 유실 차단)
+        final_body_holder: list[str] = []
 
-        final_body = params.content.strip()
-        if params.mode == "append" and existing_docs:
-            prev_text = (
-                existing_docs[0].raw_content.strip()
-                if isinstance(existing_docs[0].raw_content, str) and existing_docs[0].raw_content.strip()
-                else self._reconstruct_existing_body(existing_docs[0].id)
+        def _build_doc_and_chunks(prev_raw: str | None) -> tuple[DocumentRecord, list[ChunkRecord]]:
+            body = params.content.strip()
+            if params.mode == "append":
+                agent_suffix = f" ({params.source_agent.strip()})" if params.source_agent.strip() else ""
+                entry = f"## {eff_date.isoformat()}{agent_suffix}\n{body}"
+                if isinstance(prev_raw, str) and prev_raw.strip():
+                    body = f"{prev_raw.strip()}\n\n{entry}"
+                else:
+                    body = entry
+            final_body_holder.clear()
+            final_body_holder.append(body)
+            content_sha = "mcp-sha256:" + hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+            doc = DocumentRecord(
+                tenant_id=principal.tenant_id,
+                workspace_id=target_ws,
+                title=params.title.strip(),
+                tier=KnowledgeTier.PERSONAL,
+                owner_id=principal.user_id,
+                allowed_roles=list(principal.roles),
+                scope_labels={},
+                tags=merged_tags,
+                status=DocumentStatus.ACTIVE,
+                doc_version=eff_date.isoformat(),
+                effective_date=eff_date,
+                source_type="mcp_memory",
+                source_filename=canonical,
+                raw_content=body,
+                verified_commit_sha=content_sha,
+                latest_code_sha=content_sha,
             )
-            stamp = eff_date.isoformat()
-            agent_suffix = f" ({params.source_agent.strip()})" if params.source_agent.strip() else ""
-            entry = f"## {stamp}{agent_suffix}\n{final_body}"
-            final_body = f"{prev_text}\n\n{entry}".strip() if prev_text else entry
-        elif params.mode == "append":
-            agent_suffix = f" ({params.source_agent.strip()})" if params.source_agent.strip() else ""
-            final_body = f"## {eff_date.isoformat()}{agent_suffix}\n{final_body}"
+            chunks = self.knowledge_service.connector.parse_and_chunk(doc, body, self.knowledge_service.embedder)
+            return doc, chunks
 
-        # 4. 즉시 KnowGate RAG 색인 (새 문서 성공 후 이전 버전 아카이브로 무손실 보장)
-        content_sha = "mcp-sha256:" + hashlib.sha256(final_body.encode("utf-8")).hexdigest()[:16]
-        req = DocumentCreateRequest(
-            title=params.title.strip(),
-            content=final_body,
-            tier=KnowledgeTier.PERSONAL,
-            owner_id=principal.user_id,
-            allowed_roles=list(principal.roles),
-            scope_labels={},
-            tags=merged_tags,
-            status=DocumentStatus.ACTIVE,
-            doc_version=eff_date.isoformat(),
-            effective_date=eff_date,
-            source_type="mcp_memory",
-            source_filename=canonical,
-            verified_commit_sha=content_sha,
-            workspace_id=target_ws,
-            tenant_id=principal.tenant_id,
-        )
-        saved_doc, chunk_count = self.knowledge_service.ingest_document(req)
-        archived_previous = 0
-        if params.mode in ("upsert", "append"):
-            for old_doc in existing_docs:
-                self.knowledge_service.patch_document(
-                    old_doc.id,
-                    DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
-                )
-                archived_previous += 1
+        atomic_fn = getattr(self.knowledge_service.repo, "atomic_upsert_memory", None)
+        if callable(atomic_fn):
+            saved_doc, chunk_count, archived_previous = atomic_fn(
+                tenant_id=principal.tenant_id,
+                workspace_id=target_ws,
+                owner_id=principal.user_id,
+                source_filename=canonical,
+                archive_previous=(params.mode in ("upsert", "append")),
+                builder=_build_doc_and_chunks,
+            )
+            final_body = final_body_holder[0]
+        else:
+            existing_docs = [
+                d
+                for d in self.knowledge_service.list_documents(tenant_id=principal.tenant_id, workspace_id=target_ws)
+                if d.source_type == "mcp_memory"
+                and d.source_filename == canonical
+                and d.status == DocumentStatus.ACTIVE
+                and d.owner_id == principal.user_id
+            ]
+            prev_raw = existing_docs[0].raw_content if existing_docs else None
+            if params.mode == "append" and existing_docs and not (isinstance(prev_raw, str) and prev_raw.strip()):
+                prev_raw = self._reconstruct_existing_body(existing_docs[0].id)
+            doc_obj, chunks_obj = _build_doc_and_chunks(prev_raw)
+            saved_doc = self.knowledge_service.repo.save_document(doc_obj, chunks_obj)
+            chunk_count = len(chunks_obj)
+            final_body = final_body_holder[0]
+            archived_previous = 0
+            if params.mode in ("upsert", "append"):
+                for old_doc in existing_docs:
+                    self.knowledge_service.patch_document(
+                        old_doc.id,
+                        DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                    )
+                    archived_previous += 1
 
         # 5. 선택적 GitHub SSoT write-through (실패해도 RAG 저장은 보존)
         github_url: str | None = None

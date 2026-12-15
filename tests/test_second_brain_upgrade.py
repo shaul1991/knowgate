@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,9 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+
+from knowgate.auth.membership import MembershipSnapshot, RoleGrant
+from knowgate.mcp.server import IdentityDefaults, KnowGateMCPAdapter
 
 from knowgate.adapters.ai.deterministic import (
     DeterministicChatAdapter,
@@ -890,3 +894,117 @@ def test_github_contents_memory_sink_path_traversal_blocked() -> None:
         sink.write_markdown(workspace_id="main", rel_path="../secret.md", markdown_text="x", commit_message="m")
     with pytest.raises(ValueError, match="Invalid relative path"):
         sink.write_markdown(workspace_id="main", rel_path="a\\b.md", markdown_text="x", commit_message="m")
+
+
+def test_concurrent_memory_append_has_zero_lost_updates() -> None:
+    repo = InMemoryKnowledgeRepository()
+    svc = KnowledgeService(
+        repo=repo,
+        connector=MarkdownFileConnector(),
+        embedder=DeterministicEmbeddingAdapter(),
+        freshness=GitHashFreshnessAdapter(),
+    )
+    writer = PersonalMemoryWriter(svc, allowed_tenant="personal", allowed_workspaces=["main"])
+    principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
+
+    def _ap(tag: str) -> bool:
+        return bool(
+            writer.save_memory(
+                principal,
+                SaveMemoryInput(
+                    title="동시성 로그",
+                    content=f"ENTRY-{tag}.",
+                    workspace_id="main",
+                    memory_type="event_log",
+                    mode="append",
+                    memory_key="concurrent-k",
+                    effective_date="2026-12-15",
+                ),
+            )["saved"]
+        )
+
+    assert _ap("base") is True
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert all(pool.map(_ap, [str(i) for i in range(6)]))
+    assert _ap("final") is True
+
+    active = [d for d in svc.list_documents("personal", "main") if d.status.value == "active"]
+    assert len(active) == 1
+    body = active[0].raw_content or ""
+    for expected in ["base", "0", "1", "2", "3", "4", "5", "final"]:
+        assert f"ENTRY-{expected}." in body
+
+
+def test_company_membership_complete_task_respects_workspace_grants() -> None:
+    repo = InMemoryKnowledgeRepository()
+    embedder = DeterministicEmbeddingAdapter()
+    svc = KnowledgeService(
+        repo=repo,
+        connector=MarkdownFileConnector(),
+        embedder=embedder,
+        freshness=GitHashFreshnessAdapter(),
+    )
+    ask_svc = AskService(
+        repo=repo,
+        embedder=embedder,
+        reranker=DeterministicRerankerAdapter(),
+        chat_model=DeterministicChatAdapter(),
+        tools=EmptyToolRegistry(),
+    )
+
+    class _FakeTracker:
+        def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+            return []
+
+        def get_issue(self, key: str) -> TaskItem:
+            return TaskItem(key=key, summary="민감 작업", labels=["area:infra"])
+
+        def create_issue(self, **kwargs: Any) -> TaskItem:
+            return TaskItem(key="HUB-1", summary=kwargs["summary"])
+
+        def transition_issue(self, key: str, target_names: tuple[str, ...]) -> str | None:
+            return target_names[0]
+
+        def add_comment(self, key: str, text: str) -> None:
+            return None
+
+    hub = TaskHubService(
+        tracker=_FakeTracker(),
+        state_store=InMemoryTaskStateStore(),
+        ask_service=ask_svc,
+        knowledge_service=svc,
+        record_to_knowledge=True,
+        worklog_workspace="ws-private",
+        allowed_tenant="acme",
+    )
+    adapter = KnowGateMCPAdapter(
+        ask_service=ask_svc,
+        knowledge_service=svc,
+        defaults=IdentityDefaults(tenant_id="acme", workspace_id="ws-private", user_id="u1", roles=()),
+        task_hub=hub,
+    )
+    membership = MembershipSnapshot(
+        tenant_id="acme",
+        email="member@acme.test",
+        status="active",
+        grants=(RoleGrant(role="dev", workspace_id="ws-public"),),
+    )
+    resp = adapter.handle_jsonrpc(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "complete_task", "arguments": {"task_key": "HUB-55", "summary": "완료"}},
+        },
+        caller_user="member@acme.test",
+        caller_roles=[],
+        caller_tenant="acme",
+        caller_membership=membership,
+    )
+    assert resp is not None
+    result = resp["result"]
+    assert result["isError"] is False
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["completed"] is True
+    assert payload["knowledge_indexed"] is False
+    assert svc.list_documents("acme", "ws-private") == []

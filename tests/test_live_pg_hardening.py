@@ -11,6 +11,7 @@ service_role, BYPASSRLS 확인용 롤과 그 멤버 롤)을 만들고, 끝나면
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import json
 import os
@@ -730,3 +731,39 @@ def test_second_brain_live_pg_search_rls_and_lossless_append(live: LiveEnv, db_k
         assert "## 2026-12-14 (muse)" in (active[0].raw_content or "")
         assert "### 아침" in (active[0].raw_content or "")
         assert "## 2026-12-15 (claude)" in (active[0].raw_content or "")
+
+    # 6) 다중 스레드 동시 append 시 pg_advisory_xact_lock으로 유실 0건 보장
+    ws_conc = f"sb-conc-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=6) as conc_repo:
+        conc_svc = _svc(conc_repo)
+        conc_writer = PersonalMemoryWriter(conc_svc, allowed_tenant="personal", allowed_workspaces=[ws_conc])
+        owner_conc = Principal(user_id="shaul", roles=["owner"], tenant_id="personal", workspace_id=ws_conc)
+
+        def _ap(tag: str) -> bool:
+            return bool(
+                conc_writer.save_memory(
+                    owner_conc,
+                    SaveMemoryInput(
+                        title="동시 로그",
+                        content=f"ENTRY-{tag}.",
+                        workspace_id=ws_conc,
+                        memory_type="event_log",
+                        mode="append",
+                        memory_key="conc-k",
+                        effective_date="2026-12-15",
+                    ),
+                )["saved"]
+            )
+
+        assert _ap("base") is True
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            assert all(ex.map(_ap, [str(i) for i in range(6)]))
+        assert _ap("final") is True
+
+        active_conc = [
+            d for d in conc_svc.list_documents("personal", ws_conc) if d.status == DocumentStatus.ACTIVE
+        ]
+        assert len(active_conc) == 1
+        body = active_conc[0].raw_content or ""
+        for k in ["base", "0", "1", "2", "3", "4", "5", "final"]:
+            assert f"ENTRY-{k}." in body

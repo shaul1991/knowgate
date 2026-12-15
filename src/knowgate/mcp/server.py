@@ -410,17 +410,24 @@ class KnowGateMCPAdapter:
                             if not isinstance(ws, str):
                                 raise ValueError("workspace_id must be a string")
                             task_roles_list = require_workspace(caller_membership, ws)
+                        membership_ws = sorted({g.workspace_id for g in caller_membership.grants})
+                        effective_task_allowed_ws: list[str] | None = (
+                            [w for w in membership_ws if w in caller_allowed_workspaces]
+                            if caller_allowed_workspaces is not None
+                            else membership_ws
+                        )
                     else:
                         task_roles_list = list(caller_roles if caller_roles is not None else self.defaults.roles)
+                        effective_task_allowed_ws = caller_allowed_workspaces
                     if (
-                        caller_allowed_workspaces is not None
+                        effective_task_allowed_ws is not None
                         and tool_name == "get_task_context"
                         and raw_args.get("include_knowledge", True)
                     ):
                         ws_check = raw_args.get("workspace_id") or self.defaults.workspace_id
                         if not isinstance(ws_check, str):
                             raise ValueError("workspace_id must be a string")
-                        if ws_check not in caller_allowed_workspaces:
+                        if ws_check not in effective_task_allowed_ws:
                             raise PermissionError(f"Workspace '{ws_check}' access denied for this token")
                     principal = Principal(
                         user_id=caller_user if caller_user is not None else self.defaults.user_id,
@@ -432,7 +439,7 @@ class KnowGateMCPAdapter:
                         tool_name,
                         raw_args,
                         principal,
-                        caller_allowed_workspaces=caller_allowed_workspaces,
+                        caller_allowed_workspaces=effective_task_allowed_ws,
                     )
                 elif self.memory_writer is not None and tool_name == "save_memory":
                     effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id

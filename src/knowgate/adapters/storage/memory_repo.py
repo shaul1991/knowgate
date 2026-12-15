@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
@@ -87,12 +89,49 @@ class InMemoryKnowledgeRepository:
         self._docs: dict[UUID, DocumentRecord] = {}
         self._chunks: dict[UUID, ChunkRecord] = {}
         self._traces: dict[UUID, QueryTrace] = {}
+        self._memory_lock = threading.RLock()
 
     def save_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> DocumentRecord:
         self._docs[doc.id] = doc
         for ch in chunks:
             self._chunks[ch.id] = ch
         return doc
+
+    def atomic_upsert_memory(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        owner_id: str,
+        source_filename: str,
+        archive_previous: bool,
+        builder: Callable[[str | None], tuple[DocumentRecord, list[ChunkRecord]]],
+    ) -> tuple[DocumentRecord, int, int]:
+        """동일 (tenant, workspace, owner, source_filename)에 대해 읽기·적재·아카이브를 원자적으로 직렬화한다."""
+        with self._memory_lock:
+            existing_docs = sorted(
+                (
+                    d
+                    for d in self._docs.values()
+                    if d.tenant_id == tenant_id
+                    and d.workspace_id == workspace_id
+                    and d.owner_id == owner_id
+                    and d.source_type == "mcp_memory"
+                    and d.source_filename == source_filename
+                    and d.status == DocumentStatus.ACTIVE
+                ),
+                key=lambda d: d.created_at,
+                reverse=True,
+            )
+            prev_raw = existing_docs[0].raw_content if existing_docs else None
+            new_doc, new_chunks = builder(prev_raw)
+            self.save_document(new_doc, new_chunks)
+            archived = 0
+            if archive_previous:
+                for old_doc in existing_docs:
+                    self.patch_document(old_doc.id, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+                    archived += 1
+            return new_doc, len(new_chunks), archived
 
     def get_document(self, doc_id: UUID) -> DocumentRecord | None:
         return self._docs.get(doc_id)

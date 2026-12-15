@@ -4,6 +4,7 @@ import json
 import math
 import threading
 import weakref
+from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
@@ -291,6 +292,95 @@ class PostgresKnowledgeRepository:
                     )
             conn.commit()
         return doc
+
+    def atomic_upsert_memory(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        owner_id: str,
+        source_filename: str,
+        archive_previous: bool,
+        builder: Callable[[str | None], tuple[DocumentRecord, list[ChunkRecord]]],
+    ) -> tuple[DocumentRecord, int, int]:
+        """단일 연결·단일 트랜잭션 + pg_advisory_xact_lock으로 동시 append/upsert 유실을 원천 차단한다."""
+        lock_key = f"mcp_memory:{tenant_id}:{workspace_id}:{owner_id}:{source_filename}"
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
+                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+                cur.execute(
+                    """
+                    SELECT id, raw_content
+                    FROM documents
+                    WHERE tenant_id = %s
+                      AND workspace_id = %s
+                      AND owner_id = %s
+                      AND source_type = 'mcp_memory'
+                      AND source_filename = %s
+                      AND status = 'active'
+                    ORDER BY created_at DESC
+                    FOR UPDATE
+                    """,
+                    (tenant_id, workspace_id, owner_id, source_filename),
+                )
+                prev_rows = cur.fetchall()
+                prev_raw = str(prev_rows[0]["raw_content"]) if prev_rows and prev_rows[0].get("raw_content") else None
+
+                new_doc, new_chunks = builder(prev_raw)
+
+                cur.execute(
+                    """
+                    INSERT INTO documents (
+                        id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels, tags,
+                        status, doc_version, effective_date, valid_until, source_type, source_filename, raw_content,
+                        linked_repo, linked_paths, verified_commit_sha, latest_code_sha,
+                        drift_status, drift_pr_url, drift_summary
+                    ) VALUES (
+                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                    )
+                    """,
+                    (
+                        new_doc.id, new_doc.tenant_id, new_doc.workspace_id, new_doc.title, new_doc.tier.value,
+                        new_doc.owner_id, new_doc.allowed_roles, json.dumps(new_doc.scope_labels), new_doc.tags,
+                        new_doc.status.value, new_doc.doc_version,
+                        new_doc.effective_date, new_doc.valid_until, new_doc.source_type, new_doc.source_filename,
+                        new_doc.raw_content, new_doc.linked_repo, new_doc.linked_paths,
+                        new_doc.verified_commit_sha, new_doc.latest_code_sha,
+                        new_doc.drift_status.value, new_doc.drift_pr_url, new_doc.drift_summary,
+                    ),
+                )
+                for ch in new_chunks:
+                    cur.execute(
+                        """
+                        INSERT INTO document_chunks (
+                            id, document_id, tenant_id, workspace_id, chunk_index, section_path,
+                            page_number, raw_text, contextual_text, embedding, embedding_model,
+                            tier, owner_id, allowed_roles, scope_labels, tags, doc_status
+                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s::jsonb,%s,%s)
+                        """,
+                        (
+                            ch.id, ch.document_id, ch.tenant_id, ch.workspace_id, ch.chunk_index,
+                            ch.section_path, ch.page_number, ch.raw_text, ch.contextual_text,
+                            _vec_literal(ch.embedding), ch.embedding_model, ch.tier.value, ch.owner_id,
+                            ch.allowed_roles, json.dumps(ch.scope_labels), ch.tags, ch.doc_status.value,
+                        ),
+                    )
+
+                archived = 0
+                if archive_previous and prev_rows:
+                    prev_ids = [r["id"] for r in prev_rows]
+                    cur.execute(
+                        "UPDATE documents SET status = 'archived', updated_at = now() WHERE id = ANY(%s)",
+                        (prev_ids,),
+                    )
+                    cur.execute(
+                        "UPDATE document_chunks SET doc_status = 'archived' WHERE document_id = ANY(%s)",
+                        (prev_ids,),
+                    )
+                    archived = len(prev_ids)
+            conn.commit()
+        return new_doc, len(new_chunks), archived
 
     def get_document(self, doc_id: UUID) -> DocumentRecord | None:
         with self._connect() as conn, conn.cursor() as cur:
