@@ -198,6 +198,16 @@ knowgate/
 
 ## 빠른 시작
 
+### 방법 0. Claude Code · Codex · Gemini에게 한 줄로 설치 맡기기 (AI 원프롬프트)
+
+아래 문구를 **Claude Code**, **Codex CLI**, **Gemini CLI**, **Antigravity**에 그대로 붙여넣으면 설치·테스트·검증·MCP 등록까지 자동으로 진행합니다.
+
+```text
+https://github.com/shaul1991/knowgate 의 docs/install-with-ai.md (Mode A: Local Demo)를 따라 설치하고, 테스트와 80문항 벤치마크를 실행한 뒤 127.0.0.1:8000에서 /health와 /demo 동작까지 검증해 줘.
+```
+
+> Docker PG16 + Gemini/OpenAI, Obsidian 폴더 동기화, MIT 무료 OIDC/SSO, MCP 자동 등록용 프롬프트와 에이전트 실행 플레이북 전체는 **[docs/install-with-ai.md](docs/install-with-ai.md)**에 정리되어 있습니다.
+
 ### 방법 1. 30초 로컬 데모 & `/demo` 콘솔 (API 키·Docker 없이 즉시 실행)
 
 ```bash

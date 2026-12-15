@@ -152,6 +152,16 @@ Every query is filtered **before retrieval** in PostgreSQL Forced RLS across bot
 
 ## Quickstart
 
+### Option 0: Ask Claude Code, Codex, or Gemini to Install It for You (1 Prompt)
+
+Paste this prompt directly into **Claude Code**, **Codex CLI**, **Gemini CLI**, or **Antigravity**:
+
+```text
+Install https://github.com/shaul1991/knowgate following docs/install-with-ai.md (Mode A: Local Demo), run the tests and 80-case benchmark, start the server on 127.0.0.1:8000, and verify /health and /demo for me.
+```
+
+> Want Docker PG16 + Gemini/OpenAI, Obsidian vault sync, OIDC/SSO, or automatic MCP client registration? See all copy-paste prompts and agent steps in **[docs/install-with-ai.md](docs/install-with-ai.md)**.
+
 ### Option 1: 30-Second Local Demo & Test Suite (No API Key, No Docker)
 
 ```bash
