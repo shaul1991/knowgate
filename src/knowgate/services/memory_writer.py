@@ -460,6 +460,23 @@ class PersonalMemoryWriter:
                     )
                     archived_previous += 1
 
+        # 4. 재해 복구(local_sync)로 색인된 동일 경로 문서가 남아있다면 즉시 아카이브해 중복 청크 방지
+        sync_aliases = {canonical}
+        if canonical.startswith("mcp/"):
+            sync_aliases.add(f"mcp/{target_ws}/{canonical[len('mcp/'):]}")
+        for existing_doc in self.knowledge_service.list_documents(tenant_id=principal.tenant_id, workspace_id=target_ws):
+            if (
+                existing_doc.id != saved_doc.id
+                and existing_doc.source_type == "local_sync"
+                and existing_doc.status == DocumentStatus.ACTIVE
+                and existing_doc.source_filename in sync_aliases
+            ):
+                self.knowledge_service.patch_document(
+                    existing_doc.id,
+                    DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                )
+                archived_previous += 1
+
         # 5. 선택적 GitHub SSoT write-through (실패해도 RAG 저장은 보존)
         github_url: str | None = None
         github_synced = False

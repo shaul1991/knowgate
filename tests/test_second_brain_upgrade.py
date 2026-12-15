@@ -1323,6 +1323,28 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
     assert rep_dr.created == 2
     assert rep_dr.skipped == 1
 
+    # DR 복구 후 save_memory 재저장 시 --prune 없이도 기존 local_sync 사본을 즉시 아카이브해 중복 0건 유지
+    fresh_writer = PersonalMemoryWriter(fresh_svc, allowed_tenant="personal", allowed_workspaces=["main", "ops"])
+    fresh_writer.save_memory(
+        p,
+        SaveMemoryInput(
+            title="중복 방지 메모",
+            content="복구 후 갱신된 본문",
+            workspace_id="main",
+            memory_type="ssot",
+            memory_key="dedup-test",
+            effective_date="2026-12-15",
+        ),
+    )
+    active_after_resave = [
+        (d.source_type, d.source_filename)
+        for d in fresh_svc.list_documents("personal", "main")
+        if d.status == DocumentStatus.ACTIVE
+    ]
+    assert ("mcp_memory", "mcp/ssot/dedup-test.md") in active_after_resave
+    assert ("local_sync", "mcp/main/ssot/dedup-test.md") not in active_after_resave
+    assert len(active_after_resave) == 2  # mcp_memory 1 + regular.md 1
+
     # 공유 레포 GitHubContentsMemorySink 경로 네임스페이스 검증
     captured: list[str] = []
 
@@ -1374,3 +1396,45 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
         assert u_fam is not None and "/contents/mcp/event_log/visit.md" in u_fam
     finally:
         mw_mod.httpx.Client = orig_client  # type: ignore[misc]
+
+
+def test_personal_vs_company_default_workspace_in_schema_and_rest() -> None:
+    """personal 프로필은 MCP tools/list 스키마와 REST /api/v1/ask 모두 생략 시 'auto', company는 기본 워크스페이스를 유지한다."""
+    from fastapi.testclient import TestClient
+
+    from knowgate.api.app import create_app
+    from knowgate.config import Settings
+
+    for profile, expected_ws in (("personal", "auto"), ("company", "main")):
+        app = create_app(
+            Settings(
+                _env_file=None,
+                knowgate_storage_backend="memory",
+                knowgate_embed_provider="deterministic",
+                knowgate_chat_provider="deterministic",
+                knowgate_auth_mode="demo",
+                knowgate_auto_seed=False,
+                knowgate_jev_profile=profile,
+                knowgate_default_tenant="personal",
+                knowgate_default_workspace="main",
+                knowgate_default_user="shaul1991",
+            )
+        )
+        adapter = app.state.mcp_adapter
+        tools_res = adapter.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert tools_res is not None
+        ask_tool = next(t for t in tools_res["result"]["tools"] if t["name"] == "ask_knowgate")
+        assert ask_tool["inputSchema"]["properties"]["workspace_id"]["default"] == expected_ws
+
+        seen_ws: list[str] = []
+        orig_ask = adapter.ask_service.ask
+
+        def _spy(principal: Principal, query: str, filters: Any = None, _o: Any = orig_ask) -> Any:
+            seen_ws.append(principal.workspace_id)
+            return _o(principal, query, filters=filters) if filters is not None else _o(principal, query)
+
+        adapter.ask_service.ask = _spy  # type: ignore[method-assign]
+        client = TestClient(app)
+        resp = client.post("/api/v1/ask", json={"query": "테스트"})
+        assert resp.status_code == 200
+        assert seen_ws[-1] == expected_ws

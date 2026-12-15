@@ -684,9 +684,11 @@ def create_app(
         # tenant를 명시했을 때만 신원 tenant와 비교한다(생략하면 신원 tenant 사용)
         if req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
-        workspace_id = req.workspace_id or default_workspace
+        allow_auto_default = cfg.knowgate_jev_profile == "personal" and membership is None
+        raw_ws = req.workspace_id.strip() if isinstance(req.workspace_id, str) else ""
+        workspace_id = raw_ws or ("auto" if allow_auto_default else default_workspace)
         allowed_ws = _token_allowed_workspaces(authorization)
-        if workspace_id in ("auto", "all") and (cfg.knowgate_jev_profile != "personal" or membership is not None):
+        if workspace_id in ("auto", "all") and not allow_auto_default:
             raise HTTPException(status_code=403, detail="Multi-workspace routing is not enabled")
         if allowed_ws is not None and workspace_id not in ("auto", "all") and workspace_id not in allowed_ws:
             raise HTTPException(status_code=403, detail="Workspace access denied")
