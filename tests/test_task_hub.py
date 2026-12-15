@@ -1,0 +1,292 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+import pytest
+
+from knowgate.api.app import create_app
+from knowgate.config import Settings
+from knowgate.domain.models import Principal
+from knowgate.tasks import InMemoryTaskStateStore, JiraClient, JiraClientError, TaskClaimConflict, TaskHubService
+from knowgate.tasks.jira_client import adf_to_text, text_to_adf
+from knowgate.tasks.models import TaskComment, TaskItem
+
+
+class FakeJiraTracker:
+    def __init__(self, base_url: str = "https://shaul1991.atlassian.net") -> None:
+        self.base_url = base_url
+        self._seq = 0
+        self.issues: dict[str, TaskItem] = {}
+        self.last_jql: str = ""
+
+    def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+        self.last_jql = jql
+        results = list(self.issues.values())
+        if 'statusCategory != Done' in jql:
+            results = [i for i in results if i.status not in ("Done", "완료")]
+        for token in ("area:startup", "area:oss", "area:research", "area:infra", "area:personal", "area:work-meta"):
+            if f'labels = "{token}"' in jql:
+                results = [i for i in results if token in i.labels]
+        return results[:max_results]
+
+    def get_issue(self, issue_key: str) -> TaskItem:
+        if issue_key not in self.issues:
+            raise LookupError(f"Jira resource not found ({issue_key})")
+        return self.issues[issue_key]
+
+    def create_issue(
+        self,
+        *,
+        project_key: str,
+        summary: str,
+        description: str = "",
+        issue_type: str = "Task",
+        labels: list[str] | None = None,
+        priority: str | None = None,
+        parent_key: str | None = None,
+    ) -> TaskItem:
+        self._seq += 1
+        key = f"{project_key}-{self._seq}"
+        item = TaskItem(
+            key=key,
+            url=f"{self.base_url}/browse/{key}",
+            summary=summary,
+            description=description,
+            status="할 일",
+            priority=priority,
+            issue_type=issue_type,
+            labels=list(labels or []),
+            parent_key=parent_key,
+            created="2026-12-15T01:00:00Z",
+            updated="2026-12-15T01:00:00Z",
+            comments=[],
+        )
+        self.issues[key] = item
+        return item
+
+    def add_comment(self, issue_key: str, body_text: str) -> None:
+        item = self.get_issue(issue_key)
+        item.comments.append(TaskComment(author="shaul1991", body=body_text, created="2026-12-15T01:05:00Z"))
+
+    def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None:
+        item = self.get_issue(issue_key)
+        mapping = {
+            "in progress": "진행 중",
+            "진행 중": "진행 중",
+            "done": "완료",
+            "완료": "완료",
+            "to do": "할 일",
+            "할 일": "할 일",
+        }
+        for name in target_names:
+            mapped = mapping.get(name.strip().lower())
+            if mapped:
+                item.status = mapped
+                return mapped
+        return None
+
+
+def _mcp_call(adapter: Any, tool_name: str, arguments: dict[str, Any], req_id: int = 1) -> tuple[bool, Any]:
+    resp = adapter.handle_jsonrpc(
+        {"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}},
+        caller_user="shaul1991",
+        caller_roles=[],
+        caller_tenant="personal",
+    )
+    assert resp is not None
+    content_text = resp["result"]["content"][0]["text"]
+    is_error = resp["result"]["isError"]
+    if is_error:
+        return True, content_text
+    return False, json.loads(content_text)
+
+
+def test_task_hub_disabled_by_default_in_mcp_tools() -> None:
+    cfg = Settings(knowgate_storage_backend="memory", knowgate_auth_mode="demo", knowgate_auto_seed=False)
+    app = create_app(cfg, serve_http=False)
+    resp = app.state.mcp_adapter.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tool_names = {t["name"] for t in resp["result"]["tools"]}
+    assert "ask_knowgate" in tool_names
+    assert "list_tasks" not in tool_names
+    assert "create_task" not in tool_names
+
+
+def test_task_hub_enabled_without_credentials_fails_closed() -> None:
+    cfg = Settings(
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="demo",
+        knowgate_auto_seed=False,
+        knowgate_task_hub_enabled=True,
+    )
+    with pytest.raises(RuntimeError, match="KNOWGATE_JIRA_BASE_URL"):
+        create_app(cfg, serve_http=False)
+
+
+def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
+    cfg = Settings(
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="demo",
+        knowgate_auto_seed=False,
+        knowgate_default_tenant="personal",
+        knowgate_default_workspace="main",
+        knowgate_default_user="shaul1991",
+        knowgate_default_roles="",
+    )
+    tracker = FakeJiraTracker()
+    store = InMemoryTaskStateStore()
+    app = create_app(
+        cfg,
+        task_hub=TaskHubService(tracker=tracker, state_store=store, default_project="HUB"),
+        serve_http=False,
+    )
+    adapter = app.state.mcp_adapter
+    # Wire AskService into task_hub to verify RAG integration in get_task_context
+    adapter.task_hub.ask_service = app.state.ask_service
+
+    tools_resp = adapter.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+    assert {"list_tasks", "get_task_context", "create_task", "claim_task", "handoff_task", "complete_task"} <= tool_names
+
+    # 1. Create tasks across areas and capabilities
+    err, res1 = _mcp_call(adapter, "create_task", {
+        "title": "Build landing page pricing section",
+        "description": "Compare 3 tiers",
+        "area": "startup",
+        "requires": ["macos", "ego-browser"],
+        "priority": "High",
+    })
+    assert not err
+    assert res1["task"]["key"] == "HUB-1"
+    assert "area:startup" in res1["task"]["labels"]
+    assert "req:ego-browser" in res1["task"]["labels"]
+
+    err, res2 = _mcp_call(adapter, "create_task", {
+        "title": "Research OSS license compatibility",
+        "area": "research",
+        "requires": ["any"],
+    })
+    assert not err
+    assert res2["task"]["key"] == "HUB-2"
+
+    # 2. Capability filtering: headless device sees only HUB-2, macbook with ego-browser sees both
+    err, list_oci = _mcp_call(adapter, "list_tasks", {"capabilities": ["any", "oci"]})
+    assert not err
+    assert [t["key"] for t in list_oci["tasks"]] == ["HUB-2"]
+
+    err, list_mac = _mcp_call(adapter, "list_tasks", {"capabilities": ["any", "macos", "ego-browser"]})
+    assert not err
+    assert {t["key"] for t in list_mac["tasks"]} == {"HUB-1", "HUB-2"}
+
+    # 3. Claim by m5/agy succeeds & transitions Jira status
+    err, claimed = _mcp_call(adapter, "claim_task", {
+        "task_key": "HUB-1",
+        "device": "macbook-m5",
+        "agent": "agy",
+        "lease_minutes": 30,
+    })
+    assert not err
+    assert claimed["claimed"] is True
+    assert claimed["transitioned_to"] == "진행 중"
+    assert claimed["hub_state"]["active"] is True
+
+    # 4. Concurrent claim by m1/claude is rejected
+    err, conflict = _mcp_call(adapter, "claim_task", {
+        "task_key": "HUB-1",
+        "device": "m1",
+        "agent": "claude",
+    })
+    assert err
+    assert "already claimed" in conflict
+
+    # 5. Handoff from m5/agy releases lease and records snapshot
+    err, handed = _mcp_call(adapter, "handoff_task", {
+        "task_key": "HUB-1",
+        "device": "macbook-m5",
+        "agent": "agy",
+        "summary": "Drafted pricing table",
+        "next_step": "Verify mobile layout in ego-browser",
+        "git_ref": "shaul1991/startup-web@feat/pricing#abc1234",
+        "artifacts": ["https://github.com/shaul1991/startup-web/pull/1"],
+    })
+    assert not err
+    assert handed["handed_off"] is True
+    assert handed["hub_state"]["active"] is False
+    assert handed["hub_state"]["next_step"] == "Verify mobile layout in ego-browser"
+
+    # 6. m1/claude loads full context in one call
+    err, ctx = _mcp_call(adapter, "get_task_context", {"task_key": "HUB-1"})
+    assert not err
+    assert ctx["task"]["key"] == "HUB-1"
+    assert ctx["task"]["hub_state"]["git_ref"] == "shaul1991/startup-web@feat/pricing#abc1234"
+    assert len(ctx["task"]["comments"]) == 2
+    assert ctx["related_knowledge"] is not None
+
+    # 7. m1/claude claims and completes with follow-up task
+    err, _ = _mcp_call(adapter, "claim_task", {"task_key": "HUB-1", "device": "m1", "agent": "claude"})
+    assert not err
+
+    err, done = _mcp_call(adapter, "complete_task", {
+        "task_key": "HUB-1",
+        "device": "m1",
+        "agent": "claude",
+        "summary": "Mobile layout verified and merged",
+        "artifacts": ["https://github.com/shaul1991/startup-web/pull/1"],
+        "followups": [{"title": "Add analytics event for pricing clicks", "requires": ["any"]}],
+    })
+    assert not err
+    assert done["completed"] is True
+    assert done["transitioned_to"] == "완료"
+    assert len(done["followups_created"]) == 1
+    fu_key = done["followups_created"][0]["key"]
+    assert fu_key == "HUB-3"
+    assert "Follow-up from HUB-1" in tracker.issues[fu_key].description
+
+
+def test_store_lease_expiry_allows_takeover() -> None:
+    store = InMemoryTaskStateStore()
+    t0 = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)
+    store.claim(tenant_id="personal", task_key="HUB-1", device="m5", agent="agy", user_id="u", lease_minutes=10, now=t0)
+
+    with pytest.raises(TaskClaimConflict):
+        store.claim(
+            tenant_id="personal", task_key="HUB-1", device="m1", agent="codex", user_id="u",
+            lease_minutes=10, now=t0 + timedelta(minutes=5),
+        )
+
+    taken = store.claim(
+        tenant_id="personal", task_key="HUB-1", device="m1", agent="codex", user_id="u",
+        lease_minutes=15, now=t0 + timedelta(minutes=11),
+    )
+    assert taken.claimed_by_device == "m1"
+    assert taken.claimed_by_agent == "codex"
+
+
+def test_jira_client_adf_and_http_error_sanitization() -> None:
+    adf = text_to_adf("Line 1\n\nLine 2")
+    assert adf_to_text(adf) == "Line 1\nLine 2"
+
+    secret_token = "ATATT3x_SUPER_SECRET_TOKEN_12345"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/rest/api/3/issue/HUB-9/transitions" and request.method == "GET":
+            return httpx.Response(200, json={"transitions": [{"id": "21", "name": "진행 중", "to": {"name": "진행 중"}}]})
+        if request.url.path == "/rest/api/3/issue/HUB-9/transitions" and request.method == "POST":
+            return httpx.Response(204)
+        if request.url.path == "/rest/api/3/issue/HUB-404":
+            return httpx.Response(404, json={"errorMessages": ["Issue does not exist"]})
+        return httpx.Response(401, json={"errorMessages": ["Unauthorized"]})
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(handler))
+    jira = JiraClient("https://shaul1991.atlassian.net", "shaul1991@gmail.com", secret_token, client=mock_client)
+
+    assert jira.transition_issue("HUB-9", ("In Progress", "진행 중")) == "진행 중"
+
+    with pytest.raises(LookupError):
+        jira.get_issue("HUB-404")
+
+    with pytest.raises(JiraClientError) as exc_info:
+        jira.search_issues('project = "HUB"')
+    assert secret_token not in str(exc_info.value)

@@ -15,9 +15,19 @@ from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
+from knowgate.tasks.jira_client import JiraClientError
+from knowgate.tasks.models import (
+    ClaimTaskInput,
+    CompleteTaskInput,
+    CreateTaskInput,
+    GetTaskContextInput,
+    HandoffTaskInput,
+    ListTasksInput,
+)
 
 if TYPE_CHECKING:
     from knowgate.config import Settings
+    from knowgate.tasks.service import TaskHubService
 
 # 지원하는 MCP 프로토콜 버전(최신순). initialize는 요청 버전이 목록에 있으면 그대로, 없으면 최신 버전으로 응답한다.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -154,6 +164,7 @@ class KnowGateMCPAdapter:
         defaults: IdentityDefaults | None = None,
         capture_answer: Callable[[Principal, AskResponse], None] | None = None,
         resolve_skills: Callable[[Principal, SkillContext], dict[str, Any]] | None = None,
+        task_hub: TaskHubService | None = None,
     ) -> None:
         self.ask_service = ask_service
         self.capture_answer = capture_answer
@@ -162,6 +173,7 @@ class KnowGateMCPAdapter:
         self.defaults = defaults or IdentityDefaults()
         self._tools_spec = build_tools_spec(self.defaults)
         self.resolve_skills = resolve_skills
+        self.task_hub = task_hub
         if resolve_skills is not None:
             self._tools_spec.append({
                 "name": "get_knowgate_skills",
@@ -174,6 +186,56 @@ class KnowGateMCPAdapter:
                 ),
                 "inputSchema": SkillContext.model_json_schema(),
             })
+        if task_hub is not None:
+            self._tools_spec.extend([
+                {
+                    "name": "list_tasks",
+                    "description": (
+                        "List tasks from the central Jira Task Hub (defaults to HUB). "
+                        "Filter by area (startup/oss/research/infra/personal/work-meta), status, or device capabilities, "
+                        "and see active claim leases and handoff snapshots."
+                    ),
+                    "inputSchema": ListTasksInput.model_json_schema(),
+                },
+                {
+                    "name": "get_task_context",
+                    "description": (
+                        "Load full context for a Jira task in one call: issue details, recent comments, "
+                        "latest cross-device handoff snapshot (next_step, git_ref, artifacts), and related KnowGate knowledge."
+                    ),
+                    "inputSchema": GetTaskContextInput.model_json_schema(),
+                },
+                {
+                    "name": "create_task",
+                    "description": (
+                        "Create a new task in the central Jira Task Hub (defaults to HUB) with area:* and req:* labels."
+                    ),
+                    "inputSchema": CreateTaskInput.model_json_schema(),
+                },
+                {
+                    "name": "claim_task",
+                    "description": (
+                        "Claim a task for a specific device and agent with an auto-expiring lease, "
+                        "and transition the Jira issue to In Progress."
+                    ),
+                    "inputSchema": ClaimTaskInput.model_json_schema(),
+                },
+                {
+                    "name": "handoff_task",
+                    "description": (
+                        "Release a task lease and record a structured handoff snapshot (summary, next_step, git_ref, artifacts) "
+                        "so another device or AI agent can resume seamlessly."
+                    ),
+                    "inputSchema": HandoffTaskInput.model_json_schema(),
+                },
+                {
+                    "name": "complete_task",
+                    "description": (
+                        "Complete a task in Jira, record final summary and artifacts, and optionally create follow-up tasks."
+                    ),
+                    "inputSchema": CompleteTaskInput.model_json_schema(),
+                },
+            ])
 
     def handle_jsonrpc(
         self,
@@ -280,6 +342,22 @@ class KnowGateMCPAdapter:
                         result = self.resolve_skills(principal, context)
                     except LookupError as exc:
                         raise ValueError(str(exc)) from None
+                elif self.task_hub is not None and tool_name in (
+                    "list_tasks",
+                    "get_task_context",
+                    "create_task",
+                    "claim_task",
+                    "handoff_task",
+                    "complete_task",
+                ):
+                    task_roles = caller_roles if caller_roles is not None else self.defaults.roles
+                    principal = Principal(
+                        user_id=caller_user if caller_user is not None else self.defaults.user_id,
+                        roles=[] if caller_membership is not None else list(task_roles),
+                        tenant_id=caller_tenant if caller_tenant is not None else self.defaults.tenant_id,
+                        workspace_id=self.defaults.workspace_id,
+                    )
+                    result = self._dispatch_task_tool(tool_name, raw_args, principal)
                 else:
                     result = self._dispatch_tool(tool_name, args)
                 return self._ok(
@@ -314,6 +392,27 @@ class KnowGateMCPAdapter:
             "id": req_id,
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
+
+    def _dispatch_task_tool(self, name: str, raw_args: dict[str, Any], principal: Principal) -> dict[str, Any]:
+        assert self.task_hub is not None
+        try:
+            if name == "list_tasks":
+                return self.task_hub.list_tasks(principal, ListTasksInput.model_validate(raw_args))
+            if name == "get_task_context":
+                return self.task_hub.get_task_context(principal, GetTaskContextInput.model_validate(raw_args))
+            if name == "create_task":
+                return self.task_hub.create_task(principal, CreateTaskInput.model_validate(raw_args))
+            if name == "claim_task":
+                return self.task_hub.claim_task(principal, ClaimTaskInput.model_validate(raw_args))
+            if name == "handoff_task":
+                return self.task_hub.handoff_task(principal, HandoffTaskInput.model_validate(raw_args))
+            if name == "complete_task":
+                return self.task_hub.complete_task(principal, CompleteTaskInput.model_validate(raw_args))
+        except LookupError as exc:
+            raise ValueError(str(exc)) from None
+        except JiraClientError as exc:
+            raise ValueError(str(exc)) from None
+        raise ValueError(f"Unknown tool: {name}")
 
     def _report_wrong_answer(
         self, args: dict[str, Any], principal: Principal, *, membership: MembershipSnapshot | None = None,
