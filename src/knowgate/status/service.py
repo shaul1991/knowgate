@@ -35,6 +35,17 @@ logger = logging.getLogger(__name__)
 
 _SECRET_URL_RE = re.compile(r"(key|token|password|secret)=[^&\s]+", re.IGNORECASE)
 _COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_SEMVER_RE = re.compile(r"^v?(\d+(?:\.\d+){1,3})")
+
+
+def _semver_key(raw: str) -> tuple[int, ...] | None:
+    m = _SEMVER_RE.match((raw or "").strip())
+    if not m:
+        return None
+    parts = [int(p) for p in m.group(1).split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
 
 
 def _safe_error(exc: Exception) -> str:
@@ -77,6 +88,8 @@ class StatusService:
         github_sink_enabled: bool,
         personal_workspaces: list[str],
         activity_store: McpActivityStore | None = None,
+        tools_hash: str = "",
+        server_version: str = "0.1.0",
         live_cache_ttl: float = 5.0,
     ) -> None:
         self.cfg = cfg
@@ -91,6 +104,8 @@ class StatusService:
         self.github_sink_enabled = github_sink_enabled
         self.personal_workspaces = list(personal_workspaces)
         self.activity_store = activity_store
+        self.tools_hash = tools_hash.strip()[:24]
+        self.server_version = server_version.strip()[:48] or "0.1.0"
         self.live_cache_ttl = live_cache_ttl
         self._lock = threading.Lock()
         self._live_cache: tuple[float, dict[str, Any]] | None = None
@@ -150,6 +165,8 @@ class StatusService:
                 "deployment": self.cfg.knowgate_deployment,
                 "storage_backend": self.cfg.knowgate_storage_backend,
                 "deployed_commit": _read_deployed_commit(self.cfg),
+                "server_version": self.server_version,
+                "tools_hash": self.tools_hash,
                 "tenant_id": self.cfg.knowgate_default_tenant,
                 "default_workspace": self.cfg.knowgate_default_workspace,
                 "personal_workspaces": self.personal_workspaces,
@@ -552,6 +569,67 @@ class StatusService:
                 "detail": _safe_error(exc),
             }
 
+    def _annotate_client_versions(self, clients: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        latest_by_agent: dict[str, tuple[tuple[int, ...], str]] = {}
+        for row in clients:
+            cname = str(row.get("client_name") or "").strip().lower()
+            cver = str(row.get("client_version") or "").strip()
+            skey = _semver_key(cver)
+            if not cname or skey is None:
+                continue
+            prev = latest_by_agent.get(cname)
+            if prev is None or skey > prev[0]:
+                latest_by_agent[cname] = (skey, cver)
+
+        enriched: list[dict[str, Any]] = []
+        outdated_clients = 0
+        stale_schema_clients = 0
+        labeled_clients = 0
+        unlabeled_clients = 0
+        for row in clients:
+            item = dict(row)
+            if item.get("labeled"):
+                labeled_clients += 1
+            else:
+                unlabeled_clients += 1
+            cname = str(item.get("client_name") or "").strip().lower()
+            cver = str(item.get("client_version") or "").strip()
+            skey = _semver_key(cver)
+            ref = latest_by_agent.get(cname)
+            if ref is not None and skey is not None:
+                item["latest_client_version"] = ref[1]
+                if skey < ref[0]:
+                    item["version_status"] = "outdated"
+                    outdated_clients += 1
+                else:
+                    item["version_status"] = "latest"
+            elif cver:
+                item["latest_client_version"] = cver
+                item["version_status"] = "latest"
+            else:
+                item["latest_client_version"] = ref[1] if ref is not None else ""
+                item["version_status"] = "unknown"
+
+            schema_hash = str(item.get("last_schema_hash") or "").strip()
+            if self.tools_hash and schema_hash == self.tools_hash:
+                item["schema_status"] = "current"
+            elif self.tools_hash and schema_hash:
+                item["schema_status"] = "stale"
+                stale_schema_clients += 1
+            else:
+                item["schema_status"] = "legacy"
+            enriched.append(item)
+
+        summary = {
+            "total_clients": len(enriched),
+            "labeled_clients": labeled_clients,
+            "unlabeled_clients": unlabeled_clients,
+            "outdated_clients": outdated_clients,
+            "stale_schema_clients": stale_schema_clients,
+            "latest_by_agent": {k: v[1] for k, v in sorted(latest_by_agent.items())},
+        }
+        return enriched, summary
+
     def _collect_activity(self) -> dict[str, Any]:
         tenant_id = self.cfg.knowgate_default_tenant
         clients_7d: list[dict[str, Any]] = []
@@ -562,6 +640,7 @@ class StatusService:
                 recent_events = self.activity_store.recent_events(tenant_id, limit=20)
             except Exception as exc:
                 logger.warning("Status activity log query failed: %s", type(exc).__name__)
+        clients_7d, version_summary = self._annotate_client_versions(clients_7d)
 
         task_sessions: list[dict[str, Any]] = []
         if self.task_hub is not None:
@@ -641,6 +720,7 @@ class StatusService:
 
         return {
             "clients_7d": clients_7d,
+            "version_summary": version_summary,
             "recent_events": recent_events,
             "task_sessions": task_sessions,
             "recent_queries": recent_queries,

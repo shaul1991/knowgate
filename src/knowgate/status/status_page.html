@@ -299,19 +299,19 @@
         <div class="card">
           <div class="card-head">
             <div class="card-title">MCP Clients (<span id="clients-count">0</span>)</div>
-            <div class="mono meta" style="margin-top: 0;">Header: X-KnowGate-Client</div>
+            <div class="mono meta" id="clients-version-summary" style="margin-top: 0;">Header: X-KnowGate-Client</div>
           </div>
           <div class="table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Client / Device</th>
-                  <th>Tag</th>
-                  <th>Client Info</th>
+                  <th>Header</th>
+                  <th>Client &amp; Version</th>
+                  <th>Schema Sync</th>
                   <th>24h / 7d</th>
                   <th>Err</th>
                   <th>Last Tool</th>
-                  <th>Last IP</th>
                   <th>Last Seen (UTC)</th>
                 </tr>
               </thead>
@@ -471,13 +471,13 @@
       activateTab(initial || "overview", false);
     }
 
-    function makePill(status) {
+    function makePill(status, labelText) {
       const span = document.createElement("span");
       span.className = "pill " + (status || "off");
       const dot = document.createElement("span");
       dot.className = "dot";
       const txt = document.createElement("span");
-      txt.textContent = (status || "unknown").toUpperCase();
+      txt.textContent = labelText || (status || "unknown").toUpperCase();
       span.appendChild(dot);
       span.appendChild(txt);
       return span;
@@ -568,6 +568,7 @@
         const rt = data.runtime || {};
         document.getElementById("runtime-meta").textContent =
           "commit=" + (rt.deployed_commit || "-") +
+          (rt.tools_hash ? " · tools=" + rt.tools_hash : "") +
           " · tenant=" + (rt.tenant_id || "-") +
           " · jev=" + (rt.jev_profile || "-") +
           " · rerank=" + (rt.rerank_provider || "-");
@@ -634,8 +635,13 @@
 
         const act = data.activity || {};
         const clients = act.clients_7d || [];
+        const vs = act.version_summary || {};
         document.getElementById("clients-count").textContent = String(clients.length);
         document.getElementById("badge-clients").textContent = String(clients.length);
+        document.getElementById("clients-version-summary").textContent =
+          "outdated=" + String(vs.outdated_clients ?? 0) +
+          " · stale_schema=" + String(vs.stale_schema_clients ?? 0) +
+          " · unlabeled=" + String(vs.unlabeled_clients ?? 0);
         const cBody = document.getElementById("clients-body");
         cBody.textContent = "";
         if (!clients.length) {
@@ -649,15 +655,47 @@
             row.appendChild(tdId);
 
             const tdTag = document.createElement("td");
-            tdTag.appendChild(makePill(c.labeled ? "ok" : "off"));
+            tdTag.className = "nowrap";
+            tdTag.appendChild(makePill(c.labeled ? "ok" : "warn", c.labeled ? "OK" : "누락"));
             row.appendChild(tdTag);
 
+            const tdVer = document.createElement("td");
+            tdVer.className = "mono nowrap";
+            const nameVer = [c.client_name || "-", c.client_version || ""].filter(Boolean).join(" ");
+            const verTxt = document.createElement("span");
+            verTxt.textContent = nameVer + " ";
+            tdVer.appendChild(verTxt);
+            if (c.version_status === "outdated") {
+              tdVer.appendChild(makePill("warn", "구버전" + (c.latest_client_version ? " → " + c.latest_client_version : "")));
+            } else if (c.version_status === "latest") {
+              tdVer.appendChild(makePill("ok", "최신"));
+            } else {
+              tdVer.appendChild(makePill("off", "미확인"));
+            }
+            row.appendChild(tdVer);
+
+            const tdSchema = document.createElement("td");
+            tdSchema.className = "mono nowrap";
+            if (c.schema_status === "current") {
+              tdSchema.appendChild(makePill("ok", "최신"));
+            } else if (c.schema_status === "stale") {
+              tdSchema.appendChild(makePill("warn", "재연결 필요"));
+            } else {
+              tdSchema.appendChild(makePill("off", "미확인"));
+            }
+            const refMeta = c.last_schema_commit || c.last_schema_hash || "";
+            if (refMeta) {
+              const sm = document.createElement("span");
+              sm.className = "meta";
+              sm.textContent = " " + refMeta;
+              tdSchema.appendChild(sm);
+            }
+            row.appendChild(tdSchema);
+
             for (const val of [
-              c.client_name || "-",
               String(c.calls_24h ?? 0) + " / " + String(c.calls_7d ?? 0),
               String(c.errors_24h ?? 0),
               c.last_tool || c.last_method || "-",
-              c.last_ip || "-",
               shortTs(c.last_seen_at),
             ]) {
               const td = document.createElement("td");

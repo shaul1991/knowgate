@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 from datetime import date
+import hashlib
 import json
 import logging
 import sys
@@ -196,6 +197,7 @@ class KnowGateMCPAdapter:
         memory_writer: PersonalMemoryWriter | None = None,
         personal_workspaces: list[str] | None = None,
         allow_multi_workspace: bool = False,
+        server_version: str | None = None,
     ) -> None:
         self.ask_service = ask_service
         self.capture_answer = capture_answer
@@ -204,6 +206,7 @@ class KnowGateMCPAdapter:
         self.defaults = defaults or IdentityDefaults()
         self.personal_workspaces = list(personal_workspaces or [self.defaults.workspace_id])
         self.allow_multi_workspace = allow_multi_workspace
+        self.server_version = (server_version or "0.1.0").strip()[:48] or "0.1.0"
         self._tools_spec = build_tools_spec(self.defaults, allow_multi_workspace=self.allow_multi_workspace)
         self.resolve_skills = resolve_skills
         self.task_hub = task_hub
@@ -279,6 +282,9 @@ class KnowGateMCPAdapter:
                 ),
                 "inputSchema": SaveMemoryInput.model_json_schema(),
             })
+        self.tools_hash = hashlib.sha256(
+            json.dumps(self._tools_spec, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:12]
 
     def handle_jsonrpc(
         self,
@@ -329,7 +335,7 @@ class KnowGateMCPAdapter:
                 {
                     "protocolVersion": negotiate_protocol_version(requested),
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "knowgate-mcp", "version": "0.1.0"},
+                    "serverInfo": {"name": "knowgate-mcp", "version": self.server_version},
                 },
             )
 
