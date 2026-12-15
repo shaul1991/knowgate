@@ -27,17 +27,11 @@ def register_status_routes(
     app: FastAPI,
     status_service: StatusService,
     *,
-    verifier: CloudflareAccessVerifier | None,
-    allow_demo_bypass: bool = False,
+    verifier: CloudflareAccessVerifier,
 ) -> None:
     """옵트인 /status HTML 대시보드 및 /status/api 엔드포인트를 등록한다."""
 
     def _authenticate(request: Request) -> VerifiedAccessIdentity:
-        if verifier is None:
-            if allow_demo_bypass:
-                return VerifiedAccessIdentity(email="demo@local", subject="demo", issuer="demo")
-            raise HTTPException(status_code=403, detail="Status page verifier is not configured")
-
         raw_jwt = request.headers.get("cf-access-jwt-assertion") or request.cookies.get("CF_Authorization")
         try:
             identity, _ = verifier.verify_token(raw_jwt)

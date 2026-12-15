@@ -150,7 +150,6 @@ class Settings(BaseSettings):
     knowgate_status_cf_access_team_domain: str = ""  # 예: shaul1991.cloudflareaccess.com
     knowgate_status_cf_access_aud: str = ""          # Cloudflare Access Application AUD 태그
     knowgate_status_allowed_emails: str = ""         # 쉼표 구분 허용 Google 이메일 목록
-    knowgate_status_allow_demo_bypass: bool = False  # 로컬 demo 테스트 전용(server 모드에서 무시)
     knowgate_deployed_commit: str = ""
     knowgate_deployed_commit_file: str = "/app/DEPLOYED_COMMIT"
 

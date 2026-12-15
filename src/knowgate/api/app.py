@@ -377,13 +377,7 @@ def create_app(
     app.state.auth_service = auth_service
     if cfg.knowgate_status_page_enabled and serve_http:
         effective_status_verifier = status_verifier
-        demo_bypass = (
-            cfg.knowgate_deployment != "server"
-            and str(cfg.knowgate_auth_mode).strip().lower() == "demo"
-            and cfg.knowgate_status_allow_demo_bypass
-        )
-        status_ready = True
-        if effective_status_verifier is None and not demo_bypass:
+        if effective_status_verifier is None:
             try:
                 allowed_status_emails = parse_allowed_emails(cfg.knowgate_status_allowed_emails)
                 if (
@@ -403,8 +397,8 @@ def create_app(
                     "/status 라우트를 등록하지 않습니다(404 fail-closed): %s",
                     exc,
                 )
-                status_ready = False
-        if status_ready:
+                effective_status_verifier = None
+        if effective_status_verifier is not None:
             status_svc = StatusService(
                 cfg=cfg,
                 repo=repo,
@@ -422,7 +416,6 @@ def create_app(
                 app,
                 status_svc,
                 verifier=effective_status_verifier,
-                allow_demo_bypass=demo_bypass,
             )
             app.state.status_service = status_svc
     if evaluation_store is not None and auth_service is not None:
