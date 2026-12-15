@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KnowGate Personal — System Status</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --border: #232e4d;
+      --text: #e6ecff;
+      --muted: #8fa0c9;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --fail: #ef4444;
+      --off: #64748b;
+      --accent: #60a5fa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 60px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 9px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #fff;
+    }
+    button:disabled { opacity: 0.55; cursor: wait; }
+    .banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+      margin-bottom: 22px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .pill.ok { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .pill.configured { background: rgba(96, 165, 250, 0.16); color: #93c5fd; }
+    .pill.warn, .pill.degraded { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .pill.fail, .pill.down { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .pill.off { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+    section { margin-bottom: 24px; }
+    h2 { font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin: 0 0 12px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 14px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+    .card-title { font-weight: 600; font-size: 15px; }
+    .meta { color: var(--muted); font-size: 12px; margin-top: 6px; word-break: break-word; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+    .chip {
+      background: #1b2440;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 12px;
+    }
+    .error-box {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+      padding: 12px 16px;
+      border-radius: 10px;
+      margin-bottom: 16px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>KnowGate Personal Status</h1>
+        <div class="sub" id="viewer-line">Loading authenticated status...</div>
+      </div>
+      <div class="actions">
+        <button id="btn-passive" type="button">빠른 새로고침</button>
+        <button id="btn-live" class="primary" type="button">전체 라이브 점검 (Gemini · Jev · Jira)</button>
+      </div>
+    </header>
+
+    <div id="error-box" class="error-box"></div>
+
+    <div class="banner">
+      <div>
+        <span id="overall-pill" class="pill configured"><span class="dot"></span><span id="overall-text">LOADING</span></span>
+        <span class="sub" id="checked-at" style="margin-left: 10px;"></span>
+      </div>
+      <div class="mono" id="runtime-meta"></div>
+    </div>
+
+    <section>
+      <h2>AI Pipeline Components</h2>
+      <div class="grid" id="ai-grid"></div>
+    </section>
+
+    <section>
+      <h2>Integrations &amp; Tools</h2>
+      <div class="grid" id="int-grid"></div>
+      <div class="card" style="margin-top: 14px;">
+        <div class="card-head">
+          <div class="card-title">Registered MCP Tools (<span id="mcp-count">0</span>)</div>
+          <div class="mono" id="trace-summary"></div>
+        </div>
+        <div class="chips" id="mcp-chips"></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>PostgreSQL &amp; Search Indexes</h2>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title" id="db-title">Database</div>
+          <span id="db-pill" class="pill configured"><span class="dot"></span><span id="db-status">-</span></span>
+        </div>
+        <div class="meta mono" id="db-meta"></div>
+        <div style="overflow-x: auto; margin-top: 14px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Workspace</th>
+                <th>Active Docs</th>
+                <th>Active Chunks</th>
+                <th>Tagged</th>
+                <th>Dated</th>
+                <th>Archived</th>
+                <th>Last Updated (UTC)</th>
+              </tr>
+            </thead>
+            <tbody id="ws-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    function makePill(status) {
+      const span = document.createElement("span");
+      span.className = "pill " + (status || "off");
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const txt = document.createElement("span");
+      txt.textContent = (status || "unknown").toUpperCase();
+      span.appendChild(dot);
+      span.appendChild(txt);
+      return span;
+    }
+
+    function renderCards(containerId, items) {
+      const el = document.getElementById(containerId);
+      el.textContent = "";
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "card";
+
+        const head = document.createElement("div");
+        head.className = "card-head";
+        const title = document.createElement("div");
+        title.className = "card-title";
+        title.textContent = item.name || item.id;
+        head.appendChild(title);
+        head.appendChild(makePill(item.status));
+        card.appendChild(head);
+
+        const parts = [];
+        if (item.provider) parts.push("provider: " + item.provider);
+        if (item.model) parts.push("model: " + item.model);
+        if (item.profile) parts.push("profile: " + item.profile);
+        if (item.project) parts.push("project: " + item.project);
+        if (typeof item.latency_ms === "number") parts.push("latency: " + item.latency_ms + " ms");
+
+        if (parts.length) {
+          const m = document.createElement("div");
+          m.className = "meta mono";
+          m.textContent = parts.join(" | ");
+          card.appendChild(m);
+        }
+        if (item.detail) {
+          const d = document.createElement("div");
+          d.className = "meta";
+          d.textContent = item.detail;
+          card.appendChild(d);
+        }
+        el.appendChild(card);
+      }
+    }
+
+    async function loadStatus(live) {
+      const btnP = document.getElementById("btn-passive");
+      const btnL = document.getElementById("btn-live");
+      const errBox = document.getElementById("error-box");
+      btnP.disabled = true;
+      btnL.disabled = true;
+      errBox.style.display = "none";
+
+      try {
+        const resp = await fetch("/status/api?live=" + (live ? "true" : "false"), {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status + " — authentication or server error");
+        }
+        const data = await resp.json();
+
+        const viewer = data.viewer || {};
+        document.getElementById("viewer-line").textContent =
+          "Verified via Cloudflare Access (" + (viewer.email || "-") + ") · Mode: " + data.mode.toUpperCase();
+
+        const overallPill = document.getElementById("overall-pill");
+        overallPill.className = "pill " + data.overall;
+        document.getElementById("overall-text").textContent = data.overall.toUpperCase();
+        document.getElementById("checked-at").textContent =
+          "Checked " + data.checked_at + " (" + data.check_duration_ms + " ms" + (data.cached ? ", cached" : "") + ")";
+
+        const rt = data.runtime || {};
+        document.getElementById("runtime-meta").textContent =
+          "commit=" + (rt.deployed_commit || "-") +
+          " · tenant=" + (rt.tenant_id || "-") +
+          " · jev=" + (rt.jev_profile || "-") +
+          " · rerank=" + (rt.rerank_provider || "-");
+
+        renderCards("ai-grid", data.ai_components || []);
+        renderCards("int-grid", data.integrations || []);
+
+        const mcp = data.mcp || {};
+        document.getElementById("mcp-count").textContent = String(mcp.tool_count || 0);
+        const chips = document.getElementById("mcp-chips");
+        chips.textContent = "";
+        for (const t of (mcp.tools || [])) {
+          const c = document.createElement("span");
+          c.className = "chip mono";
+          c.textContent = t;
+          chips.appendChild(c);
+        }
+
+        const db = data.database || {};
+        const tr = db.traces_24h || {};
+        document.getElementById("trace-summary").textContent =
+          "24h queries: " + (tr.total ?? 0) +
+          " (answered " + (tr.answered ?? 0) + ", abstained " + (tr.abstained ?? 0) +
+          (tr.avg_total_ms != null ? ", avg " + tr.avg_total_ms + "ms" : "") + ")";
+
+        document.getElementById("db-title").textContent = "Database (" + (db.backend || "-") + ")";
+        const dbPill = document.getElementById("db-pill");
+        dbPill.className = "pill " + (db.status || "off");
+        document.getElementById("db-status").textContent = (db.status || "unknown").toUpperCase();
+
+        const extPairs = Object.entries(db.extensions || {}).map(([k, v]) => k + "@" + v).join(", ");
+        document.getElementById("db-meta").textContent =
+          "latency=" + (db.latency_ms ?? "-") + "ms · forced_rls=" + String(db.forced_rls) +
+          (extPairs ? " · ext=[" + extPairs + "]" : "") +
+          ((db.indexes || []).length ? " · indexes=" + db.indexes.length : "") +
+          (db.error ? " · error=" + db.error : "");
+
+        const tbody = document.getElementById("ws-body");
+        tbody.textContent = "";
+        for (const w of (db.workspaces || [])) {
+          const row = document.createElement("tr");
+          for (const val of [
+            w.workspace_id,
+            String(w.active_docs),
+            String(w.active_chunks),
+            String(w.tagged_docs),
+            String(w.dated_docs),
+            String(w.archived_docs),
+            w.last_updated_at || "-",
+          ]) {
+            const td = document.createElement("td");
+            td.className = "mono";
+            td.textContent = val;
+            row.appendChild(td);
+          }
+          tbody.appendChild(row);
+        }
+      } catch (err) {
+        errBox.textContent = "상태 조회 실패: " + (err && err.message ? err.message : String(err));
+        errBox.style.display = "block";
+      } finally {
+        btnP.disabled = false;
+        btnL.disabled = false;
+      }
+    }
+
+    document.getElementById("btn-passive").addEventListener("click", () => loadStatus(false));
+    document.getElementById("btn-live").addEventListener("click", () => loadStatus(true));
+    loadStatus(false);
+  </script>
+</body>
+</html>
