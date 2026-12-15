@@ -394,6 +394,10 @@ def create_app(
             register_verified=member_store.register_verified if member_store is not None else None,
         )
     app.state.auth_service = auth_service
+    if cfg.knowgate_deployment != "server" and str(cfg.knowgate_auth_mode).strip().lower() == "demo" and serve_http:
+        from knowgate.demo import register_demo_routes
+
+        register_demo_routes(app)
     activity_store = (
         PostgresMcpActivityStore(repo)
         if isinstance(repo, PostgresKnowledgeRepository)
@@ -860,6 +864,8 @@ def create_app(
             "classification_recommendation": recommendation,
         }
 
+    eval_cache: dict[str, dict] = {}
+
     @app.get("/api/v1/evals/run")
     def run_eval_endpoint(
         suite: str = "eng_ops",
@@ -871,20 +877,40 @@ def create_app(
         _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if not suite or "/" in suite or "\\" in suite or ".." in suite:
             raise HTTPException(status_code=400, detail="Invalid eval suite name")
-        from knowgate.eval.runner import check_release_gate, run_benchmark
+        from knowgate.eval.runner import build_benchmark_payload, run_benchmark
 
         try:
             naive, kg, gate_cfg = run_benchmark(suite=suite)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"Eval suite not found: {suite}") from exc
-        violations = check_release_gate(kg, gate_cfg)
-        return {
-            "suite": suite,
-            "gate_passed": len(violations) == 0,
-            "violations": violations,
-            "naive": {"passed": naive.passed, "total": naive.total, "rates": naive.category_pass_rates},
-            "knowgate": {"passed": kg.passed, "total": kg.total, "rates": kg.category_pass_rates},
-        }
+        payload = build_benchmark_payload(naive, kg, gate_cfg)
+        eval_cache[suite] = payload
+        return payload
+
+    @app.get("/api/v1/evals/latest")
+    def latest_eval_endpoint(
+        suite: str = "eng_ops",
+        refresh: bool = False,
+        authorization: str | None = Header(default=None),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
+    ) -> dict:
+        if cfg.knowgate_deployment == "server" or auth_mode != "demo" or refresh:
+            _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        else:
+            _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        if not suite or "/" in suite or "\\" in suite or ".." in suite:
+            raise HTTPException(status_code=400, detail="Invalid eval suite name")
+        if refresh or suite not in eval_cache:
+            from knowgate.eval.runner import build_benchmark_payload, run_benchmark
+
+            try:
+                naive, kg, gate_cfg = run_benchmark(suite=suite)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=f"Eval suite not found: {suite}") from exc
+            eval_cache[suite] = build_benchmark_payload(naive, kg, gate_cfg)
+        return eval_cache[suite]
 
     @app.get("/api/v1/documents", response_model=list[DocumentRecord])
     def list_documents(

@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KnowGate — Production RAG Interactive Demo</title>
+  <link rel="stylesheet" href="/demo/app.css" />
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div>
+        <h1>KnowGate — Production RAG Demo Console</h1>
+        <p class="sub">역할 전환(Forced RLS) · 원문 인용 하이라이트 · 지식 생명주기 · Git Drift · Naive vs KnowGate 평가</p>
+      </div>
+      <div class="persona-bar">
+        <label class="field-inline">
+          <span>역할 (Persona)</span>
+          <select id="persona-select">
+            <option value="dev_general">일반 개발자 (dev_general)</option>
+            <option value="ops_oncall">운영·온콜 (ops_oncall)</option>
+            <option value="sec_admin">보안 관리자 (sec_admin)</option>
+            <option value="dev_minsu">개인 메모 소유자 (dev_minsu)</option>
+          </select>
+        </label>
+        <label class="field-inline">
+          <span>Context (JSON)</span>
+          <input id="context-input" type="text" value="{}" placeholder='{"env":"prod"}' />
+        </label>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Demo views">
+      <button class="tab-btn active" role="tab" type="button" data-tab="ask" aria-selected="true">1. 질의 &amp; 인용 하이라이트</button>
+      <button class="tab-btn" role="tab" type="button" data-tab="docs" aria-selected="false">2. 지식 관리 &amp; Git Drift</button>
+      <button class="tab-btn" role="tab" type="button" data-tab="eval" aria-selected="false">3. Trace &amp; Naive vs KnowGate</button>
+    </nav>
+
+    <div id="banner" class="banner" hidden></div>
+
+    <!-- Screen 1: Ask & Citation Highlight -->
+    <section id="panel-ask" class="panel" role="tabpanel">
+      <div class="card">
+        <div class="card-head">
+          <h2>역할 기반 질의 실행</h2>
+          <div class="chips" id="sample-queries"></div>
+        </div>
+        <div class="ask-row">
+          <input id="query-input" type="text" placeholder="사내 정책, 에러 코드, 장애 런북을 질문하세요..." />
+          <button id="btn-ask" class="btn primary" type="button">질의 실행</button>
+        </div>
+      </div>
+
+      <div class="split-grid">
+        <div class="card">
+          <div class="card-head">
+            <h2>답변 &amp; 인용 배지</h2>
+            <span id="ask-status-pill" class="pill off">대기</span>
+          </div>
+          <div id="ask-meta" class="meta mono"></div>
+          <div id="drift-warnings" class="warn-list"></div>
+          <div id="answer-box" class="answer-box">질문을 입력하거나 위 예시 시나리오를 클릭해 실행해 보세요.</div>
+          <div class="feedback-bar" id="feedback-bar" hidden>
+            <span class="meta">이 답변이 정확했나요?</span>
+            <button id="btn-fb-up" class="btn small" type="button">👍 정확함</button>
+            <button id="btn-fb-down" class="btn small" type="button">👎 오답 신고</button>
+            <span id="fb-result" class="meta mono"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>원문 청크 인용 하이라이트 (<span id="cite-count">0</span>)</h2>
+            <span class="meta">인용 배지 클릭 시 원문 강조</span>
+          </div>
+          <div id="citations-list" class="cite-list">
+            <div class="empty">인용된 청크가 여기에 표시됩니다.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 2: Knowledge Lifecycle & Git Drift -->
+    <section id="panel-docs" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>문서 계층·권한·상태 관리 &amp; Code–Doc Drift 시뮬레이션</h2>
+          <div class="actions">
+            <button id="btn-reload-docs" class="btn" type="button">새로고침</button>
+            <button id="btn-sim-drift" class="btn warn" type="button">Git Drift 시그널 시뮬레이션</button>
+          </div>
+        </div>
+        <p class="meta">문서 수정은 <code>sec_admin</code> 역할에서 동작합니다. 위 역할 선택기를 <strong>보안 관리자 (sec_admin)</strong>로 바꾸면 계층/상태 전환 및 검증 승인을 즉시 테스트할 수 있습니다.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>제목</th>
+                <th>계층</th>
+                <th>권한 (allowed_roles)</th>
+                <th>상태</th>
+                <th>Code–Doc Drift</th>
+                <th>작업</th>
+              </tr>
+            </thead>
+            <tbody id="docs-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Screen 3: Traces & Naive vs KnowGate Benchmark -->
+    <section id="panel-eval" class="panel" role="tabpanel" hidden>
+      <div class="card">
+        <div class="card-head">
+          <h2>Baseline A (Naive Vector RAG) vs KnowGate 비교 리포트 (80문항)</h2>
+          <button id="btn-run-eval" class="btn primary" type="button">벤치마크 실행 / 갱신</button>
+        </div>
+        <div id="eval-summary" class="meta mono"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>카테고리</th>
+                <th>문항</th>
+                <th>Baseline A (Naive)</th>
+                <th>KnowGate</th>
+                <th>릴리스 게이트</th>
+              </tr>
+            </thead>
+            <tbody id="eval-body"></tbody>
+          </table>
+        </div>
+        <div id="eval-failures" class="meta"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>최근 질의 감사 트레이스</h2>
+          <button id="btn-reload-traces" class="btn" type="button">트레이스 새로고침</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Trace ID</th>
+                <th>사용자 / 역할</th>
+                <th>질의</th>
+                <th>결과</th>
+                <th>지연(ms)</th>
+                <th>피드백</th>
+              </tr>
+            </thead>
+            <tbody id="traces-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script src="/demo/app.js"></script>
+</body>
+</html>
