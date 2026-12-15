@@ -172,10 +172,27 @@ def _field(payload: dict[str, Any] | object, name: str) -> str | None:
 
 
 def render_login_html(
-    *, public_base_url: str, mcp_server_name: str, code_ttl_minutes: int, token_ttl_days: int
+    *,
+    public_base_url: str,
+    mcp_server_name: str,
+    code_ttl_minutes: int,
+    token_ttl_days: int,
+    oidc_provider_name: str | None = None,
 ) -> str:
     base = html.escape(public_base_url.rstrip("/"), quote=True)
     name = html.escape(mcp_server_name, quote=True)
+    sso_block = ""
+    if oidc_provider_name and oidc_provider_name.strip():
+        esc_provider = html.escape(oidc_provider_name.strip())
+        sso_block = (
+            '\n    <div class="sso-box">'
+            f'\n      <p class="hint">또는 조직 SSO로 로그인</p>'
+            '\n      <div class="actions">'
+            f'\n        <a class="btn-link" href="auth/oidc/login">{esc_provider} 로그인 (SSO)</a>'
+            f'\n        <a class="btn-link secondary" href="auth/oidc/login?purpose=token">{esc_provider}로 새 MCP 토큰 발급</a>'
+            '\n      </div>'
+            '\n    </div>'
+        )
     return f"""<!doctype html>
 <html lang="ko">
 <head>
@@ -197,7 +214,7 @@ def render_login_html(
       <input id="email" name="email" type="email" autocomplete="email" required maxlength="254"
              placeholder="name@example.com">
       <button type="submit">인증 코드 받기</button>
-    </form>
+    </form>{sso_block}
   </section>
 
   <section id="step-code" hidden>
@@ -305,6 +322,10 @@ button.small { margin: 0; padding: 4px 10px; font-size: 13px; }
 button.link { background: none; color: var(--accent); padding: 4px 0; }
 button.copy { margin: 0; padding: 4px 10px; font-size: 13px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.sso-box { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--line); }
+a.btn-link { display: inline-block; padding: 10px 16px; font-size: 15px; border-radius: 8px;
+  background: var(--accent); color: #fff; text-decoration: none; }
+a.btn-link.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
 .notice { padding: 10px 12px; border-radius: 8px; background: var(--bg); }
 .notice.strong { font-weight: 600; }
 .warning { padding: 12px; border-radius: 8px; background: var(--warn-bg); color: var(--warn-fg); }
@@ -607,6 +628,7 @@ def register_email_auth_routes(
     public_base_url: str,
     mcp_server_name: str,
     register_verified: Callable[[str, datetime], bool] | None = None,
+    oidc_provider_name: str | None = None,
 ) -> None:
     code_ttl_minutes = max(1, int(service.policy.code_ttl.total_seconds() // 60))
     token_ttl_days = max(1, service.policy.token_ttl.days)
@@ -615,6 +637,7 @@ def register_email_auth_routes(
         mcp_server_name=mcp_server_name,
         code_ttl_minutes=code_ttl_minutes,
         token_ttl_days=token_ttl_days,
+        oidc_provider_name=oidc_provider_name,
     )
 
     @app.get("/login", include_in_schema=False)

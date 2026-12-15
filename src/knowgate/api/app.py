@@ -378,21 +378,73 @@ def create_app(
     app.state.mcp_adapter = mcp_adapter
     app.state.jev_classifier = jev_classifier
 
-    # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED): 켜졌을 때만 로그인 경로와 발급 토큰 확인을 연결한다.
-    # postgres 백엔드는 지식 저장소의 연결 풀을 공유한다(DB 접속은 첫 사용 때).
+    # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED) 및 옵트인 MIT 무료 OIDC/SSO(KNOWGATE_AUTH_OIDC_ENABLED):
+    # 켜졌을 때만 로그인 경로와 발급 토큰 확인을 연결한다(미설정·설정 오류 시 404 fail-closed).
     auth_service: EmailAuthService | None = None
-    if cfg.knowgate_auth_email_enabled and serve_http:
-        from knowgate.auth.factory import build_email_auth_service
-        from knowgate.auth.web import register_email_auth_routes
+    oidc_service = None
+    if (cfg.knowgate_auth_email_enabled or cfg.knowgate_auth_oidc_enabled) and serve_http:
+        if cfg.knowgate_auth_email_enabled:
+            from knowgate.auth.factory import build_email_auth_service
 
-        auth_service = email_auth or build_email_auth_service(cfg, repository=repo)
-        register_email_auth_routes(
-            app,
-            auth_service,
-            public_base_url=cfg.knowgate_public_base_url,
-            mcp_server_name=cfg.knowgate_mcp_server_name,
-            register_verified=member_store.register_verified if member_store is not None else None,
-        )
+            auth_service = email_auth or build_email_auth_service(cfg, repository=repo)
+        elif cfg.knowgate_auth_oidc_enabled:
+            # OIDC 단독 모드(SMTP 미설정): 토큰·브라우저 세션 저장소만 연결한다
+            from knowgate.auth.factory import build_token_resolver
+
+            if email_auth is not None:
+                auth_service = email_auth
+            elif cfg.knowgate_auth_pepper.get_secret_value().strip():
+                auth_service = build_token_resolver(cfg, repository=repo)
+
+        if cfg.knowgate_auth_oidc_enabled and auth_service is not None:
+            try:
+                from knowgate.auth.oidc import OidcSsoService, register_oidc_routes
+
+                oidc_service = OidcSsoService(
+                    auth_service=auth_service,
+                    pepper=cfg.knowgate_auth_pepper.get_secret_value(),
+                    issuer=cfg.knowgate_auth_oidc_issuer,
+                    client_id=cfg.knowgate_auth_oidc_client_id,
+                    client_secret=cfg.knowgate_auth_oidc_client_secret.get_secret_value(),
+                    redirect_uri=cfg.knowgate_auth_oidc_redirect_uri,
+                    provider_name=cfg.knowgate_auth_oidc_provider_name,
+                    scopes=cfg.knowgate_auth_oidc_scopes,
+                    groups_claim=cfg.knowgate_auth_oidc_groups_claim,
+                    group_roles_json=cfg.knowgate_auth_oidc_group_roles_json,
+                    authorize_url=cfg.knowgate_auth_oidc_authorize_url,
+                    token_url=cfg.knowgate_auth_oidc_token_url,
+                    jwks_url=cfg.knowgate_auth_oidc_jwks_url,
+                    public_base_url=cfg.knowgate_public_base_url,
+                    mcp_server_name=cfg.knowgate_mcp_server_name,
+                    is_server=(cfg.knowgate_deployment == "server"),
+                )
+                register_oidc_routes(
+                    app,
+                    oidc_service,
+                    register_verified=member_store.register_verified if member_store is not None else None,
+                    register_login_page=(not cfg.knowgate_auth_email_enabled),
+                )
+                app.state.oidc_service = oidc_service
+            except ValueError as exc:
+                logger.warning(
+                    "OIDC SSO가 활성화되었으나 설정이 미비/유효하지 않아 /auth/oidc/* 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+                oidc_service = None
+                if not cfg.knowgate_auth_email_enabled:
+                    auth_service = None
+
+        if cfg.knowgate_auth_email_enabled and auth_service is not None:
+            from knowgate.auth.web import register_email_auth_routes
+
+            register_email_auth_routes(
+                app,
+                auth_service,
+                public_base_url=cfg.knowgate_public_base_url,
+                mcp_server_name=cfg.knowgate_mcp_server_name,
+                register_verified=member_store.register_verified if member_store is not None else None,
+                oidc_provider_name=oidc_service.provider_name if oidc_service is not None else None,
+            )
     app.state.auth_service = auth_service
     if cfg.knowgate_deployment != "server" and str(cfg.knowgate_auth_mode).strip().lower() == "demo" and serve_http:
         from knowgate.demo import register_demo_routes

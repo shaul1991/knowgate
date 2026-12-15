@@ -15,6 +15,7 @@ AI 에이전트(MCP)와 팀 챗봇(Slack·Microsoft Teams) 앞단에서 **Postgr
 
 | 실무 팀이 필요한 핵심 보안·운영 기능 | 기존 SaaS / Open-Core 시장 | **KnowGate (100% MIT)** |
 | --- | --- | --- |
+| **조직 SSO (OIDC: Google · Okta · Entra ID)** | 대표적인 "SSO Tax" (Enterprise 유료 요금제 전용) | **기본 내장** (PKCE S256 + RS256 JWKS + `groups`→역할 매핑, SSO Tax 0원) |
 | **문서별 DB 레벨 ACL/RBAC · 감사 로그** | Glean ($50+/seat), Onyx·Dify·AnythingLLM Enterprise 유료 티어 | **기본 내장** (PostgreSQL 16 Forced RLS + `QueryTrace`) |
 | **사용자 권한이 상속되는 원격 MCP 서버** | 로컬 단일 사용자 MCP 또는 유료 엔터프라이즈 플랜 | **기본 내장** (Streamable HTTP `/mcp`, 토큰/멤버십 RBAC) |
 | **공용 채널 유출 차단 챗봇 (Slack·Teams)** | 일반 봇은 채널에 민감 답변 노출 또는 유료 커넥터 | **기본 내장** (Slack `ephemeral` · Teams `dm_required` · 혼합 컨텍스트 차단) |
@@ -593,6 +594,7 @@ uv run knowgate members audit --email alice@example.com
 | `GET /status` · `GET /status/api` | 운영 컴포넌트 라이브 점검 대시보드 | 옵트인 + Cloudflare Access JWT 이중 검증 (기본 404) |
 | `POST /integrations/slack/commands` · `/events` | Slack `/knowgate` · `app_mention` 웹훅 | 옵트인 + HMAC-SHA256 서명 검증 (기본 404) |
 | `POST /integrations/teams/messages` | Microsoft Teams Bot Framework 웹훅 | 옵트인 + RS256 JWKS JWT 검증 (기본 404) |
+| `GET /auth/oidc/login` · `/auth/oidc/callback` | MIT 무료 OIDC/SSO (PKCE S256 + RS256 JWKS + 그룹→역할) | 옵트인 (기본 404) |
 
 ---
 
