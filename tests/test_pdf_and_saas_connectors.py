@@ -373,3 +373,92 @@ def test_saas_connectors_ssrf_guard_and_incremental_sync_with_mocks() -> None:
         d.source_type for d in ks.list_documents("t1", "eng-ops") if d.status == DocumentStatus.ACTIVE
     )
     assert active_types == ["confluence", "google_drive", "google_drive", "notion", "slack"]
+
+
+def test_saas_connectors_pagination_and_truncated_prune_safety() -> None:
+    """Notion 블록 페이지네이션, Google Drive nextPageToken, Slack truncated prune 보호를 검증한다."""
+    # 1) Notion block children pagination
+    def _notion_paged(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/search"):
+            return httpx.Response(200, json={"results": [{"id": "p1", "properties": {}}], "has_more": False})
+        if req.url.params.get("start_cursor") == "next-blocks":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{"id": "b2", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "SECOND_PAGE_TEXT"}]}}],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "results": [{"id": "b1", "type": "paragraph", "paragraph": {"rich_text": [{"plain_text": "FIRST_PAGE_TEXT"}]}}],
+                "has_more": True,
+                "next_cursor": "next-blocks",
+            },
+        )
+
+    ndocs = NotionConnector(
+        api_token="notion-tok",
+        http_client=httpx.Client(transport=httpx.MockTransport(_notion_paged)),
+    ).fetch_documents()
+    assert len(ndocs) == 1
+    assert "FIRST_PAGE_TEXT" in ndocs[0].markdown
+    assert "SECOND_PAGE_TEXT" in ndocs[0].markdown
+
+    # 2) Google Drive nextPageToken pagination
+    def _drive_paged(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/drive/v3/files":
+            second = req.url.params.get("pageToken") == "next-files"
+            return httpx.Response(
+                200,
+                json={
+                    "files": [{"id": "f2" if second else "f1", "name": f"note-{'2' if second else '1'}.md", "mimeType": "text/markdown"}],
+                    **({} if second else {"nextPageToken": "next-files"}),
+                },
+            )
+        return httpx.Response(200, text="Drive file body")
+
+    gdocs = GoogleDriveConnector(
+        access_token="gd-tok",
+        max_files=10,
+        http_client=httpx.Client(transport=httpx.MockTransport(_drive_paged)),
+    ).fetch_documents()
+    assert len(gdocs) == 2
+
+    # 3) Slack truncated fetch must NOT prune still-existing older messages
+    ks = KnowledgeService(
+        repo=InMemoryKnowledgeRepository(),
+        connector=MarkdownFileConnector(),
+        embedder=DeterministicEmbeddingAdapter(),
+        freshness=GitHashFreshnessAdapter(),
+    )
+    state = {"new": False}
+
+    def _slack_paged(req: httpx.Request) -> httpx.Response:
+        second = bool(req.url.params.get("cursor"))
+        ts = "1765780200.000300" if state["new"] and not second else "1765780000.000100"
+        has_more = state["new"] and not second
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "messages": [{"ts": ts, "text": "장애 대응 기록", "user": "U1"}],
+                "has_more": has_more,
+                "response_metadata": {"next_cursor": "older" if has_more else ""},
+            },
+        )
+
+    slack = SlackChannelConnector(
+        bot_token="xoxb-mock",
+        channel_id="C_TEST",
+        limit=1,
+        http_client=httpx.Client(transport=httpx.MockTransport(_slack_paged)),
+    )
+    sync_external_source(ks, slack, tenant_id="default", workspace_id="eng-ops", prune=True)
+    state["new"] = True
+    rep = sync_external_source(ks, slack, tenant_id="default", workspace_id="eng-ops", prune=True)
+    assert rep.prune_skipped_truncated is True
+    assert rep.archived == 0
+    active_count = sum(d.status == DocumentStatus.ACTIVE for d in ks.list_documents("default", "eng-ops"))
+    assert active_count == 2

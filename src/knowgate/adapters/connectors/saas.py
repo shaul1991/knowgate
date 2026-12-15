@@ -186,6 +186,7 @@ class ExternalSyncReport:
     unchanged: int = 0
     archived: int = 0
     skipped: int = 0
+    prune_skipped_truncated: bool = False
     document_ids: list[str] = field(default_factory=list)
 
 
@@ -283,13 +284,20 @@ def sync_external_source(
             report.created += 1
 
     if prune:
-        for path, prev_docs in sorted(existing_by_path.items()):
-            if path in seen_paths:
-                continue
-            for old_doc in prev_docs:
-                if not dry_run:
-                    knowledge_service.patch_document(old_doc.id, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
-                report.archived += 1
+        if getattr(connector, "last_fetch_truncated", False):
+            # 페이지/개수 상한으로 전체 목록을 다 읽지 못했을 때는 기존 문서를 잘못 보관(삭제)하지 않는다
+            report.prune_skipped_truncated = True
+        else:
+            for path, prev_docs in sorted(existing_by_path.items()):
+                if path in seen_paths:
+                    continue
+                for old_doc in prev_docs:
+                    if not dry_run:
+                        knowledge_service.patch_document(
+                            old_doc.id,
+                            DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                        )
+                    report.archived += 1
 
     return report
 
@@ -344,6 +352,7 @@ class NotionConnector:
         self.max_pages = max(1, max_pages)
         self.timeout = timeout
         self._http_client = http_client
+        self.last_fetch_truncated = False
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -352,13 +361,32 @@ class NotionConnector:
             "Content-Type": "application/json",
         }
 
+    def _fetch_all_children(self, client: httpx.Client, block_id: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(50):
+            params: dict[str, Any] = {"page_size": 100}
+            if cursor:
+                params["start_cursor"] = cursor
+            resp = client.get(
+                f"{self.base_url}/v1/blocks/{block_id}/children",
+                headers=self._headers(),
+                params=params,
+            )
+            resp.raise_for_status()
+            payload = resp.json() or {}
+            batch = payload.get("results") or []
+            results.extend(batch)
+            if not payload.get("has_more") or not payload.get("next_cursor"):
+                break
+            cursor = str(payload["next_cursor"])
+        return results
+
     def _render_blocks(self, client: httpx.Client, block_id: str, depth: int = 0) -> list[str]:
         if depth > 4:
             return []
         lines: list[str] = []
-        resp = client.get(f"{self.base_url}/v1/blocks/{block_id}/children", headers=self._headers())
-        resp.raise_for_status()
-        results = (resp.json() or {}).get("results") or []
+        results = self._fetch_all_children(client, block_id)
         for blk in results:
             btype = str(blk.get("type") or "")
             data = blk.get(btype) if isinstance(blk.get(btype), dict) else {}
@@ -381,10 +409,9 @@ class NotionConnector:
                 lang = str(data.get("language") or "")
                 lines.append(f"```{lang}\n{text}\n```")
             elif btype == "table" and blk.get("has_children"):
-                t_resp = client.get(f"{self.base_url}/v1/blocks/{blk['id']}/children", headers=self._headers())
-                t_resp.raise_for_status()
+                row_blocks = self._fetch_all_children(client, str(blk["id"]))
                 t_rows: list[list[object]] = []
-                for row_blk in (t_resp.json() or {}).get("results") or []:
+                for row_blk in row_blocks:
                     cells = (row_blk.get("table_row") or {}).get("cells") or []
                     t_rows.append([_notion_rich_text(c) for c in cells])
                 md_tbl = format_markdown_table(t_rows)
@@ -402,9 +429,10 @@ class NotionConnector:
             allow_http_for_tests=self._allow_http_for_tests,
         )
         docs: list[ExternalDocument] = []
+        self.last_fetch_truncated = False
         try:
             cursor: str | None = None
-            while len(docs) < self.max_pages:
+            while True:
                 body: dict[str, Any] = {"filter": {"property": "object", "value": "page"}, "page_size": 50}
                 if cursor:
                     body["start_cursor"] = cursor
@@ -412,8 +440,11 @@ class NotionConnector:
                 resp.raise_for_status()
                 payload = resp.json() or {}
                 for page in payload.get("results") or []:
-                    if len(docs) >= self.max_pages or page.get("archived"):
+                    if page.get("archived"):
                         continue
+                    if len(docs) >= self.max_pages:
+                        self.last_fetch_truncated = True
+                        break
                     pid = str(page.get("id") or "")
                     if not pid:
                         continue
@@ -444,7 +475,12 @@ class NotionConnector:
                             effective_date=eff_date,
                         )
                     )
+                if self.last_fetch_truncated:
+                    break
                 if not payload.get("has_more") or not payload.get("next_cursor"):
+                    break
+                if len(docs) >= self.max_pages:
+                    self.last_fetch_truncated = True
                     break
                 cursor = str(payload["next_cursor"])
         finally:
@@ -571,6 +607,7 @@ class ConfluenceConnector:
         self.max_pages = max(1, max_pages)
         self.timeout = timeout
         self._http_client = http_client
+        self.last_fetch_truncated = False
 
     def _request_kwargs(self) -> dict[str, Any]:
         if self._email:
@@ -585,25 +622,31 @@ class ConfluenceConnector:
             allow_http_for_tests=self._allow_http_for_tests,
         )
         docs: list[ExternalDocument] = []
+        self.last_fetch_truncated = False
         try:
             start = 0
             limit = 50
             while len(docs) < self.max_pages:
+                cur_limit = min(limit, self.max_pages - len(docs))
                 params: dict[str, Any] = {
                     "type": "page",
                     "status": "current",
                     "expand": "body.storage,version,space,metadata.labels",
                     "start": start,
-                    "limit": min(limit, self.max_pages - len(docs)),
+                    "limit": cur_limit,
                 }
                 if self.space_key:
                     params["spaceKey"] = self.space_key
                 resp = client.get(f"{self.base_url}/rest/api/content", params=params, **self._request_kwargs())
                 resp.raise_for_status()
-                results = (resp.json() or {}).get("results") or []
+                payload = resp.json() or {}
+                results = payload.get("results") or []
                 if not results:
                     break
                 for item in results:
+                    if len(docs) >= self.max_pages:
+                        self.last_fetch_truncated = True
+                        break
                     cid = str(item.get("id") or "")
                     title = str(item.get("title") or "").strip() or f"Confluence {cid}"
                     html_body = str(((item.get("body") or {}).get("storage") or {}).get("value") or "")
@@ -640,7 +683,11 @@ class ConfluenceConnector:
                             effective_date=eff_date,
                         )
                     )
-                if len(results) < limit:
+                has_next = bool((payload.get("_links") or {}).get("next")) or len(results) >= cur_limit
+                if len(docs) >= self.max_pages and has_next:
+                    self.last_fetch_truncated = True
+                    break
+                if len(results) < cur_limit and not (payload.get("_links") or {}).get("next"):
                     break
                 start += len(results)
         finally:
@@ -686,6 +733,7 @@ class GoogleDriveConnector:
         self.max_files = max(1, max_files)
         self.timeout = timeout
         self._http_client = http_client
+        self.last_fetch_truncated = False
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"}
@@ -698,75 +746,95 @@ class GoogleDriveConnector:
             allow_http_for_tests=self._allow_http_for_tests,
         )
         docs: list[ExternalDocument] = []
+        self.last_fetch_truncated = False
         try:
             q_parts = ["trashed = false"]
             if self.folder_id:
                 q_parts.append(f"'{self.folder_id}' in parents")
-            params: dict[str, Any] = {
-                "q": " and ".join(q_parts),
-                "fields": "files(id,name,mimeType,modifiedTime,version)",
-                "pageSize": min(100, self.max_files),
-            }
-            resp = client.get(f"{self.base_url}/drive/v3/files", headers=self._headers(), params=params)
-            resp.raise_for_status()
-            for f in ((resp.json() or {}).get("files") or [])[: self.max_files]:
-                fid = str(f.get("id") or "")
-                name = str(f.get("name") or fid)
-                mime = str(f.get("mimeType") or "")
-                if not fid:
-                    continue
-                if mime == "application/vnd.google-apps.document":
-                    dl = client.get(
-                        f"{self.base_url}/drive/v3/files/{fid}/export",
-                        headers=self._headers(),
-                        params={"mimeType": "text/markdown"},
-                    )
-                    dl.raise_for_status()
-                    md = dl.text.strip()
-                elif mime == "application/pdf" or name.lower().endswith(".pdf"):
-                    dl = client.get(
-                        f"{self.base_url}/drive/v3/files/{fid}",
-                        headers=self._headers(),
-                        params={"alt": "media"},
-                    )
-                    dl.raise_for_status()
-                    md = extract_pdf_to_markdown(dl.content).markdown
-                elif mime.startswith("text/") or name.lower().endswith((".md", ".txt")):
-                    dl = client.get(
-                        f"{self.base_url}/drive/v3/files/{fid}",
-                        headers=self._headers(),
-                        params={"alt": "media"},
-                    )
-                    dl.raise_for_status()
-                    md = dl.text.strip()
-                else:
-                    continue
+            q_str = " and ".join(q_parts)
+            page_token: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "q": q_str,
+                    "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,version)",
+                    "pageSize": min(100, self.max_files),
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = client.get(f"{self.base_url}/drive/v3/files", headers=self._headers(), params=params)
+                resp.raise_for_status()
+                payload = resp.json() or {}
+                files = payload.get("files") or []
+                for f in files:
+                    fid = str(f.get("id") or "")
+                    name = str(f.get("name") or fid)
+                    mime = str(f.get("mimeType") or "")
+                    if not fid:
+                        continue
+                    if len(docs) >= self.max_files:
+                        self.last_fetch_truncated = True
+                        break
+                    if mime == "application/vnd.google-apps.document":
+                        dl = client.get(
+                            f"{self.base_url}/drive/v3/files/{fid}/export",
+                            headers=self._headers(),
+                            params={"mimeType": "text/markdown"},
+                        )
+                        dl.raise_for_status()
+                        md = dl.text.strip()
+                    elif mime == "application/pdf" or name.lower().endswith(".pdf"):
+                        dl = client.get(
+                            f"{self.base_url}/drive/v3/files/{fid}",
+                            headers=self._headers(),
+                            params={"alt": "media"},
+                        )
+                        dl.raise_for_status()
+                        md = extract_pdf_to_markdown(dl.content).markdown
+                    elif mime.startswith("text/") or name.lower().endswith((".md", ".txt")):
+                        dl = client.get(
+                            f"{self.base_url}/drive/v3/files/{fid}",
+                            headers=self._headers(),
+                            params={"alt": "media"},
+                        )
+                        dl.raise_for_status()
+                        md = dl.text.strip()
+                    else:
+                        continue
 
-                if not md:
-                    continue
-                mod_time = str(f.get("modifiedTime") or "")
-                eff_date: date | None = None
-                if len(mod_time) >= 10:
-                    try:
-                        eff_date = date.fromisoformat(mod_time[:10])
-                    except ValueError:
-                        eff_date = None
-                rev = str(f.get("version") or mod_time or "v1")
-                docs.append(
-                    ExternalDocument(
-                        external_id=fid,
-                        title=name,
-                        markdown=md,
-                        source_type=self.source_type,
-                        source_filename=f"gdrive/{fid}/{name}",
-                        revision_id=rev,
-                        tier=self.tier,
-                        allowed_roles=list(self.allowed_roles),
-                        scope_labels=dict(self.scope_labels),
-                        tags=["google-drive"],
-                        effective_date=eff_date,
+                    if not md:
+                        continue
+                    mod_time = str(f.get("modifiedTime") or "")
+                    eff_date: date | None = None
+                    if len(mod_time) >= 10:
+                        try:
+                            eff_date = date.fromisoformat(mod_time[:10])
+                        except ValueError:
+                            eff_date = None
+                    rev = str(f.get("version") or mod_time or "v1")
+                    docs.append(
+                        ExternalDocument(
+                            external_id=fid,
+                            title=name,
+                            markdown=md,
+                            source_type=self.source_type,
+                            source_filename=f"gdrive/{fid}/{name}",
+                            revision_id=rev,
+                            tier=self.tier,
+                            allowed_roles=list(self.allowed_roles),
+                            scope_labels=dict(self.scope_labels),
+                            tags=["google-drive"],
+                            effective_date=eff_date,
+                        )
                     )
-                )
+                if self.last_fetch_truncated:
+                    break
+                next_tok = str(payload.get("nextPageToken") or "").strip()
+                if not next_tok:
+                    break
+                if len(docs) >= self.max_files:
+                    self.last_fetch_truncated = True
+                    break
+                page_token = next_tok
         finally:
             if owned:
                 client.close()
@@ -812,6 +880,7 @@ class SlackChannelConnector:
         self.limit = max(1, min(limit, 200))
         self.timeout = timeout
         self._http_client = http_client
+        self.last_fetch_truncated = False
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._token}"}
@@ -824,59 +893,96 @@ class SlackChannelConnector:
             allow_http_for_tests=self._allow_http_for_tests,
         )
         docs: list[ExternalDocument] = []
+        self.last_fetch_truncated = False
         try:
-            resp = client.get(
-                f"{self.base_url}/conversations.history",
-                headers=self._headers(),
-                params={"channel": self.channel_id, "limit": self.limit},
-            )
-            resp.raise_for_status()
-            payload = resp.json() or {}
-            if not payload.get("ok"):
-                raise RuntimeError(f"Slack conversations.history failed: {payload.get('error', 'unknown')}")
-
-            for msg in payload.get("messages") or []:
-                ts = str(msg.get("ts") or "")
-                text = str(msg.get("text") or "").strip()
-                if not ts or not text or msg.get("subtype") in ("channel_join", "channel_leave"):
-                    continue
-                lines = [f"# #{self.channel_name} 스레드 ({ts})", "", f"- **{msg.get('user', 'unknown')}**: {text}"]
-                reply_count = int(msg.get("reply_count") or 0)
-                if reply_count > 0:
-                    r_resp = client.get(
-                        f"{self.base_url}/conversations.replies",
-                        headers=self._headers(),
-                        params={"channel": self.channel_id, "ts": ts, "limit": 50},
-                    )
-                    r_resp.raise_for_status()
-                    r_payload = r_resp.json() or {}
-                    for rep in (r_payload.get("messages") or [])[1:]:
-                        r_txt = str(rep.get("text") or "").strip()
-                        if r_txt:
-                            lines.append(f"  - **{rep.get('user', 'unknown')}**: {r_txt}")
-
-                eff_date: date | None = None
-                try:
-                    eff_date = datetime.fromtimestamp(float(ts.split(".")[0]), tz=timezone.utc).date()
-                except (ValueError, OSError):
-                    eff_date = None
-
-                title_snippet = text.splitlines()[0][:60]
-                docs.append(
-                    ExternalDocument(
-                        external_id=f"{self.channel_id}:{ts}",
-                        title=f"[#{self.channel_name}] {title_snippet}",
-                        markdown="\n".join(lines),
-                        source_type=self.source_type,
-                        source_filename=f"slack/{self.channel_id}/{ts}.md",
-                        revision_id=str(msg.get("latest_reply") or ts),
-                        tier=self.tier,
-                        allowed_roles=list(self.allowed_roles),
-                        scope_labels=dict(self.scope_labels),
-                        tags=["slack", self.channel_name.lower()],
-                        effective_date=eff_date,
-                    )
+            cursor: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "channel": self.channel_id,
+                    "limit": min(200, max(1, self.limit - len(docs))),
+                }
+                if cursor:
+                    params["cursor"] = cursor
+                resp = client.get(
+                    f"{self.base_url}/conversations.history",
+                    headers=self._headers(),
+                    params=params,
                 )
+                resp.raise_for_status()
+                payload = resp.json() or {}
+                if not payload.get("ok"):
+                    raise RuntimeError(f"Slack conversations.history failed: {payload.get('error', 'unknown')}")
+
+                for msg in payload.get("messages") or []:
+                    ts = str(msg.get("ts") or "")
+                    text = str(msg.get("text") or "").strip()
+                    if not ts or not text or msg.get("subtype") in ("channel_join", "channel_leave"):
+                        continue
+                    if len(docs) >= self.limit:
+                        self.last_fetch_truncated = True
+                        break
+                    lines = [f"# #{self.channel_name} 스레드 ({ts})", "", f"- **{msg.get('user', 'unknown')}**: {text}"]
+                    reply_count = int(msg.get("reply_count") or 0)
+                    if reply_count > 0:
+                        rep_cursor: str | None = None
+                        first_rep_page = True
+                        for _ in range(20):
+                            r_params: dict[str, Any] = {"channel": self.channel_id, "ts": ts, "limit": 50}
+                            if rep_cursor:
+                                r_params["cursor"] = rep_cursor
+                            r_resp = client.get(
+                                f"{self.base_url}/conversations.replies",
+                                headers=self._headers(),
+                                params=r_params,
+                            )
+                            r_resp.raise_for_status()
+                            r_payload = r_resp.json() or {}
+                            r_msgs = r_payload.get("messages") or []
+                            slice_start = 1 if first_rep_page else 0
+                            first_rep_page = False
+                            for rep in r_msgs[slice_start:]:
+                                r_txt = str(rep.get("text") or "").strip()
+                                if r_txt:
+                                    lines.append(f"  - **{rep.get('user', 'unknown')}**: {r_txt}")
+                            next_rc = str((r_payload.get("response_metadata") or {}).get("next_cursor") or "").strip()
+                            if not r_payload.get("has_more") or not next_rc:
+                                break
+                            rep_cursor = next_rc
+
+                    eff_date: date | None = None
+                    try:
+                        eff_date = datetime.fromtimestamp(float(ts.split(".")[0]), tz=timezone.utc).date()
+                    except (ValueError, OSError):
+                        eff_date = None
+
+                    title_snippet = text.splitlines()[0][:60]
+                    docs.append(
+                        ExternalDocument(
+                            external_id=f"{self.channel_id}:{ts}",
+                            title=f"[#{self.channel_name}] {title_snippet}",
+                            markdown="\n".join(lines),
+                            source_type=self.source_type,
+                            source_filename=f"slack/{self.channel_id}/{ts}.md",
+                            revision_id=str(msg.get("latest_reply") or ts),
+                            tier=self.tier,
+                            allowed_roles=list(self.allowed_roles),
+                            scope_labels=dict(self.scope_labels),
+                            tags=["slack", self.channel_name.lower()],
+                            effective_date=eff_date,
+                        )
+                    )
+                if self.last_fetch_truncated:
+                    break
+                next_cur = str((payload.get("response_metadata") or {}).get("next_cursor") or "").strip()
+                has_more = bool(payload.get("has_more")) or bool(next_cur)
+                if not has_more or not next_cur:
+                    if has_more and len(docs) >= self.limit:
+                        self.last_fetch_truncated = True
+                    break
+                if len(docs) >= self.limit:
+                    self.last_fetch_truncated = True
+                    break
+                cursor = next_cur
         finally:
             if owned:
                 client.close()
