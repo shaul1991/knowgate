@@ -257,18 +257,18 @@ class PostgresKnowledgeRepository:
                     """
                     INSERT INTO documents (
                         id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels, tags,
-                        status, doc_version, effective_date, valid_until, source_type, source_filename,
+                        status, doc_version, effective_date, valid_until, source_type, source_filename, raw_content,
                         linked_repo, linked_paths, verified_commit_sha, latest_code_sha,
                         drift_status, drift_pr_url, drift_summary
                     ) VALUES (
-                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
                     )
                     """,
                     (
                         doc.id, doc.tenant_id, doc.workspace_id, doc.title, doc.tier.value,
                         doc.owner_id, doc.allowed_roles, json.dumps(doc.scope_labels), doc.tags,
                         doc.status.value, doc.doc_version,
-                        doc.effective_date, doc.valid_until, doc.source_type, doc.source_filename,
+                        doc.effective_date, doc.valid_until, doc.source_type, doc.source_filename, doc.raw_content,
                         doc.linked_repo, doc.linked_paths, doc.verified_commit_sha, doc.latest_code_sha,
                         doc.drift_status.value, doc.drift_pr_url, doc.drift_summary,
                     ),

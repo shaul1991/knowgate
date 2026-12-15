@@ -59,6 +59,7 @@ class DocumentRecord(BaseModel):
     valid_until: date | None = None
     source_type: str = "upload"
     source_filename: str
+    raw_content: str | None = Field(default=None, exclude=True)
     linked_repo: str | None = None
     linked_paths: list[str] = Field(default_factory=list)
     verified_commit_sha: str | None = None

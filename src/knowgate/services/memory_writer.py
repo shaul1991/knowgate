@@ -343,7 +343,11 @@ class PersonalMemoryWriter:
 
         final_body = params.content.strip()
         if params.mode == "append" and existing_docs:
-            prev_text = self._reconstruct_existing_body(existing_docs[0].id)
+            prev_text = (
+                existing_docs[0].raw_content.strip()
+                if isinstance(existing_docs[0].raw_content, str) and existing_docs[0].raw_content.strip()
+                else self._reconstruct_existing_body(existing_docs[0].id)
+            )
             stamp = eff_date.isoformat()
             agent_suffix = f" ({params.source_agent.strip()})" if params.source_agent.strip() else ""
             entry = f"## {stamp}{agent_suffix}\n{final_body}"

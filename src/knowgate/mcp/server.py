@@ -428,7 +428,12 @@ class KnowGateMCPAdapter:
                         tenant_id=effective_tenant,
                         workspace_id=self.defaults.workspace_id,
                     )
-                    result = self._dispatch_task_tool(tool_name, raw_args, principal)
+                    result = self._dispatch_task_tool(
+                        tool_name,
+                        raw_args,
+                        principal,
+                        caller_allowed_workspaces=caller_allowed_workspaces,
+                    )
                 elif self.memory_writer is not None and tool_name == "save_memory":
                     effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
                     if effective_tenant != self.defaults.tenant_id:
@@ -485,7 +490,14 @@ class KnowGateMCPAdapter:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    def _dispatch_task_tool(self, name: str, raw_args: dict[str, Any], principal: Principal) -> dict[str, Any]:
+    def _dispatch_task_tool(
+        self,
+        name: str,
+        raw_args: dict[str, Any],
+        principal: Principal,
+        *,
+        caller_allowed_workspaces: list[str] | None = None,
+    ) -> dict[str, Any]:
         assert self.task_hub is not None
         try:
             if name == "list_tasks":
@@ -499,7 +511,11 @@ class KnowGateMCPAdapter:
             if name == "handoff_task":
                 return self.task_hub.handoff_task(principal, HandoffTaskInput.model_validate(raw_args))
             if name == "complete_task":
-                return self.task_hub.complete_task(principal, CompleteTaskInput.model_validate(raw_args))
+                return self.task_hub.complete_task(
+                    principal,
+                    CompleteTaskInput.model_validate(raw_args),
+                    allowed_workspaces=caller_allowed_workspaces,
+                )
         except LookupError as exc:
             raise ValueError(str(exc)) from None
         except JiraClientError as exc:
@@ -656,6 +672,8 @@ class KnowGateMCPAdapter:
                 existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id
             ):
                 raise ValueError("Document not found")
+            if caller_allowed_workspaces is not None and existing.workspace_id not in caller_allowed_workspaces:
+                raise PermissionError(f"Workspace '{existing.workspace_id}' access denied for this token")
             updated = self.knowledge_service.verify_document(
                 doc_uuid, commit_sha=args.get("commit_sha")
             )

@@ -549,7 +549,7 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
         principal,
         SaveMemoryInput(
             title="바다 투약 일지",
-            content="오전 10시 해열제 5ml 복용",
+            content="### 아침\n오전 10시 해열제 5ml 복용",
             workspace_id="auto",
             memory_type="auto",
             mode="append",
@@ -565,7 +565,7 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
     assert "agent:muse" in res1["tags"]
     assert len(written_sink) == 1
 
-    # 3) 같은 키로 append 호출 시 기존 내용 보존 + 이전 문서 아카이브
+    # 3) 같은 키로 append 호출 시 기존 날짜·하위 헤딩이 손실 없이 보존되고 이전 문서가 아카이브됨
     res2 = writer.save_memory(
         principal,
         SaveMemoryInput(
@@ -581,8 +581,56 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
     )
     assert res2["saved"] is True
     assert res2["archived_previous"] == 1
+    assert "## 2026-12-15 (muse)" in written_sink[-1][2]
+    assert "### 아침" in written_sink[-1][2]
     assert "오전 10시 해열제 5ml 복용" in written_sink[-1][2]
+    assert "## 2026-12-15 (claude)" in written_sink[-1][2]
     assert "오후 2시 체온 37.2도 정상 회복" in written_sink[-1][2]
+
+    # 3b) 다중 청크로 분할되는 긴 문서에 여러 번 append해도 오버랩이 중복 누적되지 않는다
+    long_body = "\n\n".join(f"문단{i} " + ("가나다라" * 60) for i in range(10))
+    writer.save_memory(
+        principal,
+        SaveMemoryInput(
+            title="장문 로그",
+            content=long_body,
+            workspace_id="main",
+            memory_type="event_log",
+            mode="append",
+            memory_key="long-log",
+            effective_date="2026-12-14",
+        ),
+    )
+    len_after_first = len(written_sink[-1][2])
+    writer.save_memory(
+        principal,
+        SaveMemoryInput(
+            title="장문 로그",
+            content="짧은 추가 1",
+            workspace_id="main",
+            memory_type="event_log",
+            mode="append",
+            memory_key="long-log",
+            effective_date="2026-12-15",
+        ),
+    )
+    len_after_second = len(written_sink[-1][2])
+    writer.save_memory(
+        principal,
+        SaveMemoryInput(
+            title="장문 로그",
+            content="짧은 추가 2",
+            workspace_id="main",
+            memory_type="event_log",
+            mode="append",
+            memory_key="long-log",
+            effective_date="2026-12-15",
+        ),
+    )
+    len_after_third = len(written_sink[-1][2])
+    # 매 append마다 추가 텍스트 길이(<= 40자)만큼만 늘어나야 한다(오버랩 150자*N 중복 없음)
+    assert (len_after_second - len_after_first) < 60
+    assert (len_after_third - len_after_second) < 60
 
     # 4) 회사 기밀 감지 시 allow_work_meta_abstraction=False면 차단
     jev_secret = _StubJevClient(
@@ -695,6 +743,17 @@ def test_complete_task_auto_indexes_worklog_into_rag() -> None:
     assert ask_res.abstained is False
     assert "[Worklog] HUB-13" in ask_res.citations[0].document_title
 
+    # family 전용 토큰은 main 워크스페이스로 worklog를 자동 적재할 수 없다
+    res_scoped = hub.complete_task(
+        principal,
+        CompleteTaskInput(task_key="HUB-14", summary="가족 전용 토큰 완료 테스트"),
+        allowed_workspaces=["family"],
+    )
+    assert res_scoped["completed"] is True
+    assert res_scoped["knowledge_indexed"] is False
+    assert res_scoped["knowledge_document_id"] is None
+    assert not any("HUB-14" in d.source_filename for d in knowledge_svc.list_documents("personal", "main"))
+
 
 def test_mcp_http_token_scoped_workspaces_and_company_multi_workspace_isolation() -> None:
     tokens = {
@@ -713,8 +772,14 @@ def test_mcp_http_token_scoped_workspaces_and_company_multi_workspace_isolation(
         },
     }
     cfg = Settings(
+        _env_file=None,
         knowgate_deployment="local",
         knowgate_storage_backend="memory",
+        knowgate_embed_provider="deterministic",
+        knowgate_rerank_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+        jev_api_key="",
+        typesafe_api_key="",
         knowgate_auth_mode="token",
         knowgate_api_tokens=json.dumps(tokens),
         knowgate_default_tenant="personal",
@@ -783,8 +848,14 @@ def test_mcp_http_token_scoped_workspaces_and_company_multi_workspace_isolation(
 
     # 5) 회사(company) 프로필에서는 save_memory 미노출 + workspace_id="all" 차단
     company_cfg = Settings(
+        _env_file=None,
         knowgate_deployment="local",
         knowgate_storage_backend="memory",
+        knowgate_embed_provider="deterministic",
+        knowgate_rerank_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+        jev_api_key="",
+        typesafe_api_key="",
         knowgate_auth_mode="token",
         knowgate_api_tokens=json.dumps({"tok-co": {"user_id": "dev", "roles": ["dev_general"], "tenant_id": "default"}}),
         knowgate_jev_profile="company",

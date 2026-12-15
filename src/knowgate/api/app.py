@@ -842,6 +842,9 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         _, _, tenant_id = _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         affected = knowledge_svc.handle_git_sync_signal(signal, tenant_id=tenant_id, workspace_id=workspace_id)
         return {
             "affected_count": len(affected),
@@ -864,6 +867,9 @@ def create_app(
             existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id
         ):
             raise HTTPException(status_code=404, detail="Document not found")
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and existing.workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         sha = req.commit_sha if req else None
         updated = knowledge_svc.verify_document(doc_id, commit_sha=sha)
         assert updated is not None

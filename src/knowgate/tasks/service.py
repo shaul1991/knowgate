@@ -282,7 +282,13 @@ class TaskHubService:
             "hub_state": _format_lease(state),
         }
 
-    def complete_task(self, principal: Principal, params: CompleteTaskInput) -> dict[str, Any]:
+    def complete_task(
+        self,
+        principal: Principal,
+        params: CompleteTaskInput,
+        *,
+        allowed_workspaces: list[str] | None = None,
+    ) -> dict[str, Any]:
         self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
         state = self.state_store.complete(
@@ -326,7 +332,8 @@ class TaskHubService:
 
         knowledge_indexed = False
         knowledge_document_id: str | None = None
-        if self.knowledge_service is not None and self.record_to_knowledge:
+        can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
+        if self.knowledge_service is not None and self.record_to_knowledge and can_write_worklog:
             try:
                 knowledge_document_id = self._index_completed_worklog(
                     principal=principal,
