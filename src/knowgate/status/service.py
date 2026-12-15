@@ -28,7 +28,7 @@ from knowgate.domain.ports import (
     embed_for_query,
 )
 from knowgate.services.jev_classifier import KnowGateJevClassifier
-from knowgate.status.activity import McpActivityStore, sanitize_summary
+from knowgate.status.activity import McpActivityStore, sanitize_client_label, sanitize_summary
 from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
@@ -576,8 +576,8 @@ class StatusService:
                         {
                             "task_key": st.task_key,
                             "active_lease": active_lease,
-                            "device": st.claimed_by_device or "",
-                            "agent": st.claimed_by_agent or "",
+                            "device": sanitize_client_label(st.claimed_by_device),
+                            "agent": sanitize_client_label(st.claimed_by_agent),
                             "lease_until": lease.isoformat() if lease is not None else None,
                             "updated_at": st.updated_at.isoformat() if st.updated_at is not None else None,
                             "summary_preview": sanitize_summary(st.handoff_summary, max_len=90),

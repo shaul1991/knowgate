@@ -22,10 +22,15 @@ _MAX_INMEM_EVENTS = 2000
 
 
 def sanitize_client_label(raw: str | None) -> str:
-    """X-KnowGate-Client 헤더 값을 안전한 기기/에이전트 식별자로 정규화한다."""
+    """X-KnowGate-Client 등 짧은 식별자를 정규화하고 시크릿 패턴이 감지되면 마스킹한다."""
     if not raw:
         return ""
-    cleaned = _CLIENT_LABEL_RE.sub("", raw.strip())[:64]
+    raw_str = str(raw).strip()
+    if _contains_secret(raw_str) or _SECRET_URL_RE.search(raw_str):
+        return "redacted"
+    cleaned = _CLIENT_LABEL_RE.sub("", raw_str)[:64]
+    if _contains_secret(cleaned):
+        return "redacted"
     return cleaned
 
 
@@ -126,14 +131,36 @@ class McpActivityStore(Protocol):
 
 
 def _effective_client_id(client_label: str, client_name: str, user_agent: str) -> tuple[str, bool]:
-    if client_label:
-        return client_label, True
-    if client_name:
-        return f"unlabeled:{client_name}", False
-    ua_short = (user_agent or "").split(" ")[0].strip()[:40]
+    safe_label = sanitize_client_label(client_label)
+    if safe_label:
+        return safe_label, True
+    safe_name = sanitize_summary(client_name, max_len=64)
+    if safe_name:
+        return f"unlabeled:{safe_name}", False
+    safe_ua = sanitize_summary(user_agent, max_len=160)
+    ua_short = safe_ua.split(" ")[0].strip()[:40]
     if ua_short:
         return f"unlabeled:{ua_short}", False
     return "unlabeled:unknown", False
+
+
+def _sanitize_event(event: McpActivityEvent) -> McpActivityEvent:
+    return McpActivityEvent(
+        tenant_id=event.tenant_id,
+        user_id=event.user_id[:64],
+        mcp_method=event.mcp_method[:64],
+        client_label=sanitize_client_label(event.client_label),
+        client_name=sanitize_summary(event.client_name, max_len=64),
+        client_version=sanitize_summary(event.client_version, max_len=32),
+        tool_name=sanitize_summary(event.tool_name, max_len=64),
+        workspace_id=sanitize_client_label(event.workspace_id)[:40],
+        status=event.status[:16],
+        latency_ms=round(event.latency_ms, 1) if event.latency_ms is not None else None,
+        client_ip=event.client_ip[:64],
+        user_agent=sanitize_summary(event.user_agent, max_len=160),
+        summary=sanitize_summary(event.summary, max_len=120),
+        created_at=event.created_at,
+    )
 
 
 class InMemoryMcpActivityStore:
@@ -144,8 +171,9 @@ class InMemoryMcpActivityStore:
         self._events: list[McpActivityEvent] = []
 
     def record(self, event: McpActivityEvent) -> None:
+        clean = _sanitize_event(event)
         with self._lock:
-            self._events.append(event)
+            self._events.append(clean)
             if len(self._events) > _MAX_INMEM_EVENTS:
                 self._events = self._events[-_MAX_INMEM_EVENTS:]
 
@@ -243,10 +271,11 @@ class PostgresMcpActivityStore:
             yield cur
 
     def record(self, event: McpActivityEvent) -> None:
+        clean = _sanitize_event(event)
         with self._lock:
             self._writes += 1
             should_prune = (self._writes % 100) == 1
-        with self._cursor(event.tenant_id) as cur:
+        with self._cursor(clean.tenant_id) as cur:
             cur.execute(
                 """
                 INSERT INTO public.mcp_activity_log (
@@ -257,20 +286,20 @@ class PostgresMcpActivityStore:
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 (
-                    event.tenant_id,
-                    event.user_id[:64],
-                    sanitize_client_label(event.client_label),
-                    sanitize_summary(event.client_name, max_len=64),
-                    sanitize_summary(event.client_version, max_len=32),
-                    event.mcp_method[:64],
-                    event.tool_name[:64],
-                    event.workspace_id[:40],
-                    event.status[:16],
-                    round(event.latency_ms, 1) if event.latency_ms is not None else None,
-                    event.client_ip[:64],
-                    sanitize_summary(event.user_agent, max_len=160),
-                    sanitize_summary(event.summary, max_len=120),
-                    event.created_at,
+                    clean.tenant_id,
+                    clean.user_id,
+                    clean.client_label,
+                    clean.client_name,
+                    clean.client_version,
+                    clean.mcp_method,
+                    clean.tool_name,
+                    clean.workspace_id,
+                    clean.status,
+                    clean.latency_ms,
+                    clean.client_ip,
+                    clean.user_agent,
+                    clean.summary,
+                    clean.created_at,
                 ),
             )
             if should_prune:
@@ -279,7 +308,7 @@ class PostgresMcpActivityStore:
                     DELETE FROM public.mcp_activity_log
                     WHERE tenant_id = %s AND created_at < now() - (%s || ' days')::interval
                     """,
-                    (event.tenant_id, _RETENTION_DAYS),
+                    (clean.tenant_id, _RETENTION_DAYS),
                 )
 
     def summarize_clients(self, tenant_id: str, *, days: int = 7, limit: int = 30) -> list[dict[str, Any]]:

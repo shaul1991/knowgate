@@ -536,7 +536,23 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
     assert len(act["recent_queries"]) == 1
     assert "sk-proj-SecretValue" not in act["recent_queries"][0]["query_preview"]
 
-    # 5) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
+    # 5) X-KnowGate-Client / User-Agent / clientInfo에 시크릿이 들어와도 /status/api에 절대 노출되지 않는다
+    r_leak_hdr = client.post(
+        "/mcp",
+        headers={
+            "Authorization": "Bearer tok",
+            "X-KnowGate-Client": "sk-proj-HeaderLeakSecret1234567890123456",
+            "User-Agent": "bot/1.0?token=AIzaSyUaLeakSecret123456789012345678",
+        },
+        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+    )
+    assert r_leak_hdr.status_code == 200
+    st2 = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    raw_status = json.dumps(st2.json())
+    assert "HeaderLeakSecret" not in raw_status
+    assert "UaLeakSecret" not in raw_status
+
+    # 6) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
     app.state.activity_store.record = lambda _ev: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]
     r_ok = client.post("/mcp", headers=mcp_headers_m4, json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     assert r_ok.status_code == 200
