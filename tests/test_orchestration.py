@@ -406,3 +406,75 @@ def test_codex_dispatch_uses_turn_totals_and_detects_cross_import(tmp_path: Path
     _envelope(file.with_suffix(".json"), data)
     with pytest.raises(ValueError):
         collect(tmp_path, Bindings.model_validate({"tasks": [mapping]}))
+
+
+@pytest.mark.parametrize("case", ["invalid_verdict", "no_output", "overlap", "parent"])
+def test_partial_dispatch_replay(tmp_path: Path, case: str) -> None:
+    task = "task-" + uuid4().hex
+    binding = Bindings.model_validate(
+        {"tasks": [{"task_key": "HUB-3", "dispatch": [task], "retry_roles": ["review-codex"]}]}
+    )
+    base = tmp_path / ".local/state/agent-team/evidence" / task
+    (base / "runs").mkdir(parents=True)
+    _envelope(base / "task.json", {"task_id": task, "mode": "live", "title": "HUB-3"})
+    now = datetime.now(UTC)
+    ids = ["run-" + uuid4().hex for _ in range(2)]
+
+    def emit(i: int, state: str) -> None:
+        path = base / "runs" / (ids[i] + ".raw")
+        digest = None
+        if case != "no_output" and state != "running":
+            path.write_bytes(b"demo")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        _envelope(
+            path.with_suffix(".json"),
+            {
+                "task_id": task,
+                "run_id": ids[i],
+                "mode": "live",
+                "role": "review-codex",
+                "provider": "codex",
+                "started_at": (now - timedelta(seconds=10 - i)).isoformat(),
+                "ended_at": None if state == "running" else now.isoformat(),
+                "state": state,
+                "requested_model": "gpt-5-demo",
+                "measured_model": "unknown",
+                "raw_sha256": digest,
+                "parent_run_id": ids[0] if i and case == "parent" else None,
+                "verdict": {"verdict": "INVALID"} if case == "invalid_verdict" and not i else None,
+            },
+        )
+
+    emit(
+        0, "running" if case in ("overlap", "parent") else "interrupted" if case == "no_output" else "failed"
+    )
+    if case != "no_output":
+        emit(1, "succeeded")
+    before = collect(tmp_path, binding)
+    if case == "no_output":
+        assert len(before) == 1 and before[0].result == "interrupted" and before[0].input_tokens is None
+    elif case == "invalid_verdict":
+        assert before[0].verdict == "INVALID" and before[0].result == "failed" and len(before) == 2
+    else:
+        emit(0, "failed")
+        after = collect(tmp_path, binding)
+        if case == "parent":
+            assert not before and after[1].parent_id == after[0].event_id
+        else:
+            assert before == [after[1]] and before[0].attempt == 2
+            store = OrchestrationStore(_base_settings(), None)
+            assert store.ingest("a", "desktop", before) == 1
+            assert store.ingest("a", "desktop", after) == 1
+
+
+def test_final_step_counted_only_for_last_attempt_group() -> None:
+    store = OrchestrationStore(_base_settings(), None)
+    first = event(1, result="failed")
+    second = event(2, step_id=first.step_id, attempt=2, model="gpt-5-alternate", effort="medium")
+    store.ingest("a", "desktop", [first])
+    store.ingest("a", "laptop", [second])
+    for key in ("device", "model", "effort"):
+        data = store.summary("a", "24h", None, key)
+        assert sum(g["final_known"] for g in data["groups"]) == data["totals"]["final_known"] == 1
+        assert sum(g["success"] for g in data["groups"]) == 1
+        assert sum(g["runs"] for g in data["groups"]) == 2

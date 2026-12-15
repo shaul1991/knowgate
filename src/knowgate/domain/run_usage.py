@@ -64,7 +64,7 @@ class RunUsage(BaseModel):
     source: Literal["claude", "codex", "antigravity"]
     role: Role
     phase: Literal["implementation", "deployment", "analysis", "verification", "review", "other"] = "other"
-    verdict: Literal["PASS", "FAIL", "UNKNOWN"] | None = None
+    verdict: Literal["PASS", "FAIL", "UNKNOWN", "INVALID"] | None = None
     model: ModelName = "unknown"
     requested_model: ModelName = "unknown"
     effort: Effort = "unknown"
@@ -94,7 +94,7 @@ class RunUsage(BaseModel):
             raise ValueError("cache exceeds input")
         if self.output_tokens is not None and (self.reasoning_tokens or 0) > self.output_tokens:
             raise ValueError("reasoning exceeds output")
-        if self.verdict == "FAIL" and self.result == "success":
+        if self.verdict in {"FAIL", "INVALID"} and self.result == "success":
             raise ValueError("inconsistent verdict")
         return self
 

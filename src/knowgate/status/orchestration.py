@@ -46,21 +46,24 @@ def _sum(rows: list[Row], key: str) -> Any:
     return sum(values) if values else None
 
 
-def _metrics(rows: list[Row]) -> Row:
-    # 필터링된 집합 안에서만 마지막 시도를 판정한다. 동시 실행은 구간 합과 경과 시간이 다르다.
+def _last_attempts(rows: list[Row]) -> set[str]:
+    # 모델·기기 등이 바뀐 단계도 조회 범위 전체에서 한 번만 판정한다.
     final: dict[tuple[str, str], Row] = {}
-    retries = []
-    for r in rows:
-        key = (r["task_key"], r["step_id"])
-        if key not in final or final[key]["attempt"] < r["attempt"]:
-            final[key] = r
-        if r["attempt"] > 1:
-            retries.append(r)
+    for row in rows:
+        key = (row["task_key"], row["step_id"])
+        if key not in final or final[key]["attempt"] < row["attempt"]:
+            final[key] = row
+    return {r["event_id"] for r in final.values()}
+
+
+def _metrics(rows: list[Row], last: set[str]) -> Row:
+    final = [r for r in rows if r["event_id"] in last]
+    retries = [r for r in rows if r["attempt"] > 1]
     known = [r for r in rows if r["result"] != "unknown"]
-    resolved = [r for r in final.values() if r["result"] != "unknown"]
+    resolved = [r for r in final if r["result"] != "unknown"]
     by_task: dict[str, list[Row]] = defaultdict(list)
     ids = {(r["task_key"], r["event_id"]) for r in rows}
-    for row in final.values():
+    for row in final:
         by_task[row["task_key"]].append(row)
     # 필터 밖의 상위 실행이나 미확정 단계가 있으면 완료율의 분모에서 제외한다.
     finished = [
@@ -211,7 +214,8 @@ class OrchestrationStore:
             rows.append(row)
             groups[row[group]].append(row)
         rows.sort(key=lambda r: (r["end"], r["event_id"]), reverse=True)
-        summary = [{"label": label, **_metrics(items)} for label, items in groups.items()]
+        last = _last_attempts(rows)
+        summary = [{"label": label, **_metrics(items, last)} for label, items in groups.items()]
         summary.sort(key=lambda g: (-(g["total_tokens"] or 0), -g["runs"], g["label"]))
         details = []
         for row in rows[offset : offset + 50]:
@@ -222,7 +226,7 @@ class OrchestrationStore:
             "window": window,
             "task": task,
             "group": group,
-            "totals": _metrics(rows),
+            "totals": _metrics(rows, last),
             "groups": summary,
             "offset": offset,
             "events": details,

@@ -203,10 +203,64 @@ def _claude(home: Path, session: str | None, raw: bytes, tokens: Record) -> Reco
     return fields
 
 
+def _run_fields(home: Path, root: Path, file: Path, r: Record, binding: Binding) -> Record:
+    # 실행기 시작 전 실패·감독 프로세스 유실은 출력 해시가 없을 수 있다.
+    if r["raw_sha256"] is None:
+        if r["state"] not in {"failed", "interrupted"}:
+            raise ValueError("missing output digest")
+        raw = b""
+        r = {**r, "session_id": None, "tokens": {}, "measured_model": "unknown"}
+    else:
+        raw = _local(root, file.with_suffix(".raw")).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != r["raw_sha256"]:
+            raise ValueError("invalid output digest")
+    source = r["provider"]
+    session = str(UUID(r["session_id"])) if r.get("session_id") else None
+    tokens = r.get("tokens") or {}
+    fields: Record = {
+        "event_id": _hash(source, r["run_id"]),
+        "model": _single({r["measured_model"]}, ModelName),
+    }
+    if source == "codex":
+        fields.update(
+            input_tokens=tokens.get("input_tokens"),
+            output_tokens=tokens.get("output_tokens"),
+            cached_tokens=tokens.get("cached_input_tokens"),
+        )
+        if session:
+            logged = _codex(home, session, None)
+            for key in ("input_tokens", "output_tokens", "cached_tokens"):
+                if fields[key] is not None and logged.get(key) is not None and fields[key] != logged[key]:
+                    raise ValueError("different token counts")
+            fields.update({k: v for k, v in logged.items() if k not in {"started_at", "ended_at", "result"}})
+    elif source == "claude":
+        fields.update(_claude(home, session, raw, tokens))
+    verdict = (r.get("verdict") or {}).get("verdict")
+    result = {"succeeded": "success", "failed": "failed", "interrupted": "interrupted"}.get(
+        r["state"], "unknown"
+    )
+    role = r["role"]
+    fields.update(
+        task_key=binding.task_key,
+        source=source,
+        role=role,
+        phase="review"
+        if role.startswith("review-")
+        else "verification"
+        if role.startswith("qa")
+        else "other",
+        requested_model=_single({r["requested_model"]}, ModelName),
+        result=result,
+        verdict=verdict,
+        started_at=r["started_at"],
+        ended_at=r["ended_at"],
+    )
+    return fields
+
+
 def _dispatch(home: Path, binding: Binding) -> list[RunUsage]:
     root = home / ".local/state/agent-team/evidence"
-    found: list[tuple[Record, Record]] = []
-    by_run = {}
+    found: list[tuple[Record, Path]] = []
     for task_id in binding.dispatch:
         base = root / task_id
         task = _checked(root, base / "task.json")
@@ -221,64 +275,36 @@ def _dispatch(home: Path, binding: Binding) -> list[RunUsage]:
                 or r["run_id"] != file.stem
             ):
                 raise ValueError("mismatched run")
-            if r["state"] == "running" or not r.get("ended_at"):
-                continue
-            raw = _local(root, file.with_suffix(".raw")).read_bytes()
-            if hashlib.sha256(raw).hexdigest() != r["raw_sha256"]:
-                raise ValueError("invalid output digest")
-            source = r["provider"]
-            session = str(UUID(r["session_id"])) if r.get("session_id") else None
-            tokens = r.get("tokens") or {}
-            fields: Record = {
-                "event_id": _hash(source, r["run_id"]),
-                "model": _single({r["measured_model"]}, ModelName),
-            }
-            if source == "codex":
-                fields.update(
-                    input_tokens=tokens.get("input_tokens"),
-                    output_tokens=tokens.get("output_tokens"),
-                    cached_tokens=tokens.get("cached_input_tokens"),
-                )
-                if session:
-                    logged = _codex(home, session, None)
-                    for key in ("input_tokens", "output_tokens", "cached_tokens"):
-                        if (
-                            fields[key] is not None
-                            and logged.get(key) is not None
-                            and fields[key] != logged[key]
-                        ):
-                            raise ValueError("different token counts")
-                    fields.update(
-                        {k: v for k, v in logged.items() if k not in {"started_at", "ended_at", "result"}}
-                    )
-            elif source == "claude":
-                fields.update(_claude(home, session, raw, tokens))
-            verdict = (r.get("verdict") or {}).get("verdict")
-            result = {"succeeded": "success", "failed": "failed", "interrupted": "interrupted"}.get(
-                r["state"], "unknown"
-            )
-            role = r["role"]
-            fields.update(
-                task_key=binding.task_key,
-                source=source,
-                role=role,
-                phase="review"
-                if role.startswith("review-")
-                else "verification"
-                if role.startswith("qa")
-                else "other",
-                requested_model=_single({r["requested_model"]}, ModelName),
-                result=result,
-                verdict=verdict,
-                started_at=r["started_at"],
-                ended_at=r["ended_at"],
-            )
-            by_run[r["run_id"]] = fields["event_id"]
-            found.append((r, fields))
+            found.append((r, file))
+
+    # 진행 중인 실행도 시도 번호를 예약한다. 늦게 종료돼도 기존 전송 값은 바뀌지 않는다.
+    found.sort(key=lambda item: (datetime.fromisoformat(item[0]["started_at"]), item[0]["run_id"]))
+    attempts: dict[str, int] = defaultdict(int)
+    completed = []
+    by_run = {}
+    for r, file in found:
+        role = r["role"]
+        if role in binding.retry_roles:
+            attempts[role] += 1
+        if r["state"] == "running" or not r.get("ended_at"):
+            continue
+        fields = _run_fields(home, root, file, r, binding)
+        fields["step_id"] = fields["event_id"]
+        if role in binding.retry_roles:
+            fields.update(attempt=attempts[role], step_id=_hash(binding.task_key, role, binding.dispatch[0]))
+        by_run[r["run_id"]] = fields["event_id"]
+        completed.append((r, fields))
     events = []
-    for r, fields in found:
-        parent = by_run.get(r.get("parent_run_id")) or (binding.parent.event_id if binding.parent else None)
-        events.append(RunUsage(**fields, parent_id=parent, step_id=fields["event_id"]))
+    for r, fields in completed:
+        parent_run = r.get("parent_run_id")
+        if parent_run:
+            # 상위 실행의 최종 세션 식별자가 확정될 때까지 대체 부모를 지정하지 않는다.
+            if parent_run not in by_run:
+                continue
+            parent = by_run[parent_run]
+        else:
+            parent = binding.parent.event_id if binding.parent else None
+        events.append(RunUsage(**fields, parent_id=parent))
     return events
 
 
@@ -300,18 +326,7 @@ def collect(home: Path, bindings: Bindings) -> list[RunUsage]:
                     task_key=binding.task_key,
                 )
             )
-        attempts: dict[str, int] = defaultdict(int)
-        for run in sorted(_dispatch(home, binding), key=lambda e: (e.started_at, e.event_id)):
-            if run.role in binding.retry_roles:
-                attempts[run.role] += 1
-                run = RunUsage.model_validate(
-                    {
-                        **run.model_dump(),
-                        "attempt": attempts[run.role],
-                        "step_id": _hash(binding.task_key, run.role, binding.dispatch[0]),
-                    }
-                )
-            events.append(run)
+        events.extend(_dispatch(home, binding))
         for event in events:
             if event.task_key != binding.task_key or event.event_id in output:
                 raise ValueError("unexpected task or duplicate binding")
