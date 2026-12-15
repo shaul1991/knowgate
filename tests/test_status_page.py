@@ -715,3 +715,192 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
     assert html_resp.status_code == 200
     assert "clients-version-summary" in html_resp.text
     assert "Schema Sync" in html_resp.text
+    assert "tab-rules" in html_resp.text
+    assert "panel-rules" in html_resp.text
+
+
+def test_status_operating_rules_crud_and_security() -> None:
+    priv, jwk = _make_rsa_keypair("rules-kid-1")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="example.cloudflareaccess.com",
+            knowgate_status_cf_access_aud="test-aud-123",
+            knowgate_status_allowed_emails="owner@example.com",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    cf_tok = _sign_cf_jwt(priv, kid="rules-kid-1", email="owner@example.com")
+    hdrs = {"Cf-Access-Jwt-Assertion": cf_tok}
+
+    # Unauthenticated -> 401 fail-closed
+    assert client.get("/status/api/rules").status_code == 401
+    assert client.post("/status/api/rules", json={"title": "blocked"}).status_code == 401
+
+    # Initial empty list
+    r0 = client.get("/status/api/rules", headers=hdrs)
+    assert r0.status_code == 200
+    assert r0.json()["rules"] == []
+    assert r0.json()["summary"] == {"total": 0, "enabled": 0, "disabled": 0}
+
+    # Secret pattern rejected (400)
+    bad = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={"title": "bad", "description": "token=ghp_1234567890abcdefghijklmno"},
+    )
+    assert bad.status_code == 400
+
+    # Create rule
+    r1 = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={
+            "title": "아카이브 청크 주간 정리",
+            "description": "14일 경과 archived 청크 정리 및 VACUUM ANALYZE 수행",
+            "category": "ops",
+            "target": "sync",
+            "priority": 10,
+        },
+    )
+    assert r1.status_code == 201
+    rule = r1.json()["rule"]
+    rid = rule["id"]
+    assert rule["enabled"] is True
+    assert rule["category"] == "ops"
+    assert rule["priority"] == 10
+
+    # /status/api includes rules_summary
+    st = client.get("/status/api", headers=hdrs)
+    assert st.status_code == 200
+    assert st.json()["rules_summary"] == {"total": 1, "enabled": 1, "disabled": 0}
+
+    # Toggle OFF & edit
+    r2 = client.patch(
+        f"/status/api/rules/{rid}",
+        headers=hdrs,
+        json={"enabled": False, "title": "아카이브 청크 격주 정리", "priority": 20},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["rule"]["enabled"] is False
+    assert r2.json()["rule"]["title"] == "아카이브 청크 격주 정리"
+    assert r2.json()["rule"]["priority"] == 20
+
+    # enabled_only filter
+    r_en = client.get("/status/api/rules?enabled_only=true", headers=hdrs)
+    assert r_en.status_code == 200
+    assert r_en.json()["rules"] == []
+
+    # Delete rule
+    r_del = client.delete(f"/status/api/rules/{rid}", headers=hdrs)
+    assert r_del.status_code == 200
+    assert r_del.json()["deleted"] is True
+    assert client.delete(f"/status/api/rules/{rid}", headers=hdrs).status_code == 404
+
+
+def test_mcp_initialize_client_info_propagates_to_tools_call() -> None:
+    app = create_app(_base_settings(knowgate_status_page_enabled=False))
+    client = TestClient(app)
+    hdrs = {
+        "Authorization": "Bearer tok",
+        "Accept": "application/json, text/event-stream",
+        "X-KnowGate-Client": "laptop-a/gemini-cli",
+    }
+    init_res = client.post(
+        "/mcp",
+        headers=hdrs,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "clientInfo": {"name": "gemini-cli", "version": "0.9.1"},
+            },
+        },
+    )
+    assert init_res.status_code == 200
+
+    list_res = client.post(
+        "/mcp",
+        headers=hdrs,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    )
+    assert list_res.status_code == 200
+
+    events = app.state.activity_store.recent_events("personal", limit=10)
+    tools_list_events = [e for e in events if e["mcp_method"] == "tools/list"]
+    assert len(tools_list_events) == 1
+    assert tools_list_events[0]["client_name"] == "gemini-cli"
+    clients = app.state.activity_store.summarize_clients("personal", days=7)
+    assert clients[0]["client_version"] == "0.9.1"
+
+
+def test_ask_service_accepts_bracketed_multi_uuid_and_blocks_hallucinated_uuid() -> None:
+    from knowgate.adapters.ai.deterministic import DeterministicEmbeddingAdapter, DeterministicRerankerAdapter
+    from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
+    from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
+    from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
+    from knowgate.domain.models import ChatRequest, ChatResponse, Principal
+    from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+    from knowgate.services.ask_service import AskService
+    from knowgate.services.knowledge_service import KnowledgeService
+
+    repo = InMemoryKnowledgeRepository()
+    emb = DeterministicEmbeddingAdapter()
+    ks = KnowledgeService(repo, MarkdownFileConnector(), emb, GitHashFreshnessAdapter())
+    doc, _chunk_cnt = ks.ingest_document(
+        DocumentCreateRequest(
+            title="환불 규정",
+            content="쿠폰 환불은 부분 취소 시 비례 정산합니다.",
+            tier=KnowledgeTier.COMPANY,
+            owner_id="system",
+            tenant_id="default",
+            workspace_id="eng-ops",
+        )
+    )
+    valid_id = str(next(c.id for c in repo._chunks.values() if c.document_id == doc.id))
+
+    class _MultiCiteChat:
+        provider = "test"
+        model_id = "test-model"
+
+        def __init__(self, reply: str) -> None:
+            self._reply = reply
+
+        def complete(self, request: ChatRequest) -> ChatResponse:
+            return ChatResponse(text=self._reply, provider=self.provider, model_id=self.model_id)
+
+    p = Principal(user_id="dev1", roles=["dev_general"], tenant_id="default", workspace_id="eng-ops")
+    # 1) [chunk_id=<uuid>] format -> accepted!
+    svc_ok = AskService(
+        repo=repo,
+        embedder=emb,
+        reranker=DeterministicRerankerAdapter(),
+        chat_model=_MultiCiteChat(f"부분 취소 시 비례 정산합니다 [chunk_id={valid_id}]."),
+        tools=EmptyToolRegistry(),
+    )
+    res_ok = svc_ok.ask(p, "쿠폰 환불 비례 정산")
+    assert res_ok.abstained is False
+    assert len(res_ok.citations) == 1
+    assert str(res_ok.citations[0].chunk_id) == valid_id
+
+    # 2) Valid UUID mixed with hallucinated UUID -> STILL blocked!
+    fake_id = "00000000-0000-0000-0000-000000000000"
+    svc_bad = AskService(
+        repo=repo,
+        embedder=emb,
+        reranker=DeterministicRerankerAdapter(),
+        chat_model=_MultiCiteChat(f"부분 취소 시 비례 정산합니다 [{valid_id}, {fake_id}]."),
+        tools=EmptyToolRegistry(),
+    )
+    res_bad = svc_bad.ask(p, "쿠폰 환불 비례 정산")
+    assert res_bad.abstained is True
+    assert res_bad.abstain_reason == "UNSUPPORTED_CLAIM"

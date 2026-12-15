@@ -232,3 +232,29 @@ def test_folder_sync_preserves_previous_active_doc_when_embed_fails(tmp_path: Pa
     active_docs = [d for d in svc.list_documents() if d.status == DocumentStatus.ACTIVE]
     assert len(active_docs) == 1
     assert active_docs[0].source_filename == "stable.md"
+
+
+def test_folder_sync_auto_extracts_path_tags_and_dates(tmp_path: Path) -> None:
+    _, svc = _make_knowledge_svc()
+    vault = tmp_path / "vault"
+    nested = vault / "devices" / "macbook-m4"
+    nested.mkdir(parents=True)
+    (nested / "development.md").write_text("# Dev Setup\nLocal setup notes.\n", encoding="utf-8")
+
+    journal = vault / "personal" / "journal"
+    journal.mkdir(parents=True)
+    (journal / "2026-12-15.md").write_text("---\ntags: [daily]\n---\n# Daily Log\nSynced work.\n", encoding="utf-8")
+
+    rep = sync_markdown_folder(svc, vault, owner_id="me", workspace_id="ops")
+    assert rep.created == 2
+    by_path = {d.source_filename: d for d in svc.list_documents(workspace_id="ops") if d.status == DocumentStatus.ACTIVE}
+
+    dev_doc = by_path["devices/macbook-m4/development.md"]
+    assert "devices" in dev_doc.tags
+    assert "macbook-m4" in dev_doc.tags
+
+    j_doc = by_path["personal/journal/2026-12-15.md"]
+    assert j_doc.tags[0] == "daily"
+    assert "personal" in j_doc.tags
+    assert "journal" in j_doc.tags
+    assert str(j_doc.effective_date) == "2026-12-15"

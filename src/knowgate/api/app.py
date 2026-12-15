@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -59,8 +60,10 @@ from knowgate.skills.store import CompanySkillStore
 from knowgate.status import (
     CloudflareAccessVerifier,
     InMemoryMcpActivityStore,
+    InMemoryOperatingRulesStore,
     McpActivityEvent,
     PostgresMcpActivityStore,
+    PostgresOperatingRulesStore,
     StatusService,
     register_status_routes,
 )
@@ -477,6 +480,17 @@ def create_app(
         else InMemoryMcpActivityStore()
     )
     app.state.activity_store = activity_store
+    rules_store = (
+        PostgresOperatingRulesStore(repo)
+        if isinstance(repo, PostgresKnowledgeRepository)
+        else InMemoryOperatingRulesStore()
+    )
+    app.state.rules_store = rules_store
+    # initialize 때 전달된 clientInfo(name/version)를 후속 tools/call·tools/list 로그에 이어주기 위한 경량 TTL 캐시
+    mcp_client_info_lock = threading.Lock()
+    mcp_client_info_cache: dict[tuple[str, str, str, str], tuple[float, str, str]] = {}
+    mcp_client_info_ttl_s = 86400.0
+    mcp_client_info_max = 512
     if cfg.knowgate_status_page_enabled and serve_http:
         effective_status_verifier = status_verifier
         if effective_status_verifier is None:
@@ -514,6 +528,7 @@ def create_app(
                 github_sink_enabled=(memory_writer_svc is not None and memory_writer_svc.sink is not None),
                 personal_workspaces=personal_workspaces,
                 activity_store=activity_store,
+                rules_store=rules_store,
                 tools_hash=mcp_adapter.tools_hash,
                 server_version=mcp_adapter.server_version,
             )
@@ -521,6 +536,7 @@ def create_app(
                 app,
                 status_svc,
                 verifier=effective_status_verifier,
+                rules_store=rules_store,
             )
             app.state.status_service = status_svc
     if evaluation_store is not None and auth_service is not None:
@@ -656,6 +672,25 @@ def create_app(
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         method, tool_name, ws_id, c_name, c_ver, summary = parse_mcp_payload_metadata(payload)
         if method in ("initialize", "tools/call", "tools/list"):
+            c_label = sanitize_client_label(request.headers.get("x-knowgate-client"))
+            c_ip = extract_client_ip(
+                request.headers,
+                request.client.host if request.client else None,
+            )
+            ua_raw = request.headers.get("user-agent") or ""
+            sess_key = (request.headers.get("mcp-session-id") or "").strip()[:64]
+            cache_key = (tenant_id, user_id, sess_key or c_label or ua_raw[:80], c_ip)
+            now_mono = time.monotonic()
+            with mcp_client_info_lock:
+                if method == "initialize" and c_name:
+                    if len(mcp_client_info_cache) >= mcp_client_info_max:
+                        oldest_k = min(mcp_client_info_cache, key=lambda k: mcp_client_info_cache[k][0])
+                        mcp_client_info_cache.pop(oldest_k, None)
+                    mcp_client_info_cache[cache_key] = (now_mono, c_name, c_ver)
+                elif not c_name:
+                    cached = mcp_client_info_cache.get(cache_key)
+                    if cached and (now_mono - cached[0]) <= mcp_client_info_ttl_s:
+                        c_name, c_ver = cached[1], cached[2]
             is_err = isinstance(resp, dict) and (
                 "error" in resp
                 or (isinstance(resp.get("result"), dict) and bool(resp["result"].get("isError")))
@@ -666,7 +701,7 @@ def create_app(
                         tenant_id=tenant_id,
                         user_id=user_id,
                         mcp_method=method,
-                        client_label=sanitize_client_label(request.headers.get("x-knowgate-client")),
+                        client_label=c_label,
                         client_name=c_name,
                         client_version=c_ver,
                         protocol_version=extract_protocol_version(
@@ -679,11 +714,8 @@ def create_app(
                         workspace_id=ws_id,
                         status="error" if is_err else "ok",
                         latency_ms=elapsed_ms,
-                        client_ip=extract_client_ip(
-                            request.headers,
-                            request.client.host if request.client else None,
-                        ),
-                        user_agent=request.headers.get("user-agent") or "",
+                        client_ip=c_ip,
+                        user_agent=ua_raw,
                         summary=summary,
                     )
                 )

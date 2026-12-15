@@ -2,7 +2,7 @@
 
 > **Enterprise RAG Security, Without the Enterprise Paywall (100% MIT)**
 >
-> 🌐 **Language**: [English (README.md)](README.md) | **한국어 (README.ko.md)**
+> 🌐 **Language**: [English (README.md)](README.md) | **한국어 (README.ko.md)** · 📘 **[GitHub + Jira 활용 사례 & 아키텍처](docs/use-cases-github-jira.md)** · 🤖 **[AI 원프롬프트 설치](docs/install-with-ai.md)**
 
 [![CI](https://github.com/shaul1991/knowgate/actions/workflows/ci.yml/badge.svg)](https://github.com/shaul1991/knowgate/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
