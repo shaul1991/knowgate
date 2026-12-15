@@ -128,3 +128,38 @@ def test_opt_in_does_not_guess_gemini_rates() -> None:
                 "candidates": [{"content": {"parts": [{"text": "ok"}]}}]}
         with patch.object(httpx.Client, "post", return_value=response(data)):
             assert chat.complete(ChatRequest(system_prompt="s", user_prompt="u")).cost_usd == expected
+
+
+def test_stdio_token_usage_follows_authenticated_tenant_and_resets(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+
+    from knowgate.api.app import create_app
+    from knowgate.mcp.server import run_stdio
+
+    cfg = Settings(
+        _env_file=None, knowgate_auth_mode="token", knowgate_status_page_enabled=True,
+        knowgate_default_tenant="alpha", knowgate_storage_backend="memory", knowgate_auto_seed=False,
+        knowgate_api_tokens=json.dumps({"test-stdio": {"user_id": "reader", "tenant_id": "beta"}}),
+        jev_api_key="test", knowgate_embed_provider="deterministic", knowgate_chat_provider="deterministic",
+        knowgate_rerank_provider="deterministic",
+    )
+    app = create_app(cfg)
+    rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "ask_knowgate", "arguments": {"query": "sample", "tenant_id": "alpha"},
+    }}
+    monkeypatch.setenv("KNOWGATE_STDIO_TOKEN", "test-stdio")
+    output = io.StringIO()
+    with (
+        patch("knowgate.config.get_settings", return_value=cfg),
+        patch("knowgate.api.app.create_app", return_value=app),
+        patch.object(httpx.Client, "post", return_value=response({"answers": {}, "usage": {"total_tokens": 11}})),
+        patch("sys.stdin", io.StringIO(json.dumps(rpc) + "\n")),
+        patch("sys.stdout", output),
+    ):
+        run_stdio()
+    store = app.state.usage_store
+    assert not json.loads(output.getvalue())["result"]["isError"]
+    assert store.summary("beta", "24h")["totals"]["total_tokens"] == 11
+    assert store.summary("alpha", "24h")["totals"]["calls"] == 0
+    assert store.tenant.get() == "alpha"

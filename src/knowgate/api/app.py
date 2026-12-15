@@ -350,6 +350,7 @@ def create_app(
     mcp_server_version = f"0.1.0+{deployed_commit}" if deployed_commit and deployed_commit != "unknown" else "0.1.0"
 
     mcp_adapter = KnowGateMCPAdapter(
+        usage_tenant=usage_store.tenant if recorder is not None else None,
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
         defaults=identity_defaults,
