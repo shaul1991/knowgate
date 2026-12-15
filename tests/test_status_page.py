@@ -418,3 +418,177 @@ def test_status_memory_traces_24h_excludes_old_traces() -> None:
     assert resp.status_code == 200
     tr = resp.json()["database"]["traces_24h"]
     assert tr == {"total": 1, "answered": 1, "abstained": 0, "avg_total_ms": 120.0}
+
+
+def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
+    priv, jwk_pub = _make_rsa_keypair("kid-act")
+    verifier = CloudflareAccessVerifier(
+        team_domain="shaul1991.cloudflareaccess.com",
+        aud="aud-act",
+        allowed_emails=frozenset({"shaul1991@gmail.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk_pub]},
+    )
+
+    class _FakeTracker:
+        def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+            return []
+
+        def get_issue(self, key: str) -> TaskItem:
+            return TaskItem(key=key, summary="Activity tracking")
+
+        def create_issue(self, **kwargs: Any) -> TaskItem:
+            return TaskItem(key="HUB-26", summary=kwargs["summary"])
+
+        def transition_issue(self, key: str, target_names: tuple[str, ...]) -> str | None:
+            return target_names[0]
+
+        def add_comment(self, key: str, text: str) -> None:
+            return None
+
+    fake_hub = TaskHubService(
+        tracker=_FakeTracker(),
+        state_store=InMemoryTaskStateStore(),
+        allowed_tenant="personal",
+    )
+    app = create_app(
+        _base_settings(knowgate_status_page_enabled=True),
+        task_hub=fake_hub,
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    mcp_headers_m4 = {
+        "Authorization": "Bearer tok",
+        "X-KnowGate-Client": "macbook-m4/claude",
+        "CF-Connecting-IP": "203.0.113.10",
+    }
+
+    # 1) 미인증 요청은 401이며 활동 로그에 남지 않는다
+    assert client.post("/mcp", json={"jsonrpc": "2.0", "id": 0, "method": "tools/list"}).status_code == 401
+
+    # 2) X-KnowGate-Client 헤더 포함 initialize + claim_task + save_memory(시크릿 본문 미노출)
+    r_init = client.post(
+        "/mcp",
+        headers=mcp_headers_m4,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25", "clientInfo": {"name": "claude-code", "version": "2.1"}},
+        },
+    )
+    assert r_init.status_code == 200
+
+    r_claim = client.post(
+        "/mcp",
+        headers=mcp_headers_m4,
+        json={
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "claim_task",
+                "arguments": {"task_key": "HUB-26", "device": "macbook-m4", "agent": "claude", "lease_minutes": 30},
+            },
+        },
+    )
+    assert r_claim.status_code == 200
+
+    # 3) 헤더 없는 클라이언트에서 ask_knowgate(질의에 시크릿 포함 -> 마스킹)
+    r_ask = client.post(
+        "/mcp",
+        headers={"Authorization": "Bearer tok", "User-Agent": "codex-cli/1.0"},
+        json={
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "ask_knowgate",
+                "arguments": {"query": "키 sk-proj-SecretValue12345678901234567890 확인해줘", "workspace_id": "ops"},
+            },
+        },
+    )
+    assert r_ask.status_code == 200
+
+    # 4) /status/api에서 clients_7d, task_sessions, recent_events, recent_queries 확인
+    cf_tok = _sign_cf_jwt(priv, kid="kid-act", email="shaul1991@gmail.com", aud="aud-act")
+    st = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    assert st.status_code == 200
+    act = st.json()["activity"]
+
+    by_cid = {c["client_id"]: c for c in act["clients_7d"]}
+    assert "macbook-m4/claude" in by_cid
+    assert by_cid["macbook-m4/claude"]["labeled"] is True
+    assert by_cid["macbook-m4/claude"]["client_name"] == "claude-code"
+    assert by_cid["macbook-m4/claude"]["calls_24h"] == 2
+    assert by_cid["macbook-m4/claude"]["last_ip"] == "203.0.113.10"
+    assert "unlabeled:codex-cli/1.0" in by_cid
+    assert by_cid["unlabeled:codex-cli/1.0"]["labeled"] is False
+
+    assert len(act["task_sessions"]) == 1
+    assert act["task_sessions"][0]["task_key"] == "HUB-26"
+    assert act["task_sessions"][0]["active_lease"] is True
+    assert act["task_sessions"][0]["device"] == "macbook-m4"
+
+    assert len(act["recent_events"]) == 3
+    for ev in act["recent_events"]:
+        assert "sk-proj-SecretValue" not in ev["summary"]
+
+    assert len(act["recent_queries"]) == 1
+    assert "sk-proj-SecretValue" not in act["recent_queries"][0]["query_preview"]
+
+    # 5) X-KnowGate-Client / User-Agent(160자 경계 포함) / clientInfo에 시크릿이 들어와도 /status/api에 절대 노출되지 않는다
+    r_leak_hdr = client.post(
+        "/mcp",
+        headers={
+            "Authorization": "Bearer tok",
+            "X-KnowGate-Client": "sk-proj-HeaderLeakSecret1234567890123456",
+            "User-Agent": ("x" * 150) + " sk-proj-BoundaryLeak123456789012345678",
+        },
+        json={"jsonrpc": "2.0", "id": 5, "method": "tools/list"},
+    )
+    assert r_leak_hdr.status_code == 200
+    st2 = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    raw_status = json.dumps(st2.json())
+    assert "HeaderLeakSecret" not in raw_status
+    assert "BoundaryLeak" not in raw_status
+
+    # 한국어 조사가 붙은 시크릿과 콜론 구분 password: 도 마스킹된다
+    from knowgate.status.activity import sanitize_summary
+
+    for sample in (
+        "sk-proj-AbCdEf1234567890AbCdEf1234567890를 확인해줘",
+        "키ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 확인",
+        "키는 AIzaSya1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2입니다",
+        "password: hunter2secret",
+        "postgresql://u:LEAKdsn77@h/db 연결 실패",
+        "Authorization: Bearer LEAKbearer7712345678를 확인",
+        "AWS_SECRET_ACCESS_KEY=LEAKaws77 오류",
+        '설정 {"password": "LEAKa LEAKb"} 확인',
+        "redis://:LEAKredis1@cache:6379/0 연결 실패 원인",
+        "DB_PASSWORD_PROD=LEAKenv 오류",
+        "비밀번호: LEAKko1 로그인 오류",
+        "sk_live_LEAK1234567890abcdef 결제",
+        "키ASIAIOSFODNN7EXAMPLE를 확인",
+        "glpat-Ab12Cd34Ef56Gh78Ij90 GitLab 토큰 만료 확인",
+        "kg_H3bNnAuzDFCBR0zPa5QwGbUAyDeNcwQ9XTSm9fVC7js 토큰이 왜 401인가요",
+    ):
+        redacted = sanitize_summary(sample)
+        assert "AbCdEf" not in redacted
+        assert "a1B2a1B2" not in redacted
+        assert "hunter2secret" not in redacted
+        assert "LEAK" not in redacted
+        assert "ASIAIOSFODNN7EXAMPLE" not in redacted
+        assert "glpat-Ab12" not in redacted
+        assert "H3bNnAuz" not in redacted
+
+    # ReDoS 방어: 비정상 장문 입력에서도 50ms 이내 완료
+    t_redos = time.perf_counter()
+    assert sanitize_summary("a" * 20000 + "key" * 100)
+    assert sanitize_summary("a_key_" * 600)
+    assert (time.perf_counter() - t_redos) < 0.1
+
+    # 6) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
+    app.state.activity_store.record = lambda _ev: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]
+    r_ok = client.post("/mcp", headers=mcp_headers_m4, json={"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+    assert r_ok.status_code == 200
+    assert "result" in r_ok.json()

@@ -20,6 +20,8 @@ class TaskStateStore(Protocol):
 
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]: ...
 
+    def list_recent_states(self, tenant_id: str, *, limit: int = 12) -> list[TaskState]: ...
+
     def claim(
         self,
         *,
@@ -82,6 +84,19 @@ class InMemoryTaskStateStore:
                 for k in task_keys
                 if (tenant_id, k) in self._rows
             }
+
+    def list_recent_states(self, tenant_id: str, *, limit: int = 12) -> list[TaskState]:
+        now = _utc_now()
+        with self._lock:
+            rows = [v.model_copy(deep=True) for (tid, _), v in self._rows.items() if tid == tenant_id]
+        rows.sort(
+            key=lambda s: (
+                1 if (s.lease_until is not None and s.lease_until > now) else 0,
+                s.updated_at or datetime.min.replace(tzinfo=timezone.utc),
+            ),
+            reverse=True,
+        )
+        return rows[:limit]
 
     def claim(
         self,
@@ -249,6 +264,24 @@ class PostgresTaskStateStore:
                 (tenant_id, task_keys),
             )
             return {str(r["task_key"]): self._row_to_state(r) for r in cur.fetchall()}
+
+    def list_recent_states(self, tenant_id: str, *, limit: int = 12) -> list[TaskState]:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                       lease_until, handoff_summary, next_step, git_ref, artifacts,
+                       blocked_reason, updated_at
+                FROM public.task_hub_state
+                WHERE tenant_id = %s
+                ORDER BY
+                    CASE WHEN lease_until IS NOT NULL AND lease_until > now() THEN 0 ELSE 1 END,
+                    updated_at DESC
+                LIMIT %s
+                """,
+                (tenant_id, limit),
+            )
+            return [self._row_to_state(r) for r in cur.fetchall()]
 
     def claim(
         self,

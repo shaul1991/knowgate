@@ -164,6 +164,96 @@
     </section>
 
     <section>
+      <h2>Connected Clients &amp; Devices (7d)</h2>
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">MCP Clients (<span id="clients-count">0</span>)</div>
+          <div class="mono meta" style="margin-top: 0;">Header: X-KnowGate-Client</div>
+        </div>
+        <div style="overflow-x: auto; margin-top: 10px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Client / Device</th>
+                <th>Tag</th>
+                <th>Client Info</th>
+                <th>24h / 7d</th>
+                <th>Err 24h</th>
+                <th>Last Tool</th>
+                <th>Last IP</th>
+                <th>Last Seen (UTC)</th>
+              </tr>
+            </thead>
+            <tbody id="clients-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Task Hub Sessions &amp; Leases</h2>
+      <div class="card">
+        <div style="overflow-x: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Ticket</th>
+                <th>Lease</th>
+                <th>Device</th>
+                <th>Agent</th>
+                <th>Lease Until / Updated (UTC)</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody id="sessions-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Recent MCP Activity (Last 20)</h2>
+      <div class="card">
+        <div style="overflow-x: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Client / Device</th>
+                <th>Tool / Method</th>
+                <th>WS</th>
+                <th>Status</th>
+                <th>Latency</th>
+                <th>Summary</th>
+              </tr>
+            </thead>
+            <tbody id="events-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Recent RAG Queries (Last 10)</h2>
+      <div class="card">
+        <div style="overflow-x: auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Workspace</th>
+                <th>Result</th>
+                <th>Latency</th>
+                <th>Query Preview</th>
+              </tr>
+            </thead>
+            <tbody id="queries-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section>
       <h2>PostgreSQL &amp; Search Indexes</h2>
       <div class="card">
         <div class="card-head">
@@ -330,6 +420,159 @@
             row.appendChild(td);
           }
           tbody.appendChild(row);
+        }
+
+        const act = data.activity || {};
+
+        function renderEmptyRow(bodyEl, cols, msg) {
+          const row = document.createElement("tr");
+          const td = document.createElement("td");
+          td.colSpan = cols;
+          td.className = "meta";
+          td.textContent = msg;
+          row.appendChild(td);
+          bodyEl.appendChild(row);
+        }
+
+        function shortTs(iso) {
+          if (!iso) return "-";
+          return String(iso).replace("T", " ").replace(/\.\d+\+00:00$/, "Z").replace("+00:00", "Z");
+        }
+
+        const clients = act.clients_7d || [];
+        document.getElementById("clients-count").textContent = String(clients.length);
+        const cBody = document.getElementById("clients-body");
+        cBody.textContent = "";
+        if (!clients.length) {
+          renderEmptyRow(cBody, 8, "최근 7일간 기록된 MCP 접속 내역이 없습니다.");
+        } else {
+          for (const c of clients) {
+            const row = document.createElement("tr");
+            const tdId = document.createElement("td");
+            tdId.className = "mono";
+            tdId.textContent = c.client_id || "-";
+            row.appendChild(tdId);
+
+            const tdTag = document.createElement("td");
+            tdTag.appendChild(makePill(c.labeled ? "ok" : "off"));
+            row.appendChild(tdTag);
+
+            for (const val of [
+              c.client_name || "-",
+              String(c.calls_24h ?? 0) + " / " + String(c.calls_7d ?? 0),
+              String(c.errors_24h ?? 0),
+              c.last_tool || c.last_method || "-",
+              c.last_ip || "-",
+              shortTs(c.last_seen_at),
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            cBody.appendChild(row);
+          }
+        }
+
+        const sessions = act.task_sessions || [];
+        const sBody = document.getElementById("sessions-body");
+        sBody.textContent = "";
+        if (!sessions.length) {
+          renderEmptyRow(sBody, 6, "기록된 Task Hub 세션/선점 이력이 없습니다.");
+        } else {
+          for (const s of sessions) {
+            const row = document.createElement("tr");
+            const tdKey = document.createElement("td");
+            tdKey.className = "mono";
+            tdKey.textContent = s.task_key || "-";
+            row.appendChild(tdKey);
+
+            const tdLease = document.createElement("td");
+            tdLease.appendChild(makePill(s.active_lease ? "ok" : "off"));
+            row.appendChild(tdLease);
+
+            for (const val of [
+              s.device || "-",
+              s.agent || "-",
+              shortTs(s.active_lease ? s.lease_until : s.updated_at),
+              s.summary_preview || "-",
+            ]) {
+              const td = document.createElement("td");
+              td.className = val === (s.summary_preview || "-") ? "" : "mono";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            sBody.appendChild(row);
+          }
+        }
+
+        const events = act.recent_events || [];
+        const eBody = document.getElementById("events-body");
+        eBody.textContent = "";
+        if (!events.length) {
+          renderEmptyRow(eBody, 7, "최근 MCP 도구 호출 기록이 없습니다.");
+        } else {
+          for (const ev of events) {
+            const row = document.createElement("tr");
+            for (const val of [
+              shortTs(ev.created_at),
+              ev.client_id || "-",
+              ev.tool_name || ev.mcp_method || "-",
+              ev.workspace_id || "-",
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            const tdSt = document.createElement("td");
+            tdSt.appendChild(makePill(ev.status === "ok" ? "ok" : "fail"));
+            row.appendChild(tdSt);
+
+            const tdLat = document.createElement("td");
+            tdLat.className = "mono";
+            tdLat.textContent = ev.latency_ms != null ? ev.latency_ms + "ms" : "-";
+            row.appendChild(tdLat);
+
+            const tdSum = document.createElement("td");
+            tdSum.textContent = ev.summary || "-";
+            row.appendChild(tdSum);
+            eBody.appendChild(row);
+          }
+        }
+
+        const queries = act.recent_queries || [];
+        const qBody = document.getElementById("queries-body");
+        qBody.textContent = "";
+        if (!queries.length) {
+          renderEmptyRow(qBody, 5, "최근 RAG 질의 기록이 없습니다.");
+        } else {
+          for (const q of queries) {
+            const row = document.createElement("tr");
+            const tdTs = document.createElement("td");
+            tdTs.className = "mono";
+            tdTs.textContent = shortTs(q.created_at);
+            row.appendChild(tdTs);
+
+            const tdWs = document.createElement("td");
+            tdWs.className = "mono";
+            tdWs.textContent = q.workspace_id || "-";
+            row.appendChild(tdWs);
+
+            const tdRes = document.createElement("td");
+            tdRes.appendChild(makePill(q.abstained ? "warn" : "ok"));
+            row.appendChild(tdRes);
+
+            const tdLat = document.createElement("td");
+            tdLat.className = "mono";
+            tdLat.textContent = q.total_ms != null ? q.total_ms + "ms" : "-";
+            row.appendChild(tdLat);
+
+            const tdPrev = document.createElement("td");
+            tdPrev.textContent = q.query_preview || "-";
+            row.appendChild(tdPrev);
+            qBody.appendChild(row);
+          }
         }
       } catch (err) {
         errBox.textContent = "상태 조회 실패: " + (err && err.message ? err.message : String(err));
