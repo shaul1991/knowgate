@@ -9,7 +9,9 @@ from fastapi.testclient import TestClient
 
 from knowgate.adapters.ai.deterministic import DeterministicEmbeddingAdapter
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
+from knowgate.adapters.connectors import pdf_parser as pdf_parser_mod
 from knowgate.adapters.connectors.pdf_parser import (
+    PdfExtractResult,
     extract_pdf_to_markdown,
     format_markdown_table,
     is_pdf_payload,
@@ -19,6 +21,7 @@ from knowgate.adapters.connectors.saas import (
     GoogleDriveConnector,
     NotionConnector,
     SlackChannelConnector,
+    _validate_https_base_url,
     confluence_html_to_markdown,
     sync_external_source,
 )
@@ -95,6 +98,15 @@ def test_pdf_parser_extracts_prose_and_gfm_table_and_validates_limits() -> None:
     with pytest.raises(RuntimeError, match="Docling extra"):
         extract_pdf_to_markdown(pdf_bytes, engine="docling")
 
+    # docling / auto 경로에서도 max_pages 상한이 동일하게 강제되는지 확인
+    from unittest.mock import patch
+
+    fake_large = PdfExtractResult(markdown="# synthetic", page_count=201, table_count=0, engine="docling")
+    with patch.object(pdf_parser_mod, "_extract_with_docling", return_value=fake_large):
+        for eng in ("auto", "docling"):
+            with pytest.raises(ValueError, match="exceeds limit"):
+                extract_pdf_to_markdown(pdf_bytes, engine=eng, max_pages=200)  # type: ignore[arg-type]
+
     assert format_markdown_table([["A|B", "C"], ["1", "2"]]) == "| A\\|B | C |\n| --- | --- |\n| 1 | 2 |"
 
 
@@ -148,13 +160,47 @@ def test_pdf_upload_endpoint_and_folder_sync_include_pdf(tmp_path: Path) -> None
 
 
 def test_saas_connectors_ssrf_guard_and_incremental_sync_with_mocks() -> None:
-    # SSRF / 비HTTPS 방어
+    # SSRF / 비HTTPS / 변형 루프백·정수·축약·사설 DNS 방어
     with pytest.raises(ValueError, match="https"):
         ConfluenceConnector(base_url="http://example.atlassian.net/wiki", api_token="t")
+    for blocked_url in (
+        "https://127.0.0.1/wiki",
+        "https://169.254.169.254/latest",
+        "https://localhost./wiki",
+        "https://127.1/wiki",
+        "https://2130706433/wiki",
+        "https://0x7f000001/wiki",
+        "https://0177.0.0.1/wiki",
+        "https://[::ffff:127.0.0.1]/wiki",
+        "https://metadata.google.internal/wiki",
+        "https://intranet/wiki",
+        "https://user:pass@example.atlassian.net/wiki",
+    ):
+        with pytest.raises(ValueError, match="forbidden"):
+            ConfluenceConnector(base_url=blocked_url, api_token="t")
+
+    # DNS 조회 결과가 사설/루프백 IP일 때도 차단
+    def _private_dns(*_args, **_kwargs):
+        return [(2, 1, 6, "", ("10.0.0.5", 443))]
+
     with pytest.raises(ValueError, match="forbidden"):
-        ConfluenceConnector(base_url="https://127.0.0.1/wiki", api_token="t")
-    with pytest.raises(ValueError, match="forbidden"):
-        ConfluenceConnector(base_url="https://169.254.169.254/latest", api_token="t")
+        _validate_https_base_url(
+            "https://internal.example/wiki",
+            resolve_dns=True,
+            dns_resolver=_private_dns,
+        )
+
+    def _public_dns(*_args, **_kwargs):
+        return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+    assert (
+        _validate_https_base_url(
+            "https://example.atlassian.net/wiki",
+            resolve_dns=True,
+            dns_resolver=_public_dns,
+        )
+        == "https://example.atlassian.net/wiki"
+    )
 
     repo = InMemoryKnowledgeRepository()
     ks = KnowledgeService(

@@ -346,9 +346,11 @@ def sync_markdown_folder(
             continue
 
         if file_path.suffix.lower() == ".pdf":
-            from knowgate.adapters.connectors.pdf_parser import extract_pdf_to_markdown
+            from knowgate.adapters.connectors.pdf_parser import DEFAULT_MAX_PDF_BYTES, extract_pdf_to_markdown
 
             try:
+                if resolved_file.stat().st_size > DEFAULT_MAX_PDF_BYTES:
+                    raise ValueError(f"PDF payload exceeds limit ({DEFAULT_MAX_PDF_BYTES} bytes)")
                 parsed_pdf = extract_pdf_to_markdown(resolved_file.read_bytes())
             except (ValueError, RuntimeError, OSError) as exc:
                 report.skipped += 1

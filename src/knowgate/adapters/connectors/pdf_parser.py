@@ -54,7 +54,7 @@ def format_markdown_table(rows: list[list[object]]) -> str:
     return "\n".join(lines)
 
 
-def _extract_with_docling(raw_bytes: bytes) -> PdfExtractResult:
+def _extract_with_docling(raw_bytes: bytes, *, max_pages: int) -> PdfExtractResult:
     try:
         from docling.document_converter import DocumentConverter  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -65,11 +65,15 @@ def _extract_with_docling(raw_bytes: bytes) -> PdfExtractResult:
         tmp.flush()
         converter = DocumentConverter()
         conv = converter.convert(Path(tmp.name))
-        md = conv.document.export_to_markdown()
+        md = conv.document.export_to_markdown().strip()
         pages = len(getattr(conv.document, "pages", {}) or {}) or 1
+        if pages > max_pages:
+            raise ValueError(f"PDF page count ({pages}) exceeds limit ({max_pages})")
+        if not md:
+            raise ValueError("PDF contains no extractable text or tables")
         tables = len(getattr(conv.document, "tables", []) or [])
         return PdfExtractResult(
-            markdown=md.strip(),
+            markdown=md,
             page_count=pages,
             table_count=tables,
             engine="docling",
@@ -166,11 +170,24 @@ def extract_pdf_to_markdown(
     if not raw_bytes.startswith(b"%PDF-"):
         raise ValueError("Invalid PDF header (missing %PDF- magic bytes)")
 
+    if max_pages < 1:
+        raise ValueError("max_pages must be >= 1")
+
+    result: PdfExtractResult | None = None
     if engine == "docling":
-        return _extract_with_docling(raw_bytes)
-    if engine == "auto":
+        result = _extract_with_docling(raw_bytes, max_pages=max_pages)
+    elif engine == "auto":
         try:
-            return _extract_with_docling(raw_bytes)
+            result = _extract_with_docling(raw_bytes, max_pages=max_pages)
         except RuntimeError:
-            pass
-    return _extract_with_pdfplumber(raw_bytes, max_pages=max_pages)
+            result = None
+    if result is None:
+        result = _extract_with_pdfplumber(raw_bytes, max_pages=max_pages)
+
+    if result.page_count <= 0:
+        raise ValueError("PDF contains no pages")
+    if result.page_count > max_pages:
+        raise ValueError(f"PDF page count ({result.page_count}) exceeds limit ({max_pages})")
+    if not result.markdown.strip():
+        raise ValueError("PDF contains no extractable text or tables")
+    return result

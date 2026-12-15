@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import re
+import socket
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from html.parser import HTMLParser
@@ -24,26 +26,121 @@ _PEM_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _MAX_PAGES_DEFAULT = 100
 
 
-def _validate_https_base_url(base_url: str, *, allow_http_for_tests: bool = False) -> str:
-    """커넥터 대상 URL의 스킴·호스트를 검증해 SSRF(사설/루프백 IP·비HTTPS)를 차단한다."""
+_FORBIDDEN_HOST_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".internal",
+    ".localdomain",
+    ".home.arpa",
+    ".lan",
+    ".corp",
+    ".intranet",
+)
+
+
+def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """공인 인터넷 주소가 아닌 모든 IP(루프백·사설·링크로컬·CGNAT·예약·멀티캐스트·IPv4-mapped)를 차단한다."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_forbidden_ip(ip.ipv4_mapped)
+    return (
+        not ip.is_global
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
+def _assert_public_dns(
+    base_url: str,
+    *,
+    resolver: Callable[..., list[Any]] | None = None,
+) -> None:
+    """실제 네트워크 요청 전 DNS 조회 결과가 모두 공인 IP인지 검증한다(DNS 리바인딩·사설 DNS SSRF 방어)."""
+    parsed = urlsplit(base_url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if not host:
+        raise ValueError("Invalid external connector host")
+    getaddr = resolver or socket.getaddrinfo
+    try:
+        infos = getaddr(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for external connector host: {host}") from exc
+    if not infos:
+        raise ValueError(f"DNS resolution returned no addresses for host: {host}")
+    for info in infos:
+        sockaddr = info[4]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        ip = ipaddress.ip_address(raw_ip)
+        if _is_forbidden_ip(ip):
+            raise ValueError(f"Resolved non-public IP is forbidden for external connectors: {host}")
+
+
+def _validate_https_base_url(
+    base_url: str,
+    *,
+    allow_http_for_tests: bool = False,
+    resolve_dns: bool = False,
+    dns_resolver: Callable[..., list[Any]] | None = None,
+) -> str:
+    """커넥터 대상 URL의 스킴·호스트·IP 표기 변형을 검증해 SSRF(사설/루프백/단축/정수 IP·비HTTPS)를 차단한다."""
     cleaned = base_url.strip().rstrip("/")
     parsed = urlsplit(cleaned)
     if not allow_http_for_tests and parsed.scheme != "https":
         raise ValueError("External connector base_url must use https")
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise ValueError("Invalid external connector base_url")
-    host = parsed.hostname.lower()
+    if parsed.username or parsed.password:
+        raise ValueError("Embedded credentials in external connector base_url are forbidden")
+    host = parsed.hostname.lower().rstrip(".")
+    if not host:
+        raise ValueError("Invalid external connector base_url")
     if not allow_http_for_tests:
-        if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local"):
-            raise ValueError("Loopback/local host is forbidden for external connectors")
+        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or host.endswith(_FORBIDDEN_HOST_SUFFIXES):
+            raise ValueError("Loopback/local/internal host is forbidden for external connectors")
+        # 표준 IPv4/IPv6 리터럴 검증
+        is_ip_literal = False
         try:
             ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            is_ip_literal = True
+            if _is_forbidden_ip(ip):
                 raise ValueError("Private or reserved IP is forbidden for external connectors")
         except ValueError as exc:
             if "forbidden" in str(exc):
                 raise
+        # 비표준 IPv4 축약/정수/8진/16진 표기(127.1, 2130706433, 0x7f000001, 0177.0.0.1 등) 차단
+        if not is_ip_literal:
+            try:
+                packed = socket.inet_aton(host)
+            except OSError:
+                packed = None
+            if packed is not None:
+                canonical = ipaddress.IPv4Address(packed)
+                if str(canonical) != host or _is_forbidden_ip(canonical):
+                    raise ValueError("Non-canonical or non-public IP is forbidden for external connectors")
+            elif "." not in host:
+                raise ValueError("Single-label host is forbidden for external connectors")
+        if resolve_dns:
+            _assert_public_dns(cleaned, resolver=dns_resolver)
     return cleaned
+
+
+def _open_safe_http_client(
+    base_url: str,
+    *,
+    timeout: float,
+    http_client: httpx.Client | None,
+    allow_http_for_tests: bool = False,
+) -> tuple[httpx.Client, bool]:
+    """외부 HTTP 클라이언트 생성 시 DNS 공인 IP 재검증 및 리다이렉트 차단(follow_redirects=False)을 강제한다."""
+    if http_client is not None:
+        return http_client, False
+    if not allow_http_for_tests:
+        _assert_public_dns(base_url)
+    return httpx.Client(timeout=timeout, follow_redirects=False), True
 
 
 @dataclass(frozen=True)
@@ -243,6 +340,7 @@ class NotionConnector:
         self.allowed_roles = list(allowed_roles or [])
         self.scope_labels = dict(scope_labels or {})
         self.base_url = _validate_https_base_url(base_url, allow_http_for_tests=allow_http_for_tests)
+        self._allow_http_for_tests = allow_http_for_tests
         self.max_pages = max(1, max_pages)
         self.timeout = timeout
         self._http_client = http_client
@@ -297,8 +395,12 @@ class NotionConnector:
         return lines
 
     def fetch_documents(self) -> list[ExternalDocument]:
-        owned = self._http_client is None
-        client = self._http_client or httpx.Client(timeout=self.timeout)
+        client, owned = _open_safe_http_client(
+            self.base_url,
+            timeout=self.timeout,
+            http_client=self._http_client,
+            allow_http_for_tests=self._allow_http_for_tests,
+        )
         docs: list[ExternalDocument] = []
         try:
             cursor: str | None = None
@@ -458,6 +560,7 @@ class ConfluenceConnector:
         if not api_token.strip():
             raise ValueError("Confluence api_token is required")
         self.base_url = _validate_https_base_url(base_url, allow_http_for_tests=allow_http_for_tests)
+        self._allow_http_for_tests = allow_http_for_tests
         self._token = api_token.strip()
         self._email = email.strip()
         self.space_key = space_key.strip()
@@ -475,8 +578,12 @@ class ConfluenceConnector:
         return {"headers": {"Authorization": f"Bearer {self._token}", "Accept": "application/json"}}
 
     def fetch_documents(self) -> list[ExternalDocument]:
-        owned = self._http_client is None
-        client = self._http_client or httpx.Client(timeout=self.timeout)
+        client, owned = _open_safe_http_client(
+            self.base_url,
+            timeout=self.timeout,
+            http_client=self._http_client,
+            allow_http_for_tests=self._allow_http_for_tests,
+        )
         docs: list[ExternalDocument] = []
         try:
             start = 0
@@ -575,6 +682,7 @@ class GoogleDriveConnector:
         self.allowed_roles = list(allowed_roles or [])
         self.scope_labels = dict(scope_labels or {})
         self.base_url = _validate_https_base_url(base_url, allow_http_for_tests=allow_http_for_tests)
+        self._allow_http_for_tests = allow_http_for_tests
         self.max_files = max(1, max_files)
         self.timeout = timeout
         self._http_client = http_client
@@ -583,8 +691,12 @@ class GoogleDriveConnector:
         return {"Authorization": f"Bearer {self._token}"}
 
     def fetch_documents(self) -> list[ExternalDocument]:
-        owned = self._http_client is None
-        client = self._http_client or httpx.Client(timeout=self.timeout)
+        client, owned = _open_safe_http_client(
+            self.base_url,
+            timeout=self.timeout,
+            http_client=self._http_client,
+            allow_http_for_tests=self._allow_http_for_tests,
+        )
         docs: list[ExternalDocument] = []
         try:
             q_parts = ["trashed = false"]
@@ -696,6 +808,7 @@ class SlackChannelConnector:
         self.allowed_roles = list(allowed_roles or [])
         self.scope_labels = dict(scope_labels or {})
         self.base_url = _validate_https_base_url(base_url, allow_http_for_tests=allow_http_for_tests)
+        self._allow_http_for_tests = allow_http_for_tests
         self.limit = max(1, min(limit, 200))
         self.timeout = timeout
         self._http_client = http_client
@@ -704,8 +817,12 @@ class SlackChannelConnector:
         return {"Authorization": f"Bearer {self._token}"}
 
     def fetch_documents(self) -> list[ExternalDocument]:
-        owned = self._http_client is None
-        client = self._http_client or httpx.Client(timeout=self.timeout)
+        client, owned = _open_safe_http_client(
+            self.base_url,
+            timeout=self.timeout,
+            http_client=self._http_client,
+            allow_http_for_tests=self._allow_http_for_tests,
+        )
         docs: list[ExternalDocument] = []
         try:
             resp = client.get(

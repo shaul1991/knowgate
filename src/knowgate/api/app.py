@@ -830,9 +830,19 @@ def create_app(
                 raise ValueError("scope_labels must be a JSON object of string key-values")
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        raw_bytes = await file.read()
+        from knowgate.adapters.connectors.pdf_parser import (
+            DEFAULT_MAX_PDF_BYTES,
+            extract_pdf_to_markdown,
+            is_pdf_payload,
+        )
+
+        raw_bytes = await file.read(DEFAULT_MAX_PDF_BYTES + 1)
+        if len(raw_bytes) > DEFAULT_MAX_PDF_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Upload exceeds maximum size ({DEFAULT_MAX_PDF_BYTES} bytes)",
+            )
         pdf_meta: dict[str, object] | None = None
-        from knowgate.adapters.connectors.pdf_parser import extract_pdf_to_markdown, is_pdf_payload
 
         if is_pdf_payload(file.filename, raw_bytes):
             try:
