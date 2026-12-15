@@ -232,6 +232,68 @@
       th, td { padding: 7px 8px; font-size: 12px; }
       .mono { font-size: 11.5px; }
     }
+    .rules-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .rules-form input, .rules-form select, .rules-form textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .rules-form textarea { grid-column: 1 / -1; min-height: 62px; resize: vertical; }
+    .rules-form-actions { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+    .filter-bar { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 12px; }
+    .filter-btn {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .filter-btn[aria-pressed="true"] { background: #1d2b53; border-color: #355091; color: #fff; }
+    .rule-list { display: flex; flex-direction: column; gap: 10px; }
+    .rule-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 13px 15px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .rule-item.disabled { opacity: 0.58; }
+    .rule-main { flex: 1 1 280px; min-width: 0; }
+    .rule-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .rule-title { font-weight: 700; font-size: 14px; }
+    .rule-desc { color: var(--muted); font-size: 12.5px; margin-top: 5px; word-break: break-word; }
+    .rule-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .mini-btn {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 5px 9px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mini-btn.toggle-on { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+    .mini-btn.toggle-off { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
+    .mini-btn.danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .rules-msg { font-size: 12.5px; margin-top: 8px; color: #93c5fd; min-height: 18px; }
   </style>
 </head>
 <body>
@@ -270,6 +332,9 @@
         </button>
         <button id="tab-database" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-database" data-tab="database">
           DB·인덱스 <span class="tab-badge" id="badge-database">0</span>
+        </button>
+        <button id="tab-rules" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-rules" data-tab="rules">
+          운영 규칙 <span class="tab-badge" id="badge-rules">0</span>
         </button>
       </div>
     </div>
@@ -415,10 +480,60 @@
         </div>
       </section>
     </div>
+
+    <div id="panel-rules" class="tab-panel" role="tabpanel" aria-labelledby="tab-rules" hidden>
+      <section>
+        <h2>Operating Rules &amp; Automation Policy</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" id="rule-form-heading">새 운영 규칙 추가</div>
+            <div class="mono meta" id="rules-stats" style="margin-top: 0;">활성 0 / 전체 0</div>
+          </div>
+          <form id="rule-form" class="rules-form">
+            <input type="hidden" id="rule-edit-id" value="" />
+            <input type="text" id="rule-title" placeholder="규칙 제목 (예: 작업 시작 전 ask_knowgate 선조회)" maxlength="140" required />
+            <select id="rule-category" aria-label="Category">
+              <option value="workflow">workflow (워크플로)</option>
+              <option value="sync">sync (동기화·색인)</option>
+              <option value="quality">quality (검색·인용 품질)</option>
+              <option value="security">security (보안·권한)</option>
+              <option value="mcp">mcp (AI 클라이언트)</option>
+              <option value="ops">ops (백업·유지보수)</option>
+            </select>
+            <select id="rule-target" aria-label="Target">
+              <option value="all">all (전체)</option>
+              <option value="mcp">mcp (AI 에이전트)</option>
+              <option value="sync">sync (자동 동기화)</option>
+              <option value="ci">ci (GitHub Actions)</option>
+              <option value="status">status (모니터링)</option>
+              <option value="local">local (로컬 기기)</option>
+            </select>
+            <input type="number" id="rule-priority" value="100" min="1" max="999" placeholder="우선순위 (1~999)" />
+            <textarea id="rule-desc" placeholder="규칙 상세 기준, 적용 방법, 확인 지표를 기록하세요 (비밀번호·토큰 등 시크릿 입력 금지)" maxlength="600"></textarea>
+            <div class="rules-form-actions">
+              <button type="button" id="rule-cancel-btn" class="action-btn" hidden>취소</button>
+              <button type="submit" id="rule-submit-btn" class="action-btn primary">+ 규칙 추가</button>
+            </div>
+          </form>
+          <div id="rules-feedback" class="rules-msg"></div>
+        </div>
+
+        <div class="filter-bar" id="rules-filter-bar" role="group" aria-label="Rule category filter">
+          <button type="button" class="filter-btn" data-cat="all" aria-pressed="true">전체</button>
+          <button type="button" class="filter-btn" data-cat="workflow" aria-pressed="false">workflow</button>
+          <button type="button" class="filter-btn" data-cat="sync" aria-pressed="false">sync</button>
+          <button type="button" class="filter-btn" data-cat="quality" aria-pressed="false">quality</button>
+          <button type="button" class="filter-btn" data-cat="security" aria-pressed="false">security</button>
+          <button type="button" class="filter-btn" data-cat="mcp" aria-pressed="false">mcp</button>
+          <button type="button" class="filter-btn" data-cat="ops" aria-pressed="false">ops</button>
+        </div>
+        <div id="rules-list" class="rule-list"></div>
+      </section>
+    </div>
   </div>
 
   <script>
-    const TAB_IDS = ["overview", "clients", "activity", "database"];
+    const TAB_IDS = ["overview", "clients", "activity", "database", "rules"];
 
     function activateTab(tabName, updateHash) {
       const target = TAB_IDS.includes(tabName) ? tabName : "overview";
@@ -813,6 +928,9 @@
             qBody.appendChild(row);
           }
         }
+        if (data.rules_summary) {
+          document.getElementById("badge-rules").textContent = String(data.rules_summary.enabled || 0);
+        }
       } catch (err) {
         errBox.textContent = "상태 조회 실패: " + (err && err.message ? err.message : String(err));
         errBox.style.display = "block";
@@ -822,10 +940,224 @@
       }
     }
 
+    let currentRules = [];
+    let activeRuleCat = "all";
+
+    function resetRuleForm() {
+      document.getElementById("rule-edit-id").value = "";
+      document.getElementById("rule-title").value = "";
+      document.getElementById("rule-desc").value = "";
+      document.getElementById("rule-category").value = "workflow";
+      document.getElementById("rule-target").value = "all";
+      document.getElementById("rule-priority").value = "100";
+      document.getElementById("rule-form-heading").textContent = "새 운영 규칙 추가";
+      document.getElementById("rule-submit-btn").textContent = "+ 규칙 추가";
+      document.getElementById("rule-cancel-btn").hidden = true;
+    }
+
+    function renderRules() {
+      const listEl = document.getElementById("rules-list");
+      listEl.textContent = "";
+      const filtered = activeRuleCat === "all"
+        ? currentRules
+        : currentRules.filter((r) => r.category === activeRuleCat);
+      const enabledCount = currentRules.filter((r) => r.enabled).length;
+      document.getElementById("badge-rules").textContent = String(enabledCount);
+      document.getElementById("rules-stats").textContent = "활성 " + enabledCount + " / 전체 " + currentRules.length;
+
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "card meta";
+        empty.textContent = "등록된 운영 규칙이 없습니다. 위 입력란에서 규칙을 추가하세요.";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      for (const rule of filtered) {
+        const item = document.createElement("div");
+        item.className = "rule-item" + (rule.enabled ? "" : " disabled");
+
+        const main = document.createElement("div");
+        main.className = "rule-main";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "rule-title-row";
+        titleRow.appendChild(makePill(rule.enabled ? "ok" : "off", rule.enabled ? "ON" : "OFF"));
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "rule-title";
+        titleSpan.textContent = rule.title;
+        titleRow.appendChild(titleSpan);
+
+        const metaChip = document.createElement("span");
+        metaChip.className = "mono meta";
+        metaChip.style.marginTop = "0";
+        metaChip.textContent = "[" + rule.category + " · " + rule.target + " · P" + rule.priority + "]";
+        titleRow.appendChild(metaChip);
+        main.appendChild(titleRow);
+
+        if (rule.description) {
+          const desc = document.createElement("div");
+          desc.className = "rule-desc";
+          desc.textContent = rule.description;
+          main.appendChild(desc);
+        }
+        item.appendChild(main);
+
+        const controls = document.createElement("div");
+        controls.className = "rule-controls";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "mini-btn " + (rule.enabled ? "toggle-on" : "toggle-off");
+        toggleBtn.textContent = rule.enabled ? "끄기" : "켜기";
+        toggleBtn.addEventListener("click", async () => {
+          await patchRule(rule.id, { enabled: !rule.enabled });
+        });
+        controls.appendChild(toggleBtn);
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "mini-btn";
+        editBtn.textContent = "수정";
+        editBtn.addEventListener("click", () => {
+          document.getElementById("rule-edit-id").value = rule.id;
+          document.getElementById("rule-title").value = rule.title;
+          document.getElementById("rule-desc").value = rule.description || "";
+          document.getElementById("rule-category").value = rule.category || "workflow";
+          document.getElementById("rule-target").value = rule.target || "all";
+          document.getElementById("rule-priority").value = String(rule.priority || 100);
+          document.getElementById("rule-form-heading").textContent = "운영 규칙 수정";
+          document.getElementById("rule-submit-btn").textContent = "변경 저장";
+          document.getElementById("rule-cancel-btn").hidden = false;
+          document.getElementById("rule-title").focus();
+        });
+        controls.appendChild(editBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "mini-btn danger";
+        delBtn.textContent = "삭제";
+        delBtn.addEventListener("click", async () => {
+          if (!window.confirm("이 운영 규칙을 삭제할까요?\n" + rule.title)) return;
+          await deleteRule(rule.id);
+        });
+        controls.appendChild(delBtn);
+
+        item.appendChild(controls);
+        listEl.appendChild(item);
+      }
+    }
+
+    async function loadRules() {
+      const fb = document.getElementById("rules-feedback");
+      try {
+        const res = await fetch("/status/api/rules", { credentials: "same-origin" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        currentRules = data.rules || [];
+        renderRules();
+      } catch (err) {
+        fb.textContent = "규칙 조회 실패: " + (err && err.message ? err.message : String(err));
+      }
+    }
+
+    async function patchRule(id, payload) {
+      const fb = document.getElementById("rules-feedback");
+      fb.textContent = "저장 중...";
+      try {
+        const res = await fetch("/status/api/rules/" + encodeURIComponent(id), {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+        fb.textContent = "규칙이 업데이트되었습니다.";
+        await loadRules();
+      } catch (err) {
+        fb.textContent = "수정 실패: " + (err && err.message ? err.message : String(err));
+      }
+    }
+
+    async function deleteRule(id) {
+      const fb = document.getElementById("rules-feedback");
+      fb.textContent = "삭제 중...";
+      try {
+        const res = await fetch("/status/api/rules/" + encodeURIComponent(id), {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+        if (document.getElementById("rule-edit-id").value === id) resetRuleForm();
+        fb.textContent = "규칙이 삭제되었습니다.";
+        await loadRules();
+      } catch (err) {
+        fb.textContent = "삭제 실패: " + (err && err.message ? err.message : String(err));
+      }
+    }
+
+    function initRulesUi() {
+      const form = document.getElementById("rule-form");
+      const fb = document.getElementById("rules-feedback");
+      document.getElementById("rule-cancel-btn").addEventListener("click", () => {
+        resetRuleForm();
+        fb.textContent = "";
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const editId = document.getElementById("rule-edit-id").value.trim();
+        const payload = {
+          title: document.getElementById("rule-title").value.trim(),
+          description: document.getElementById("rule-desc").value.trim(),
+          category: document.getElementById("rule-category").value,
+          target: document.getElementById("rule-target").value,
+          priority: Number(document.getElementById("rule-priority").value || 100),
+        };
+        if (!payload.title) return;
+        if (editId) {
+          await patchRule(editId, payload);
+          resetRuleForm();
+          return;
+        }
+        fb.textContent = "규칙 추가 중...";
+        try {
+          const res = await fetch("/status/api/rules", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+          resetRuleForm();
+          fb.textContent = "새 규칙이 추가되었습니다.";
+          await loadRules();
+        } catch (err) {
+          fb.textContent = "추가 실패: " + (err && err.message ? err.message : String(err));
+        }
+      });
+
+      const filterBtns = document.querySelectorAll("#rules-filter-bar .filter-btn");
+      for (const btn of filterBtns) {
+        btn.addEventListener("click", () => {
+          activeRuleCat = btn.dataset.cat || "all";
+          for (const b of filterBtns) {
+            b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+          }
+          renderRules();
+        });
+      }
+    }
+
     initTabs();
-    document.getElementById("btn-passive").addEventListener("click", () => loadStatus(false));
-    document.getElementById("btn-live").addEventListener("click", () => loadStatus(true));
+    initRulesUi();
+    document.getElementById("btn-passive").addEventListener("click", () => { loadStatus(false); loadRules(); });
+    document.getElementById("btn-live").addEventListener("click", () => { loadStatus(true); loadRules(); });
     loadStatus(false);
+    loadRules();
   </script>
 </body>
 </html>

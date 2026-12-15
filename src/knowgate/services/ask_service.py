@@ -33,6 +33,10 @@ from knowgate.services.prompt_builder import build_grounded_chat_request
 UUID_CITE_RE = re.compile(
     r"\[([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\]"
 )
+_BRACKET_GROUP_RE = re.compile(r"\[([^\[\]\n]{36,400})\]")
+_RAW_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+)
 NEUTRAL_ABSTAIN_MSG = (
     "현재 접근 가능한 사내 문서에서 충분한 근거를 찾을 수 없습니다. "
     "담당 부서 또는 운영 채널에 확인해 주세요."
@@ -387,8 +391,13 @@ class AskService:
             a_map: dict[UUID, RetrievedChunk] = {item.chunk.id: item for item in target_ranked}
             c_ids: list[UUID] = []
             hallucinated = False
-            for m in UUID_CITE_RE.finditer(c_res.text):
-                cid = UUID(m.group(1))
+            # 표준 [uuid] 뿐 아니라 [uuid1, uuid2] / [chunk_id=uuid] 등 대괄호 묶음도 안전 파싱하되,
+            # allowed_map에 없는 UUID가 하나라도 나오면 즉시 hallucinated로 차단한다.
+            raw_cited: list[str] = []
+            for bm in _BRACKET_GROUP_RE.finditer(c_res.text):
+                raw_cited.extend(_RAW_UUID_RE.findall(bm.group(1)))
+            for raw_uuid in raw_cited:
+                cid = UUID(raw_uuid)
                 if cid in a_map:
                     if cid not in c_ids:
                         c_ids.append(cid)

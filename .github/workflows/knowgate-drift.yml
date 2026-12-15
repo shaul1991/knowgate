@@ -1,0 +1,36 @@
+name: KnowGate Code-Doc Drift Signal
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  notify-knowgate-drift:
+    # Opt-in: runs only when repository secrets KNOWGATE_URL & KNOWGATE_ADMIN_TOKEN are configured.
+    # Public forks without these secrets skip cleanly without failing CI.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (2 commits for diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Send changed paths to KnowGate (/api/v1/signals/git-sync)
+        env:
+          KNOWGATE_URL: ${{ secrets.KNOWGATE_URL }}
+          KNOWGATE_TOKEN: ${{ secrets.KNOWGATE_ADMIN_TOKEN }}
+          KNOWGATE_WORKSPACE: ${{ vars.KNOWGATE_WORKSPACE || 'main' }}
+        run: |
+          if [ -z "$KNOWGATE_URL" ] || [ -z "$KNOWGATE_TOKEN" ]; then
+            echo "KNOWGATE_URL or KNOWGATE_ADMIN_TOKEN not configured; skipping drift signal."
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | jq -R -s -c 'split("\n")[:-1]' || echo '[]')
+          if [ "$CHANGED" = "[]" ]; then
+            echo "No changed files detected; skipping."
+            exit 0
+          fi
+          curl -fsS -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync" \
+            -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"repo\":\"${GITHUB_REPOSITORY}\",\"commit_sha\":\"${GITHUB_SHA}\",\"changed_paths\":${CHANGED},\"workspace_id\":\"${KNOWGATE_WORKSPACE}\"}"

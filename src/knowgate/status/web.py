@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
 
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
+from knowgate.status.rules import OperatingRulesStore
 from knowgate.status.service import StatusService
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
@@ -23,13 +27,35 @@ _SECURITY_HEADERS = {
 }
 
 
+class OperatingRuleCreateBody(BaseModel):
+    title: str = Field(..., min_length=1, max_length=160)
+    description: str = Field(default="", max_length=800)
+    category: str = Field(default="workflow", max_length=32)
+    target: str = Field(default="all", max_length=32)
+    enabled: bool = True
+    priority: int = Field(default=100, ge=1, le=999)
+    rule_key: str | None = Field(default=None, max_length=64)
+
+
+class OperatingRulePatchBody(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=160)
+    description: str | None = Field(default=None, max_length=800)
+    category: str | None = Field(default=None, max_length=32)
+    target: str | None = Field(default=None, max_length=32)
+    enabled: bool | None = None
+    priority: int | None = Field(default=None, ge=1, le=999)
+
+
 def register_status_routes(
     app: FastAPI,
     status_service: StatusService,
     *,
     verifier: CloudflareAccessVerifier,
+    rules_store: OperatingRulesStore | None = None,
 ) -> None:
-    """옵트인 /status HTML 대시보드 및 /status/api 엔드포인트를 등록한다."""
+    """옵트인 /status HTML 대시보드, /status/api 및 /status/api/rules CRUD 엔드포인트를 등록한다."""
+
+    tenant_id = status_service.cfg.knowgate_default_tenant
 
     def _authenticate(request: Request) -> VerifiedAccessIdentity:
         raw_jwt = request.headers.get("cf-access-jwt-assertion") or request.cookies.get("CF_Authorization")
@@ -57,3 +83,76 @@ def register_status_routes(
         data = await run_in_threadpool(status_service.collect, live=live)
         payload = {**data, "viewer": {"email": identity.email, "issuer": identity.issuer}}
         return JSONResponse(content=payload, headers=_SECURITY_HEADERS)
+
+    if rules_store is not None:
+
+        @app.get("/status/api/rules")
+        async def list_status_rules(request: Request) -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            enabled_only = (request.query_params.get("enabled_only") or "false").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            items = await run_in_threadpool(rules_store.list_rules, tenant_id, enabled_only=enabled_only)
+            summary = await run_in_threadpool(rules_store.summary, tenant_id)
+            return JSONResponse(
+                content={"rules": [r.to_dict() for r in items], "summary": summary},
+                headers=_SECURITY_HEADERS,
+            )
+
+        @app.post("/status/api/rules", status_code=201)
+        async def create_status_rule(request: Request, body: OperatingRuleCreateBody) -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            try:
+                created = await run_in_threadpool(
+                    rules_store.create_rule,
+                    tenant_id=tenant_id,
+                    title=body.title,
+                    description=body.description,
+                    category=body.category,
+                    target=body.target,
+                    enabled=body.enabled,
+                    priority=body.priority,
+                    rule_key=body.rule_key,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return JSONResponse(content={"rule": created.to_dict()}, status_code=201, headers=_SECURITY_HEADERS)
+
+        @app.patch("/status/api/rules/{rule_id}")
+        async def patch_status_rule(request: Request, rule_id: str, body: OperatingRulePatchBody) -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            try:
+                rid = UUID(rule_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid rule_id") from exc
+            try:
+                updated = await run_in_threadpool(
+                    rules_store.update_rule,
+                    tenant_id=tenant_id,
+                    rule_id=rid,
+                    title=body.title,
+                    description=body.description,
+                    category=body.category,
+                    target=body.target,
+                    enabled=body.enabled,
+                    priority=body.priority,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if updated is None:
+                raise HTTPException(status_code=404, detail="Rule not found")
+            return JSONResponse(content={"rule": updated.to_dict()}, headers=_SECURITY_HEADERS)
+
+        @app.delete("/status/api/rules/{rule_id}")
+        async def delete_status_rule(request: Request, rule_id: str) -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            try:
+                rid = UUID(rule_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid rule_id") from exc
+            deleted = await run_in_threadpool(rules_store.delete_rule, tenant_id=tenant_id, rule_id=rid)
+            if not deleted:
+                raise HTTPException(status_code=404, detail="Rule not found")
+            return JSONResponse(content={"deleted": True, "id": str(rid)}, headers=_SECURITY_HEADERS)

@@ -141,8 +141,31 @@ def _normalize_doc_tag(raw: Any) -> str | None:
     return text
 
 
-def _extract_doc_tags(meta: dict[str, Any]) -> list[str]:
-    """YAML frontmatter의 tags, stack, domain, topics, aliases, type, role을 정규화 태그 배열로 수집한다."""
+_SKIP_PATH_TAG_SEGMENTS = frozenset({"mcp", "docs", "notes", "readme", "index", "misc", "tmp"})
+
+
+def _extract_path_tags(rel_posix: str) -> list[str]:
+    """상대 디렉터리 경로 세그먼트에서 검색용 정규화 태그를 자동 추출한다(예: devices/macbook-m4/dev.md -> ['devices', 'macbook-m4'])."""
+    if not rel_posix:
+        return []
+    parts = Path(rel_posix).parts[:-1]  # 파일명 제외, 디렉터리 경로만 태그로 사용
+    out: list[str] = []
+    seen: set[str] = set()
+    for seg in parts:
+        cleaned = seg.strip().lower()
+        if not cleaned or cleaned.startswith(".") or len(cleaned) < 2:
+            continue
+        if cleaned in _SKIP_PATH_TAG_SEGMENTS or cleaned.isdigit() or _ISO_DATE_RE.fullmatch(cleaned):
+            continue
+        norm = _normalize_doc_tag(cleaned)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _extract_doc_tags(meta: dict[str, Any], rel_posix: str = "") -> list[str]:
+    """YAML frontmatter의 tags, stack, domain, topics, aliases, type, role과 디렉터리 경로 세그먼트를 정규화 태그 배열로 수집한다."""
     collected: list[str] = []
     seen: set[str] = set()
 
@@ -165,6 +188,9 @@ def _extract_doc_tags(meta: dict[str, Any]) -> list[str]:
         raw = meta.get(key)
         if isinstance(raw, str):
             _add(raw)
+
+    for path_tag in _extract_path_tags(rel_posix):
+        _add(path_tag)
 
     return collected
 
@@ -443,7 +469,7 @@ def sync_markdown_folder(
             )
             continue
         doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
-        tags = _extract_doc_tags(meta)
+        tags = _extract_doc_tags(meta, rel_posix)
         effective_date = _extract_effective_date(meta, rel_posix)
         valid_until = _parse_date_value(meta.get("valid_until"))
 

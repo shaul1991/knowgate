@@ -77,6 +77,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "014_second_brain_search.sql",
         "015_mcp_activity.sql",
         "016_mcp_activity_versions.sql",
+        "017_operating_rules.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -929,3 +930,32 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
         assert rep_with_act["activity"]["version_summary"]["outdated_clients"] == 1
         assert rep_with_act["activity"]["version_summary"]["stale_schema_clients"] == 1
         assert len(rep_with_act["activity"]["recent_events"]) == 2
+
+        # 017_operating_rules.sql Forced RLS 테넌트 격리 검증
+        from knowgate.status.rules import PostgresOperatingRulesStore
+
+        rules_store = PostgresOperatingRulesStore(repo)
+        r_personal = rules_store.create_rule(
+            tenant_id="personal",
+            title="아카이브 청크 정리",
+            description="14일 경과 archived 정리",
+            category="ops",
+            target="sync",
+            priority=10,
+        )
+        r_other = rules_store.create_rule(
+            tenant_id="other-tenant",
+            title="타 테넌트 규칙",
+            category="security",
+        )
+        assert [r.id for r in rules_store.list_rules("personal")] == [r_personal.id]
+        assert [r.id for r in rules_store.list_rules("other-tenant")] == [r_other.id]
+        # 크로스 테넌트 수정/삭제 불가 (Forced RLS 차단)
+        assert rules_store.update_rule(tenant_id="personal", rule_id=r_other.id, enabled=False) is None
+        assert rules_store.delete_rule(tenant_id="personal", rule_id=r_other.id) is False
+        # 본인 테넌트 토글 및 삭제 정상
+        toggled = rules_store.update_rule(tenant_id="personal", rule_id=r_personal.id, enabled=False)
+        assert toggled is not None and toggled.enabled is False
+        assert rules_store.delete_rule(tenant_id="personal", rule_id=r_personal.id) is True
+        assert rules_store.list_rules("personal") == []
+        assert len(rules_store.list_rules("other-tenant")) == 1

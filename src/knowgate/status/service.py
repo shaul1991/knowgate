@@ -29,6 +29,7 @@ from knowgate.domain.ports import (
 )
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.status.activity import McpActivityStore, sanitize_client_label, sanitize_summary
+from knowgate.status.rules import OperatingRulesStore
 from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class StatusService:
         github_sink_enabled: bool,
         personal_workspaces: list[str],
         activity_store: McpActivityStore | None = None,
+        rules_store: OperatingRulesStore | None = None,
         tools_hash: str = "",
         server_version: str = "0.1.0",
         live_cache_ttl: float = 5.0,
@@ -104,6 +106,7 @@ class StatusService:
         self.github_sink_enabled = github_sink_enabled
         self.personal_workspaces = list(personal_workspaces)
         self.activity_store = activity_store
+        self.rules_store = rules_store
         self.tools_hash = tools_hash.strip()[:24]
         self.server_version = server_version.strip()[:48] or "0.1.0"
         self.live_cache_ttl = live_cache_ttl
@@ -184,6 +187,11 @@ class StatusService:
                 "tools": self.mcp_tools,
             },
             "activity": self._collect_activity(),
+            "rules_summary": (
+                self.rules_store.summary(self.cfg.knowgate_default_tenant)
+                if self.rules_store is not None
+                else {"total": 0, "enabled": 0, "disabled": 0}
+            ),
         }
         if live and self.live_cache_ttl > 0:
             with self._lock:
