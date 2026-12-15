@@ -272,11 +272,18 @@ def sync_markdown_folder(
     # 임베딩 공간 식별자(모델·taskType 포함). 바뀌면 내용이 같아도 재임베딩 대상이 된다.
     embedding_model_id = str(getattr(getattr(knowledge_service, "embedder", None), "model_id", "") or "")
 
+    all_ws_docs = knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
     existing_docs = [
         d
-        for d in knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
+        for d in all_ws_docs
         if d.source_type == "local_sync" and d.linked_repo == root_key and d.status == DocumentStatus.ACTIVE
     ]
+    active_mcp_memory_paths: set[str] = set()
+    for d in all_ws_docs:
+        if d.source_type == "mcp_memory" and d.status == DocumentStatus.ACTIVE and d.source_filename:
+            active_mcp_memory_paths.add(d.source_filename)
+            if d.source_filename.startswith("mcp/"):
+                active_mcp_memory_paths.add(f"mcp/{workspace_id}/{d.source_filename[len('mcp/'):]}")
     existing_by_path: dict[str, list[Any]] = {}
     for d in existing_docs:
         existing_by_path.setdefault(d.source_filename, []).append(d)
@@ -305,6 +312,17 @@ def sync_markdown_folder(
     for file_path in candidates:
         rel_path = file_path.relative_to(root_path)
         rel_posix = rel_path.as_posix()
+
+        if rel_posix in active_mcp_memory_paths:
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_ignored",
+                    reason="Already indexed as active mcp_memory document",
+                )
+            )
+            continue
 
         try:
             resolved_file = file_path.resolve(strict=True)
@@ -349,6 +367,20 @@ def sync_markdown_folder(
                 )
             )
             continue
+
+        # 공유 GitHub 저장소 write-through 파일(mcp/...)은 frontmatter workspace가 일치할 때만 색인
+        if rel_posix.startswith("mcp/"):
+            fm_ws = meta.get("workspace")
+            if isinstance(fm_ws, str) and fm_ws.strip() and fm_ws.strip() != workspace_id:
+                report.skipped += 1
+                report.files.append(
+                    SyncFileResult(
+                        path=rel_posix,
+                        action="skipped_ignored",
+                        reason=f"Belongs to workspace '{fm_ws.strip()}'",
+                    )
+                )
+                continue
 
         if meta.get("knowgate_ignore") is True or not body.strip():
             report.skipped += 1

@@ -116,10 +116,23 @@ _DOC_CLASSIFICATION_QUESTIONS = {
 _VALID_DOMAINS = {"payment", "settlement", "order", "infra", "security", "general"}
 
 _PERSONAL_WORKSPACE_DESCRIPTIONS: dict[str, str] = {
-    "main": "Career notes, resume achievements, technical research, security baselines, architecture, and completed worklogs.",
-    "family": "Family health records, child medication/fever logs, hospital visits, insurance claims, and family schedules.",
-    "personal": "Personal daily journal, life reflections, personal profile, preferences, decisions, and personal to-do history.",
-    "ops": "Devices (MacBook, home-server, oci-server), SSH/Docker/Caddy/MCP configuration, deployment logs, and server infrastructure.",
+    "main": (
+        "Career notes, resume achievements, technical research, security baselines, software architecture, "
+        "and completed task worklogs (커리어, 이력서, 기술 리서치, 아키텍처, 완료 작업 기록)."
+    ),
+    "family": (
+        "Family health records, child medication/fever logs, hospital visits, insurance claims, and family schedules "
+        "(가족, 아이, 바다, 병원, 해열제, 약, 실손 보험, 진료 기록)."
+    ),
+    "personal": (
+        "Personal daily journal, life reflections, personal profile, preferences, personal decisions, and to-do history "
+        "(일기, 저널, 개인 프로필, 선호, 개인 결정 기록)."
+    ),
+    "ops": (
+        "Devices (MacBook M1/M4, home-server, oci-server), SSH/Docker/Caddy/Cloudflare Access/MCP configuration, "
+        "KnowGate server deployment, backup/sync cron, monitoring status, and server infrastructure "
+        "(서버 배포, 맥북, 도커, 설정, 인프라, 모니터링)."
+    ),
     "all": "Cross-domain query spanning multiple areas, broad life/work history, or ambiguous workspace.",
 }
 

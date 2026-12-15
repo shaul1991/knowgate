@@ -307,7 +307,9 @@ class AskService:
         top_score = ranked[0].rerank_score if ranked else 0.0
 
         # Personal auto-route에서 단일 워크스페이스가 근거 부족이면 허용된 전체 워크스페이스로 1회 자동 확장
+        already_broadened = False
         if (not ranked or top_score < self.rerank_threshold) and can_broaden_fallback:
+            already_broadened = True
             broad_filters = (active_filters or SearchFilters()).model_copy(
                 update={"workspaces": list(candidate_workspaces)}
             )
@@ -366,31 +368,68 @@ class AskService:
                 cost_usd=0.0,
             )
 
-        # 4. Grounded Generation (중앙 프롬프트 계약 사용 — 벤더 독립)
-        t_gen0 = time.perf_counter()
-        chat_req = build_grounded_chat_request(query, ranked)
-        chat_res = self.chat_model.complete(chat_req)
-        raw_answer = chat_res.text
-        usage = {
-            "provider": chat_res.provider,
-            "model_id": chat_res.model_id,
-            "input_tokens": chat_res.input_tokens,
-            "output_tokens": chat_res.output_tokens,
-            "cost_usd": chat_res.cost_usd,
-        }
-        generate_ms = round((time.perf_counter() - t_gen0) * 1000, 2)
+        # 4 & 5. Grounded Generation + Deterministic Citation Verifier
+        # (단일 워크스페이스 auto 라우팅에서 UNSUPPORTED_CLAIM 기권 시 허용 전체 워크스페이스로 1회 확장 재시도)
+        def _generate_and_verify(
+            target_ranked: list[RetrievedChunk],
+        ) -> tuple[str, dict[str, object], float, dict[UUID, RetrievedChunk], list[UUID], bool]:
+            t_g = time.perf_counter()
+            c_req = build_grounded_chat_request(query, target_ranked)
+            c_res = self.chat_model.complete(c_req)
+            g_ms = round((time.perf_counter() - t_g) * 1000, 2)
+            u_info: dict[str, object] = {
+                "provider": c_res.provider,
+                "model_id": c_res.model_id,
+                "input_tokens": c_res.input_tokens,
+                "output_tokens": c_res.output_tokens,
+                "cost_usd": c_res.cost_usd,
+            }
+            a_map: dict[UUID, RetrievedChunk] = {item.chunk.id: item for item in target_ranked}
+            c_ids: list[UUID] = []
+            hallucinated = False
+            for m in UUID_CITE_RE.finditer(c_res.text):
+                cid = UUID(m.group(1))
+                if cid in a_map:
+                    if cid not in c_ids:
+                        c_ids.append(cid)
+                else:
+                    hallucinated = True
+            return c_res.text, u_info, g_ms, a_map, c_ids, hallucinated
 
-        # 5. Deterministic Citation Verifier (허위 chunk_id 0% 강제)
-        allowed_map: dict[UUID, RetrievedChunk] = {item.chunk.id: item for item in ranked}
-        cited_ids: list[UUID] = []
-        has_hallucinated_cite = False
-        for m in UUID_CITE_RE.finditer(raw_answer):
-            cid = UUID(m.group(1))
-            if cid in allowed_map:
-                if cid not in cited_ids:
-                    cited_ids.append(cid)
-            else:
-                has_hallucinated_cite = True
+        raw_answer, usage, generate_ms, allowed_map, cited_ids, has_hallucinated_cite = _generate_and_verify(ranked)
+        unsupported = "INSUFFICIENT_EVIDENCE" in raw_answer or not cited_ids or has_hallucinated_cite
+
+        if unsupported and can_broaden_fallback and not already_broadened:
+            already_broadened = True
+            broad_filters = (active_filters or SearchFilters()).model_copy(
+                update={"workspaces": list(candidate_workspaces)}
+            )
+            t_ret2 = time.perf_counter()
+            broad_candidates = self._call_hybrid_search(principal, query, q_vec, broad_filters)
+            retrieve_ms = round(retrieve_ms + (time.perf_counter() - t_ret2) * 1000, 2)
+            t_rr2 = time.perf_counter()
+            broad_ranked = self.reranker.rerank(query, broad_candidates)[: self.top_k]
+            rerank_ms = round(rerank_ms + (time.perf_counter() - t_rr2) * 1000, 2)
+            broad_top = broad_ranked[0].rerank_score if broad_ranked else 0.0
+            prev_chunk_ids = {item.chunk.id for item in ranked}
+            broad_chunk_ids = {item.chunk.id for item in broad_ranked}
+            routed_workspaces = list(candidate_workspaces)
+            if broad_ranked and broad_top >= self.rerank_threshold and bool(broad_chunk_ids - prev_chunk_ids):
+                ranked = broad_ranked
+                top_score = broad_top
+                raw2, usage2, gen_ms2, map2, cited2, hall2 = _generate_and_verify(ranked)
+                generate_ms = round(generate_ms + gen_ms2, 2)
+                usage = {
+                    "provider": usage2.get("provider", usage.get("provider")),
+                    "model_id": usage2.get("model_id", usage.get("model_id")),
+                    "input_tokens": int(usage.get("input_tokens") or 0) + int(usage2.get("input_tokens") or 0),
+                    "output_tokens": int(usage.get("output_tokens") or 0) + int(usage2.get("output_tokens") or 0),
+                    "cost_usd": round(
+                        float(usage.get("cost_usd") or 0) + float(usage2.get("cost_usd") or 0), 6
+                    ),
+                }
+                raw_answer, allowed_map, cited_ids, has_hallucinated_cite = raw2, map2, cited2, hall2
+                unsupported = "INSUFFICIENT_EVIDENCE" in raw_answer or not cited_ids or has_hallucinated_cite
 
         latency = {
             **({"intent_ms": intent_ms} if intent_ms is not None else {}),
@@ -401,11 +440,7 @@ class AskService:
             "total_ms": round((time.perf_counter() - t0) * 1000, 2),
         }
 
-        if (
-            "INSUFFICIENT_EVIDENCE" in raw_answer
-            or not cited_ids
-            or has_hallucinated_cite
-        ):
+        if unsupported:
             trace = self.repo.save_trace(
                 QueryTrace(
                     tenant_id=principal.tenant_id,
