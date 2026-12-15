@@ -468,10 +468,20 @@ class AskService:
                 cost_usd=float(usage.get("cost_usd", 0.0)),
             )
 
-        # 6. Build Citations + Drift Warnings
+        # 6. Build Citations + Drift Warnings + LLM 컨텍스트에 투입된 전체 계층 기록(사이드채널 유출 방어)
         citations: list[Citation] = []
         drift_warnings: list[str] = []
         layers_used: list[str] = []
+        context_layers_seen: list[str] = []
+        for item in ranked:
+            ctx_tier = item.document.tier.value
+            ctx_layer = (
+                f"L3_{ctx_tier.upper()}"
+                if ctx_tier == "company"
+                else (f"L2_{ctx_tier.upper()}" if ctx_tier == "group" else "L1_PERSONAL")
+            )
+            if ctx_layer not in context_layers_seen:
+                context_layers_seen.append(ctx_layer)
         for cid in cited_ids:
             item = allowed_map[cid]
             doc = item.document
@@ -522,6 +532,7 @@ class AskService:
             routed_workspaces=routed_workspaces,
             applied_filters=applied_filters_meta,
             knowledge_layers_used=layers_used,
+            context_layers_seen=context_layers_seen,
             citations=citations,
             drift_warnings=drift_warnings,
             latency_ms=latency,

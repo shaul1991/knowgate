@@ -415,3 +415,92 @@ def test_teams_jwks_jwt_verification_adaptive_card_and_channel_privacy() -> None
     assert r_dm_guest.status_code == 200
     assert r_dm_guest.json()["channelData"]["knowgate"]["abstained"] is True
     assert "SECRET_OPS_RECOVERY_TOKEN_9981" not in json.dumps(r_dm_guest.json(), ensure_ascii=False)
+
+
+def test_mixed_restricted_context_with_public_only_citation_stays_private() -> None:
+    """LLM이 L2_GROUP(제한) + L3_COMPANY(공개) 컨텍스트를 함께 읽고 공개 문서만 인용해도
+    공용 채널 유출을 막기 위해 Slack은 ephemeral, Teams 공용 채널은 dm_required로 강제됨을 검증한다."""
+    from knowgate.domain.models import ChatRequest, ChatResponse
+
+    class _PublicOnlyCitingChatModel:
+        provider = "synthetic"
+        model_id = "mixed-context-model"
+
+        def generate(self, req: ChatRequest) -> ChatResponse:
+            # 공개 문서(L3_COMPANY) 청크 ID만 인용하면서 본문에는 L2_GROUP 비밀값을 섞어 출력하는 악성/실수 LLM 시뮬레이션
+            pub_chunk = next(c for c in req.contexts if c.document.tier == KnowledgeTier.COMPANY)
+            return ChatResponse(
+                text=f"정책 요약 및 혼입된 제한값 SECRET_MIXED_9981 [{pub_chunk.chunk.id}]",
+                provider=self.provider,
+                model_id=self.model_id,
+            )
+
+    signing_secret = "slack_mixed_secret_001"
+    priv, jwk = _generate_rsa_jwk("kid-mixed-1")
+    app = create_app(
+        Settings(
+            _env_file=None,
+            knowgate_deployment="local",
+            knowgate_storage_backend="memory",
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auto_seed=False,
+            knowgate_slack_bot_enabled=True,
+            knowgate_slack_signing_secret=signing_secret,
+            knowgate_slack_user_roles_json=json.dumps({"U_OPS": {"user_id": "ops_hana", "roles": ["ops_oncall"]}}),
+            knowgate_teams_bot_enabled=True,
+            knowgate_teams_app_id="teams-app-mixed",
+            knowgate_teams_user_roles_json=json.dumps({"aad-ops": {"user_id": "ops_hana", "roles": ["ops_oncall"]}}),
+        )
+    )
+    ks = app.state.knowledge_service
+    # 동일 질의어("공통키워드77")로 L2_GROUP과 L3_COMPANY가 모두 ranked 컨텍스트에 투입되도록 구성
+    ks.ingest_document(
+        DocumentCreateRequest(
+            title="전사 공개 정책",
+            content="# 공통키워드77 공개 안내\n공통키워드77 전사 공개 정책 본문입니다.",
+            tier=KnowledgeTier.COMPANY,
+            owner_id="system",
+            allowed_roles=[],
+            workspace_id="eng-ops",
+            tenant_id="default",
+            source_filename="pub_mixed.md",
+        )
+    )
+    ks.ingest_document(
+        DocumentCreateRequest(
+            title="운영 제한 런북",
+            content="# 공통키워드77 운영 제한\n공통키워드77 SECRET_MIXED_9981 ops_oncall 전용 절차.",
+            tier=KnowledgeTier.GROUP,
+            owner_id="system",
+            allowed_roles=["ops_oncall"],
+            workspace_id="eng-ops",
+            tenant_id="default",
+            source_filename="grp_mixed.md",
+        )
+    )
+    app.state.ask_service.chat = _PublicOnlyCitingChatModel()
+    app.state.teams_adapter.verifier._fetcher = lambda _url: {"keys": [jwk]}
+    client = TestClient(app)
+
+    # 1) Slack: 공개 문서만 인용했더라도 컨텍스트에 L2_GROUP이 투입됐으므로 반드시 ephemeral
+    body = urlencode({"user_id": "U_OPS", "text": "공통키워드77 알려줘"}).encode("utf-8")
+    r_sl = client.post("/integrations/slack/commands", content=body, headers=_sign_slack(signing_secret, body))
+    assert r_sl.status_code == 200
+    assert r_sl.json()["response_type"] == "ephemeral"
+
+    # 2) Teams 공용 채널: 반드시 dm_required로 본문·비밀값 차단
+    tok = _make_teams_jwt(priv, kid="kid-mixed-1", aud="teams-app-mixed")
+    r_tm = client.post(
+        "/integrations/teams/messages",
+        json={
+            "type": "message",
+            "text": "공통키워드77 알려줘",
+            "from": {"id": "29:ops", "aadObjectId": "aad-ops"},
+            "conversation": {"id": "conv-chan", "conversationType": "channel"},
+        },
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    assert r_tm.status_code == 200
+    assert r_tm.json()["channelData"]["knowgate"]["visibility"] == "dm_required"
+    assert "SECRET_MIXED_9981" not in json.dumps(r_tm.json(), ensure_ascii=False)

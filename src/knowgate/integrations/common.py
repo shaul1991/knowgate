@@ -110,12 +110,13 @@ def should_respond_ephemeral(res: AskResponse) -> bool:
     """공용 채널 사이드채널 유출을 막기 위해 Ephemeral(본인 전용) 응답이 필요한지 판별한다.
 
     - 기권(abstained) 응답: 권한 거부·문서 존재 여부 추측 방지를 위해 본인에게만 표시
-    - L1_PERSONAL 또는 L2_GROUP(역할 제한 문서) 근거가 1건이라도 포함되면 본인 전용
-    - 모든 근거가 L3_COMPANY(전사 공개)이고 기권이 아닐 때만 채널 공개 허용
+    - 인용(knowledge_layers_used / citations)뿐만 아니라 LLM 프롬프트 컨텍스트(context_layers_seen)에
+      L1_PERSONAL 또는 L2_GROUP(역할 제한 문서)가 1건이라도 포함되었으면 본인 전용(미인용 혼입 유출 차단)
+    - 모든 컨텍스트·근거가 L3_COMPANY(전사 공개)이고 기권이 아닐 때만 채널 공개 허용
     """
     if res.abstained:
         return True
-    layers = set(res.knowledge_layers_used or [])
+    layers = set(res.knowledge_layers_used or []) | set(res.context_layers_seen or [])
     if "L1_PERSONAL" in layers or "L2_GROUP" in layers:
         return True
     if not res.citations:
