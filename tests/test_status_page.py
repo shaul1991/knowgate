@@ -560,11 +560,16 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
         "키ghp_a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2 확인",
         "키는 AIzaSya1B2a1B2a1B2a1B2a1B2a1B2a1B2a1B2입니다",
         "password: hunter2secret",
+        "postgresql://u:LEAKdsn77@h/db 연결 실패",
+        "Authorization: Bearer LEAKbearer7712345678를 확인",
+        "AWS_SECRET_ACCESS_KEY=LEAKaws77 오류",
+        '설정 {"password": "LEAKjson77"} 확인',
     ):
         redacted = sanitize_summary(sample)
         assert "AbCdEf" not in redacted
         assert "a1B2a1B2" not in redacted
         assert "hunter2secret" not in redacted
+        assert "LEAK" not in redacted
 
     # 6) 활동 로그 저장 실패 시에도 MCP 응답은 fail-open으로 200 정상 반환
     app.state.activity_store.record = lambda _ev: (_ for _ in ()).throw(RuntimeError("db down"))  # type: ignore[method-assign]

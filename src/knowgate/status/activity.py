@@ -15,8 +15,13 @@ from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 logger = logging.getLogger(__name__)
 
 _CLIENT_LABEL_RE = re.compile(r"[^A-Za-z0-9._:@/-]+")
+_DSN_SECRET_RE = re.compile(r"[a-z][a-z0-9+.-]{1,20}://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE)
+_BEARER_SECRET_RE = re.compile(
+    r"(?:authorization\s*[:=]\s*)?(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}",
+    re.IGNORECASE,
+)
 _SECRET_KV_RE = re.compile(
-    r"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|bearer)\s*[:=]\s*\S+",
+    r"""["']?[A-Za-z0-9_.-]*(?:key|token|password|passwd|pwd|secret|credential)["']?\s*[:=]\s*["']?[^\s,"'&;\]}]+["']?""",
     re.IGNORECASE,
 )
 _ASCII_SECRET_RE = re.compile(
@@ -38,7 +43,12 @@ _MAX_INMEM_EVENTS = 2000
 
 
 def _has_any_secret(text: str) -> bool:
-    return bool(_contains_secret(text) or _ASCII_SECRET_RE.search(text))
+    return bool(
+        _contains_secret(text)
+        or _ASCII_SECRET_RE.search(text)
+        or _DSN_SECRET_RE.search(text)
+        or _BEARER_SECRET_RE.search(text)
+    )
 
 
 def sanitize_client_label(raw: str | None) -> str:
@@ -49,7 +59,7 @@ def sanitize_client_label(raw: str | None) -> str:
     if _has_any_secret(raw_str) or _SECRET_KV_RE.search(raw_str):
         return "redacted"
     cleaned = _CLIENT_LABEL_RE.sub("", raw_str)[:64]
-    if _has_any_secret(cleaned):
+    if _has_any_secret(cleaned) or _SECRET_KV_RE.search(cleaned):
         return "redacted"
     return cleaned
 
