@@ -244,11 +244,12 @@
       tr.appendChild(tdDrift);
 
       const tdAct = document.createElement("td");
+      tdAct.className = "actions";
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
       toggleBtn.className = "btn small";
       const nextStatus = d.status === "active" ? "deprecated" : "active";
-      toggleBtn.textContent = nextStatus === "deprecated" ? "Deprecated 전환" : "Active 복원";
+      toggleBtn.textContent = nextStatus === "deprecated" ? "Deprecated" : "Active 복원";
       toggleBtn.addEventListener("click", async () => {
         const r = await fetch("/api/v1/documents/" + encodeURIComponent(d.id), {
           method: "PATCH",
@@ -264,6 +265,28 @@
         loadDocuments();
       });
       tdAct.appendChild(toggleBtn);
+
+      if (d.status !== "archived") {
+        const archBtn = document.createElement("button");
+        archBtn.type = "button";
+        archBtn.className = "btn small";
+        archBtn.textContent = "보관(Archive)";
+        archBtn.addEventListener("click", async () => {
+          const r = await fetch("/api/v1/documents/" + encodeURIComponent(d.id), {
+            method: "PATCH",
+            headers: demoHeaders(),
+            body: JSON.stringify({ status: "archived" }),
+          });
+          if (!r.ok) {
+            const e = await r.json().catch(() => ({}));
+            showBanner("보관 전환 거부 (" + r.status + "): " + (e.detail || "sec_admin 역할 필요"), true);
+            return;
+          }
+          showBanner("문서 보관(Archive) 완료: " + d.title);
+          loadDocuments();
+        });
+        tdAct.appendChild(archBtn);
+      }
 
       if (d.drift_status !== "synced") {
         const verBtn = document.createElement("button");
@@ -288,6 +311,32 @@
       tr.appendChild(tdAct);
       body.appendChild(tr);
     }
+  }
+
+  async function createDocument() {
+    const title = document.getElementById("new-doc-title").value.trim();
+    const tier = document.getElementById("new-doc-tier").value;
+    const rawRoles = document.getElementById("new-doc-roles").value;
+    const content = document.getElementById("new-doc-content").value.trim();
+    if (!title || !content) {
+      showBanner("제목과 본문을 모두 입력해 주세요.", true);
+      return;
+    }
+    const allowedRoles = rawRoles.split(",").map((r) => r.trim()).filter(Boolean);
+    const resp = await fetch("/api/v1/documents", {
+      method: "POST",
+      headers: demoHeaders(),
+      body: JSON.stringify({ title, tier, allowed_roles: allowedRoles, content }),
+    });
+    if (!resp.ok) {
+      const e = await resp.json().catch(() => ({}));
+      showBanner("문서 등록 실패 (" + resp.status + "): " + (e.detail || "권한 확인 필요"), true);
+      return;
+    }
+    document.getElementById("new-doc-title").value = "";
+    document.getElementById("new-doc-content").value = "";
+    showBanner("문서 등록 완료: " + title + " (" + tier + ")");
+    loadDocuments();
   }
 
   async function simulateDrift() {
@@ -401,6 +450,7 @@
   });
   document.getElementById("btn-fb-up").addEventListener("click", () => sendFeedback("up"));
   document.getElementById("btn-fb-down").addEventListener("click", () => sendFeedback("down"));
+  document.getElementById("btn-create-doc").addEventListener("click", createDocument);
   document.getElementById("btn-reload-docs").addEventListener("click", loadDocuments);
   document.getElementById("btn-sim-drift").addEventListener("click", simulateDrift);
   document.getElementById("btn-run-eval").addEventListener("click", () => loadEvalLatest(true));

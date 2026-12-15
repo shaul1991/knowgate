@@ -71,7 +71,33 @@ h2 { margin: 0; font-size: 15px; }
 }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .ask-row { display: flex; gap: 8px; }
-.ask-row input { flex: 1; }
+.mt-8 { margin-top: 8px; }
+.ask-row input,
+.ask-row textarea {
+  flex: 1;
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.form-grid {
+  display: grid;
+  grid-template-columns: 1.4fr 0.7fr 1.2fr;
+  gap: 8px;
+}
+.form-grid input,
+.form-grid select {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+@media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
 .btn {
   background: var(--panel-alt);
   color: var(--text);

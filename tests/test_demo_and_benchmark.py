@@ -49,6 +49,8 @@ def test_demo_console_and_evals_latest_work_in_local_demo_mode() -> None:
     r_html = client.get("/demo")
     assert r_html.status_code == 200
     assert "KnowGate — Production RAG Demo Console" in r_html.text
+    assert "btn-create-doc" in r_html.text
+    assert "btn-sim-drift" in r_html.text
     csp = r_html.headers.get("content-security-policy", "")
     assert "script-src 'self'" in csp
     assert "unsafe-inline" not in csp

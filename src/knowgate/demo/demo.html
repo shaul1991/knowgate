@@ -84,6 +84,26 @@
     <section id="panel-docs" class="panel" role="tabpanel" hidden>
       <div class="card">
         <div class="card-head">
+          <h2>새 문서 등록 (POST /api/v1/documents)</h2>
+          <span class="meta">개인(`personal`)은 본인 소유, 공용(`group`/`company`)은 `sec_admin` 필요</span>
+        </div>
+        <div class="form-grid">
+          <input id="new-doc-title" type="text" placeholder="문서 제목 (예: 장애 대응 체크리스트)" />
+          <select id="new-doc-tier">
+            <option value="personal">personal (L1)</option>
+            <option value="group" selected>group (L2)</option>
+            <option value="company">company (L3)</option>
+          </select>
+          <input id="new-doc-roles" type="text" placeholder="allowed_roles (쉼표 구분, 예: dev_general,ops_oncall)" value="dev_general,ops_oncall" />
+        </div>
+        <div class="ask-row mt-8">
+          <textarea id="new-doc-content" rows="3" placeholder="Markdown 본문 (# 제목 ...)"></textarea>
+          <button id="btn-create-doc" class="btn primary" type="button">문서 등록</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <h2>문서 계층·권한·상태 관리 &amp; Code–Doc Drift 시뮬레이션</h2>
           <div class="actions">
             <button id="btn-reload-docs" class="btn" type="button">새로고침</button>
