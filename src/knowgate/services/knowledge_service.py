@@ -47,7 +47,14 @@ class KnowledgeService:
             valid_until=req.valid_until,
             source_type=req.source_type,
             source_filename=req.source_filename,
-            raw_content=req.content if req.source_type == "mcp_memory" else None,
+            raw_content=(
+                req.content
+                if (
+                    req.source_type == "mcp_memory"
+                    or (req.source_type == "local_sync" and req.source_filename.startswith("mcp/"))
+                )
+                else None
+            ),
             linked_repo=req.linked_repo,
             linked_paths=req.linked_paths,
             verified_commit_sha=req.verified_commit_sha,

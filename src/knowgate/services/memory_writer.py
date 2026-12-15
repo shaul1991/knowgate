@@ -370,6 +370,26 @@ class PersonalMemoryWriter:
                 base_tags.append(agent_tag)
 
         canonical = _canonical_path(resolved_type, eff_date, params.title, params.memory_key, params.mode)
+        sync_aliases = {canonical}
+        if canonical.startswith("mcp/"):
+            sync_aliases.add(f"mcp/{target_ws}/{canonical[len('mcp/'):]}")
+        recovered_local_docs = [
+            d
+            for d in self.knowledge_service.list_documents(tenant_id=principal.tenant_id, workspace_id=target_ws)
+            if d.source_type == "local_sync"
+            and d.status == DocumentStatus.ACTIVE
+            and d.source_filename in sync_aliases
+        ]
+        dr_fallback_raw: str | None = None
+        dr_fallback_tags: list[str] = []
+        if params.mode == "append" and recovered_local_docs:
+            dr_doc = recovered_local_docs[0]
+            dr_fallback_raw = (
+                dr_doc.raw_content
+                if isinstance(dr_doc.raw_content, str) and dr_doc.raw_content.strip()
+                else self._reconstruct_existing_body(dr_doc.id)
+            )
+            dr_fallback_tags = list(dr_doc.tags)
 
         # 3. 원자적 읽기 → 본문 결합 → 청킹/임베딩 → 저장 → 이전 버전 아카이브 (동시 append 유실 차단)
         final_body_holder: list[str] = []
@@ -379,18 +399,25 @@ class PersonalMemoryWriter:
             prev_raw: str | None,
             prev_tags: list[str],
         ) -> tuple[DocumentRecord, list[ChunkRecord]]:
+            effective_prev_raw = prev_raw
+            effective_prev_tags = list(prev_tags)
+            if params.mode == "append" and not (isinstance(effective_prev_raw, str) and effective_prev_raw.strip()):
+                if isinstance(dr_fallback_raw, str) and dr_fallback_raw.strip():
+                    effective_prev_raw = dr_fallback_raw
+                    if not effective_prev_tags and dr_fallback_tags:
+                        effective_prev_tags = list(dr_fallback_tags)
             body = params.content.strip()
             if params.mode == "append":
                 agent_suffix = f" ({params.source_agent.strip()})" if params.source_agent.strip() else ""
                 entry = f"## {eff_date.isoformat()}{agent_suffix}\n{body}"
-                if isinstance(prev_raw, str) and prev_raw.strip():
-                    body = f"{prev_raw.strip()}\n\n{entry}"
+                if isinstance(effective_prev_raw, str) and effective_prev_raw.strip():
+                    body = f"{effective_prev_raw.strip()}\n\n{entry}"
                 else:
                     body = entry
             merged_tags = list(base_tags)
-            if params.mode == "append" and prev_tags:
+            if params.mode == "append" and effective_prev_tags:
                 seen = set(merged_tags)
-                for pt in prev_tags:
+                for pt in effective_prev_tags:
                     norm = pt.strip().lower()
                     if norm and norm not in seen and len(merged_tags) < 40:
                         seen.add(norm)
@@ -461,21 +488,15 @@ class PersonalMemoryWriter:
                     archived_previous += 1
 
         # 4. 재해 복구(local_sync)로 색인된 동일 경로 문서가 남아있다면 즉시 아카이브해 중복 청크 방지
-        sync_aliases = {canonical}
-        if canonical.startswith("mcp/"):
-            sync_aliases.add(f"mcp/{target_ws}/{canonical[len('mcp/'):]}")
-        for existing_doc in self.knowledge_service.list_documents(tenant_id=principal.tenant_id, workspace_id=target_ws):
-            if (
-                existing_doc.id != saved_doc.id
-                and existing_doc.source_type == "local_sync"
-                and existing_doc.status == DocumentStatus.ACTIVE
-                and existing_doc.source_filename in sync_aliases
-            ):
-                self.knowledge_service.patch_document(
-                    existing_doc.id,
-                    DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
-                )
-                archived_previous += 1
+        # (append 모드에서는 위에서 dr_fallback_raw로 기존 본문을 무손실 병합한 뒤 아카이브)
+        if params.mode in ("upsert", "append"):
+            for existing_doc in recovered_local_docs:
+                if existing_doc.id != saved_doc.id:
+                    self.knowledge_service.patch_document(
+                        existing_doc.id,
+                        DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                    )
+                    archived_previous += 1
 
         # 5. 선택적 GitHub SSoT write-through (실패해도 RAG 저장은 보존)
         github_url: str | None = None
@@ -537,14 +558,15 @@ class PersonalMemoryWriter:
 
         matches: list[tuple[Any, str, str | None]] = []
         for ws in search_workspaces:
+            ws_candidates: dict[str, str | None] = dict(candidate_filenames)
+            for fname, mt in candidate_filenames.items():
+                if fname.startswith("mcp/"):
+                    ws_candidates[f"mcp/{ws}/{fname[len('mcp/'):]}"] = mt
             for d in self.knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=ws):
-                if (
-                    d.source_type == "mcp_memory"
-                    and d.status == DocumentStatus.ACTIVE
-                    and d.owner_id == owner_id
-                    and d.source_filename in candidate_filenames
-                ):
-                    matches.append((d.updated_at, ws, candidate_filenames[d.source_filename]))
+                if d.status != DocumentStatus.ACTIVE or d.source_filename not in ws_candidates:
+                    continue
+                if (d.source_type == "mcp_memory" and d.owner_id == owner_id) or d.source_type == "local_sync":
+                    matches.append((d.updated_at, ws, ws_candidates[d.source_filename]))
         if not matches:
             return None
         matches.sort(key=lambda item: item[0], reverse=True)

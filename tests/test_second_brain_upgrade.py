@@ -1323,27 +1323,31 @@ def test_folder_sync_skips_active_mcp_memory_and_other_workspace_mcp_files(tmp_p
     assert rep_dr.created == 2
     assert rep_dr.skipped == 1
 
-    # DR 복구 후 save_memory 재저장 시 --prune 없이도 기존 local_sync 사본을 즉시 아카이브해 중복 0건 유지
+    # DR 복구 후 save_memory(append) 재저장 시 기존 local_sync 본문을 무손실 이어붙이고 --prune 없이도 local_sync 사본을 즉시 아카이브
     fresh_writer = PersonalMemoryWriter(fresh_svc, allowed_tenant="personal", allowed_workspaces=["main", "ops"])
     fresh_writer.save_memory(
         p,
         SaveMemoryInput(
             title="중복 방지 메모",
-            content="복구 후 갱신된 본문",
-            workspace_id="main",
-            memory_type="ssot",
+            content="복구 후 추가된 항목",
+            workspace_id="auto",
+            memory_type="auto",
+            mode="append",
             memory_key="dedup-test",
             effective_date="2026-12-15",
         ),
     )
     active_after_resave = [
-        (d.source_type, d.source_filename)
-        for d in fresh_svc.list_documents("personal", "main")
-        if d.status == DocumentStatus.ACTIVE
+        d for d in fresh_svc.list_documents("personal", "main") if d.status == DocumentStatus.ACTIVE
     ]
-    assert ("mcp_memory", "mcp/ssot/dedup-test.md") in active_after_resave
-    assert ("local_sync", "mcp/main/ssot/dedup-test.md") not in active_after_resave
-    assert len(active_after_resave) == 2  # mcp_memory 1 + regular.md 1
+    active_pairs = [(d.source_type, d.source_filename) for d in active_after_resave]
+    assert ("mcp_memory", "mcp/ssot/dedup-test.md") in active_pairs
+    assert ("local_sync", "mcp/main/ssot/dedup-test.md") not in active_pairs
+    assert len(active_pairs) == 2  # mcp_memory 1 + regular.md 1
+    mcp_doc = next(d for d in active_after_resave if d.source_type == "mcp_memory")
+    assert mcp_doc.raw_content is not None
+    assert "본문" in mcp_doc.raw_content
+    assert "복구 후 추가된 항목" in mcp_doc.raw_content
 
     # 공유 레포 GitHubContentsMemorySink 경로 네임스페이스 검증
     captured: list[str] = []
