@@ -208,10 +208,21 @@ printf 'Authorization: Bearer %s\n' "$KNOWGATE_TOKEN" | curl -sS -X POST https:/
 ## 핵심 API 엔드포인트
 - `POST /api/v1/ask` — 질의 실행 (`X-Demo-User`, `X-Demo-Roles` 헤더로 역할 전환)
 - `POST /api/v1/documents` — 문서 등록 및 Contextual 청킹·인덱싱
+- `POST /api/v1/documents/upload` — Markdown·PDF(내장 `pdfplumber` 표→GFM 변환, 선택 `knowgate[docling]`) 멀티파트 업로드
 - `PATCH /api/v1/documents/{id}` — 계층·권한·`active`/`deprecated` 상태 실시간 수정
 - `POST /api/v1/signals/git-sync` — Git CI Code–Doc Drift 시그널 수신
 - `POST /api/v1/documents/{id}/verify` — 담당자 코드 동기화 검증 완료
+- `GET /api/v1/evals/latest` — 최신 80-케이스 Baseline vs KnowGate 벤치마크 스냅샷
 - `GET /api/v1/traces/{trace_id}` / `POST /api/v1/traces/{trace_id}/feedback` — 관측·감사·피드백 환류
+
+## 외부 커넥터 & 옵트인 챗봇 어댑터
+- **PDF & SaaS 커넥터**: `knowgate.adapters.connectors.pdf_parser` (`pdfplumber` 경량 기본 + 선택 `pip install 'knowgate[docling]'`) 및 `knowgate.adapters.connectors.saas` (`NotionConnector`, `ConfluenceConnector`, `GoogleDriveConnector`, `SlackChannelConnector`, SHA-256 증분 동기화·PEM 스킵·SSRF/DNS 리바인딩 IP 피닝 방어)
+- **Slack 챗봇 (기본 꺼짐, 미설정 시 404 fail-closed)**:
+  - `KNOWGATE_SLACK_BOT_ENABLED=true`, `KNOWGATE_SLACK_SIGNING_SECRET`, 선택 `KNOWGATE_SLACK_BOT_TOKEN`, `KNOWGATE_SLACK_USER_ROLES_JSON`
+  - `POST /integrations/slack/commands` (`/knowgate`), `POST /integrations/slack/events` (`url_verification`, `app_mention`) — `X-Slack-Signature` HMAC-SHA256 + 5분 리플레이 방어, L1/L2/기권 시 자동 `ephemeral` 응답
+- **Microsoft Teams 챗봇 (기본 꺼짐, 미설정 시 404 fail-closed)**:
+  - `KNOWGATE_TEAMS_BOT_ENABLED=true`, `KNOWGATE_TEAMS_APP_ID`, `KNOWGATE_TEAMS_USER_ROLES_JSON`
+  - `POST /integrations/teams/messages` — Bot Framework RS256 JWKS JWT 검증 + Adaptive Card v1.4 응답 (공용 채널에서 L1/L2/기권 응답은 1:1 DM 안내 카드로 격리)
 
 ## MCP 오답 신고
 

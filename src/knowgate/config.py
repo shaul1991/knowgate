@@ -153,6 +153,23 @@ class Settings(BaseSettings):
     knowgate_deployed_commit: str = ""
     knowgate_deployed_commit_file: str = "/app/DEPLOYED_COMMIT"
 
+    # Opt-in Slack / Microsoft Teams 챗봇 어댑터 (기본 꺼짐: 미설정 시 404 fail-closed)
+    knowgate_slack_bot_enabled: bool = False
+    knowgate_slack_signing_secret: SecretStr = SecretStr("")
+    knowgate_slack_bot_token: SecretStr = SecretStr("")
+    knowgate_slack_api_base_url: str = "https://slack.com/api"
+    knowgate_slack_user_roles_json: str = "{}"  # JSON: {"U123" or "user@co.com": ["ops_oncall"] or {"user_id": "...", "roles": [...]}}
+    knowgate_slack_default_roles: str = "dev_general"
+    knowgate_slack_workspace_id: str = ""
+
+    knowgate_teams_bot_enabled: bool = False
+    knowgate_teams_app_id: str = ""
+    knowgate_teams_jwks_url: str = "https://login.botframework.com/v1/.well-known/keys"
+    knowgate_teams_issuer: str = "https://api.botframework.com"
+    knowgate_teams_user_roles_json: str = "{}"
+    knowgate_teams_default_roles: str = "dev_general"
+    knowgate_teams_workspace_id: str = ""
+
     @field_validator(
         "knowgate_authz_mode",
         "knowgate_auth_mode",
