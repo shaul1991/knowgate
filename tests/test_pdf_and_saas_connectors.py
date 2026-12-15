@@ -499,3 +499,21 @@ def test_pinned_transport_blocks_dns_rebinding_without_second_lookup() -> None:
 
     assert dns_calls == ["rebind.example"]  # DNS는 단 1회만 조회
     assert connect_targets == [("93.184.216.34", 443)]  # 검증된 공인 IP로만 직접 연결 (127.0.0.1 시도 불가)
+
+    # Confluence 서로 다른 호스트는 source_name이 분리되어야 하며, Slack replies ok=False 시 오류를 발생시켜 답글 유실을 방지한다
+    c1 = ConfluenceConnector(base_url="https://a.atlassian.net/wiki", api_token="t", space_key="OPS")
+    c2 = ConfluenceConnector(base_url="https://b.atlassian.net/wiki", api_token="t", space_key="OPS")
+    assert c1.source_name != c2.source_name
+
+    def _slack_reply_err(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/conversations.history"):
+            return httpx.Response(200, json={"ok": True, "messages": [{"ts": "1.1", "text": "장애", "reply_count": 2}]})
+        return httpx.Response(200, json={"ok": False, "error": "ratelimited"})
+
+    sc = SlackChannelConnector(
+        bot_token="xoxb-mock",
+        channel_id="C1",
+        http_client=httpx.Client(transport=httpx.MockTransport(_slack_reply_err)),
+    )
+    with pytest.raises(RuntimeError, match="ratelimited"):
+        sc.fetch_documents()

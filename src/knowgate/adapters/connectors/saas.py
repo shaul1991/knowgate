@@ -660,7 +660,8 @@ class ConfluenceConnector:
         self._token = api_token.strip()
         self._email = email.strip()
         self.space_key = space_key.strip()
-        self.source_name = f"confluence:{self.space_key or 'all'}"
+        host_key = (urlsplit(self.base_url).hostname or "host").lower()
+        self.source_name = f"confluence:{host_key}:{self.space_key or 'all'}"
         self.tier = tier
         self.allowed_roles = list(allowed_roles or [])
         self.scope_labels = dict(scope_labels or {})
@@ -997,6 +998,10 @@ class SlackChannelConnector:
                             )
                             r_resp.raise_for_status()
                             r_payload = r_resp.json() or {}
+                            if not r_payload.get("ok"):
+                                raise RuntimeError(
+                                    f"Slack conversations.replies failed: {r_payload.get('error', 'unknown')}"
+                                )
                             r_msgs = r_payload.get("messages") or []
                             slice_start = 1 if first_rep_page else 0
                             first_rep_page = False
