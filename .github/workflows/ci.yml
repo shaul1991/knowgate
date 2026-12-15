@@ -21,7 +21,7 @@ jobs:
           POSTGRES_PASSWORD: kg_ci_ephemeral_password
           POSTGRES_DB: postgres
         ports:
-          - 55432:5432
+          - 5432
         options: >-
           --health-cmd pg_isready
           --health-interval 5s
@@ -45,7 +45,7 @@ jobs:
 
       - name: Run full test suite (unit + live PG16 Forced RLS)
         env:
-          KNOWGATE_LIVE_PG_ADMIN_URL: postgresql://postgres:kg_ci_ephemeral_password@127.0.0.1:55432/postgres
+          KNOWGATE_LIVE_PG_ADMIN_URL: postgresql://postgres:kg_ci_ephemeral_password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
         run: uv run pytest -q
 
       - name: Run 80-case eng_ops RAG benchmark gate
