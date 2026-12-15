@@ -83,19 +83,42 @@ def test_status_page_disabled_by_default_returns_404() -> None:
 
 
 def test_status_page_fail_closed_when_cf_access_config_missing() -> None:
-    with pytest.raises(RuntimeError, match="KNOWGATE_STATUS_CF_ACCESS_TEAM_DOMAIN"):
-        create_app(_base_settings(knowgate_status_page_enabled=True))
+    app = create_app(_base_settings(knowgate_status_page_enabled=True))
+    client = TestClient(app)
+    assert client.get("/health").status_code == 200
+    assert client.get("/status").status_code == 404
+    assert client.get("/status/api").status_code == 404
 
-    # server 모드에서는 allow_demo_bypass=True여도 절대 우회되지 않는다
-    with pytest.raises(RuntimeError):
-        create_app(
-            _base_settings(
-                knowgate_deployment="server",
-                knowgate_auth_mode="token",
-                knowgate_status_page_enabled=True,
-                knowgate_status_allow_demo_bypass=True,
-            )
+    # 잘못된 팀 도메인/이메일도 앱 기동을 깨지 않고 404로 fail-closed 유지
+    bad_app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="evil.example.com",
+            knowgate_status_cf_access_aud="aud-1",
+            knowgate_status_allowed_emails="shaul1991@gmail.com",
         )
+    )
+    bad_client = TestClient(bad_app)
+    assert bad_client.get("/health").status_code == 200
+    assert bad_client.get("/status").status_code == 404
+    assert bad_client.get("/status/api").status_code == 404
+
+    # server 모드에서는 allow_demo_bypass=True여도 절대 우회되지 않고 404로 차단된다
+    srv_app = create_app(
+        _base_settings(
+            knowgate_deployment="server",
+            knowgate_auth_mode="token",
+            knowgate_api_tokens=json.dumps(
+                {"srv-test-token-with-at-least-32-characters-0001": {"user_id": "shaul1991", "roles": ["owner"], "tenant_id": "personal"}}
+            ),
+            knowgate_status_page_enabled=True,
+            knowgate_status_allow_demo_bypass=True,
+        )
+    )
+    srv_client = TestClient(srv_app)
+    assert srv_client.get("/health").status_code == 200
+    assert srv_client.get("/status").status_code == 404
+    assert srv_client.get("/status/api").status_code == 404
 
 
 def test_team_domain_and_email_normalization() -> None:
