@@ -348,6 +348,18 @@
       padding: 7px 10px;
       font-size: 13px;
     }
+    #usage-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 14px; }
+    #usage-summary strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    #panel-usage td, #panel-usage th { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    #panel-usage :is(td,th):first-child { text-align: left; }
+    #panel-usage td:first-child { white-space: normal; min-width: 160px; overflow-wrap: anywhere; }
+    .usage-detail td { color: #a9bcdc; background: var(--bg); }
+    .usage-detail td:first-child { padding-left: 24px; }
+    .usage-bar { display: block; margin-top: 6px; height: 4px; background: #60a5fa; border-radius: 3px; }
+    @media (max-width: 760px) {
+      #usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #usage-summary strong { font-size: 17px; }
+    }
   </style>
 </head>
 <body>
@@ -383,6 +395,9 @@
         </button>
         <button id="tab-activity" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-activity" data-tab="activity">
           호출 내역 <span class="tab-badge" id="badge-activity">0</span>
+        </button>
+        <button id="tab-usage" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-usage" data-tab="usage">
+          토큰·비용
         </button>
         <button id="tab-database" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-database" data-tab="database">
           DB·인덱스 <span class="tab-badge" id="badge-database">0</span>
@@ -506,6 +521,32 @@
       </section>
     </div>
 
+    <div id="panel-usage" class="tab-panel" role="tabpanel" aria-labelledby="tab-usage" hidden>
+      <div class="card-head">
+        <div class="card-title">모델별 사용량</div>
+        <div class="filter-bar" role="group" aria-label="집계 기간" id="usage-window">
+          <button type="button" class="filter-btn" data-window="24h" aria-pressed="true">최근 24시간</button>
+          <button type="button" class="filter-btn" data-window="7d" aria-pressed="false">7일</button>
+          <button type="button" class="filter-btn" data-window="30d" aria-pressed="false">30일</button>
+        </div>
+      </div>
+      <div id="usage-summary" class="grid"></div>
+      <div class="card">
+        <div id="usage-message" role="status"></div>
+        <div class="table-wrap" id="usage-table" hidden>
+          <table aria-label="모델별 토큰 사용량과 예상 비용">
+            <thead><tr>
+              <th>모델 / 공급자</th><th>호출</th><th>실패</th><th>토큰 집계</th>
+              <th>입력</th><th>출력</th><th>총 토큰</th><th>예상 비용 (USD)</th>
+            </tr></thead>
+            <tbody id="usage-body"></tbody>
+          </table>
+        </div>
+        <div class="meta">KnowGate가 보낸 요청만 포함합니다. 토큰 수가 없는 호출은 합계에서 제외하며, 총 토큰은 공급자 보고값을 우선합니다.</div>
+        <div class="meta">예상 비용은 호출 당시 설정한 단가 기준입니다. 할인·무료 한도에 따라 청구액과 다를 수 있습니다.</div>
+      </div>
+    </div>
+
     <div id="panel-database" class="tab-panel" role="tabpanel" aria-labelledby="tab-database" hidden>
       <section>
         <h2>PostgreSQL &amp; Search Indexes</h2>
@@ -600,7 +641,7 @@
   </div>
 
   <script>
-    const TAB_IDS = ["overview", "clients", "activity", "database", "rules"];
+    const TAB_IDS = ["overview", "clients", "activity", "usage", "database", "rules"];
 
     function activateTab(tabName, updateHash) {
       const target = TAB_IDS.includes(tabName) ? tabName : "overview";
@@ -616,6 +657,7 @@
           panel.hidden = !active;
         }
       }
+      if (target === "usage") loadUsage();
       if (updateHash) {
         try {
           history.replaceState(null, "", "#" + target);
@@ -1330,10 +1372,92 @@
       });
     }
 
+    let usageWindow = "24h";
+    let usageRequest = 0;
+    const usageNumber = value => value == null ? "—" : value.toLocaleString("ko-KR");
+    const usageCost = value => value == null ? "—" :
+      (value > 0 && value < 0.000001 ? "< $0.000001" : "$" + value.toFixed(6));
+    const usageOps = {chat: "채팅", rerank: "재정렬", embed: "임베딩", classify: "분류"};
+
+    function usageNode(parent, tag, text, cls) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      if (cls) node.className = cls;
+      parent.appendChild(node);
+      return node;
+    }
+
+    async function loadUsage() {
+      if (document.getElementById("panel-usage").hidden) return;
+      const request = ++usageRequest;
+      const summary = document.getElementById("usage-summary");
+      const body = document.getElementById("usage-body");
+      const table = document.getElementById("usage-table");
+      const message = document.getElementById("usage-message");
+      message.textContent = "사용량을 불러오는 중…";
+      table.hidden = true;
+      summary.replaceChildren();
+      body.replaceChildren();
+      try {
+        const res = await fetch("/status/api/usage?window=" + usageWindow, {cache: "no-store"});
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (request !== usageRequest) return;
+        const t = data.totals;
+        const n = usageNumber;
+        const stats = [
+          ["총 토큰", n(t.total_tokens), n(t.measured_calls) + " / " + n(t.calls) + "회 집계"],
+          ["입력 토큰", n(t.input_tokens), "출력 " + n(t.output_tokens) + " 토큰"],
+          ["전체 호출", n(t.calls) + "회", "모델 " + data.models.length + "개 · 실패 " + n(t.failures) + "회"],
+          ["예상 비용", usageCost(t.cost_usd), n(t.priced_calls) + " / " + n(t.calls) + "회 산정"]
+        ];
+        for (const [label, value, detail] of stats) {
+          const card = usageNode(summary, "div", "", "card");
+          usageNode(card, "span", label, "meta");
+          usageNode(card, "strong", value);
+          usageNode(card, "span", detail, "meta");
+        }
+        message.className = "meta";
+        message.textContent = !t.calls ? "이 기간에 기록된 모델 호출이 없습니다." :
+          "막대는 총 토큰 비중을 표시합니다. — 표시는 수치 미제공입니다." + (data.storage === "memory" ? " · 메모리 모드 최근 10,000회 이내" : "");
+        table.hidden = !t.calls;
+        for (const m of data.models) {
+          const ops = Object.entries(m.operations);
+          function addRow(label, r, detail) {
+            const row = usageNode(body, "tr", "", detail ? "usage-detail" : "");
+            const cell = usageNode(row, "td", label);
+            if (!detail) {
+              const suffix = ops.length === 1 ? " · " + (usageOps[ops[0][0]] || ops[0][0]) : "";
+              usageNode(cell, "div", m.provider + suffix, "meta");
+              if (t.total_tokens && r.total_tokens) {
+                const bar = usageNode(cell, "span", "", "usage-bar");
+                bar.style.width = (100 * r.total_tokens / t.total_tokens) + "%";
+              }
+            }
+            for (const v of [n(r.calls), n(r.failures), n(r.measured_calls) + "/" + n(r.calls),
+                             n(r.input_tokens), n(r.output_tokens), n(r.total_tokens)]) usageNode(row, "td", v);
+            const price = usageNode(row, "td", r.cost_usd == null && !m.rate_configured ? "단가 미설정" : usageCost(r.cost_usd));
+            if (r.priced_calls && r.priced_calls < r.calls) usageNode(price, "div", n(r.priced_calls) + "회 산정", "meta");
+          }
+          addRow(m.model, m, false);
+          if (ops.length > 1) for (const [op, r] of ops) addRow(usageOps[op] || op, r, true);
+        }
+      } catch (_) {
+        if (request === usageRequest) message.textContent = "사용량 조회 실패. 새로고침으로 다시 시도하세요.";
+      }
+    }
+
+    const usageButtons = document.querySelectorAll("#usage-window button");
+    for (const button of usageButtons) button.addEventListener("click", () => {
+      usageWindow = button.dataset.window;
+      for (const b of usageButtons) b.setAttribute("aria-pressed", String(b === button));
+      loadUsage();
+    });
+
     initTabs();
     initRulesUi();
-    document.getElementById("btn-passive").addEventListener("click", () => { loadStatus(false); loadRules(); });
-    document.getElementById("btn-live").addEventListener("click", () => { loadStatus(true); loadRules(); });
+    document.getElementById("btn-passive").addEventListener("click", () => { loadStatus(false); loadRules(); loadUsage(); });
+    document.getElementById("btn-live").addEventListener("click", () => { loadStatus(true).then(loadUsage); loadRules(); });
     loadStatus(false);
     loadRules();
   </script>

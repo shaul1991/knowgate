@@ -79,6 +79,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "016_mcp_activity_versions.sql",
         "017_operating_rules.sql",
         "018_operating_rules_tags.sql",
+        "019_llm_token_usage.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -988,3 +989,39 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
             assert rules_store.delete_rule(tenant_id="personal", rule_id=rid) is True
         assert rules_store.list_rules("personal") == []
         assert len(rules_store.list_rules("other-tenant")) == 1
+
+
+def test_model_usage_pg_rls_and_windows(live: LiveEnv) -> None:
+    from knowgate.adapters.ai.usage import ModelCall
+    from knowgate.status.usage import UsageStore
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1)
+    cfg = Settings(_env_file=None, knowgate_default_tenant="alpha", knowgate_usage_rates={"gemini/demo": (1, 2)})
+    store = UsageStore(cfg, repo)
+    try:
+        store.record(ModelCall("gemini", "demo", "chat", 100, 20, 120))
+        with _admin(live.plain_db) as db:
+            flags = db.execute("SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                               "WHERE oid='public.llm_token_usage'::regclass").fetchone()
+            assert flags and all(flags.values())
+            db.execute("UPDATE public.llm_token_usage SET created_at=now()-interval '2 days' WHERE tenant_id='alpha'")
+        store.record(ModelCall("gemini", "demo", "rerank", 7, 3, 10))
+        store.tenant.set("beta")
+        store.record(ModelCall("jev", "other", "classify", failed=True))
+        assert store.summary("alpha", "24h")["totals"]["total_tokens"] == 10
+        week = store.summary("alpha", "7d")
+        assert week["totals"]["total_tokens"] == 130
+        assert week["totals"]["cost_usd"] == pytest.approx(0.000153)
+        assert len(week["models"]) == 1
+        assert store.summary("beta", "30d")["totals"]["failures"] == 1
+        with repo._connect() as conn:
+            assert conn.execute("SELECT * FROM public.llm_token_usage").fetchall() == []
+            conn.execute("SELECT set_config('app.tenant_id', 'alpha', true)")
+            assert len(conn.execute("SELECT * FROM public.llm_token_usage").fetchall()) == 2
+            assert conn.execute("DELETE FROM public.llm_token_usage WHERE tenant_id='beta'").rowcount == 0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'alpha', true)")
+            conn.execute("INSERT INTO public.llm_token_usage (tenant_id, provider, model, operation, failed) "
+                         "VALUES ('beta','gemini','demo','chat',false)")
+    finally:
+        repo.close()

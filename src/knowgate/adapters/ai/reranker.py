@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from knowgate.adapters.ai.deterministic import DeterministicRerankerAdapter, strip_injection_lines
+from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -26,7 +27,9 @@ class GeminiRerankerAdapter:
         model: str = "gemini-3.8-flash",
         timeout: float = 8.0,
         fallback: DeterministicRerankerAdapter | None = None,
+        recorder: Recorder | None = None,
     ) -> None:
+        self.recorder = recorder
         self.api_key = api_key.strip()
         self.model = model
         self.timeout = timeout
@@ -61,7 +64,7 @@ class GeminiRerankerAdapter:
                 "responseMimeType": "application/json",
             },
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with track(self.recorder, "gemini", self.model, "rerank") as call, httpx.Client(timeout=self.timeout) as client:
             resp = client.post(
                 url,
                 headers={"x-goog-api-key": self.api_key},
@@ -69,6 +72,11 @@ class GeminiRerankerAdapter:
             )
             resp.raise_for_status()
             data = resp.json()
+            call.read(data)
+            return self._parse_scores(data)
+
+    @staticmethod
+    def _parse_scores(data: dict[str, Any]) -> dict[int, float]:
         text = data["candidates"][0]["content"]["parts"][0]["text"]
         m = _JSON_BLOCK_RE.search(text)
         parsed = json.loads(m.group(0) if m else text)

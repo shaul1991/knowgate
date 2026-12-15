@@ -630,6 +630,15 @@ uv run knowgate members audit --email alice@example.com
 
 ---
 
+### 모델별 토큰과 비용
+
+서버 환경에서 `019_llm_token_usage.sql`까지 적용하고 `KNOWGATE_STATUS_PAGE_ENABLED=true`와 기존 Cloudflare Access 설정을 사용합니다. `/status#usage`에서 기본 테넌트의 최근 24시간, 7일, 30일을 선택합니다. 활성화 이후 KnowGate가 보낸 모델 요청을 셉니다. 질문 하나에도 분류·임베딩·재정렬·생성·재시도 등 여러 호출이 발생합니다. 라이브 점검도 실제 호출을 보내면 포함됩니다. 외부 앱 자체의 구독 한도는 조회하지 않습니다.
+
+- 공급자와 요청 모델명으로 묶고 용도별 내역을 보여줍니다. 응답의 총 토큰을 우선하며 없으면 입력과 출력이 모두 있는 경우에만 합산합니다. Gemini의 별도 사고 토큰은 출력에 포함합니다. 임베딩은 입력만 있으면 출력 0으로 계산합니다.
+- 수치가 없는 Jev, 임베딩, 텍스트 출력 CLI 등의 호출도 횟수에는 포함합니다. 실패 요청도 집계합니다. `measured_calls`는 총 토큰이 확인된 횟수, `priced_calls`는 비용을 산정한 횟수입니다. 누락 항목은 합계에서 제외하고, 전부 미상이면 API에 `null`을 반환합니다.
+- 선택 설정 `KNOWGATE_USAGE_RATES='{"gemini/demo-flash":[1,2]}'`는 가상의 예시입니다. 키는 `공급자/모델`, 배열은 입력과 출력 100만 토큰당 USD 단가입니다. 호출별로 `(입력 × 입력 단가 + 출력 × 출력 단가) / 1000000`을 저장합니다. 과거 비용은 재계산하지 않습니다. 캐시 할인, 무료 할당량이나 구간별 단가를 적용하지 않아 실제 청구와 다를 수 있습니다. 추적 활성화 시 기존 질의 API는 숫자 형식을 유지하며 단가 미설정 시 채팅 비용에 0을 반환합니다. 추적과 단가를 모두 설정하지 않은 기존 설치는 이전 Gemini 계산식을 유지합니다.
+- 사용량 테이블에는 본문·인증정보 없이 수치와 분류, 시각을 기록합니다. PostgreSQL은 테넌트별 강제 RLS를 적용하며 쓰기 시 주기적으로 30일 초과 데이터를 정리합니다. 메모리 모드에서는 프로세스당 최근 10,000건까지만 유지합니다. 저장 오류가 발생한 호출은 집계에서 빠질 수 있습니다.
+
 ## 핵심 API 엔드포인트
 
 | 메서드 & 경로 | 설명 | 인증 / 노출 조건 |
@@ -647,6 +656,7 @@ uv run knowgate members audit --email alice@example.com
 | `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token (`Origin` 검증) |
 | `GET /demo` | 로컬 시연용 3화면 콘솔 (엄격 CSP) | `local` + `demo` 모드 전용 (그 외 404) |
 | `GET /status` · `GET /status/api` | 운영 컴포넌트 라이브 점검 대시보드 | 옵트인 + Cloudflare Access JWT 이중 검증 (기본 404) |
+| `GET /status/api/usage?window=24h` | 모델·용도별 호출, 실패, 토큰, 예상 비용 (24h·7d·30d) | 상태 페이지와 동일 |
 | `POST /integrations/slack/commands` · `/events` | Slack `/knowgate` · `app_mention` 웹훅 | 옵트인 + HMAC-SHA256 서명 검증 (기본 404) |
 | `POST /integrations/teams/messages` | Microsoft Teams Bot Framework 웹훅 | 옵트인 + RS256 JWKS JWT 검증 (기본 404) |
 | `GET /auth/oidc/login` · `/auth/oidc/callback` | MIT 무료 OIDC/SSO (PKCE S256 + RS256 JWKS + 그룹→역할) | 옵트인 (기본 404) |

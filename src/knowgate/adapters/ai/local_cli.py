@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 
+from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import ChatRequest, ChatResponse
 
 _SAFE_ENV_KEYS = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TERM", "SHELL")
@@ -28,7 +29,9 @@ class ClaudeCLIChatAdapter:
         binary: str = "claude",
         model: str = "",
         timeout: float = 90.0,
+        recorder: Recorder | None = None,
     ) -> None:
+        self.recorder = recorder
         self.binary = binary
         self._model_id = model or "claude-cli-default"
         self._model_arg = model
@@ -66,19 +69,20 @@ class ClaudeCLIChatAdapter:
         if not shutil.which(self.binary):
             raise RuntimeError(f"Claude CLI binary not found in PATH: {self.binary}")
         cmd = self.build_command(request)
-        with tempfile.TemporaryDirectory(prefix="knowgate_claude_") as isolated_cwd:
-            proc = subprocess.run(
-                cmd,
-                input=request.user_prompt,
-                cwd=isolated_cwd,
-                env=_sanitized_cli_env(),
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        if proc.returncode != 0:
-            raise RuntimeError(f"Claude CLI failed (code={proc.returncode}): {proc.stderr.strip()}")
+        with track(self.recorder, self.provider, self._model_id, "chat"):
+            with tempfile.TemporaryDirectory(prefix="knowgate_claude_") as isolated_cwd:
+                proc = subprocess.run(
+                    cmd,
+                    input=request.user_prompt,
+                    cwd=isolated_cwd,
+                    env=_sanitized_cli_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout,
+                    check=False,
+                )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Claude CLI failed (code={proc.returncode}): {proc.stderr.strip()}")
         return ChatResponse(
             text=proc.stdout.strip(),
             provider=self.provider,
@@ -102,7 +106,9 @@ class AntigravityCLIChatAdapter:
         binary: str = "agy",
         model: str = "",
         timeout: float = 90.0,
+        recorder: Recorder | None = None,
     ) -> None:
+        self.recorder = recorder
         self.binary = binary
         self._model_id = model or "agy-cli-default"
         self._model_arg = model
@@ -140,18 +146,19 @@ class AntigravityCLIChatAdapter:
         if not shutil.which(self.binary):
             raise RuntimeError(f"Antigravity CLI binary not found in PATH: {self.binary}")
         cmd = self.build_command(request)
-        with tempfile.TemporaryDirectory(prefix="knowgate_agy_") as isolated_cwd:
-            proc = subprocess.run(
-                cmd,
-                cwd=isolated_cwd,
-                env=_sanitized_cli_env(),
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
-                check=False,
-            )
-        if proc.returncode != 0:
-            raise RuntimeError(f"Antigravity CLI failed (code={proc.returncode}): {proc.stderr.strip()}")
+        with track(self.recorder, self.provider, self._model_id, "chat"):
+            with tempfile.TemporaryDirectory(prefix="knowgate_agy_") as isolated_cwd:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=isolated_cwd,
+                    env=_sanitized_cli_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.timeout,
+                    check=False,
+                )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Antigravity CLI failed (code={proc.returncode}): {proc.stderr.strip()}")
         return ChatResponse(
             text=proc.stdout.strip(),
             provider=self.provider,
