@@ -281,6 +281,7 @@ def sync_markdown_folder(
     recommend: bool = False,
     jev_classifier: KnowGateJevClassifier | None = None,
     include_pdf: bool = False,
+    auto_path_tags: bool = True,
 ) -> FolderSyncReport:
     """로컬 폴더 / Obsidian Vault의 Markdown(.md) 문서를 KnowGate에 멱등 동기화한다.
 
@@ -469,7 +470,7 @@ def sync_markdown_folder(
             )
             continue
         doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
-        tags = _extract_doc_tags(meta, rel_posix)
+        tags = _extract_doc_tags(meta, rel_posix if auto_path_tags else "")
         effective_date = _extract_effective_date(meta, rel_posix)
         valid_until = _parse_date_value(meta.get("valid_until"))
 

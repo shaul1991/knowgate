@@ -294,6 +294,60 @@
     .mini-btn.toggle-off { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
     .mini-btn.danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
     .rules-msg { font-size: 12.5px; margin-top: 8px; color: #93c5fd; min-height: 18px; }
+    .tag-chips-row { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; align-items: center; }
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: rgba(59, 130, 246, 0.16);
+      border: 1px solid rgba(59, 130, 246, 0.35);
+      color: #bfdbfe;
+    }
+    .tag-chip.global {
+      background: rgba(34, 197, 94, 0.12);
+      border-color: rgba(34, 197, 94, 0.32);
+      color: #86efac;
+    }
+    .tag-chip.matched {
+      background: rgba(245, 158, 11, 0.22);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fde68a;
+    }
+    .tag-chip.clickable { cursor: pointer; }
+    .tag-chip.clickable:hover { filter: brightness(1.15); }
+    .enforce-badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .enforce-badge.runtime { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
+    .enforce-badge.ai_mcp { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.38); }
+    .sim-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .sim-bar input {
+      flex: 1 1 220px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
   </style>
 </head>
 <body>
@@ -509,6 +563,11 @@
               <option value="local">local (로컬 기기)</option>
             </select>
             <input type="number" id="rule-priority" value="100" min="1" max="999" placeholder="우선순위 (1~999)" />
+            <input type="text" id="rule-tags" placeholder="태그 (쉼표 구분, 예: python, postgres, docker — 비우면 공통·항상 적용)" maxlength="240" />
+            <select id="rule-match-mode" aria-label="Tag Match Mode">
+              <option value="any">태그 매칭: ANY (하나라도 일치)</option>
+              <option value="all">태그 매칭: ALL (모두 일치)</option>
+            </select>
             <textarea id="rule-desc" placeholder="규칙 상세 기준, 적용 방법, 확인 지표를 기록하세요 (비밀번호·토큰 등 시크릿 입력 금지)" maxlength="600"></textarea>
             <div class="rules-form-actions">
               <button type="button" id="rule-cancel-btn" class="action-btn" hidden>취소</button>
@@ -516,6 +575,14 @@
             </div>
           </form>
           <div id="rules-feedback" class="rules-msg"></div>
+        </div>
+
+        <div class="sim-bar">
+          <input type="text" id="rule-sim-tags" placeholder="태그 매칭 미리보기 (예: python, postgres, knowgate — 프로젝트/언어/인프라 태그 입력)" />
+          <button type="button" id="rule-sim-btn" class="action-btn primary">매칭 확인</button>
+          <button type="button" id="rule-sim-clear" class="action-btn">전체 보기</button>
+          <div id="rule-available-tags" class="tag-chips-row" style="flex-basis: 100%; margin-top: 2px;"></div>
+          <div id="rule-sim-summary" class="mono meta" style="flex-basis: 100%; margin-top: 0;"></div>
         </div>
 
         <div class="filter-bar" id="rules-filter-bar" role="group" aria-label="Rule category filter">
@@ -941,7 +1008,10 @@
     }
 
     let currentRules = [];
+    let availableRuleTags = [];
     let activeRuleCat = "all";
+    let simTagsQuery = "";
+    let simAppliedTags = [];
 
     function resetRuleForm() {
       document.getElementById("rule-edit-id").value = "";
@@ -950,9 +1020,37 @@
       document.getElementById("rule-category").value = "workflow";
       document.getElementById("rule-target").value = "all";
       document.getElementById("rule-priority").value = "100";
+      document.getElementById("rule-tags").value = "";
+      document.getElementById("rule-match-mode").value = "any";
       document.getElementById("rule-form-heading").textContent = "새 운영 규칙 추가";
       document.getElementById("rule-submit-btn").textContent = "+ 규칙 추가";
       document.getElementById("rule-cancel-btn").hidden = true;
+    }
+
+    function renderAvailableTagChips() {
+      const box = document.getElementById("rule-available-tags");
+      box.textContent = "";
+      if (!availableRuleTags.length) return;
+      const lbl = document.createElement("span");
+      lbl.className = "meta";
+      lbl.style.marginTop = "0";
+      lbl.textContent = "등록된 태그:";
+      box.appendChild(lbl);
+      for (const tag of availableRuleTags) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tag-chip clickable" + (simAppliedTags.includes(tag) ? " matched" : "");
+        btn.textContent = "#" + tag;
+        btn.addEventListener("click", () => {
+          const inp = document.getElementById("rule-sim-tags");
+          const existing = inp.value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+          const next = existing.includes(tag) ? existing.filter((x) => x !== tag) : [...existing, tag];
+          inp.value = next.join(", ");
+          simTagsQuery = inp.value.trim();
+          loadRules();
+        });
+        box.appendChild(btn);
+      }
     }
 
     function renderRules() {
@@ -962,13 +1060,32 @@
         ? currentRules
         : currentRules.filter((r) => r.category === activeRuleCat);
       const enabledCount = currentRules.filter((r) => r.enabled).length;
-      document.getElementById("badge-rules").textContent = String(enabledCount);
-      document.getElementById("rules-stats").textContent = "활성 " + enabledCount + " / 전체 " + currentRules.length;
+      const globalCnt = currentRules.filter((r) => !r.tags || !r.tags.length).length;
+      const taggedCnt = currentRules.length - globalCnt;
+      if (!simTagsQuery) {
+        document.getElementById("badge-rules").textContent = String(enabledCount);
+      }
+      document.getElementById("rules-stats").textContent =
+        "활성 " + enabledCount + " / 전체 " + currentRules.length + " (공통 " + globalCnt + " · 태그 " + taggedCnt + ")";
+
+      const simSum = document.getElementById("rule-sim-summary");
+      if (simAppliedTags.length) {
+        const gMatch = currentRules.filter((r) => r.matched_by === "global").length;
+        const tMatch = currentRules.filter((r) => r.matched_by === "tags").length;
+        simSum.textContent =
+          "매칭 미리보기 [" + simAppliedTags.join(", ") + "] -> 적용 규칙 " + currentRules.length +
+          "개 (공통 " + gMatch + " + 태그 일치 " + tMatch + ") · MCP get_operating_rules 결과와 동일";
+      } else {
+        simSum.textContent = "빈 태그 = 모든 프로젝트·AI에 공통 적용 · 태그 지정 = 해당 태그 컨텍스트에만 적용";
+      }
+      renderAvailableTagChips();
 
       if (!filtered.length) {
         const empty = document.createElement("div");
         empty.className = "card meta";
-        empty.textContent = "등록된 운영 규칙이 없습니다. 위 입력란에서 규칙을 추가하세요.";
+        empty.textContent = simTagsQuery
+          ? "해당 태그 조건에 일치하는 활성 규칙이 없습니다."
+          : "등록된 운영 규칙이 없습니다. 위 입력란에서 규칙을 추가하세요.";
         listEl.appendChild(empty);
         return;
       }
@@ -984,6 +1101,12 @@
         titleRow.className = "rule-title-row";
         titleRow.appendChild(makePill(rule.enabled ? "ok" : "off", rule.enabled ? "ON" : "OFF"));
 
+        const enfBadge = document.createElement("span");
+        const isRt = rule.enforcement === "runtime";
+        enfBadge.className = "enforce-badge " + (isRt ? "runtime" : "ai_mcp");
+        enfBadge.textContent = isRt ? "런타임 자동연동" : "AI 지침 연동";
+        titleRow.appendChild(enfBadge);
+
         const titleSpan = document.createElement("span");
         titleSpan.className = "rule-title";
         titleSpan.textContent = rule.title;
@@ -995,6 +1118,30 @@
         metaChip.textContent = "[" + rule.category + " · " + rule.target + " · P" + rule.priority + "]";
         titleRow.appendChild(metaChip);
         main.appendChild(titleRow);
+
+        const tagRow = document.createElement("div");
+        tagRow.className = "tag-chips-row";
+        const rTags = Array.isArray(rule.tags) ? rule.tags : [];
+        const matchedTags = Array.isArray(rule.matched_tags) ? rule.matched_tags : [];
+        if (!rTags.length) {
+          const gChip = document.createElement("span");
+          gChip.className = "tag-chip global";
+          gChip.textContent = "공통 · 항상 적용";
+          tagRow.appendChild(gChip);
+        } else {
+          const modeLbl = document.createElement("span");
+          modeLbl.className = "mono meta";
+          modeLbl.style.marginTop = "0";
+          modeLbl.textContent = (rule.match_mode === "all" ? "ALL:" : "ANY:");
+          tagRow.appendChild(modeLbl);
+          for (const t of rTags) {
+            const chip = document.createElement("span");
+            chip.className = "tag-chip" + (matchedTags.includes(t) ? " matched" : "");
+            chip.textContent = "#" + t;
+            tagRow.appendChild(chip);
+          }
+        }
+        main.appendChild(tagRow);
 
         if (rule.description) {
           const desc = document.createElement("div");
@@ -1027,6 +1174,8 @@
           document.getElementById("rule-category").value = rule.category || "workflow";
           document.getElementById("rule-target").value = rule.target || "all";
           document.getElementById("rule-priority").value = String(rule.priority || 100);
+          document.getElementById("rule-tags").value = rTags.join(", ");
+          document.getElementById("rule-match-mode").value = rule.match_mode || "any";
           document.getElementById("rule-form-heading").textContent = "운영 규칙 수정";
           document.getElementById("rule-submit-btn").textContent = "변경 저장";
           document.getElementById("rule-cancel-btn").hidden = false;
@@ -1052,10 +1201,18 @@
     async function loadRules() {
       const fb = document.getElementById("rules-feedback");
       try {
-        const res = await fetch("/status/api/rules", { credentials: "same-origin" });
+        const url = simTagsQuery
+          ? "/status/api/rules?tags=" + encodeURIComponent(simTagsQuery)
+          : "/status/api/rules";
+        const res = await fetch(url, { credentials: "same-origin" });
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         currentRules = data.rules || [];
+        availableRuleTags = data.available_tags || [];
+        simAppliedTags = data.applied_tags || [];
+        if (data.summary && simTagsQuery) {
+          document.getElementById("badge-rules").textContent = String(data.summary.enabled || 0);
+        }
         renderRules();
       } catch (err) {
         fb.textContent = "규칙 조회 실패: " + (err && err.message ? err.message : String(err));
@@ -1115,6 +1272,8 @@
           category: document.getElementById("rule-category").value,
           target: document.getElementById("rule-target").value,
           priority: Number(document.getElementById("rule-priority").value || 100),
+          tags: document.getElementById("rule-tags").value.trim(),
+          match_mode: document.getElementById("rule-match-mode").value,
         };
         if (!payload.title) return;
         if (editId) {
@@ -1150,6 +1309,25 @@
           renderRules();
         });
       }
+
+      const simInput = document.getElementById("rule-sim-tags");
+      document.getElementById("rule-sim-btn").addEventListener("click", () => {
+        simTagsQuery = simInput.value.trim();
+        loadRules();
+      });
+      simInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          simTagsQuery = simInput.value.trim();
+          loadRules();
+        }
+      });
+      document.getElementById("rule-sim-clear").addEventListener("click", () => {
+        simInput.value = "";
+        simTagsQuery = "";
+        simAppliedTags = [];
+        loadRules();
+      });
     }
 
     initTabs();

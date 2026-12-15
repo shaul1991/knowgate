@@ -137,6 +137,13 @@ def parse_mcp_payload_metadata(payload: Mapping[str, Any]) -> tuple[str, str, st
         elif tool_name == "list_tasks":
             area = sanitize_client_label(str(args.get("area") or ""))
             summary = f"area={area}" if area else "all"
+        elif tool_name == "get_operating_rules":
+            raw_t = args.get("tags")
+            if isinstance(raw_t, list):
+                t_str = ",".join(str(x).strip() for x in raw_t if str(x).strip())
+            else:
+                t_str = str(raw_t or "").strip()
+            summary = sanitize_summary(f"tags={t_str}" if t_str else "global", max_len=90)
     elif method == "tools/list":
         summary = "list tools"
 

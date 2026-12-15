@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import re
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID, uuid4
@@ -12,7 +13,19 @@ from knowgate.status.activity import _has_any_secret, sanitize_summary
 
 VALID_RULE_CATEGORIES = frozenset({"workflow", "sync", "quality", "security", "mcp", "ops"})
 VALID_RULE_TARGETS = frozenset({"all", "mcp", "sync", "ci", "status", "local"})
+VALID_MATCH_MODES = frozenset({"any", "all"})
+MAX_RULE_TAGS = 16
 _RULE_KEY_RE = re.compile(r"[^a-z0-9_-]+")
+_RULE_TAG_RE = re.compile(r"[^a-z0-9가-힣._+-]+")
+
+# 실제 서버·CLI·cron 런타임이 DB에서 실시간으로 읽어 동작을 제어하는 시스템 규칙 키
+RUNTIME_BOUND_RULE_KEYS: dict[str, str] = {
+    "ops-archive-purge": "일간 백업 후 14일 경과 archived 정리 + VACUUM 실행 여부",
+    "sync-path-auto-tags": "knowgate sync 경로 기반 자동 태그 추출 여부",
+    "sync-5min-change-detect": "5분 변경감지 자동 동기화 실행 여부",
+    "ci-github-drift-signal": "POST /api/v1/signals/git-sync Drift 처리 활성 여부",
+    "quality-citation-abstention": "대괄호 묶음([uuid1, uuid2]/[chunk_id=uuid]) 인용 파싱 활성 여부",
+}
 
 
 def normalize_rule_key(raw: str | None, fallback_title: str = "") -> str:
@@ -39,6 +52,42 @@ def validate_rule_target(raw: str | None) -> str:
     return val
 
 
+def validate_match_mode(raw: str | None) -> str:
+    val = (raw or "any").strip().lower()
+    if val not in VALID_MATCH_MODES:
+        raise ValueError(f"Invalid match_mode '{val}'. Allowed: any, all")
+    return val
+
+
+def normalize_rule_tags(raw: list[str] | str | None) -> list[str]:
+    """태그 배열 또는 쉼표 구분 문자열을 소문자 정규화 리스트로 변환한다(비어 있으면 공통/항상 적용)."""
+    if raw is None:
+        return []
+    parts: list[str]
+    if isinstance(raw, str):
+        parts = [p for p in raw.split(",")]
+    elif isinstance(raw, list):
+        parts = [str(p) for p in raw]
+    else:
+        raise ValueError("tags must be a list of strings or a comma-separated string")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        text = part.strip().lstrip("#").lower()
+        if not text:
+            continue
+        if _has_any_secret(text):
+            raise ValueError("tags must not contain secret or credential patterns")
+        cleaned = _RULE_TAG_RE.sub("-", text).strip("-.")[:48]
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+            if len(out) >= MAX_RULE_TAGS:
+                break
+    return out
+
+
 def sanitize_rule_text(raw: str | None, *, field_name: str, max_len: int, required: bool = False) -> str:
     text = " ".join(str(raw or "").split()).strip()
     if required and not text:
@@ -46,6 +95,31 @@ def sanitize_rule_text(raw: str | None, *, field_name: str, max_len: int, requir
     if _has_any_secret(text):
         raise ValueError(f"{field_name} must not contain secret or credential patterns")
     return sanitize_summary(text, max_len=max_len)
+
+
+def rule_matches_context(
+    rule: OperatingRule,
+    *,
+    context_tags: set[str],
+    target: str | None = None,
+    include_global: bool = True,
+) -> tuple[bool, str, list[str]]:
+    """규칙이 주어진 컨텍스트(태그·대상)에 매칭되는지 판별해 (matched, matched_by, matched_tags)를 반환한다."""
+    if not rule.enabled:
+        return False, "", []
+    if target and target != "all" and rule.target != "all" and rule.target != target:
+        return False, "", []
+    if not rule.tags:
+        return (True, "global", []) if include_global else (False, "", [])
+    if not context_tags:
+        return False, "", []
+    rule_tag_set = set(rule.tags)
+    overlap = sorted(rule_tag_set & context_tags)
+    if rule.match_mode == "all":
+        matched = rule_tag_set.issubset(context_tags)
+    else:
+        matched = bool(overlap)
+    return (matched, "tags" if matched else "", overlap if matched else [])
 
 
 @dataclass(frozen=True)
@@ -61,6 +135,16 @@ class OperatingRule:
     priority: int
     created_at: datetime
     updated_at: datetime
+    tags: tuple[str, ...] = field(default_factory=tuple)
+    match_mode: str = "any"
+
+    @property
+    def enforcement(self) -> str:
+        return "runtime" if self.rule_key in RUNTIME_BOUND_RULE_KEYS else "ai_mcp"
+
+    @property
+    def scope_type(self) -> str:
+        return "global" if not self.tags else "tagged"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +157,10 @@ class OperatingRule:
             "target": self.target,
             "enabled": self.enabled,
             "priority": self.priority,
+            "tags": list(self.tags),
+            "match_mode": self.match_mode,
+            "scope_type": self.scope_type,
+            "enforcement": self.enforcement,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
@@ -91,6 +179,8 @@ class OperatingRulesStore(Protocol):
         enabled: bool = True,
         priority: int = 100,
         rule_key: str | None = None,
+        tags: list[str] | str | None = None,
+        match_mode: str = "any",
     ) -> OperatingRule: ...
     def update_rule(
         self,
@@ -103,8 +193,19 @@ class OperatingRulesStore(Protocol):
         target: str | None = None,
         enabled: bool | None = None,
         priority: int | None = None,
+        tags: list[str] | str | None = None,
+        match_mode: str | None = None,
     ) -> OperatingRule | None: ...
     def delete_rule(self, *, tenant_id: str, rule_id: UUID) -> bool: ...
+    def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool: ...
+    def match_rules(
+        self,
+        tenant_id: str,
+        *,
+        context_tags: list[str] | str | None = None,
+        target: str | None = None,
+        include_global: bool = True,
+    ) -> list[dict[str, Any]]: ...
     def summary(self, tenant_id: str) -> dict[str, int]: ...
 
 
@@ -134,12 +235,16 @@ class InMemoryOperatingRulesStore:
         enabled: bool = True,
         priority: int = 100,
         rule_key: str | None = None,
+        tags: list[str] | str | None = None,
+        match_mode: str = "any",
     ) -> OperatingRule:
         clean_title = sanitize_rule_text(title, field_name="title", max_len=140, required=True)
         clean_desc = sanitize_rule_text(description, field_name="description", max_len=600, required=False)
         clean_cat = validate_rule_category(category)
         clean_target = validate_rule_target(target)
         clean_prio = max(1, min(999, int(priority)))
+        clean_tags = tuple(normalize_rule_tags(tags))
+        clean_mode = validate_match_mode(match_mode)
         key = normalize_rule_key(rule_key, clean_title)
         now = datetime.now(timezone.utc)
 
@@ -159,6 +264,8 @@ class InMemoryOperatingRulesStore:
                 priority=clean_prio,
                 created_at=now,
                 updated_at=now,
+                tags=clean_tags,
+                match_mode=clean_mode,
             )
             self._rules[(tenant_id, rule.id)] = rule
             return rule
@@ -174,6 +281,8 @@ class InMemoryOperatingRulesStore:
         target: str | None = None,
         enabled: bool | None = None,
         priority: int | None = None,
+        tags: list[str] | str | None = None,
+        match_mode: str | None = None,
     ) -> OperatingRule | None:
         with self._lock:
             existing = self._rules.get((tenant_id, rule_id))
@@ -195,6 +304,8 @@ class InMemoryOperatingRulesStore:
                 priority=max(1, min(999, int(priority))) if priority is not None else existing.priority,
                 created_at=existing.created_at,
                 updated_at=datetime.now(timezone.utc),
+                tags=tuple(normalize_rule_tags(tags)) if tags is not None else existing.tags,
+                match_mode=validate_match_mode(match_mode) if match_mode is not None else existing.match_mode,
             )
             self._rules[(tenant_id, rule_id)] = updated
             return updated
@@ -203,21 +314,66 @@ class InMemoryOperatingRulesStore:
         with self._lock:
             return self._rules.pop((tenant_id, rule_id), None) is not None
 
+    def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool:
+        with self._lock:
+            for (tid, _), r in self._rules.items():
+                if tid == tenant_id and r.rule_key == rule_key:
+                    return r.enabled
+        return default
+
+    def match_rules(
+        self,
+        tenant_id: str,
+        *,
+        context_tags: list[str] | str | None = None,
+        target: str | None = None,
+        include_global: bool = True,
+    ) -> list[dict[str, Any]]:
+        ctx_set = set(normalize_rule_tags(context_tags))
+        norm_target = validate_rule_target(target) if target else None
+        out: list[dict[str, Any]] = []
+        for r in self.list_rules(tenant_id, enabled_only=True):
+            matched, matched_by, matched_tags = rule_matches_context(
+                r, context_tags=ctx_set, target=norm_target, include_global=include_global
+            )
+            if matched:
+                entry = r.to_dict()
+                entry["matched_by"] = matched_by
+                entry["matched_tags"] = matched_tags
+                out.append(entry)
+        return out
+
     def summary(self, tenant_id: str) -> dict[str, int]:
         items = self.list_rules(tenant_id)
         enabled = sum(1 for r in items if r.enabled)
-        return {"total": len(items), "enabled": enabled, "disabled": len(items) - enabled}
+        tagged = sum(1 for r in items if r.tags)
+        return {
+            "total": len(items),
+            "enabled": enabled,
+            "disabled": len(items) - enabled,
+            "global": len(items) - tagged,
+            "tagged": tagged,
+        }
 
 
 class PostgresOperatingRulesStore:
-    """PostgreSQL 16 Forced RLS 기반 운영 규칙 저장소."""
+    """PostgreSQL 16 Forced RLS 기반 운영 규칙 저장소 (5초 TTL 플래그 캐시 포함)."""
 
-    def __init__(self, repo: PostgresKnowledgeRepository) -> None:
+    def __init__(self, repo: PostgresKnowledgeRepository, *, flag_cache_ttl: float = 5.0) -> None:
         self._repo = repo
+        self._flag_cache_ttl = flag_cache_ttl
+        self._flag_lock = threading.Lock()
+        self._flag_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+
+    def _invalidate_tenant_cache(self, tenant_id: str) -> None:
+        with self._flag_lock:
+            for k in [k for k in self._flag_cache if k[0] == tenant_id]:
+                self._flag_cache.pop(k, None)
 
     @staticmethod
     def _row_to_rule(row: dict[str, Any]) -> OperatingRule:
         rid = row["id"]
+        raw_tags = row.get("tags") or []
         return OperatingRule(
             id=rid if isinstance(rid, UUID) else UUID(str(rid)),
             tenant_id=str(row["tenant_id"]),
@@ -230,6 +386,8 @@ class PostgresOperatingRulesStore:
             priority=int(row["priority"]),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            tags=tuple(str(t) for t in raw_tags if str(t).strip()),
+            match_mode=str(row.get("match_mode") or "any"),
         )
 
     def list_rules(self, tenant_id: str, *, enabled_only: bool = False) -> list[OperatingRule]:
@@ -238,7 +396,8 @@ class PostgresOperatingRulesStore:
             where_extra = " AND enabled = true" if enabled_only else ""
             cur.execute(
                 f"""
-                SELECT id, tenant_id, rule_key, category, title, description, target, enabled, priority, created_at, updated_at
+                SELECT id, tenant_id, rule_key, category, title, description, target, enabled, priority,
+                       tags, match_mode, created_at, updated_at
                 FROM public.operating_rules
                 WHERE tenant_id = %s{where_extra}
                 ORDER BY enabled DESC, priority ASC, created_at ASC
@@ -258,12 +417,16 @@ class PostgresOperatingRulesStore:
         enabled: bool = True,
         priority: int = 100,
         rule_key: str | None = None,
+        tags: list[str] | str | None = None,
+        match_mode: str = "any",
     ) -> OperatingRule:
         clean_title = sanitize_rule_text(title, field_name="title", max_len=140, required=True)
         clean_desc = sanitize_rule_text(description, field_name="description", max_len=600, required=False)
         clean_cat = validate_rule_category(category)
         clean_target = validate_rule_target(target)
         clean_prio = max(1, min(999, int(priority)))
+        clean_tags = normalize_rule_tags(tags)
+        clean_mode = validate_match_mode(match_mode)
         key = normalize_rule_key(rule_key, clean_title)
         rid = uuid4()
 
@@ -278,14 +441,28 @@ class PostgresOperatingRulesStore:
             cur.execute(
                 """
                 INSERT INTO public.operating_rules (
-                    id, tenant_id, rule_key, category, title, description, target, enabled, priority
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id, tenant_id, rule_key, category, title, description, target, enabled, priority, created_at, updated_at
+                    id, tenant_id, rule_key, category, title, description, target, enabled, priority, tags, match_mode
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, tenant_id, rule_key, category, title, description, target, enabled, priority,
+                          tags, match_mode, created_at, updated_at
                 """,
-                (rid, tenant_id, key, clean_cat, clean_title, clean_desc, clean_target, bool(enabled), clean_prio),
+                (
+                    rid,
+                    tenant_id,
+                    key,
+                    clean_cat,
+                    clean_title,
+                    clean_desc,
+                    clean_target,
+                    bool(enabled),
+                    clean_prio,
+                    clean_tags,
+                    clean_mode,
+                ),
             )
             row = cur.fetchone()
             conn.commit()
+        self._invalidate_tenant_cache(tenant_id)
         assert row is not None
         return self._row_to_rule(row)
 
@@ -300,12 +477,15 @@ class PostgresOperatingRulesStore:
         target: str | None = None,
         enabled: bool | None = None,
         priority: int | None = None,
+        tags: list[str] | str | None = None,
+        match_mode: str | None = None,
     ) -> OperatingRule | None:
         with self._repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
             cur.execute(
                 """
-                SELECT id, tenant_id, rule_key, category, title, description, target, enabled, priority, created_at, updated_at
+                SELECT id, tenant_id, rule_key, category, title, description, target, enabled, priority,
+                       tags, match_mode, created_at, updated_at
                 FROM public.operating_rules
                 WHERE tenant_id = %s AND id = %s
                 """,
@@ -328,18 +508,33 @@ class PostgresOperatingRulesStore:
             new_target = validate_rule_target(target) if target is not None else str(existing["target"])
             new_enabled = bool(enabled) if enabled is not None else bool(existing["enabled"])
             new_prio = max(1, min(999, int(priority))) if priority is not None else int(existing["priority"])
+            new_tags = normalize_rule_tags(tags) if tags is not None else list(existing.get("tags") or [])
+            new_mode = validate_match_mode(match_mode) if match_mode is not None else str(existing.get("match_mode") or "any")
             cur.execute(
                 """
                 UPDATE public.operating_rules
                 SET title = %s, description = %s, category = %s, target = %s,
-                    enabled = %s, priority = %s, updated_at = now()
+                    enabled = %s, priority = %s, tags = %s, match_mode = %s, updated_at = now()
                 WHERE tenant_id = %s AND id = %s
-                RETURNING id, tenant_id, rule_key, category, title, description, target, enabled, priority, created_at, updated_at
+                RETURNING id, tenant_id, rule_key, category, title, description, target, enabled, priority,
+                          tags, match_mode, created_at, updated_at
                 """,
-                (new_title, new_desc, new_cat, new_target, new_enabled, new_prio, tenant_id, rule_id),
+                (
+                    new_title,
+                    new_desc,
+                    new_cat,
+                    new_target,
+                    new_enabled,
+                    new_prio,
+                    new_tags,
+                    new_mode,
+                    tenant_id,
+                    rule_id,
+                ),
             )
             row = cur.fetchone()
             conn.commit()
+        self._invalidate_tenant_cache(tenant_id)
         return self._row_to_rule(row) if row else None
 
     def delete_rule(self, *, tenant_id: str, rule_id: UUID) -> bool:
@@ -351,12 +546,68 @@ class PostgresOperatingRulesStore:
             )
             deleted = cur.rowcount > 0
             conn.commit()
+        if deleted:
+            self._invalidate_tenant_cache(tenant_id)
         return deleted
+
+    def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool:
+        now = time.monotonic()
+        ck = (tenant_id, rule_key)
+        if self._flag_cache_ttl > 0:
+            with self._flag_lock:
+                cached = self._flag_cache.get(ck)
+                if cached and (now - cached[0]) <= self._flag_cache_ttl:
+                    return cached[1]
+        try:
+            with self._repo._connect() as conn, conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+                cur.execute(
+                    "SELECT enabled FROM public.operating_rules WHERE tenant_id = %s AND rule_key = %s LIMIT 1",
+                    (tenant_id, rule_key),
+                )
+                row = cur.fetchone()
+            val = bool(row["enabled"]) if row is not None else default
+        except Exception:
+            # 마이그레이션 전/일시 오류 시 기본 동작(default)을 유지
+            return default
+        if self._flag_cache_ttl > 0:
+            with self._flag_lock:
+                self._flag_cache[ck] = (now, val)
+        return val
+
+    def match_rules(
+        self,
+        tenant_id: str,
+        *,
+        context_tags: list[str] | str | None = None,
+        target: str | None = None,
+        include_global: bool = True,
+    ) -> list[dict[str, Any]]:
+        ctx_set = set(normalize_rule_tags(context_tags))
+        norm_target = validate_rule_target(target) if target else None
+        out: list[dict[str, Any]] = []
+        for r in self.list_rules(tenant_id, enabled_only=True):
+            matched, matched_by, matched_tags = rule_matches_context(
+                r, context_tags=ctx_set, target=norm_target, include_global=include_global
+            )
+            if matched:
+                entry = r.to_dict()
+                entry["matched_by"] = matched_by
+                entry["matched_tags"] = matched_tags
+                out.append(entry)
+        return out
 
     def summary(self, tenant_id: str) -> dict[str, int]:
         try:
             items = self.list_rules(tenant_id)
         except Exception:
-            return {"total": 0, "enabled": 0, "disabled": 0}
+            return {"total": 0, "enabled": 0, "disabled": 0, "global": 0, "tagged": 0}
         enabled = sum(1 for r in items if r.enabled)
-        return {"total": len(items), "enabled": enabled, "disabled": len(items) - enabled}
+        tagged = sum(1 for r in items if r.tags)
+        return {
+            "total": len(items),
+            "enabled": enabled,
+            "disabled": len(items) - enabled,
+            "global": len(items) - tagged,
+            "tagged": tagged,
+        }

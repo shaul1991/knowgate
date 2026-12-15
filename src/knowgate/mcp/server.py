@@ -16,6 +16,7 @@ from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, 
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.memory_writer import PersonalMemoryWriter, SaveMemoryInput
+from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
 from knowgate.tasks.jira_client import JiraClientError
@@ -195,6 +196,7 @@ class KnowGateMCPAdapter:
         resolve_skills: Callable[[Principal, SkillContext], dict[str, Any]] | None = None,
         task_hub: TaskHubService | None = None,
         memory_writer: PersonalMemoryWriter | None = None,
+        rules_store: OperatingRulesStore | None = None,
         personal_workspaces: list[str] | None = None,
         allow_multi_workspace: bool = False,
         server_version: str | None = None,
@@ -211,6 +213,7 @@ class KnowGateMCPAdapter:
         self.resolve_skills = resolve_skills
         self.task_hub = task_hub
         self.memory_writer = memory_writer
+        self.rules_store = rules_store
         if resolve_skills is not None:
             self._tools_spec.append({
                 "name": "get_knowgate_skills",
@@ -281,6 +284,36 @@ class KnowGateMCPAdapter:
                     "Applies secret guard, optional Jev workspace/type classification, immediate RAG indexing, and optional GitHub SSoT write-through."
                 ),
                 "inputSchema": SaveMemoryInput.model_json_schema(),
+            })
+        if rules_store is not None:
+            self._tools_spec.append({
+                "name": "get_operating_rules",
+                "description": (
+                    "Read active operating rules managed in /status#rules. "
+                    "Always returns untagged global rules (always-on) plus any tag-scoped rules matching the caller's "
+                    "project, language, framework, or infrastructure tags (e.g. ['knowgate', 'python', 'postgres', 'docker'])."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Context tags for the current project, language, or infra stack (e.g. ['python', 'docker', 'knowgate'])",
+                        },
+                        "target": {
+                            "type": "string",
+                            "enum": ["all", "mcp", "sync", "ci", "status", "local"],
+                            "description": "Optional rule target filter (defaults to all applicable rules)",
+                        },
+                        "include_global": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Include untagged always-on global rules alongside tag-matched rules (default true)",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
             })
         self.tools_hash = hashlib.sha256(
             json.dumps(self._tools_spec, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -463,6 +496,32 @@ class KnowGateMCPAdapter:
                         principal,
                         caller_allowed_workspaces=effective_task_allowed_ws,
                     )
+                elif self.rules_store is not None and tool_name == "get_operating_rules":
+                    effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
+                    if effective_tenant != self.defaults.tenant_id:
+                        raise PermissionError("Operating rules access denied for this tenant")
+                    raw_tags = raw_args.get("tags")
+                    if raw_tags is not None and not isinstance(raw_tags, (list, str)):
+                        raise ValueError("tags must be a list of strings or comma-separated string")
+                    raw_target = raw_args.get("target")
+                    if raw_target is not None and not isinstance(raw_target, str):
+                        raise ValueError("target must be a string")
+                    inc_global = bool(raw_args.get("include_global", True))
+                    applied_tags = normalize_rule_tags(raw_tags)
+                    matched = self.rules_store.match_rules(
+                        effective_tenant,
+                        context_tags=applied_tags,
+                        target=raw_target,
+                        include_global=inc_global,
+                    )
+                    result = {
+                        "tenant_id": effective_tenant,
+                        "applied_tags": applied_tags,
+                        "total_matched": len(matched),
+                        "global_count": sum(1 for r in matched if r.get("matched_by") == "global"),
+                        "tag_matched_count": sum(1 for r in matched if r.get("matched_by") == "tags"),
+                        "rules": matched,
+                    }
                 elif self.memory_writer is not None and tool_name == "save_memory":
                     effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
                     if effective_tenant != self.defaults.tenant_id:

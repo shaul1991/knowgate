@@ -211,6 +211,12 @@ def create_app(
     else:
         repo = InMemoryKnowledgeRepository()
 
+    rules_store = (
+        PostgresOperatingRulesStore(repo)
+        if isinstance(repo, PostgresKnowledgeRepository)
+        else InMemoryOperatingRulesStore()
+    )
+
     embedder, reranker, chat_model = build_ai_ports(cfg)
 
     connector = MarkdownFileConnector()
@@ -236,6 +242,9 @@ def create_app(
         jev_classifier=jev_classifier,
         jev_profile=cfg.knowgate_jev_profile,
         personal_workspaces=personal_workspaces,
+        bracket_group_citations_fn=lambda tid: rules_store.is_rule_enabled(
+            tid, "quality-citation-abstention", default=True
+        ),
     )
 
     if cfg.knowgate_auto_seed and cfg.knowgate_storage_backend == "memory":
@@ -345,6 +354,11 @@ def create_app(
         resolve_skills=resolve_company_skills if skill_store is not None else None,
         task_hub=task_hub_svc,
         memory_writer=memory_writer_svc,
+        rules_store=(
+            rules_store
+            if (cfg.knowgate_status_page_enabled or cfg.knowgate_task_hub_enabled or cfg.knowgate_memory_write_enabled)
+            else None
+        ),
         personal_workspaces=personal_workspaces,
         allow_multi_workspace=(cfg.knowgate_jev_profile == "personal"),
         server_version=mcp_server_version,
@@ -480,11 +494,6 @@ def create_app(
         else InMemoryMcpActivityStore()
     )
     app.state.activity_store = activity_store
-    rules_store = (
-        PostgresOperatingRulesStore(repo)
-        if isinstance(repo, PostgresKnowledgeRepository)
-        else InMemoryOperatingRulesStore()
-    )
     app.state.rules_store = rules_store
     # initialize 때 전달된 clientInfo(name/version)를 후속 tools/call·tools/list 로그에 이어주기 위한 경량 TTL 캐시
     mcp_client_info_lock = threading.Lock()
@@ -1181,6 +1190,12 @@ def create_app(
         allowed_ws = _token_allowed_workspaces(authorization)
         if allowed_ws is not None and workspace_id not in allowed_ws:
             raise HTTPException(status_code=403, detail="Workspace access denied")
+        if not rules_store.is_rule_enabled(tenant_id, "ci-github-drift-signal", default=True):
+            return {
+                "affected_count": 0,
+                "affected_document_ids": [],
+                "drift_status": "disabled_by_rule",
+            }
         affected = knowledge_svc.handle_git_sync_signal(signal, tenant_id=tenant_id, workspace_id=workspace_id)
         return {
             "affected_count": len(affected),
