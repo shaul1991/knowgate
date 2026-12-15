@@ -5,7 +5,22 @@ from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _normalize_tags_list(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        tag = raw.strip().lstrip("#").lower()
+        if tag and tag not in seen:
+            seen.add(tag)
+            cleaned.append(tag)
+    return cleaned
 
 
 class KnowledgeTier(StrEnum):
@@ -70,6 +85,11 @@ class DocumentRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
+    @field_validator("tags")
+    @classmethod
+    def _norm_doc_tags(cls, v: list[str]) -> list[str]:
+        return _normalize_tags_list(v) or []
+
 
 class ChunkRecord(BaseModel):
     id: UUID = Field(default_factory=uuid4)
@@ -89,6 +109,11 @@ class ChunkRecord(BaseModel):
     scope_labels: dict[str, str] = Field(default_factory=dict)
     tags: list[str] = Field(default_factory=list)
     doc_status: DocumentStatus = DocumentStatus.ACTIVE
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_chunk_tags(cls, v: list[str]) -> list[str]:
+        return _normalize_tags_list(v) or []
 
 
 class SearchFilters(BaseModel):
@@ -209,6 +234,11 @@ class DocumentCreateRequest(BaseModel):
     linked_paths: list[str] = Field(default_factory=list)
     verified_commit_sha: str | None = None
 
+    @field_validator("tags")
+    @classmethod
+    def _norm_create_tags(cls, v: list[str]) -> list[str]:
+        return _normalize_tags_list(v) or []
+
 
 class DocumentPatchRequest(BaseModel):
     title: str | None = None
@@ -222,6 +252,11 @@ class DocumentPatchRequest(BaseModel):
     linked_repo: str | None = None
     linked_paths: list[str] | None = None
     drift_status: DriftStatus | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_patch_tags(cls, v: list[str] | None) -> list[str] | None:
+        return _normalize_tags_list(v)
 
 
 class FeedbackRequest(BaseModel):

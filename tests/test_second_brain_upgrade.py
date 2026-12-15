@@ -1120,3 +1120,15 @@ def test_memory_key_auto_pins_existing_workspace_type_preserves_tags_and_blocks_
     assert r2["archived_previous"] == 1
     assert "health" in r2["tags"] and "fever" in r2["tags"]
     assert svc.list_documents("personal", "main") == []
+
+    # 3) mode="create" + 동일 memory_key는 고유 경로를 만들어 서로 덮어쓰거나 충돌하지 않는다
+    c1 = writer.save_memory(p, SaveMemoryInput(title="리서치", content="AAA", workspace_id="main", memory_type="research", mode="create", memory_key="k"))
+    c2 = writer.save_memory(p, SaveMemoryInput(title="리서치", content="BBB", workspace_id="main", memory_type="research", mode="create", memory_key="k"))
+    assert c1["source_filename"] != c2["source_filename"]
+    assert len(svc.list_documents("personal", "main")) == 2
+
+    # 4) Atlassian API 토큰·JWT 패턴도 차단
+    with pytest.raises(ValueError, match="secret"):
+        writer.save_memory(p, SaveMemoryInput(title="jira", content="ATATT3xFfGF01234567890abcdef"))
+    with pytest.raises(ValueError, match="secret"):
+        writer.save_memory(p, SaveMemoryInput(title="jwt", content="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890"))

@@ -6,6 +6,7 @@ import logging
 import re
 from datetime import date, datetime, timezone
 from typing import Any, Literal, Protocol
+from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -195,14 +196,15 @@ def _canonical_path(memory_type: str, eff_date: date, title: str, memory_key: st
         if ".." in cleaned.split("/") or not _SAFE_KEY_RE.match(cleaned):
             raise ValueError("Invalid memory_key format")
         stem = cleaned[:-3] if cleaned.endswith(".md") else cleaned
+        if mode == "create":
+            stem = f"{stem}-{uuid4().hex[:8]}"
         if "/" in stem:
             return f"mcp/{stem}.md"
         return f"mcp/{memory_type}/{stem}.md"
 
     slug = _slugify(title)
     if mode == "create":
-        suffix = hashlib.sha256(f"{title}:{datetime.now(timezone.utc).isoformat()}".encode("utf-8")).hexdigest()[:8]
-        return f"mcp/{memory_type}/{eff_date.isoformat()}-{slug}-{suffix}.md"
+        return f"mcp/{memory_type}/{eff_date.isoformat()}-{slug}-{uuid4().hex[:8]}.md"
     if memory_type == "event_log":
         return f"mcp/{memory_type}/{eff_date.isoformat()}-{slug}.md"
     return f"mcp/{memory_type}/{slug}.md"

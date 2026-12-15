@@ -632,7 +632,7 @@ def test_second_brain_live_pg_search_rls_and_lossless_append(live: LiveEnv, db_k
                 content="PostgreSQL pg_trgm 하이브리드 검색 엔진 구축",
                 tier=KnowledgeTier.PERSONAL,
                 owner_id="shaul",
-                tags=["career", "postgres"],
+                tags=["Career", "Postgres"],
                 effective_date=date(2026, 12, 15),
                 workspace_id=ws_main,
                 tenant_id="personal",
@@ -669,7 +669,15 @@ def test_second_brain_live_pg_search_rls_and_lossless_append(live: LiveEnv, db_k
         single = repo.hybrid_search(owner, "맥시부펜", embedder.embed("맥시부펜"))
         assert all(h.document.workspace_id == ws_main for h in single)
 
-        # 3) 태그 + 기간 필터
+        # 3) 태그(대소문자 무관 정규화) + 기간 필터
+        filtered_upper = repo.hybrid_search(
+            owner,
+            "검색",
+            embedder.embed("검색"),
+            filters=SearchFilters(workspaces=[ws_main, ws_fam], tags=["Career"]),
+        )
+        assert len(filtered_upper) == 1 and filtered_upper[0].document.workspace_id == ws_main
+
         filtered = repo.hybrid_search(
             owner,
             "복용",
