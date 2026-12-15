@@ -208,6 +208,9 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     html_resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": valid1})
     assert html_resp.status_code == 200
     assert "KnowGate Personal Status" in html_resp.text
+    for tab_id in ('id="tab-overview"', 'id="tab-clients"', 'id="tab-activity"', 'id="tab-database"'):
+        assert tab_id in html_resp.text
+    assert 'role="tablist"' in html_resp.text
     assert html_resp.headers["cache-control"] == "no-store, max-age=0"
     assert html_resp.headers["x-frame-options"] == "DENY"
 

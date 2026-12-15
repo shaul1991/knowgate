@@ -8,6 +8,7 @@
     :root {
       --bg: #0b1020;
       --panel: #131a2e;
+      --panel-2: #18213a;
       --border: #232e4d;
       --text: #e6ecff;
       --muted: #8fa0c9;
@@ -15,111 +16,221 @@
       --warn: #f59e0b;
       --fail: #ef4444;
       --off: #64748b;
-      --accent: #60a5fa;
+      --accent: #3b82f6;
     }
     * { box-sizing: border-box; }
-    body {
+    html, body {
       margin: 0;
+      padding: 0;
+      overflow-x: hidden;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
       background: var(--bg);
       color: var(--text);
       line-height: 1.5;
     }
-    .wrap { max-width: 1080px; margin: 0 auto; padding: 28px 20px 60px; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 22px 18px 48px; }
     header {
       display: flex;
       flex-wrap: wrap;
       justify-content: space-between;
       align-items: center;
-      gap: 16px;
-      margin-bottom: 24px;
-      padding-bottom: 18px;
-      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      margin-bottom: 14px;
     }
-    h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
-    .sub { color: var(--muted); font-size: 13px; margin-top: 4px; }
-    .actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    button {
+    h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; word-break: break-word; }
+    .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button.action-btn {
       border: 1px solid var(--border);
       background: var(--panel);
       color: var(--text);
-      padding: 9px 14px;
+      padding: 8px 13px;
       border-radius: 8px;
       font-size: 13px;
       font-weight: 600;
       cursor: pointer;
+      white-space: nowrap;
     }
-    button.primary {
+    button.action-btn.primary {
       background: #2563eb;
       border-color: #3b82f6;
       color: #fff;
     }
-    button:disabled { opacity: 0.55; cursor: wait; }
+    button.action-btn:disabled { opacity: 0.55; cursor: wait; }
+
     .banner {
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 8px 14px;
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px 20px;
-      margin-bottom: 22px;
+      padding: 12px 16px;
+      margin-bottom: 14px;
     }
+    .banner-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
     .pill {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      padding: 4px 10px;
+      gap: 6px;
+      padding: 3px 9px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 700;
       text-transform: uppercase;
       letter-spacing: 0.04em;
+      white-space: nowrap;
     }
     .pill.ok { background: rgba(34, 197, 94, 0.16); color: #86efac; }
     .pill.configured { background: rgba(96, 165, 250, 0.16); color: #93c5fd; }
     .pill.warn, .pill.degraded { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
     .pill.fail, .pill.down { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
     .pill.off { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-    section { margin-bottom: 24px; }
-    h2 { font-size: 14px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.08em; margin: 0 0 12px; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    /* Sticky 4-tab bar */
+    .tabs-shell {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--bg);
+      padding: 6px 0 12px;
+      margin-bottom: 6px;
+    }
+    .tablist {
+      display: flex;
+      gap: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 5px;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .tablist::-webkit-scrollbar { display: none; }
+    .tab-btn {
+      flex: 1 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+    .tab-btn[aria-selected="true"] {
+      background: #1d2b53;
+      border-color: #355091;
+      color: #fff;
+    }
+    .tab-badge {
+      background: rgba(143, 160, 201, 0.18);
+      color: var(--text);
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .tab-btn[aria-selected="true"] .tab-badge {
+      background: rgba(59, 130, 246, 0.35);
+      color: #dbeafe;
+    }
+    .tab-panel[hidden] { display: none; }
+
+    section { margin-bottom: 18px; }
+    h2 {
+      font-size: 12.5px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin: 0 0 10px;
+    }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 14px;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
     }
     .card {
       background: var(--panel);
       border: 1px solid var(--border);
       border-radius: 12px;
-      padding: 16px;
+      padding: 14px 16px;
     }
-    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
-    .card-title { font-weight: 600; font-size: 15px; }
-    .meta { color: var(--muted); font-size: 12px; margin-top: 6px; word-break: break-word; }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .card-title { font-weight: 600; font-size: 14.5px; }
+    .meta { color: var(--muted); font-size: 12px; margin-top: 5px; word-break: break-word; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 12px; }
-    table { width: 100%; border-collapse: collapse; font-size: 13px; }
-    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
-    th { color: var(--muted); font-weight: 600; font-size: 12px; }
-    .chips { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin-top: 8px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      padding: 9px 10px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    td.nowrap { white-space: nowrap; }
+    td.summary-cell { min-width: 160px; max-width: 320px; word-break: break-word; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
     .chip {
       background: #1b2440;
       border: 1px solid var(--border);
       border-radius: 6px;
-      padding: 4px 9px;
-      font-size: 12px;
+      padding: 3px 8px;
+      font-size: 11.5px;
     }
     .error-box {
       background: rgba(239, 68, 68, 0.14);
       border: 1px solid rgba(239, 68, 68, 0.45);
       color: #fecaca;
-      padding: 12px 16px;
+      padding: 10px 14px;
       border-radius: 10px;
-      margin-bottom: 16px;
+      margin-bottom: 12px;
+      font-size: 13px;
       display: none;
+    }
+
+    @media (max-width: 640px) {
+      .wrap { padding: 14px 12px 36px; }
+      header { flex-direction: column; align-items: stretch; gap: 10px; }
+      h1 { font-size: 18px; }
+      .actions { display: grid; grid-template-columns: auto 1fr; width: 100%; }
+      button.action-btn { padding: 9px 10px; font-size: 12.5px; text-align: center; }
+      .banner { padding: 11px 12px; gap: 6px; }
+      .grid { grid-template-columns: 1fr; gap: 10px; }
+      .card { padding: 12px; }
+      .tab-btn { padding: 7px 10px; font-size: 12.5px; }
+      th, td { padding: 7px 8px; font-size: 12px; }
+      .mono { font-size: 11.5px; }
     }
   </style>
 </head>
@@ -131,157 +242,235 @@
         <div class="sub" id="viewer-line">Loading authenticated status...</div>
       </div>
       <div class="actions">
-        <button id="btn-passive" type="button">빠른 새로고침</button>
-        <button id="btn-live" class="primary" type="button">전체 라이브 점검 (Gemini · Jev · Jira)</button>
+        <button id="btn-passive" class="action-btn" type="button">새로고침</button>
+        <button id="btn-live" class="action-btn primary" type="button">전체 라이브 점검</button>
       </div>
     </header>
 
     <div id="error-box" class="error-box"></div>
 
     <div class="banner">
-      <div>
+      <div class="banner-left">
         <span id="overall-pill" class="pill configured"><span class="dot"></span><span id="overall-text">LOADING</span></span>
-        <span class="sub" id="checked-at" style="margin-left: 10px;"></span>
+        <span class="sub" id="checked-at" style="margin-top: 0;"></span>
       </div>
       <div class="mono" id="runtime-meta"></div>
     </div>
 
-    <section>
-      <h2>AI Pipeline Components</h2>
-      <div class="grid" id="ai-grid"></div>
-    </section>
-
-    <section>
-      <h2>Integrations &amp; Tools</h2>
-      <div class="grid" id="int-grid"></div>
-      <div class="card" style="margin-top: 14px;">
-        <div class="card-head">
-          <div class="card-title">Registered MCP Tools (<span id="mcp-count">0</span>)</div>
-          <div class="mono" id="trace-summary"></div>
-        </div>
-        <div class="chips" id="mcp-chips"></div>
+    <div class="tabs-shell">
+      <div class="tablist" role="tablist" aria-label="Status sections">
+        <button id="tab-overview" class="tab-btn" role="tab" type="button" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
+          개요
+        </button>
+        <button id="tab-clients" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-clients" data-tab="clients">
+          기기·세션 <span class="tab-badge" id="badge-clients">0</span>
+        </button>
+        <button id="tab-activity" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-activity" data-tab="activity">
+          호출 내역 <span class="tab-badge" id="badge-activity">0</span>
+        </button>
+        <button id="tab-database" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-database" data-tab="database">
+          DB·인덱스 <span class="tab-badge" id="badge-database">0</span>
+        </button>
       </div>
-    </section>
+    </div>
 
-    <section>
-      <h2>Connected Clients &amp; Devices (7d)</h2>
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title">MCP Clients (<span id="clients-count">0</span>)</div>
-          <div class="mono meta" style="margin-top: 0;">Header: X-KnowGate-Client</div>
-        </div>
-        <div style="overflow-x: auto; margin-top: 10px;">
-          <table>
-            <thead>
-              <tr>
-                <th>Client / Device</th>
-                <th>Tag</th>
-                <th>Client Info</th>
-                <th>24h / 7d</th>
-                <th>Err 24h</th>
-                <th>Last Tool</th>
-                <th>Last IP</th>
-                <th>Last Seen (UTC)</th>
-              </tr>
-            </thead>
-            <tbody id="clients-body"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+    <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+      <section>
+        <h2>AI Pipeline Components</h2>
+        <div class="grid" id="ai-grid"></div>
+      </section>
 
-    <section>
-      <h2>Task Hub Sessions &amp; Leases</h2>
-      <div class="card">
-        <div style="overflow-x: auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Ticket</th>
-                <th>Lease</th>
-                <th>Device</th>
-                <th>Agent</th>
-                <th>Lease Until / Updated (UTC)</th>
-                <th>Summary</th>
-              </tr>
-            </thead>
-            <tbody id="sessions-body"></tbody>
-          </table>
+      <section>
+        <h2>Integrations &amp; Tools</h2>
+        <div class="grid" id="int-grid"></div>
+        <div class="card" style="margin-top: 12px;">
+          <div class="card-head">
+            <div class="card-title">Registered MCP Tools (<span id="mcp-count">0</span>)</div>
+            <div class="mono" id="trace-summary"></div>
+          </div>
+          <div class="chips" id="mcp-chips"></div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
-    <section>
-      <h2>Recent MCP Activity (Last 20)</h2>
-      <div class="card">
-        <div style="overflow-x: auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Client / Device</th>
-                <th>Tool / Method</th>
-                <th>WS</th>
-                <th>Status</th>
-                <th>Latency</th>
-                <th>Summary</th>
-              </tr>
-            </thead>
-            <tbody id="events-body"></tbody>
-          </table>
+    <div id="panel-clients" class="tab-panel" role="tabpanel" aria-labelledby="tab-clients" hidden>
+      <section>
+        <h2>Connected Clients &amp; Devices (7d)</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">MCP Clients (<span id="clients-count">0</span>)</div>
+            <div class="mono meta" style="margin-top: 0;">Header: X-KnowGate-Client</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Client / Device</th>
+                  <th>Tag</th>
+                  <th>Client Info</th>
+                  <th>24h / 7d</th>
+                  <th>Err</th>
+                  <th>Last Tool</th>
+                  <th>Last IP</th>
+                  <th>Last Seen (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="clients-body"></tbody>
+            </table>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <section>
-      <h2>Recent RAG Queries (Last 10)</h2>
-      <div class="card">
-        <div style="overflow-x: auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Workspace</th>
-                <th>Result</th>
-                <th>Latency</th>
-                <th>Query Preview</th>
-              </tr>
-            </thead>
-            <tbody id="queries-body"></tbody>
-          </table>
+      <section>
+        <h2>Task Hub Sessions &amp; Leases</h2>
+        <div class="card">
+          <div class="table-wrap" style="margin-top: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Ticket</th>
+                  <th>Lease</th>
+                  <th>Device</th>
+                  <th>Agent</th>
+                  <th>Lease / Updated (UTC)</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="sessions-body"></tbody>
+            </table>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
 
-    <section>
-      <h2>PostgreSQL &amp; Search Indexes</h2>
-      <div class="card">
-        <div class="card-head">
-          <div class="card-title" id="db-title">Database</div>
-          <span id="db-pill" class="pill configured"><span class="dot"></span><span id="db-status">-</span></span>
+    <div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <section>
+        <h2>Recent MCP Activity (Last 20)</h2>
+        <div class="card">
+          <div class="table-wrap" style="margin-top: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Client / Device</th>
+                  <th>Tool / Method</th>
+                  <th>WS</th>
+                  <th>Status</th>
+                  <th>Latency</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="events-body"></tbody>
+            </table>
+          </div>
         </div>
-        <div class="meta mono" id="db-meta"></div>
-        <div style="overflow-x: auto; margin-top: 14px;">
-          <table>
-            <thead>
-              <tr>
-                <th>Workspace</th>
-                <th>Active Docs</th>
-                <th>Active Chunks</th>
-                <th>Tagged</th>
-                <th>Dated</th>
-                <th>Archived</th>
-                <th>Last Updated (UTC)</th>
-              </tr>
-            </thead>
-            <tbody id="ws-body"></tbody>
-          </table>
+      </section>
+
+      <section>
+        <h2>Recent RAG Queries (Last 10)</h2>
+        <div class="card">
+          <div class="table-wrap" style="margin-top: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Workspace</th>
+                  <th>Result</th>
+                  <th>Latency</th>
+                  <th>Query Preview</th>
+                </tr>
+              </thead>
+              <tbody id="queries-body"></tbody>
+            </table>
+          </div>
         </div>
-      </div>
-    </section>
+      </section>
+    </div>
+
+    <div id="panel-database" class="tab-panel" role="tabpanel" aria-labelledby="tab-database" hidden>
+      <section>
+        <h2>PostgreSQL &amp; Search Indexes</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" id="db-title">Database</div>
+            <span id="db-pill" class="pill configured"><span class="dot"></span><span id="db-status">-</span></span>
+          </div>
+          <div class="meta mono" id="db-meta"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Workspace</th>
+                  <th>Active</th>
+                  <th>Chunks</th>
+                  <th>Tagged</th>
+                  <th>Dated</th>
+                  <th>Archived</th>
+                  <th>Last Updated (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="ws-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
   </div>
 
   <script>
+    const TAB_IDS = ["overview", "clients", "activity", "database"];
+
+    function activateTab(tabName, updateHash) {
+      const target = TAB_IDS.includes(tabName) ? tabName : "overview";
+      for (const id of TAB_IDS) {
+        const btn = document.getElementById("tab-" + id);
+        const panel = document.getElementById("panel-" + id);
+        const active = id === target;
+        if (btn) {
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+          btn.tabIndex = active ? 0 : -1;
+        }
+        if (panel) {
+          panel.hidden = !active;
+        }
+      }
+      if (updateHash) {
+        try {
+          history.replaceState(null, "", "#" + target);
+        } catch (_e) {
+          window.location.hash = target;
+        }
+      }
+    }
+
+    function initTabs() {
+      const buttons = TAB_IDS.map((id) => document.getElementById("tab-" + id)).filter(Boolean);
+      for (const btn of buttons) {
+        btn.addEventListener("click", () => activateTab(btn.dataset.tab, true));
+        btn.addEventListener("keydown", (e) => {
+          const idx = TAB_IDS.indexOf(btn.dataset.tab);
+          if (idx < 0) return;
+          let next = null;
+          if (e.key === "ArrowRight") next = TAB_IDS[(idx + 1) % TAB_IDS.length];
+          else if (e.key === "ArrowLeft") next = TAB_IDS[(idx - 1 + TAB_IDS.length) % TAB_IDS.length];
+          else if (e.key === "Home") next = TAB_IDS[0];
+          else if (e.key === "End") next = TAB_IDS[TAB_IDS.length - 1];
+          if (next) {
+            e.preventDefault();
+            activateTab(next, true);
+            const nextBtn = document.getElementById("tab-" + next);
+            if (nextBtn) nextBtn.focus();
+          }
+        });
+      }
+      window.addEventListener("hashchange", () => {
+        const hashTab = (window.location.hash || "").replace(/^#/, "");
+        activateTab(hashTab, false);
+      });
+      const initial = (window.location.hash || "").replace(/^#/, "");
+      activateTab(initial || "overview", false);
+    }
+
     function makePill(status) {
       const span = document.createElement("span");
       span.className = "pill " + (status || "off");
@@ -333,6 +522,21 @@
       }
     }
 
+    function renderEmptyRow(bodyEl, cols, msg) {
+      const row = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = cols;
+      td.className = "meta";
+      td.textContent = msg;
+      row.appendChild(td);
+      bodyEl.appendChild(row);
+    }
+
+    function shortTs(iso) {
+      if (!iso) return "-";
+      return String(iso).replace("T", " ").replace(/\.\d+\+00:00$/, "Z").replace("+00:00", "Z");
+    }
+
     async function loadStatus(live) {
       const btnP = document.getElementById("btn-passive");
       const btnL = document.getElementById("btn-live");
@@ -359,12 +563,11 @@
         overallPill.className = "pill " + data.overall;
         document.getElementById("overall-text").textContent = data.overall.toUpperCase();
         document.getElementById("checked-at").textContent =
-          "Checked " + data.checked_at + " (" + data.check_duration_ms + " ms" + (data.cached ? ", cached" : "") + ")";
+          shortTs(data.checked_at) + " (" + data.check_duration_ms + " ms" + (data.cached ? ", cached" : "") + ")";
 
         const rt = data.runtime || {};
         document.getElementById("runtime-meta").textContent =
           "commit=" + (rt.deployed_commit || "-") +
-          " · tenant=" + (rt.tenant_id || "-") +
           " · jev=" + (rt.jev_profile || "-") +
           " · rerank=" + (rt.rerank_provider || "-");
 
@@ -401,46 +604,37 @@
           ((db.indexes || []).length ? " · indexes=" + db.indexes.length : "") +
           (db.error ? " · error=" + db.error : "");
 
+        const workspaces = db.workspaces || [];
+        document.getElementById("badge-database").textContent = String(workspaces.length);
         const tbody = document.getElementById("ws-body");
         tbody.textContent = "";
-        for (const w of (db.workspaces || [])) {
-          const row = document.createElement("tr");
-          for (const val of [
-            w.workspace_id,
-            String(w.active_docs),
-            String(w.active_chunks),
-            String(w.tagged_docs),
-            String(w.dated_docs),
-            String(w.archived_docs),
-            w.last_updated_at || "-",
-          ]) {
-            const td = document.createElement("td");
-            td.className = "mono";
-            td.textContent = val;
-            row.appendChild(td);
+        if (!workspaces.length) {
+          renderEmptyRow(tbody, 7, "등록된 워크스페이스가 없습니다.");
+        } else {
+          for (const w of workspaces) {
+            const row = document.createElement("tr");
+            for (const val of [
+              w.workspace_id,
+              String(w.active_docs),
+              String(w.active_chunks),
+              String(w.tagged_docs),
+              String(w.dated_docs),
+              String(w.archived_docs),
+              shortTs(w.last_updated_at),
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono nowrap";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            tbody.appendChild(row);
           }
-          tbody.appendChild(row);
         }
 
         const act = data.activity || {};
-
-        function renderEmptyRow(bodyEl, cols, msg) {
-          const row = document.createElement("tr");
-          const td = document.createElement("td");
-          td.colSpan = cols;
-          td.className = "meta";
-          td.textContent = msg;
-          row.appendChild(td);
-          bodyEl.appendChild(row);
-        }
-
-        function shortTs(iso) {
-          if (!iso) return "-";
-          return String(iso).replace("T", " ").replace(/\.\d+\+00:00$/, "Z").replace("+00:00", "Z");
-        }
-
         const clients = act.clients_7d || [];
         document.getElementById("clients-count").textContent = String(clients.length);
+        document.getElementById("badge-clients").textContent = String(clients.length);
         const cBody = document.getElementById("clients-body");
         cBody.textContent = "";
         if (!clients.length) {
@@ -449,7 +643,7 @@
           for (const c of clients) {
             const row = document.createElement("tr");
             const tdId = document.createElement("td");
-            tdId.className = "mono";
+            tdId.className = "mono nowrap";
             tdId.textContent = c.client_id || "-";
             row.appendChild(tdId);
 
@@ -466,7 +660,7 @@
               shortTs(c.last_seen_at),
             ]) {
               const td = document.createElement("td");
-              td.className = "mono";
+              td.className = "mono nowrap";
               td.textContent = val;
               row.appendChild(td);
             }
@@ -483,7 +677,7 @@
           for (const s of sessions) {
             const row = document.createElement("tr");
             const tdKey = document.createElement("td");
-            tdKey.className = "mono";
+            tdKey.className = "mono nowrap";
             tdKey.textContent = s.task_key || "-";
             row.appendChild(tdKey);
 
@@ -495,18 +689,22 @@
               s.device || "-",
               s.agent || "-",
               shortTs(s.active_lease ? s.lease_until : s.updated_at),
-              s.summary_preview || "-",
             ]) {
               const td = document.createElement("td");
-              td.className = val === (s.summary_preview || "-") ? "" : "mono";
+              td.className = "mono nowrap";
               td.textContent = val;
               row.appendChild(td);
             }
+            const tdSum = document.createElement("td");
+            tdSum.className = "summary-cell";
+            tdSum.textContent = s.summary_preview || "-";
+            row.appendChild(tdSum);
             sBody.appendChild(row);
           }
         }
 
         const events = act.recent_events || [];
+        document.getElementById("badge-activity").textContent = String(events.length);
         const eBody = document.getElementById("events-body");
         eBody.textContent = "";
         if (!events.length) {
@@ -521,7 +719,7 @@
               ev.workspace_id || "-",
             ]) {
               const td = document.createElement("td");
-              td.className = "mono";
+              td.className = "mono nowrap";
               td.textContent = val;
               row.appendChild(td);
             }
@@ -530,11 +728,12 @@
             row.appendChild(tdSt);
 
             const tdLat = document.createElement("td");
-            tdLat.className = "mono";
+            tdLat.className = "mono nowrap";
             tdLat.textContent = ev.latency_ms != null ? ev.latency_ms + "ms" : "-";
             row.appendChild(tdLat);
 
             const tdSum = document.createElement("td");
+            tdSum.className = "summary-cell";
             tdSum.textContent = ev.summary || "-";
             row.appendChild(tdSum);
             eBody.appendChild(row);
@@ -550,12 +749,12 @@
           for (const q of queries) {
             const row = document.createElement("tr");
             const tdTs = document.createElement("td");
-            tdTs.className = "mono";
+            tdTs.className = "mono nowrap";
             tdTs.textContent = shortTs(q.created_at);
             row.appendChild(tdTs);
 
             const tdWs = document.createElement("td");
-            tdWs.className = "mono";
+            tdWs.className = "mono nowrap";
             tdWs.textContent = q.workspace_id || "-";
             row.appendChild(tdWs);
 
@@ -564,11 +763,12 @@
             row.appendChild(tdRes);
 
             const tdLat = document.createElement("td");
-            tdLat.className = "mono";
+            tdLat.className = "mono nowrap";
             tdLat.textContent = q.total_ms != null ? q.total_ms + "ms" : "-";
             row.appendChild(tdLat);
 
             const tdPrev = document.createElement("td");
+            tdPrev.className = "summary-cell";
             tdPrev.textContent = q.query_preview || "-";
             row.appendChild(tdPrev);
             qBody.appendChild(row);
@@ -583,6 +783,7 @@
       }
     }
 
+    initTabs();
     document.getElementById("btn-passive").addEventListener("click", () => loadStatus(false));
     document.getElementById("btn-live").addEventListener("click", () => loadStatus(true));
     loadStatus(false);
