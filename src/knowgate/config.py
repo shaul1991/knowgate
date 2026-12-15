@@ -124,6 +124,14 @@ class Settings(BaseSettings):
     knowgate_smtp_from_name: str = "KnowGate"
     knowgate_smtp_timeout: float = Field(default=20.0, gt=0, le=120)
 
+    # Personal Task Hub (Jira Cloud REST v3 백엔드, 기본 꺼짐: 회사 인스턴스에 노출되지 않음)
+    knowgate_task_hub_enabled: bool = False
+    knowgate_jira_base_url: str = ""
+    knowgate_jira_email: str = ""
+    knowgate_jira_api_token: SecretStr = SecretStr("")
+    knowgate_jira_default_project: str = "HUB"
+    knowgate_jira_timeout: float = Field(default=15.0, gt=0, le=60)
+
     @field_validator(
         "knowgate_authz_mode", "knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", "knowgate_storage_backend", mode="before"
     )

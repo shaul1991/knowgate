@@ -52,6 +52,12 @@ from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
 from knowgate.skills.store import CompanySkillStore
+from knowgate.tasks import (
+    InMemoryTaskStateStore,
+    JiraClient,
+    PostgresTaskStateStore,
+    TaskHubService,
+)
 
 
 class AskRequest(BaseModel):
@@ -151,6 +157,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     email_auth: EmailAuthService | None = None,
+    task_hub: TaskHubService | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -236,12 +243,39 @@ def create_app(
             raise PermissionError("Company authentication required")
         return skill_store.published(Reviewer(principal.tenant_id, email, False, ()), context)
 
+    task_hub_svc: TaskHubService | None = task_hub
+    if task_hub_svc is None and cfg.knowgate_task_hub_enabled:
+        jira_token = cfg.knowgate_jira_api_token.get_secret_value()
+        if not cfg.knowgate_jira_base_url.strip() or not cfg.knowgate_jira_email.strip() or not jira_token.strip():
+            raise RuntimeError(
+                "Task Hub 활성화 시 KNOWGATE_JIRA_BASE_URL, KNOWGATE_JIRA_EMAIL, KNOWGATE_JIRA_API_TOKEN이 필요합니다."
+            )
+        jira_client = JiraClient(
+            base_url=cfg.knowgate_jira_base_url,
+            email=cfg.knowgate_jira_email,
+            api_token=jira_token,
+            timeout=cfg.knowgate_jira_timeout,
+        )
+        task_state_store = (
+            PostgresTaskStateStore(repo)
+            if isinstance(repo, PostgresKnowledgeRepository)
+            else InMemoryTaskStateStore()
+        )
+        task_hub_svc = TaskHubService(
+            tracker=jira_client,
+            state_store=task_state_store,
+            ask_service=ask_svc,
+            default_project=cfg.knowgate_jira_default_project,
+            allowed_tenant=default_tenant,
+        )
+
     mcp_adapter = KnowGateMCPAdapter(
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
         defaults=identity_defaults,
         capture_answer=record_mcp_response if evaluation_store is not None else None,
         resolve_skills=resolve_company_skills if skill_store is not None else None,
+        task_hub=task_hub_svc,
     )
 
     # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)

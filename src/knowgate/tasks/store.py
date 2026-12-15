@@ -1,0 +1,390 @@
+from __future__ import annotations
+
+import json
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from typing import Any, Protocol
+
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.tasks.models import TaskState
+
+
+class TaskClaimConflict(ValueError):
+    """Raised when a task is already actively leased by another device/agent."""
+
+
+class TaskStateStore(Protocol):
+    def get_state(self, tenant_id: str, task_key: str) -> TaskState | None: ...
+
+    def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]: ...
+
+    def claim(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        device: str,
+        agent: str,
+        user_id: str,
+        lease_minutes: int,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> TaskState: ...
+
+    def handoff(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        summary: str,
+        next_step: str,
+        git_ref: str | None = None,
+        artifacts: list[str] | None = None,
+        blocked_reason: str | None = None,
+        now: datetime | None = None,
+    ) -> TaskState: ...
+
+    def complete(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        summary: str,
+        artifacts: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> TaskState: ...
+
+
+def _utc_now(now: datetime | None = None) -> datetime:
+    if now is None:
+        return datetime.now(timezone.utc)
+    return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+
+
+class InMemoryTaskStateStore:
+    """Thread-safe in-memory store for local/memory backend and unit tests."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._rows: dict[tuple[str, str], TaskState] = {}
+
+    def get_state(self, tenant_id: str, task_key: str) -> TaskState | None:
+        with self._lock:
+            row = self._rows.get((tenant_id, task_key))
+            return row.model_copy(deep=True) if row else None
+
+    def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]:
+        with self._lock:
+            return {
+                k: self._rows[(tenant_id, k)].model_copy(deep=True)
+                for k in task_keys
+                if (tenant_id, k) in self._rows
+            }
+
+    def claim(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        device: str,
+        agent: str,
+        user_id: str,
+        lease_minutes: int,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> TaskState:
+        ts = _utc_now(now)
+        lease_until = ts + timedelta(minutes=lease_minutes)
+        with self._lock:
+            existing = self._rows.get((tenant_id, task_key))
+            if (
+                existing is not None
+                and not force
+                and existing.lease_until is not None
+                and existing.lease_until > ts
+                and (existing.claimed_by_device != device or existing.claimed_by_agent != agent)
+            ):
+                raise TaskClaimConflict(
+                    f"{task_key} is already claimed by {existing.claimed_by_device}/{existing.claimed_by_agent} "
+                    f"until {existing.lease_until.isoformat()}"
+                )
+            updated = TaskState(
+                task_key=task_key,
+                claimed_by_device=device,
+                claimed_by_agent=agent,
+                claimed_by_user=user_id,
+                lease_until=lease_until,
+                handoff_summary=existing.handoff_summary if existing else None,
+                next_step=existing.next_step if existing else None,
+                git_ref=existing.git_ref if existing else None,
+                artifacts=list(existing.artifacts) if existing else [],
+                blocked_reason=existing.blocked_reason if existing else None,
+                updated_at=ts,
+            )
+            self._rows[(tenant_id, task_key)] = updated
+            return updated.model_copy(deep=True)
+
+    def handoff(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        summary: str,
+        next_step: str,
+        git_ref: str | None = None,
+        artifacts: list[str] | None = None,
+        blocked_reason: str | None = None,
+        now: datetime | None = None,
+    ) -> TaskState:
+        ts = _utc_now(now)
+        with self._lock:
+            updated = TaskState(
+                task_key=task_key,
+                claimed_by_device=None,
+                claimed_by_agent=None,
+                claimed_by_user=None,
+                lease_until=None,
+                handoff_summary=summary,
+                next_step=next_step,
+                git_ref=git_ref,
+                artifacts=list(artifacts or []),
+                blocked_reason=blocked_reason,
+                updated_at=ts,
+            )
+            self._rows[(tenant_id, task_key)] = updated
+            return updated.model_copy(deep=True)
+
+    def complete(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        summary: str,
+        artifacts: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> TaskState:
+        ts = _utc_now(now)
+        with self._lock:
+            updated = TaskState(
+                task_key=task_key,
+                claimed_by_device=None,
+                claimed_by_agent=None,
+                claimed_by_user=None,
+                lease_until=None,
+                handoff_summary=summary,
+                next_step=None,
+                git_ref=None,
+                artifacts=list(artifacts or []),
+                blocked_reason=None,
+                updated_at=ts,
+            )
+            self._rows[(tenant_id, task_key)] = updated
+            return updated.model_copy(deep=True)
+
+
+class PostgresTaskStateStore:
+    """Tenant-isolated PostgreSQL store for task leases and handoff snapshots."""
+
+    def __init__(self, repo: PostgresKnowledgeRepository) -> None:
+        self.repo = repo
+
+    @contextmanager
+    def _cursor(self, tenant_id: str) -> Iterator[Any]:
+        with self.repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            yield cur
+
+    @staticmethod
+    def _row_to_state(row: dict[str, Any]) -> TaskState:
+        raw_artifacts = row.get("artifacts")
+        if isinstance(raw_artifacts, str):
+            artifacts = json.loads(raw_artifacts)
+        elif isinstance(raw_artifacts, list):
+            artifacts = [str(a) for a in raw_artifacts]
+        else:
+            artifacts = []
+        return TaskState(
+            task_key=str(row["task_key"]),
+            claimed_by_device=row.get("claimed_by_device"),
+            claimed_by_agent=row.get("claimed_by_agent"),
+            claimed_by_user=row.get("claimed_by_user"),
+            lease_until=row.get("lease_until"),
+            handoff_summary=row.get("handoff_summary"),
+            next_step=row.get("next_step"),
+            git_ref=row.get("git_ref"),
+            artifacts=artifacts,
+            blocked_reason=row.get("blocked_reason"),
+            updated_at=row.get("updated_at"),
+        )
+
+    def get_state(self, tenant_id: str, task_key: str) -> TaskState | None:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                       lease_until, handoff_summary, next_step, git_ref, artifacts,
+                       blocked_reason, updated_at
+                FROM public.task_hub_state
+                WHERE tenant_id = %s AND task_key = %s
+                """,
+                (tenant_id, task_key),
+            )
+            row = cur.fetchone()
+            return self._row_to_state(row) if row else None
+
+    def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]:
+        if not task_keys:
+            return {}
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                       lease_until, handoff_summary, next_step, git_ref, artifacts,
+                       blocked_reason, updated_at
+                FROM public.task_hub_state
+                WHERE tenant_id = %s AND task_key = ANY(%s)
+                """,
+                (tenant_id, task_keys),
+            )
+            return {str(r["task_key"]): self._row_to_state(r) for r in cur.fetchall()}
+
+    def claim(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        device: str,
+        agent: str,
+        user_id: str,
+        lease_minutes: int,
+        force: bool = False,
+        now: datetime | None = None,
+    ) -> TaskState:
+        ts = _utc_now(now)
+        lease_until = ts + timedelta(minutes=lease_minutes)
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """
+                INSERT INTO public.task_hub_state (
+                    tenant_id, task_key, claimed_by_device, claimed_by_agent,
+                    claimed_by_user, lease_until, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, task_key) DO UPDATE SET
+                    claimed_by_device = EXCLUDED.claimed_by_device,
+                    claimed_by_agent = EXCLUDED.claimed_by_agent,
+                    claimed_by_user = EXCLUDED.claimed_by_user,
+                    lease_until = EXCLUDED.lease_until,
+                    updated_at = EXCLUDED.updated_at
+                WHERE %s
+                   OR public.task_hub_state.lease_until IS NULL
+                   OR public.task_hub_state.lease_until <= %s
+                   OR (
+                       public.task_hub_state.claimed_by_device = EXCLUDED.claimed_by_device
+                       AND public.task_hub_state.claimed_by_agent = EXCLUDED.claimed_by_agent
+                   )
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                          lease_until, handoff_summary, next_step, git_ref, artifacts,
+                          blocked_reason, updated_at
+                """,
+                (tenant_id, task_key, device, agent, user_id, lease_until, ts, force, ts),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    """
+                    SELECT claimed_by_device, claimed_by_agent, lease_until
+                    FROM public.task_hub_state
+                    WHERE tenant_id = %s AND task_key = %s
+                    """,
+                    (tenant_id, task_key),
+                )
+                holder = cur.fetchone() or {}
+                raise TaskClaimConflict(
+                    f"{task_key} is already claimed by {holder.get('claimed_by_device')}/{holder.get('claimed_by_agent')} "
+                    f"until {holder.get('lease_until')}"
+                )
+            return self._row_to_state(row)
+
+    def handoff(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        summary: str,
+        next_step: str,
+        git_ref: str | None = None,
+        artifacts: list[str] | None = None,
+        blocked_reason: str | None = None,
+        now: datetime | None = None,
+    ) -> TaskState:
+        ts = _utc_now(now)
+        artifacts_json = json.dumps(list(artifacts or []), ensure_ascii=False)
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """
+                INSERT INTO public.task_hub_state (
+                    tenant_id, task_key, claimed_by_device, claimed_by_agent,
+                    claimed_by_user, lease_until, handoff_summary, next_step,
+                    git_ref, artifacts, blocked_reason, updated_at
+                )
+                VALUES (%s, %s, NULL, NULL, NULL, NULL, %s, %s, %s, %s::jsonb, %s, %s)
+                ON CONFLICT (tenant_id, task_key) DO UPDATE SET
+                    claimed_by_device = NULL,
+                    claimed_by_agent = NULL,
+                    claimed_by_user = NULL,
+                    lease_until = NULL,
+                    handoff_summary = EXCLUDED.handoff_summary,
+                    next_step = EXCLUDED.next_step,
+                    git_ref = EXCLUDED.git_ref,
+                    artifacts = EXCLUDED.artifacts,
+                    blocked_reason = EXCLUDED.blocked_reason,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                          lease_until, handoff_summary, next_step, git_ref, artifacts,
+                          blocked_reason, updated_at
+                """,
+                (tenant_id, task_key, summary, next_step, git_ref, artifacts_json, blocked_reason, ts),
+            )
+            return self._row_to_state(cur.fetchone())
+
+    def complete(
+        self,
+        *,
+        tenant_id: str,
+        task_key: str,
+        summary: str,
+        artifacts: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> TaskState:
+        ts = _utc_now(now)
+        artifacts_json = json.dumps(list(artifacts or []), ensure_ascii=False)
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """
+                INSERT INTO public.task_hub_state (
+                    tenant_id, task_key, claimed_by_device, claimed_by_agent,
+                    claimed_by_user, lease_until, handoff_summary, next_step,
+                    git_ref, artifacts, blocked_reason, updated_at
+                )
+                VALUES (%s, %s, NULL, NULL, NULL, NULL, %s, NULL, NULL, %s::jsonb, NULL, %s)
+                ON CONFLICT (tenant_id, task_key) DO UPDATE SET
+                    claimed_by_device = NULL,
+                    claimed_by_agent = NULL,
+                    claimed_by_user = NULL,
+                    lease_until = NULL,
+                    handoff_summary = EXCLUDED.handoff_summary,
+                    next_step = NULL,
+                    git_ref = NULL,
+                    artifacts = EXCLUDED.artifacts,
+                    blocked_reason = NULL,
+                    updated_at = EXCLUDED.updated_at
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                          lease_until, handoff_summary, next_step, git_ref, artifacts,
+                          blocked_reason, updated_at
+                """,
+                (tenant_id, task_key, summary, artifacts_json, ts),
+            )
+            return self._row_to_state(cur.fetchone())
