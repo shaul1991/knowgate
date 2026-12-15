@@ -239,7 +239,14 @@ def test_korean_ngram_reranker_semantic_preservation_recency_and_expiry() -> Non
         "아이 열날 때 약 먹이는 간격",
         [RetrievedChunk(chunk=sem_chunk, document=sem_doc, dense_score=0.75)],
     )
-    assert sem_ranked[0].rerank_score >= 0.50
+    assert sem_ranked[0].rerank_score >= 0.35
+
+    # 반대로 비관련 문서의 중간 코사인(0.55, 어휘/n-gram 겹침 0)은 rerank_threshold(0.28)를 넘지 않아 기권 게이트를 보존한다
+    unrelated_ranked = reranker.rerank(
+        "전혀 무관한 질문",
+        [RetrievedChunk(chunk=sem_chunk, document=sem_doc, dense_score=0.55)],
+    )
+    assert unrelated_ranked[0].rerank_score < 0.28
 
 
 def test_gemini_reranker_blends_scores_and_falls_back_safely() -> None:
@@ -264,9 +271,13 @@ def test_gemini_reranker_blends_scores_and_falls_back_safely() -> None:
             }
 
     reranker = GeminiRerankerAdapter(api_key="test-key", model="gemini-3.8-flash")
-    with patch("httpx.Client.post", return_value=_FakeResp()):
+    with patch("httpx.Client.post", return_value=_FakeResp()) as mock_post:
         ranked = reranker.rerank("질문", cands)
     assert ranked[0].document.id == doc2.id
+    # API 키는 URL 쿼리가 아닌 x-goog-api-key 헤더로만 전송한다
+    call_kwargs = mock_post.call_args.kwargs
+    assert call_kwargs.get("headers", {}).get("x-goog-api-key") == "test-key"
+    assert "params" not in call_kwargs or "key" not in (call_kwargs.get("params") or {})
 
     # 네트워크 예외 시 로컬 하이브리드 리랭커로 안전 폴백
     with patch("httpx.Client.post", side_effect=RuntimeError("network down")):
@@ -541,11 +552,31 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
     )
     principal = Principal(user_id="shaul1991", roles=["owner"], tenant_id="personal", workspace_id="main")
 
-    # 1) 시크릿 패턴은 Fail-Closed 차단
+    # 1) 시크릿 패턴은 title/content/tags/source_agent/memory_key 전 필드에서 Fail-Closed 차단
     with pytest.raises(ValueError, match="secret"):
         writer.save_memory(
             principal,
             SaveMemoryInput(title="키 메모", content="API KEY is sk-1234567890abcdef1234567890"),
+        )
+    with pytest.raises(ValueError, match="secret"):
+        writer.save_memory(
+            principal,
+            SaveMemoryInput(title="PAT", content="token github_pat_1234567890abcdef1234"),
+        )
+    with pytest.raises(ValueError, match="secret"):
+        writer.save_memory(
+            principal,
+            SaveMemoryInput(title="태그 유출", content="정상 본문", tags=["ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]),
+        )
+    with pytest.raises(ValueError, match="secret"):
+        writer.save_memory(
+            principal,
+            SaveMemoryInput(title="에이전트 유출", content="정상 본문", source_agent="ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+    with pytest.raises(ValueError, match="secret"):
+        writer.save_memory(
+            principal,
+            SaveMemoryInput(title="키 필드 유출", content="정상 본문", memory_key="ghp_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
         )
 
     # 2) 정상 저장 + Jev 자동 라우팅(family/event_log) + GitHub sink write-through + 즉시 RAG 검색 가능

@@ -271,8 +271,15 @@ class PersonalMemoryWriter:
         *,
         scoped_workspaces: list[str] | None = None,
     ) -> dict[str, Any]:
-        # 1. Fail-Closed 비밀값 차단 (DB·Jev·GitHub 어디에도 시크릿이 나가지 않도록 선차단)
-        if _contains_secret(params.title) or _contains_secret(params.content):
+        # 1. Fail-Closed 비밀값 차단 (title·content·tags·memory_key·source_agent 전 필드 선차단)
+        fields_to_scan = [
+            params.title,
+            params.content,
+            params.memory_key or "",
+            params.source_agent,
+            *params.tags,
+        ]
+        if any(_contains_secret(f) for f in fields_to_scan if f):
             raise ValueError("Refused to store memory: suspected secret/credential pattern detected")
 
         effective_allowed = self._authorize(principal, params.workspace_id, scoped_workspaces)

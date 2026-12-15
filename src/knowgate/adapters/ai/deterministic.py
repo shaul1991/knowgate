@@ -117,10 +117,11 @@ class DeterministicRerankerAdapter:
                 elif 30 < age_days <= 180:
                     recency_bonus = 0.02
 
-            # 기본 융합: 어휘·한국어 n-gram 결합 + 실제 의미 임베딩(dense >= 0.50)일 때 의미 유사도 보존
+            # 기본 융합: 어휘·한국어 n-gram 결합 + 고신뢰 의미 임베딩(dense >= 0.68)일 때 의미 유사도 보존
+            # (비관련 문서의 중간 코사인 0.50~0.58이 rerank_threshold를 넘어 DENIED_ACL·기권 게이트를 뚫지 않도록 보정)
             base_score = lex_signal * 0.58 + item.dense_score * 0.34
-            if item.dense_score >= 0.50:
-                semantic_score = item.dense_score * 0.72 + ngram_overlap * 0.16
+            if item.dense_score >= 0.68 or (item.dense_score >= 0.58 and ngram_overlap >= 0.15):
+                semantic_score = max(0.0, (item.dense_score - 0.35) * 0.90) + ngram_overlap * 0.20
                 base_score = max(base_score, semantic_score)
 
             score = min(

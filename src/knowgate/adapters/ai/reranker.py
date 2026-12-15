@@ -74,7 +74,11 @@ class GeminiRerankerAdapter:
 
         try:
             with httpx.Client(timeout=self.timeout) as client:
-                resp = client.post(url, params={"key": self.api_key}, json=body)
+                resp = client.post(
+                    url,
+                    headers={"x-goog-api-key": self.api_key},
+                    json=body,
+                )
                 resp.raise_for_status()
                 data = resp.json()
             text = data["candidates"][0]["content"]["parts"][0]["text"]
