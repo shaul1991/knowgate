@@ -350,11 +350,22 @@ class KnowGateMCPAdapter:
                     "handoff_task",
                     "complete_task",
                 ):
-                    task_roles = caller_roles if caller_roles is not None else self.defaults.roles
+                    effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
+                    if effective_tenant != self.defaults.tenant_id:
+                        raise PermissionError("Task Hub access denied for this tenant")
+                    if caller_membership is not None:
+                        task_roles_list: list[str] = []
+                        if tool_name == "get_task_context" and raw_args.get("include_knowledge", True):
+                            ws = raw_args.get("workspace_id") or self.defaults.workspace_id
+                            if not isinstance(ws, str):
+                                raise ValueError("workspace_id must be a string")
+                            task_roles_list = require_workspace(caller_membership, ws)
+                    else:
+                        task_roles_list = list(caller_roles if caller_roles is not None else self.defaults.roles)
                     principal = Principal(
                         user_id=caller_user if caller_user is not None else self.defaults.user_id,
-                        roles=[] if caller_membership is not None else list(task_roles),
-                        tenant_id=caller_tenant if caller_tenant is not None else self.defaults.tenant_id,
+                        roles=task_roles_list,
+                        tenant_id=effective_tenant,
                         workspace_id=self.defaults.workspace_id,
                     )
                     result = self._dispatch_task_tool(tool_name, raw_args, principal)

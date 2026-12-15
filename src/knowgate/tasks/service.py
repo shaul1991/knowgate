@@ -95,13 +95,24 @@ class TaskHubService:
         ask_service: AskService | None = None,
         *,
         default_project: str = "HUB",
+        allowed_tenant: str | None = None,
+        allowed_users: frozenset[str] | None = None,
     ) -> None:
         self.tracker = tracker
         self.state_store = state_store
         self.ask_service = ask_service
         self.default_project = default_project.strip().upper() or "HUB"
+        self.allowed_tenant = allowed_tenant.strip() if isinstance(allowed_tenant, str) and allowed_tenant.strip() else None
+        self.allowed_users = frozenset(u.strip() for u in (allowed_users or ()) if u.strip())
+
+    def _authorize(self, principal: Principal) -> None:
+        if self.allowed_tenant is not None and principal.tenant_id != self.allowed_tenant:
+            raise PermissionError("Task Hub access denied for this tenant")
+        if self.allowed_users and principal.user_id not in self.allowed_users:
+            raise PermissionError("Task Hub access denied for this user")
 
     def list_tasks(self, principal: Principal, params: ListTasksInput) -> dict[str, Any]:
+        self._authorize(principal)
         project = params.project_key or self.default_project
         clauses = [f'project = "{_escape_jql_str(project)}"']
         if params.area:
@@ -124,6 +135,7 @@ class TaskHubService:
         }
 
     def get_task_context(self, principal: Principal, params: GetTaskContextInput) -> dict[str, Any]:
+        self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
         state = self.state_store.get_state(principal.tenant_id, issue.key)
 
@@ -169,6 +181,7 @@ class TaskHubService:
         }
 
     def create_task(self, principal: Principal, params: CreateTaskInput) -> dict[str, Any]:
+        self._authorize(principal)
         project = params.project_key or self.default_project
         labels: list[str] = [f"area:{params.area}"]
         for req in params.requires or ["any"]:
@@ -194,6 +207,7 @@ class TaskHubService:
         }
 
     def claim_task(self, principal: Principal, params: ClaimTaskInput) -> dict[str, Any]:
+        self._authorize(principal)
         # Verify task exists before claiming so typos do not create orphan lease rows.
         issue = self.tracker.get_issue(params.task_key)
         state = self.state_store.claim(
@@ -219,6 +233,7 @@ class TaskHubService:
         }
 
     def handoff_task(self, principal: Principal, params: HandoffTaskInput) -> dict[str, Any]:
+        self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
         state = self.state_store.handoff(
             tenant_id=principal.tenant_id,
@@ -255,6 +270,7 @@ class TaskHubService:
         }
 
     def complete_task(self, principal: Principal, params: CompleteTaskInput) -> dict[str, Any]:
+        self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
         state = self.state_store.complete(
             tenant_id=principal.tenant_id,

@@ -290,3 +290,47 @@ def test_jira_client_adf_and_http_error_sanitization() -> None:
     with pytest.raises(JiraClientError) as exc_info:
         jira.search_issues('project = "HUB"')
     assert secret_token not in str(exc_info.value)
+
+
+def test_task_hub_blocks_cross_tenant_access_over_http() -> None:
+    from fastapi.testclient import TestClient
+
+    tokens = json.dumps({
+        "personal-token": {"user_id": "shaul1991", "roles": [], "tenant_id": "personal"},
+        "company-token": {"user_id": "coworker", "roles": ["dev"], "tenant_id": "company"},
+    })
+    cfg = Settings(
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="token",
+        knowgate_api_tokens=tokens,
+        knowgate_auto_seed=False,
+        knowgate_default_tenant="personal",
+        knowgate_default_workspace="main",
+        knowgate_default_user="shaul1991",
+        knowgate_default_roles="",
+    )
+    tracker = FakeJiraTracker()
+    tracker.create_issue(project_key="HUB", summary="Private personal task", description="PERSONAL_ONLY")
+    store = InMemoryTaskStateStore()
+    task_hub = TaskHubService(tracker=tracker, state_store=store, default_project="HUB", allowed_tenant="personal")
+    app = create_app(cfg, task_hub=task_hub, serve_http=True)
+    client = TestClient(app)
+
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "get_task_context", "arguments": {"task_key": "HUB-1", "include_knowledge": False}},
+    }
+
+    ok_resp = client.post("/mcp", headers={"Authorization": "Bearer personal-token"}, json=payload)
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["result"]["isError"] is False
+
+    denied_resp = client.post("/mcp", headers={"Authorization": "Bearer company-token"}, json=payload)
+    assert denied_resp.status_code == 200
+    denied_result = denied_resp.json()["result"]
+    assert denied_result["isError"] is True
+    assert "denied" in denied_result["content"][0]["text"].lower()
+    assert "PERSONAL_ONLY" not in denied_result["content"][0]["text"]
+

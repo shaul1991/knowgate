@@ -266,6 +266,7 @@ def create_app(
             state_store=task_state_store,
             ask_service=ask_svc,
             default_project=cfg.knowgate_jira_default_project,
+            allowed_tenant=default_tenant,
         )
 
     mcp_adapter = KnowGateMCPAdapter(
