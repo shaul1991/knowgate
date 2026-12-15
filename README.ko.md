@@ -639,6 +639,58 @@ uv run knowgate members audit --email alice@example.com
 - 선택 설정 `KNOWGATE_USAGE_RATES='{"gemini/demo-flash":[1,2]}'`는 가상의 예시입니다. 키는 `공급자/모델`, 배열은 입력과 출력 100만 토큰당 USD 단가입니다. 호출별로 `(입력 × 입력 단가 + 출력 × 출력 단가) / 1000000`을 저장합니다. 과거 비용은 재계산하지 않습니다. 캐시 할인, 무료 할당량이나 구간별 단가를 적용하지 않아 실제 청구와 다를 수 있습니다. 추적 활성화 시 기존 질의 API는 숫자 형식을 유지하며 단가 미설정 시 채팅 비용에 0을 반환합니다. 추적과 단가를 모두 설정하지 않은 기존 설치는 이전 Gemini 계산식을 유지합니다.
 - 사용량 테이블에는 본문·인증정보 없이 수치와 분류, 시각을 기록합니다. PostgreSQL은 테넌트별 강제 RLS를 적용하며 쓰기 시 주기적으로 30일 초과 데이터를 정리합니다. 메모리 모드에서는 프로세스당 최근 10,000건까지만 유지합니다. 저장 오류가 발생한 호출은 집계에서 빠질 수 있습니다.
 
+### 에이전트 작업별 사용량 (선택)
+
+`/status?view=agents#usage`에서 HUB 번호를 선택하면 연결된 메인 턴과 하위 실행을 볼 수 있습니다. 역할, 실행 모델, 추론 설정, 기기와 도구별로 비교합니다. **KnowGate 호출**과 **에이전트 작업**은 서로 다른 측정 범위이므로 합산하지 않습니다. 이 기능은 기기 기록 전체를 스캔해서 서버로 보내지 않습니다.
+
+#### 서버 설정
+
+1. `020_orchestration_usage.sql`까지 순서대로 적용합니다. 기존 상태 페이지 인증과 토큰 인증을 설정합니다. 데모 인증, Cloudflare Access 미구성, 비어 있거나 유효하지 않은 기기 목록에서는 수집 경로와 조회 경로가 열리지 않습니다.
+2. 기기마다 전용 키를 한 번 생성합니다. 아래 예시는 기기의 HTTPS 주소를 수정한 뒤 실행합니다. 평문 키는 소유자 전용 파일에만 저장하고 서버에는 출력된 SHA-256을 등록합니다. 기존 파일이 있으면 덮어쓰지 않습니다.
+
+```bash
+python3 - <<'PY'
+import hashlib, json, os, secrets
+from pathlib import Path
+os.umask(0o077)
+file = Path.home() / ".config/knowgate/usage.json"
+file.parent.mkdir(parents=True, exist_ok=True)
+token = "kgu_" + secrets.token_urlsafe(32)
+with file.open("x") as out:
+    json.dump({"origin": "https://example.com", "token": token}, out)
+print(hashlib.sha256(token.encode()).hexdigest())
+PY
+```
+
+3. 서버의 `KNOWGATE_ORCHESTRATION_DEVICES`를 `{"desktop":"<64자리 소문자 SHA-256>"}` 형태로 설정하고 API를 재시작합니다. 기기 별칭은 소문자로 시작하고 영문 소문자·숫자·하이픈으로 최대 32자입니다. 키를 폐기하려면 해당 항목을 제거하고 재시작합니다. 프록시에서 쓰기 경로에만 기기 인증을 전달하세요. 조회 경로는 기존 접근 제한을 유지합니다.
+4. 비용은 CLI가 보고한 USD 추정값을 우선합니다. 미제공 시 `KNOWGATE_ORCHESTRATION_RATES`의 `도구/실행모델`별 **일반 입력, 캐시 읽기, 캐시 쓰기, 출력** 순서로 100만 토큰당 단가를 설정할 수 있습니다. 산정에 필요한 수치가 없으면 미산정입니다. 비용은 첫 저장 시 고정되며 실제 구독료나 잔여 한도를 나타내지 않습니다.
+
+#### 기기에서 연결 후 전송
+
+설치된 `knowgate-usage` 또는 `python -m knowgate.usage_collect`를 사용합니다. 매핑 JSON은 저장소 밖에서 기기 소유자만 읽도록 만듭니다(`chmod 600`). 아래 식별자는 예시이며 사용하는 항목만 넣습니다.
+
+```json
+{"tasks": [{
+  "task_key": "HUB-123",
+  "codex": [{"session": "11111111-1111-4111-8111-111111111111", "turn": "22222222-2222-4222-8222-222222222222", "phase": "implementation"}],
+  "parent": {"session": "11111111-1111-4111-8111-111111111111", "turn": "22222222-2222-4222-8222-222222222222"},
+  "dispatch": ["task-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+  "retry_roles": ["review-claude", "review-codex"]
+}]}
+```
+
+```bash
+knowgate-usage ~/.config/knowgate/tasks.json
+knowgate-usage ~/.config/knowgate/tasks.json --send
+```
+
+- 첫 명령은 전송할 필드만 출력합니다. 둘째 명령을 실행할 때 매핑을 다시 읽고 종료된 실행을 HTTPS로 최대 100건씩 전송합니다. 원문, 경로, 작업 제목, 실제 세션 ID, 인증정보는 본문에 넣지 않습니다. 수집 API에서는 서버의 기본 테넌트와 키에 연결된 기기를 사용합니다.
+- Codex는 `~/.codex/sessions`의 명시한 턴에서 마지막 `turn_token_usage`를 한 번 사용합니다. 대화 전체의 누계는 제외합니다. `phase`는 implementation, deployment, analysis, verification, review, other 중 하나입니다. dispatch 실행은 `~/.local/state/agent-team/evidence`의 live 작업과 실행·원본 해시를 검증합니다. Claude의 입력은 일반 입력과 캐시 읽기·쓰기를 합합니다. 추론 토큰은 출력의 일부입니다. 확인하지 못한 모델·추론 설정·금액은 화면에 — 로 표시합니다.
+- 다른 수집기는 같은 매핑에 `records` 배열로 [RunUsage](src/knowgate/domain/run_usage.py) 형식의 실행을 제공할 수 있습니다. 같은 실행에는 항상 같은 SHA-256 식별자를 사용합니다. 다른 매핑과 겹치지 않게 지정하세요. Gemini 등 공급자 토큰이 없는 기록은 미측정입니다.
+- `parent`는 하위 실행을 연결할 메인 턴입니다. 재검수 등 같은 단계로 묶을 역할만 `retry_roles`에 넣으세요. 같은 매핑 안에서 시작 순으로 시도를 매기며, 일반 병렬 실행은 독립 단계입니다. 이미 전송한 매핑의 첫 dispatch ID·역할 지정·순서는 유지합니다. 동일한 재전송은 누적하지 않으며 같은 실행 또는 단계·시도의 데이터가 달라지면 해당 묶음 전체가 409로 거절됩니다.
+- 기록 시각은 UTC로 정규화하며 종료 시각 기준으로 조회합니다. 30일이 지난 이벤트는 다음 저장 시 정리합니다. 조회는 최대 2만 건이며 초과 시 기간을 줄이거나 작업 번호를 지정합니다. 실행 내역은 50건씩 표시합니다. 메모리 저장 모드는 재시작 시 초기화됩니다.
+- 총량은 입력과 출력이 모두 있는 실행만 더합니다. 캐시 적중률은 읽기와 입력을 모두 보고한 실행의 캐시 읽기 합을 입력 합으로 나눈 값입니다. 재시도 비용·토큰도 총량에 포함됩니다. 성공률은 현재 조회 범위 내에서 판정하며 시도별 결과와 단계별 마지막 결과를 구분합니다. 최종 단계 결과가 모두 성공한 작업을 성공으로 보고, 상위 실행 또는 판정이 빠진 작업은 분모에서 뺍니다. 메인 턴의 정상 종료와 검수 판정은 별개입니다.
+
 ## 핵심 API 엔드포인트
 
 | 메서드 & 경로 | 설명 | 인증 / 노출 조건 |
@@ -656,6 +708,8 @@ uv run knowgate members audit --email alice@example.com
 | `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token (`Origin` 검증) |
 | `GET /demo` | 로컬 시연용 3화면 콘솔 (엄격 CSP) | `local` + `demo` 모드 전용 (그 외 404) |
 | `GET /status` · `GET /status/api` | 운영 컴포넌트 라이브 점검 대시보드 | 옵트인 + Cloudflare Access JWT 이중 검증 (기본 404) |
+| `POST /api/v1/orchestration` | 연결한 실행 측정값 저장 (최대 100건, 128 KiB) | 기기 전용 Bearer 키 |
+| `GET /status/api/orchestration?window=24h&group=task_key` | 작업·모델·역할·추론·기기·도구별 집계, 선택적 task 및 offset | 상태 페이지와 동일 |
 | `GET /status/api/usage?window=24h` | 모델·용도별 호출, 실패, 토큰, 예상 비용 (24h·7d·30d) | 상태 페이지와 동일 |
 | `POST /integrations/slack/commands` · `/events` | Slack `/knowgate` · `app_mention` 웹훅 | 옵트인 + HMAC-SHA256 서명 검증 (기본 404) |
 | `POST /integrations/teams/messages` | Microsoft Teams Bot Framework 웹훅 | 옵트인 + RS256 JWKS JWT 검증 (기본 404) |

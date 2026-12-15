@@ -37,6 +37,7 @@ docling = [
 
 [project.scripts]
 knowgate = "knowgate.cli:main"
+knowgate-usage = "knowgate.usage_collect:main"
 
 [project.urls]
 Homepage = "https://github.com/shaul1991/knowgate"
