@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Lock
@@ -12,7 +14,7 @@ from psycopg.types.json import Jsonb
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.config import Settings
-from knowgate.domain.run_usage import RunUsage
+from knowgate.domain.run_usage import MinimalUsage, RunUsage
 from knowgate.status.usage import WINDOWS
 
 DIMENSIONS = ("task_key", "model", "role", "effort", "device", "source")
@@ -28,7 +30,37 @@ class UsageLimit(Exception):
     pass
 
 
-def _price(event: RunUsage, cfg: Settings) -> Decimal | None:
+@dataclass(frozen=True)
+class _Received:
+    """수신 시각은 보존 및 목록 정렬에만 사용한다."""
+
+    measurement: MinimalUsage
+    event_id: str
+    ended_at: datetime
+
+    @property
+    def task_key(self) -> str:
+        return self.measurement.task_key
+
+    @property
+    def step_id(self) -> str:
+        return self.event_id
+
+    attempt = 1
+
+
+Entry = RunUsage | _Received
+
+
+def _payload(event: Entry) -> Row:
+    if isinstance(event, _Received):
+        return event.measurement.model_dump(mode="json", exclude_none=True)
+    return event.model_dump(mode="json")
+
+
+def _price(event: Entry, cfg: Settings) -> Decimal | None:
+    if isinstance(event, _Received):
+        return None
     if event.reported_cost_usd is not None:
         return Decimal(str(event.reported_cost_usd)).quantize(Decimal("0.000000000001"))
     rates = cfg.knowgate_orchestration_rates.get(f"{event.source}/{event.model}")
@@ -115,18 +147,58 @@ def _metrics(rows: list[Row], last: set[str]) -> Row:
     }
 
 
+def _minimal_summary(items: list[MinimalUsage]) -> Row:
+    # 측정하지 않은 실행 시각·역할·결과를 유추하지 않는다.
+    groups: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
+    total = 0
+    for item in items:
+        groups[(item.task_key, item.model, item.effort)].append(item.tokens.model_dump())
+        total += item.tokens.input + item.tokens.output
+    summary = []
+    for (task, model, effort), counts in groups.items():
+        tokens = {
+            field: sum(c[field] for c in counts) if all(c[field] is not None for c in counts) else None
+            for field in counts[0]
+        }
+        summary.append(
+            {"task_key": task, "model": model, "effort": effort, "tokens": tokens, "runs": len(counts)}
+        )
+    summary.sort(
+        key=lambda row: (
+            -(row["tokens"]["input"] + row["tokens"]["output"]),
+            row["task_key"],
+            row["model"],
+            row["effort"],
+        )
+    )
+    return {
+        "runs": len(items),
+        "tasks": len({item.task_key for item in items}),
+        "total_tokens": total,
+        "groups": summary,
+    }
+
+
 class OrchestrationStore:
     def __init__(self, cfg: Settings, repo: object) -> None:
         self.cfg = cfg
         self.pg = repo if isinstance(repo, PostgresKnowledgeRepository) else None
         self.lock = Lock()
-        self.memory: dict[tuple[str, str], tuple[str, RunUsage, Decimal | None]] = {}
+        self.memory: dict[tuple[str, str], tuple[str, Entry, Decimal | None]] = {}
 
     def ingest(self, tenant: str, device: str, events: list[RunUsage]) -> int:
         now = datetime.now(UTC)
         cutoff = now - timedelta(days=30)
         if any(e.ended_at < cutoff or e.ended_at > now + timedelta(minutes=2) for e in events):
             raise ValueError("outside retention")
+        return self._store(tenant, device, list(events), cutoff)
+
+    def ingest_minimal(self, tenant: str, nonce: str, measurement: MinimalUsage) -> int:
+        now = datetime.now(UTC)
+        event_id = hashlib.sha256(("minimal-v1:" + nonce).encode()).hexdigest()
+        return self._store(tenant, "", [_Received(measurement, event_id, now)], now - timedelta(days=30))
+
+    def _store(self, tenant: str, device: str, events: list[Entry], cutoff: datetime) -> int:
         events = sorted(events, key=lambda e: (e.task_key, e.step_id, e.attempt, e.event_id))
         if self.pg is None:
             with self.lock:
@@ -139,7 +211,7 @@ class OrchestrationStore:
                     key = (tenant, e.event_id)
                     step = (tenant, e.task_key, e.step_id, e.attempt)
                     if steps.setdefault(step, e.event_id) != e.event_id or (
-                        key in new and new[key][:2] != (device, e)
+                        key in new and (new[key][0] != device or _payload(new[key][1]) != _payload(e))
                     ):
                         raise DuplicateConflict
                     new.setdefault(key, (device, e, _price(e, self.cfg)))
@@ -156,7 +228,7 @@ class OrchestrationStore:
                 (tenant, cutoff),
             )
             for e in events:
-                payload = e.model_dump(mode="json")
+                payload = _payload(e)
                 cur.execute(
                     """INSERT INTO public.orchestration_usage
                        (tenant_id, event_id, task_key, device, ended_at, metrics, cost_usd)
@@ -175,31 +247,48 @@ class OrchestrationStore:
                         raise DuplicateConflict
         return inserted
 
-    def _read(self, tenant: str, window: str, task: str | None) -> list[tuple[str, RunUsage, Decimal | None]]:
-        cutoff = datetime.now(UTC) - timedelta(hours=WINDOWS[window])
+    def _read(self, tenant: str, window: str, task: str | None) -> list[tuple[str, Entry, Decimal | None]]:
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(hours=WINDOWS[window])
+        retained = now - timedelta(days=30)
         if self.pg is None:
             with self.lock:
                 return [
                     v
                     for (t, _), v in self.memory.items()
-                    if t == tenant and v[1].ended_at >= cutoff and (task is None or v[1].task_key == task)
+                    if t == tenant
+                    and (task is None or v[1].task_key == task)
+                    and v[1].ended_at >= (retained if isinstance(v[1], _Received) else cutoff)
                 ]
         with self.pg._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
             cur.execute(
-                """SELECT device, metrics, cost_usd FROM public.orchestration_usage
-                   WHERE tenant_id=%s AND ended_at >= %s AND (%s::text IS NULL OR task_key=%s) LIMIT %s""",
-                (tenant, cutoff, task, task, MAX_ROWS + 1),
+                """SELECT device, metrics, cost_usd, event_id, ended_at FROM public.orchestration_usage
+                   WHERE tenant_id=%s AND ended_at >= %s AND (ended_at >= %s OR metrics ? 'tokens')
+                   AND (%s::text IS NULL OR task_key=%s) LIMIT %s""",
+                (tenant, retained, cutoff, task, task, MAX_ROWS + 1),
             )
             raw = cur.fetchall()
         if len(raw) > MAX_ROWS:
             raise UsageLimit
-        return [(r["device"], RunUsage.model_validate(r["metrics"]), r["cost_usd"]) for r in raw]
+        result: list[tuple[str, Entry, Decimal | None]] = []
+        for r in raw:
+            metrics = r["metrics"]
+            if "tokens" in metrics:
+                item = _Received(MinimalUsage.model_validate(metrics), r["event_id"], r["ended_at"])
+                result.append(("", item, None))
+            else:
+                result.append((r["device"], RunUsage.model_validate(metrics), r["cost_usd"]))
+        return result
 
     def summary(self, tenant: str, window: str, task: str | None, group: str, offset: int = 0) -> Row:
         rows = []
+        minimal = []
         groups: dict[str, list[Row]] = defaultdict(list)
         for device, event, cost in self._read(tenant, window, task):
+            if isinstance(event, _Received):
+                minimal.append(event.measurement)
+                continue
             row = event.model_dump(mode="json")
             row.update(
                 device=device,
@@ -227,6 +316,7 @@ class OrchestrationStore:
             "task": task,
             "group": group,
             "totals": _metrics(rows, last),
+            "minimal": _minimal_summary(minimal),
             "groups": summary,
             "offset": offset,
             "events": details,

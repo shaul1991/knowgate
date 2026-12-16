@@ -1089,3 +1089,56 @@ def test_orchestration_pg_concurrency_and_rls(live: LiveEnv) -> None:
                 conn.execute(query)
     finally:
         repo.close()
+
+
+def test_minimal_pg_retention_opaque_replay_and_rls(live: LiveEnv) -> None:
+    from uuid import uuid4
+    from knowgate.domain.run_usage import MinimalUsage
+    from knowgate.status.orchestration import DuplicateConflict, OrchestrationStore
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4)
+    store = OrchestrationStore(Settings(_env_file=None), repo)
+    value = MinimalUsage.model_validate(
+        {
+            "task_key": "HUB-7",
+            "model": "gpt-5-demo",
+            "effort": "low",
+            "tokens": {"input": 111, "output": 3, "reasoning": 2},
+        }
+    )
+    nonce = str(uuid4())
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            assert sum(pool.map(lambda _: store.ingest_minimal("red", nonce, value), range(8))) == 1
+        with pytest.raises(DuplicateConflict):
+            store.ingest_minimal("red", nonce, value.model_copy(update={"effort": "high"}))
+        assert store.ingest_minimal("blue", nonce, value) == 1
+        with repo._connect() as conn:
+            assert not conn.execute("SELECT * FROM public.orchestration_usage").fetchall()
+            conn.execute("SELECT set_config('app.tenant_id','red',true)")
+            (row,) = conn.execute("SELECT * FROM public.orchestration_usage").fetchall()
+            assert row["device"] == "" and row["cost_usd"] is None and nonce not in str(row)
+            assert row["metrics"] == value.model_dump(mode="json", exclude_none=True)
+        with _admin(live.supa_db) as conn:
+            conn.execute(
+                "UPDATE public.orchestration_usage SET ended_at=now()-interval '3 days' WHERE tenant_id='red'"
+            )
+        assert store.ingest_minimal("red", nonce, value) == 0
+        assert store.ingest_minimal("red", str(uuid4()), value) == 1
+        for period in ("24h", "7d", "30d"):
+            result = store.summary("red", period, "HUB-7", "role")
+            assert result["minimal"]["total_tokens"] == 228
+            assert result["minimal"]["groups"][0]["runs"] == 2
+            assert result["events"] == result["groups"] == []
+            assert store.summary("blue", period, None, "model")["minimal"]["runs"] == 1
+        with _admin(live.supa_db) as conn:
+            assert (
+                conn.execute(
+                    "UPDATE public.orchestration_usage SET ended_at=now()-interval '31 days' "
+                    "WHERE tenant_id='red' AND ended_at < now()-interval '2 days'"
+                ).rowcount
+                == 1
+            )
+        assert store.summary("red", "30d", None, "device")["minimal"]["runs"] == 1
+    finally:
+        repo.close()

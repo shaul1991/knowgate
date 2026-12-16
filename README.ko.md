@@ -643,6 +643,20 @@ uv run knowgate members audit --email alice@example.com
 
 `/status?view=agents#usage`에서 HUB 번호를 선택하면 연결된 메인 턴과 하위 실행을 볼 수 있습니다. 역할, 실행 모델, 추론 설정, 기기와 도구별로 비교합니다. **KnowGate 호출**과 **에이전트 작업**은 서로 다른 측정 범위이므로 합산하지 않습니다. 이 기능은 기기 기록 전체를 스캔해서 서버로 보내지 않습니다.
 
+#### 최소 항목으로 기록하기
+
+Task Hub의 선점·인계·완료 성공 응답에는 `usage_mode`가 있습니다. 알려진 개인 작업 영역이 하나일 때 `full`입니다. `area:work-meta`이거나 영역을 확정할 수 없으면 `minimal`입니다. 수집기는 전송 전에 이 값을 확인하고, 확인할 수 없으면 최소 항목만 보내세요. 서버는 수집 요청별로 외부 이슈를 조회하지 않습니다. 상세 실행을 보내는 수동 매핑에는 최소 항목 대상 작업을 넣지 마세요.
+
+`POST /api/v1/orchestration`에 기존 기기 인증과 함께 요청마다 한 건씩 아래 JSON을 보냅니다. 최초 전송 전에 측정 건별로 임의 UUIDv4를 만들어 `Idempotency-Key` 헤더에 넣고, 재시도할 때 같은 값을 사용합니다. 같은 키로 다른 값을 보내면 409를 반환합니다. 액세스 로그에도 인증 헤더와 재시도 헤더 원문을 남기지 마세요.
+
+```json
+{"task_key":"HUB-1","model":"gpt-5-demo","effort":"high","tokens":{"input":1200,"output":80,"cached":400,"reasoning":12}}
+```
+
+입력과 출력은 필수 정수입니다. `cached`와 `cache_write`는 입력의 부분집합이며 `reasoning`은 출력에 포함됩니다. 모델 또는 추론 설정을 모르면 `unknown`을 씁니다. 입력이나 출력이 미측정이면 전송하지 않습니다. 기기명·실행 시각·역할·결과를 저장하지 않습니다. 서버 수신 시각으로 보존 기간을 정하고 중복 판정에는 재시도 키의 해시를 사용합니다.
+
+조회 응답의 `minimal`과 화면의 **토큰만 기록한 작업**은 최근 30일 수신분을 작업·모델·추론 설정별로 묶습니다. HUB 검색은 두 영역에 공통으로 적용됩니다. 기간 필터와 역할·성공률·비용·실행 시간은 상세 실행에만 적용됩니다. 두 형식을 읽을 수 있는 서버를 먼저 배포하세요. 이전 버전으로 복원할 때는 해당 서버에서 수집·조회 경로를 끄거나 최소 형식과 호환되는 읽기 코드를 유지해야 합니다.
+
 #### 서버 설정
 
 1. `020_orchestration_usage.sql`까지 순서대로 적용합니다. 기존 상태 페이지 인증과 토큰 인증을 설정합니다. 데모 인증, Cloudflare Access 미구성, 비어 있거나 유효하지 않은 기기 목록에서는 수집 경로와 조회 경로가 열리지 않습니다.
@@ -708,7 +722,7 @@ knowgate-usage ~/.config/knowgate/tasks.json --send
 | `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token (`Origin` 검증) |
 | `GET /demo` | 로컬 시연용 3화면 콘솔 (엄격 CSP) | `local` + `demo` 모드 전용 (그 외 404) |
 | `GET /status` · `GET /status/api` | 운영 컴포넌트 라이브 점검 대시보드 | 옵트인 + Cloudflare Access JWT 이중 검증 (기본 404) |
-| `POST /api/v1/orchestration` | 연결한 실행 측정값 저장 (최대 100건, 128 KiB) | 기기 전용 Bearer 키 |
+| `POST /api/v1/orchestration` | 상세 실행 최대 100건 또는 최소 측정값 1건 저장 (128 KiB) | 기기 전용 Bearer 키 |
 | `GET /status/api/orchestration?window=24h&group=task_key` | 작업·모델·역할·추론·기기·도구별 집계, 선택적 task 및 offset | 상태 페이지와 동일 |
 | `GET /status/api/usage?window=24h` | 모델·용도별 호출, 실패, 토큰, 예상 비용 (24h·7d·30d) | 상태 페이지와 동일 |
 | `POST /integrations/slack/commands` · `/events` | Slack `/knowgate` · `app_mention` 웹훅 | 옵트인 + HMAC-SHA256 서명 검증 (기본 404) |
