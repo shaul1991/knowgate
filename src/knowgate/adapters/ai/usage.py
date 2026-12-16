@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from knowgate.adapters.ai.failure import classify
+
 logger = logging.getLogger(__name__)
 
 
@@ -24,6 +26,8 @@ class ModelCall:
     output_tokens: int | None = None
     total_tokens: int | None = None
     failed: bool = False
+    reason: str = ""
+    http_status: int | None = None
 
     def estimate(self, rates: tuple[float, float] | None) -> Decimal | None:
         if not rates or self.input_tokens is None or self.output_tokens is None:
@@ -57,8 +61,9 @@ def track(record: Recorder | None, provider: str, model: str, operation: str) ->
     call = ModelCall(provider, model, operation)
     try:
         yield call
-    except Exception:
+    except Exception as exc:
         call.failed = True
+        call.reason, call.http_status = classify(exc)
         raise
     finally:
         if record is not None:

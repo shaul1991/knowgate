@@ -149,6 +149,9 @@ class Settings(BaseSettings):
 
     # Personal Status Dashboard (/status, /status/api — 기본 꺼짐: 회사 인스턴스 미노출)
     knowgate_status_page_enabled: bool = False
+    knowgate_incidents_enabled: bool = False
+    knowgate_sentry_dsn: SecretStr = SecretStr("")
+    knowgate_discord_webhook: SecretStr = SecretStr("")
     # 공급자/모델 → 입력·출력 100만 토큰당 USD. 미설정 시 비용은 미상이다.
     knowgate_usage_rates: dict[str, tuple[UsageRate, UsageRate]] = Field(default_factory=dict)
     # 기기별 전용 수집 키의 SHA-256. 평문 키와 테넌트는 요청 본문에서 받지 않는다.

@@ -100,6 +100,17 @@ def register_status_routes(
         raw_live = (request.query_params.get("live") or "false").strip().lower()
         live = raw_live in ("1", "true", "yes")
         data = await run_in_threadpool(status_service.collect, live=live)
+        if usage_store.incidents:
+            data = dict(data)  # 캐시된 원본은 변경하지 않는다.
+            try:
+                state = await run_in_threadpool(usage_store.incidents.snapshot)
+            except Exception:
+                state = {"unavailable": True, "items": []}
+            data["incidents"] = state
+            if data["overall"] == "ok" and (state.get("unavailable") or any(
+                item["status"] == "fail" for item in state["items"]
+            )):
+                data["overall"] = "degraded"
         payload = {**data, "viewer": {"email": identity.email, "issuer": identity.issuer}}
         return JSONResponse(content=payload, headers=_SECURITY_HEADERS)
 
