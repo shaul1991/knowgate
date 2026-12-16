@@ -366,6 +366,28 @@
     #agent-view .result-success { color: #6ee7b7; }
     #agent-view .result-failed, #agent-view .result-interrupted { color: #fda4af; }
     #agent-view .meta { line-height: 1.45; }
+    #agent-cache-bar {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+      border-block: 1px solid var(--border); padding: 10px 0; margin-bottom: 12px;
+    }
+    #agent-cache {
+      display: flex; border: 1px solid var(--border); border-radius: 9px;
+      padding: 3px; gap: 2px; background: var(--panel);
+    }
+    #agent-cache .filter-btn { border: 0; border-radius: 6px; padding: 6px 12px; }
+    #agent-cache [aria-pressed="true"] { color: #fff; background: #234eb1; }
+    #agent-cache .filter-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+    #agent-cache-note { flex: 1 1 340px; }
+    #agent-cache-note .meta { margin-top: 0; }
+    #agent-formula { font-size: 13px; font-weight: 600; }
+    #agent-metrics .basis strong { color: #93c5fd; }
+    #agent-metrics .meta { display: block; }
+    #agent-minimal .card-head:first-child > :last-child { text-align: right; }
+    @media (max-width: 520px) {
+      #agent-cache { width: 100%; }
+      #agent-cache .filter-btn { flex: 1 0 auto; min-height: 34px; padding: 5px 4px; }
+      #agent-minimal .card-head:first-child > :last-child { text-align: left; }
+    }
     #agent-minimal { margin-bottom: 16px; }
     #agent-minimal-total { color: #93c5fd; font-variant-numeric: tabular-nums; }
     #agent-minimal .card-head:last-child { margin: 10px 0 0; }
@@ -583,19 +605,33 @@
             <button class="filter-btn" type="reset">전체 작업</button>
           </form>
         </div>
+        <div id="agent-cache-bar">
+          <div id="agent-cache" role="group" aria-label="캐시 집계 기준" aria-describedby="agent-formula">
+            <button type="button" class="filter-btn" data-cache="all" aria-pressed="true">캐시 포함</button>
+            <button type="button" class="filter-btn" data-cache="exclude_read" aria-pressed="false">읽기 제외</button>
+            <button type="button" class="filter-btn" data-cache="exclude" aria-pressed="false">읽기·쓰기 제외</button>
+          </div>
+          <div id="agent-cache-note">
+            <div id="agent-formula" aria-live="polite"></div>
+            <div class="meta">현재 등록 단가로 환산한 예상액입니다. 실제 청구액·구독 차감량과 다를 수 있습니다.</div>
+          </div>
+        </div>
         <div role="status" id="agent-message"></div>
         <section class="card" id="agent-minimal" hidden>
           <div class="card-head">
             <div class="card-title">토큰만 기록한 작업</div>
-            <strong id="agent-minimal-total"></strong>
+            <div>
+              <strong id="agent-minimal-total"></strong>
+              <div id="agent-minimal-counts" class="meta"></div>
+            </div>
           </div>
-          <div class="meta">최근 30일 동안 수신한 기록입니다. 작업 번호로 검색할 수 있습니다. 실행 시각을 수집하지 않아 위 기간 선택과 아래 상세 실행 통계에서 제외됩니다.</div>
+          <div class="meta">최근 30일 수신분에 캐시 기준을 적용합니다. 실행 시각이 없어 기간 선택과 상세 실행 통계에서 제외됩니다. 비용은 조회 시에만 환산합니다.</div>
           <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
           <div class="table-wrap" tabindex="0">
             <table aria-label="작업별 최소 사용량">
               <thead><tr>
-                <th>작업</th><th>모델<br>추론 설정</th><th>총 토큰</th>
-                <th>입력<br>캐시 읽기 / 쓰기</th><th>출력<br>추론</th>
+                <th>작업</th><th>모델<br>추론 설정</th><th>합계 토큰</th>
+                <th>입력<br>원본 읽기 / 쓰기</th><th>출력<br>추론</th><th>API 환산액<br>산정 / 실행</th>
               </tr></thead>
               <tbody id="agent-minimal-rows"></tbody>
             </table>
@@ -617,16 +653,16 @@
             <div class="table-wrap" tabindex="0">
               <table aria-label="에이전트 실행 비교">
                 <thead><tr>
-                  <th id="agent-dimension">작업</th><th>총 토큰<br>입력 / 출력 · 추론</th><th>캐시 적중률<br>읽기 / 쓰기</th>
-                  <th>산정 비용<br>산정 / 실행</th><th>시도 성공률<br>실패 / 중단</th>
-                  <th>최종 단계 성공률<br>성공 / 확정</th><th>재시도 토큰<br>재시도 비용</th>
+                  <th id="agent-dimension">작업</th><th>합계 토큰<br>입력 / 출력 · 추론</th><th>원본 적중률<br>읽기 / 쓰기</th>
+                  <th>API 환산액<br>산정 / 실행</th><th>시도 성공률<br>실패 / 중단</th>
+                  <th>최종 단계 성공률<br>성공 / 확정</th><th>재시도 토큰<br>재시도 환산액</th>
                   <th>실행 시간 합<br>경과 시간</th>
                 </tr></thead>
                 <tbody id="agent-summary"></tbody>
               </table>
             </div>
-            <div class="meta">캐시 읽기·쓰기는 입력에, 추론은 출력에 포함됩니다. — 는 기록이 없는 값입니다. 합계는 측정된 실행만 포함합니다.</div>
-            <div class="meta">비용은 CLI 추정값 또는 등록 단가로 계산합니다. 실제 청구액과 구독 한도 차감량은 별도입니다.</div>
+            <div class="meta">입력·합계·환산액에 선택한 캐시 기준을 적용합니다. 읽기·쓰기 수와 적중률은 원본 기준이며, 추론은 출력에 포함됩니다.</div>
+            <div class="meta">기록 비용은 수집 당시 CLI 추정값 또는 등록 단가 기준입니다. — 는 계산에 필요한 기록이나 단가가 없다는 뜻입니다.</div>
           </section>
           <section class="card">
             <div class="card-head">
@@ -642,7 +678,7 @@
               <table aria-label="작업별 실행 내역">
                 <thead><tr>
                   <th>작업 · 역할<br>단계 / 시도</th><th>실행 모델<br>추론 설정</th><th>결과<br>검수 판정</th>
-                  <th>총 토큰<br>산정 비용</th><th>입력<br>읽기 / 쓰기</th><th>출력<br>추론</th>
+                  <th>합계 토큰<br>API 환산액</th><th>입력<br>원본 읽기 / 쓰기</th><th>출력<br>추론</th>
                   <th>기기<br>도구</th><th>종료 시각<br>소요 시간</th>
                 </tr></thead>
                 <tbody id="agent-events"></tbody>
@@ -1514,6 +1550,19 @@
     const agentInput = agentSearch.querySelector("input");
     const viewSwitch = document.getElementById("usage-views");
     let agentView = false, agentGroup = "task_key", agentTask = "", agentOffset = 0;
+    let agentCache = "all";
+    const cacheBasis = {
+      all: "전체 입력 + 출력",
+      exclude_read: "전체 입력 − 캐시 읽기 + 출력",
+      exclude: "전체 입력 − 캐시 읽기 − 캐시 쓰기 + 출력"
+    };
+
+    function chooseCache(mode) {
+      agentCache = mode;
+      agentOffset = 0;
+      for (const b of agentEl("cache").children) b.setAttribute("aria-pressed", String(b.dataset.cache === mode));
+      agentEl("formula").textContent = cacheBasis[mode];
+    }
 
     function viewUsage(agents) {
       agentView = agents;
@@ -1538,6 +1587,24 @@
     function initAgentUsage() {
       if (viewSwitch.dataset.orchestration !== "on") return;
       viewSwitch.hidden = false;
+      const query = new URLSearchParams(location.search);
+      const agents = query.get("view") === "agents";
+      if (agents && /^HUB-[1-9][0-9]{0,11}$/.test(query.get("task"))) {
+        agentTask = query.get("task");
+        agentInput.value = agentTask;
+        agentGroup = "role";
+      }
+      if (agents && Array.from(usageButtons).some(b => b.dataset.window === query.get("window"))) {
+        usageWindow = query.get("window");
+        for (const b of usageButtons) b.setAttribute("aria-pressed", String(b.dataset.window === usageWindow));
+      }
+      const mode = query.get("cache");
+      chooseCache(agents && Object.hasOwn(cacheBasis, mode) ? mode : "all");
+      for (const b of agentEl("cache").children) b.addEventListener("click", () => {
+        if (agentCache === b.dataset.cache) return;
+        chooseCache(b.dataset.cache);
+        loadUsage();
+      });
       agentEl("minimal-prev").addEventListener("click", () => minimalPage(-1));
       agentEl("minimal-next").addEventListener("click", () => minimalPage(1));
       for (const b of viewSwitch.children) b.addEventListener("click", () => {
@@ -1572,7 +1639,7 @@
         agentOffset = Math.max(0, agentOffset + delta);
         loadUsage();
       });
-      viewUsage(new URLSearchParams(location.search).get("view") === "agents");
+      viewUsage(agents);
     }
 
     function agentCell(row, value, detail) {
@@ -1594,8 +1661,11 @@
       agentEl("detailed-label").hidden = !enabled;
       if (!enabled) return;
       const n = usageNumber;
+      const selected = part.selected;
       agentEl("minimal-total").textContent = "작업 " + n(part.tasks) + "건 · " +
-        n(part.runs) + "회 · " + n(part.total_tokens) + " 토큰";
+        n(selected.total_tokens) + " 토큰 · " + usageCost(selected.cost_usd);
+      agentEl("minimal-counts").textContent = fraction(selected.measured, part.runs) + "회 측정 · " +
+        fraction(selected.priced, part.runs) + "회 산정";
       const body = agentEl("minimal-rows"), limit = 6;
       const prev = agentEl("minimal-prev"), next = agentEl("minimal-next");
       const size = part.groups.length;
@@ -1605,12 +1675,14 @@
           const row = usageNode(body, "tr", "");
           const cell = agentCell(row, "");
           taskLink(cell, item.task_key);
-          usageNode(cell, "div", n(item.runs) + "회 측정", "meta");
+          const chosen = item.selected;
+          usageNode(cell, "div", fraction(chosen.measured, item.runs) + "회 측정", "meta");
           agentCell(row, shown(item.model), shown(item.effort));
           const t = item.tokens;
-          agentCell(row, n(t.input + t.output));
-          agentCell(row, n(t.input), fraction(t.cached, t.cache_write));
-          agentCell(row, n(t.output), n(t.reasoning));
+          agentCell(row, n(chosen.total_tokens));
+          agentCell(row, n(chosen.input_tokens), fraction(t.cached, t.cache_write));
+          agentCell(row, n(chosen.output_tokens), n(chosen.reasoning_tokens));
+          agentCell(row, usageCost(chosen.cost_usd), fraction(chosen.priced, item.runs));
         }
         agentEl("minimal-paging").hidden = size <= limit;
         agentEl("minimal-range").textContent = (start + 1) + "–" + Math.min(size, start + limit) + " / " + n(size);
@@ -1623,24 +1695,30 @@
 
     function renderAgents(data) {
       const t = data.totals, n = usageNumber;
+      const s = t.selected;
       const metrics = agentEl("metrics");
       metrics.replaceChildren();
       const cards = [
-        ["총 토큰", n(t.total_tokens), fraction(t.measured,t.runs) + "회 측정"],
-        ["캐시 적중률", percent(t.cache_ratio), n(t.cached_tokens) + " 읽기 · " + n(t.cache_known) + "회 기록"],
-        ["산정 비용", usageCost(t.cost_usd), fraction(t.priced,t.runs) + "회 산정"],
+        ["합계 토큰", n(s.total_tokens), fraction(s.measured,t.runs) + "회 측정",
+          "입력 " + n(s.input_tokens) + " · 출력 " + n(s.output_tokens)],
+        ["API 환산액 (USD)", usageCost(s.cost_usd), fraction(s.priced,t.runs) + "회 산정",
+          "기록 비용 " + usageCost(t.cost_usd) + " (" + n(t.priced) + "회)"],
+        ["원본 캐시 적중률", percent(t.cache_ratio), "읽기 " + n(t.cached_tokens) + " · 쓰기 " + n(t.cache_write_tokens),
+          "원본 " + n(t.total_tokens) + " 토큰 · 적중률 " + n(t.cache_known) + "회 기준"],
         ["작업 성공률", successRate(t.task_success,t.task_known),
           fraction(t.task_success,t.task_known) + "건 성공 · 미확정 " + (t.tasks-t.task_known) + "건"],
         ["시도 성공률", successRate(t.success,t.known), fraction(t.success,t.known) + "회 성공 · 미확정 " + (t.runs-t.known) + "회"],
-        ["재시도 " + n(t.retries) + "회", n(t.retry_tokens), "토큰 · " + fraction(t.retry_measured,t.retries) + "회 측정"],
-        ["재시도 비용", usageCost(t.retry_cost_usd), fraction(t.retry_priced,t.retries) + "회 산정"],
+        ["재시도 " + n(t.retries) + "회", n(s.retry_tokens), "토큰 · " + fraction(s.retry_measured,t.retries) + "회 측정"],
+        ["재시도 환산액", usageCost(s.retry_cost_usd), fraction(s.retry_priced,t.retries) + "회 산정"],
         ["실행 시간 합", duration(t.duration_ms), "경과 " + duration(t.elapsed_ms)]
       ];
-      for (const [label, value, detail] of cards) {
+      for (const [index, [label, value, detail, more]] of cards.entries()) {
         const card = usageNode(metrics, "div", "", "card");
+        if (index < 2) card.classList.add("basis");
         usageNode(card, "span", label, "meta");
         usageNode(card, "strong", value);
         usageNode(card, "span", detail, "meta");
+        if (more) usageNode(card, "span", more, "meta");
       }
       const title = agentDimensions[data.group];
       agentEl("heading").textContent = (data.task || "전체 작업") + " · " + title + "별 비교";
@@ -1648,22 +1726,24 @@
       const groups = agentEl("summary");
       groups.replaceChildren();
       for (const g of data.groups) {
+        const choice = g.selected;
         const row = usageNode(groups, "tr", "");
         const cell = agentCell(row, data.group === "task_key" ? "" : shown(g.label));
         if (data.group === "task_key") taskLink(cell, g.label);
-        usageNode(cell, "div", fraction(g.measured,g.runs) + "회 측정 · 재시도 " + g.retries, "meta");
-        if (g.total_tokens && t.total_tokens) {
+        usageNode(cell, "div", fraction(choice.measured,g.runs) + "회 측정 · 재시도 " + g.retries, "meta");
+        if (choice.total_tokens && s.total_tokens) {
           const bar = usageNode(cell, "span", "", "usage-bar");
-          bar.style.width = 100 * g.total_tokens / t.total_tokens + "%";
+          bar.style.width = 100 * choice.total_tokens / s.total_tokens + "%";
         }
-        const amount = agentCell(row, n(g.total_tokens), fraction(g.input_tokens,g.output_tokens));
-        usageNode(amount, "div", "추론 " + n(g.reasoning_tokens), "meta");
+        const amount = agentCell(row, n(choice.total_tokens), fraction(choice.input_tokens,choice.output_tokens));
+        usageNode(amount, "div", "추론 " + n(choice.reasoning_tokens), "meta");
         agentCell(row, percent(g.cache_ratio), fraction(g.cached_tokens,g.cache_write_tokens));
-        agentCell(row, usageCost(g.cost_usd), fraction(g.priced,g.runs));
+        const price = agentCell(row, usageCost(choice.cost_usd), fraction(choice.priced,g.runs));
+        if (g.cost_usd != null) usageNode(price, "div", "기록 " + usageCost(g.cost_usd) + " (" + n(g.priced) + "회)", "meta");
         agentCell(row, successRate(g.success,g.known), fraction(g.failed,g.interrupted));
         agentCell(row, successRate(g.final_success,g.final_known), fraction(g.final_success,g.final_known));
-        const retry = agentCell(row, n(g.retry_tokens), usageCost(g.retry_cost_usd));
-        if (g.retries) usageNode(retry, "div", fraction(g.retry_priced,g.retries) + "회 산정", "meta");
+        const retry = agentCell(row, n(choice.retry_tokens), usageCost(choice.retry_cost_usd));
+        if (g.retries) usageNode(retry, "div", fraction(choice.retry_priced,g.retries) + "회 산정", "meta");
         agentCell(row, duration(g.duration_ms), duration(g.elapsed_ms));
       }
       const body = agentEl("events");
@@ -1677,9 +1757,10 @@
         const model = agentCell(row, shown(r.model), shown(r.effort));
         if (r.requested_model !== "unknown") usageNode(model, "div", "요청 " + r.requested_model, "meta");
         agentCell(row, agentResults[r.result], r.verdict).className = "result-" + r.result;
-        agentCell(row, n(r.total_tokens), usageCost(r.cost_usd));
-        agentCell(row, n(r.input_tokens), fraction(r.cached_tokens,r.cache_write_tokens));
-        agentCell(row, n(r.output_tokens), n(r.reasoning_tokens));
+        const price = agentCell(row, n(r.selected.total_tokens), usageCost(r.selected.cost_usd));
+        if (r.cost_usd != null) usageNode(price, "div", "기록 " + usageCost(r.cost_usd), "meta");
+        agentCell(row, n(r.selected.input_tokens), fraction(r.cached_tokens,r.cache_write_tokens));
+        agentCell(row, n(r.selected.output_tokens), n(r.selected.reasoning_tokens));
         agentCell(row, r.device, r.source);
         agentCell(row, new Date(r.ended_at).toLocaleString("ko-KR", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}), duration(r.duration_ms));
       }
@@ -1693,16 +1774,20 @@
       report.hidden = true;
       agentEl("minimal").hidden = true;
       message.textContent = "실행 기록을 불러오는 중…";
-      const params = new URLSearchParams({window:usageWindow, group:agentGroup, offset:String(agentOffset)});
+      const params = new URLSearchParams({window:usageWindow, group:agentGroup, offset:String(agentOffset), cache:agentCache});
       if (agentTask) params.set("task", agentTask);
       try {
         const res = await fetch("/status/api/orchestration?" + params, {cache:"no-store"});
         if (!res.ok) throw new Error(String(res.status));
         const data = await res.json();
         if (request !== usageRequest) return;
+        if (data.cache !== agentCache) throw new Error("cache");
         renderMinimal(data);
+        const partial = [data.totals, data.minimal].some(p =>
+          p.runs && (p.selected.measured < p.runs || p.selected.priced < p.runs));
+        const note = partial ? "일부 실행은 토큰 내역이나 단가가 없어 계산에서 빠졌습니다. 측정·산정 건수를 확인하세요." : "";
         if (!data.totals.runs) {
-          message.textContent = data.minimal && data.minimal.runs ? "" :
+          message.textContent = data.minimal && data.minimal.runs ? note :
             (agentTask || "선택 기간") + "에 연결된 실행 기록이 없습니다.";
           return;
         }
@@ -1711,7 +1796,7 @@
           return loadUsage();
         }
         renderAgents(data);
-        message.textContent = "";
+        message.textContent = note;
         report.hidden = false;
       } catch (e) {
         if (request === usageRequest) message.textContent = e.message === "413" ?

@@ -14,12 +14,14 @@ from psycopg.types.json import Jsonb
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.config import Settings
-from knowgate.domain.run_usage import MinimalUsage, RunUsage
+from knowgate.domain.run_usage import MinimalUsage, RunUsage, TokenCounts
 from knowgate.status.usage import WINDOWS
 
 DIMENSIONS = ("task_key", "model", "role", "effort", "device", "source")
+CACHE_MODES = ("all", "exclude_read", "exclude")
 MAX_ROWS = 20000
 Row = dict[str, Any]
+Rates = tuple[float, float, float, float]
 
 
 class DuplicateConflict(Exception):
@@ -66,11 +68,68 @@ def _price(event: Entry, cfg: Settings) -> Decimal | None:
     rates = cfg.knowgate_orchestration_rates.get(f"{event.source}/{event.model}")
     if not rates or event.model == "unknown" or event.input_tokens is None or event.output_tokens is None:
         return None
-    if event.cached_tokens is None or event.cache_write_tokens is None:
+    return _estimate(MinimalUsage.from_run(event).tokens, rates, "all")
+
+
+def _estimate(tokens: TokenCounts, rates: Rates | None, cache: str) -> Decimal | None:
+    """저장 비용을 비례 배분하지 않고, 남긴 항목별 단가만 적용한다."""
+    if rates is None or tokens.cached is None or tokens.cache_write is None:
         return None
-    plain = event.input_tokens - event.cached_tokens - event.cache_write_tokens
-    counts = (plain, event.cached_tokens, event.cache_write_tokens, event.output_tokens)
+    plain = tokens.input - tokens.cached - tokens.cache_write
+    counts = (
+        plain,
+        tokens.cached if cache == "all" else 0,
+        tokens.cache_write if cache != "exclude" else 0,
+        tokens.output,
+    )
     return sum(Decimal(str(rate)) * n for rate, n in zip(rates, counts, strict=True)) / 1_000_000
+
+
+def _model_rates(cfg: Settings) -> dict[str, Rates]:
+    """도구가 없는 최소 기록에는 동일 모델의 모든 단가가 일치할 때만 적용한다."""
+    candidates: dict[str, set[Rates]] = defaultdict(set)
+    for name, rates in cfg.knowgate_orchestration_rates.items():
+        source, _, model = name.partition("/")
+        if source and model and model != "unknown":
+            candidates[model].add(rates)
+    return {model: next(iter(options)) for model, options in candidates.items() if len(options) == 1}
+
+
+def _select(tokens: TokenCounts | None, rates: Rates | None, cache: str) -> Row:
+    # 제외할 세부값이 없으면 실행 전체를 해당 합계에서 빼 입력+출력과 총계가 항상 맞게 한다.
+    if (
+        tokens is None
+        or (cache != "all" and tokens.cached is None)
+        or (cache == "exclude" and tokens.cache_write is None)
+    ):
+        return dict.fromkeys(
+            ("input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cost_usd")
+        )
+    inputs = tokens.input
+    if cache != "all" and tokens.cached is not None:
+        inputs -= tokens.cached
+    if cache == "exclude" and tokens.cache_write is not None:
+        inputs -= tokens.cache_write
+    return {
+        "input_tokens": inputs,
+        "output_tokens": tokens.output,
+        "reasoning_tokens": tokens.reasoning,
+        "total_tokens": inputs + tokens.output,
+        "cost_usd": _estimate(tokens, rates, cache),
+    }
+
+
+def _selected_totals(items: list[Row]) -> Row:
+    cost = _sum(items, "cost_usd")
+    return {
+        "input_tokens": _sum(items, "input_tokens"),
+        "output_tokens": _sum(items, "output_tokens"),
+        "reasoning_tokens": _sum(items, "reasoning_tokens"),
+        "total_tokens": _sum(items, "total_tokens"),
+        "measured": sum(r["total_tokens"] is not None for r in items),
+        "cost_usd": float(cost) if cost is not None else None,
+        "priced": sum(r["cost_usd"] is not None for r in items),
+    }
 
 
 def _sum(rows: list[Row], key: str) -> Any:
@@ -88,7 +147,7 @@ def _last_attempts(rows: list[Row]) -> set[str]:
     return {r["event_id"] for r in final.values()}
 
 
-def _metrics(rows: list[Row], last: set[str]) -> Row:
+def _metrics(rows: list[Row], last: set[str], cache: str | None) -> Row:
     final = [r for r in rows if r["event_id"] in last]
     retries = [r for r in rows if r["attempt"] > 1]
     known = [r for r in rows if r["result"] != "unknown"]
@@ -110,7 +169,7 @@ def _metrics(rows: list[Row], last: set[str]) -> Row:
     cache_inputs = _sum(cache_rows, "input_tokens")
     cost = _sum(rows, "cost_usd")
     retry_cost = _sum(retries, "cost_usd")
-    return {
+    result = {
         "runs": len(rows),
         "known": len(known),
         "success": sum(r["result"] == "success" for r in known),
@@ -145,38 +204,64 @@ def _metrics(rows: list[Row], last: set[str]) -> Row:
         if rows
         else None,
     }
+    if cache is not None:
+        selected = _selected_totals([r["selected"] for r in rows])
+        retry = _selected_totals([r["selected"] for r in retries])
+        selected.update(
+            retry_tokens=retry["total_tokens"],
+            retry_measured=retry["measured"],
+            retry_cost_usd=retry["cost_usd"],
+            retry_priced=retry["priced"],
+        )
+        result["selected"] = selected
+    return result
 
 
-def _minimal_summary(items: list[MinimalUsage]) -> Row:
+def _minimal_summary(items: list[MinimalUsage], cache: str | None, rates: dict[str, Rates]) -> Row:
     # 측정하지 않은 실행 시각·역할·결과를 유추하지 않는다.
-    groups: dict[tuple[str, str, str], list[Row]] = defaultdict(list)
+    groups: dict[tuple[str, str, str], list[TokenCounts]] = defaultdict(list)
+    selected: list[Row] = []
     total = 0
     for item in items:
-        groups[(item.task_key, item.model, item.effort)].append(item.tokens.model_dump())
+        groups[(item.task_key, item.model, item.effort)].append(item.tokens)
         total += item.tokens.input + item.tokens.output
     summary = []
-    for (task, model, effort), counts in groups.items():
+    for (task, model, effort), group in groups.items():
+        counts = [item.model_dump() for item in group]
         tokens = {
             field: sum(c[field] for c in counts) if all(c[field] is not None for c in counts) else None
             for field in counts[0]
         }
-        summary.append(
-            {"task_key": task, "model": model, "effort": effort, "tokens": tokens, "runs": len(counts)}
-        )
+        row = {"task_key": task, "model": model, "effort": effort, "tokens": tokens, "runs": len(counts)}
+        if cache is not None:
+            values = [_select(item, rates.get(model), cache) for item in group]
+            row["selected"] = _selected_totals(values)
+            selected.extend(values)
+        summary.append(row)
     summary.sort(
         key=lambda row: (
-            -(row["tokens"]["input"] + row["tokens"]["output"]),
+            _sort_tokens(row, row["tokens"]["input"] + row["tokens"]["output"]),
             row["task_key"],
             row["model"],
             row["effort"],
         )
     )
-    return {
+    result = {
         "runs": len(items),
         "tasks": len({item.task_key for item in items}),
         "total_tokens": total,
         "groups": summary,
     }
+    if cache is not None:
+        result["selected"] = _selected_totals(selected)
+    return result
+
+
+def _sort_tokens(row: Row, original: int) -> int:
+    if "selected" not in row:
+        return -original
+    value = row["selected"]["total_tokens"]
+    return -value if value is not None else 1  # 측정한 0 다음에 미측정 항목을 둔다.
 
 
 class OrchestrationStore:
@@ -281,7 +366,17 @@ class OrchestrationStore:
                 result.append((r["device"], RunUsage.model_validate(metrics), r["cost_usd"]))
         return result
 
-    def summary(self, tenant: str, window: str, task: str | None, group: str, offset: int = 0) -> Row:
+    def summary(
+        self,
+        tenant: str,
+        window: str,
+        task: str | None,
+        group: str,
+        offset: int = 0,
+        cache: str | None = None,
+    ) -> Row:
+        if cache is not None and cache not in CACHE_MODES:
+            raise ValueError("invalid cache filter")
         rows = []
         minimal = []
         groups: dict[str, list[Row]] = defaultdict(list)
@@ -300,23 +395,34 @@ class OrchestrationStore:
                 if event.input_tokens is not None and event.output_tokens is not None
                 else None,
             )
+            if cache is not None:
+                rates = self.cfg.knowgate_orchestration_rates.get(f"{event.source}/{event.model}")
+                tokens = MinimalUsage.from_run(event).tokens if row["total_tokens"] is not None else None
+                row["selected"] = _select(tokens, rates if event.model != "unknown" else None, cache)
             rows.append(row)
             groups[row[group]].append(row)
         rows.sort(key=lambda r: (r["end"], r["event_id"]), reverse=True)
         last = _last_attempts(rows)
-        summary = [{"label": label, **_metrics(items, last)} for label, items in groups.items()]
-        summary.sort(key=lambda g: (-(g["total_tokens"] or 0), -g["runs"], g["label"]))
+        summary = [{"label": label, **_metrics(items, last, cache)} for label, items in groups.items()]
+        summary.sort(key=lambda g: (_sort_tokens(g, g["total_tokens"] or 0), -g["runs"], g["label"]))
         details = []
         for row in rows[offset : offset + 50]:
             public = {k: v for k, v in row.items() if k not in {"start", "end", "reported_cost_usd"}}
             public["cost_usd"] = float(row["cost_usd"]) if row["cost_usd"] is not None else None
+            if cache is not None:
+                estimate = row["selected"]["cost_usd"]
+                public["selected"] = {
+                    **row["selected"],
+                    "cost_usd": float(estimate) if estimate is not None else None,
+                }
             details.append(public)
         return {
             "window": window,
             "task": task,
             "group": group,
-            "totals": _metrics(rows, last),
-            "minimal": _minimal_summary(minimal),
+            **({"cache": cache} if cache is not None else {}),
+            "totals": _metrics(rows, last, cache),
+            "minimal": _minimal_summary(minimal, cache, _model_rates(self.cfg) if cache is not None else {}),
             "groups": summary,
             "offset": offset,
             "events": details,
