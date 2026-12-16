@@ -61,7 +61,7 @@ class RunUsage(BaseModel):
     # 같은 논리 작업의 재시도만 같은 step_id를 쓴다. 독립 실행은 각각 event_id 사용.
     step_id: Digest
     attempt: int = Field(default=1, strict=True, ge=1, le=10000)
-    source: Literal["claude", "codex", "antigravity"]
+    source: Literal["claude", "codex", "antigravity", "hermes"]
     role: Role
     phase: Literal["implementation", "deployment", "analysis", "verification", "review", "other"] = "other"
     verdict: Literal["PASS", "FAIL", "UNKNOWN", "INVALID"] | None = None
