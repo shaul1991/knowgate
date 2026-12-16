@@ -102,3 +102,47 @@ class RunUsage(BaseModel):
 class RunBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     events: list[RunUsage] = Field(min_length=1, max_length=100)
+
+
+class TokenCounts(BaseModel):
+    """캐시와 추론은 각각 입력과 출력에 이미 포함된다."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    input: Count
+    output: Count
+    cached: Count | None = None
+    cache_write: Count | None = None
+    reasoning: Count | None = None
+
+    @model_validator(mode="after")
+    def consistent(self) -> Self:
+        if (self.cached or 0) + (self.cache_write or 0) > self.input or (self.reasoning or 0) > self.output:
+            raise ValueError("invalid token subset")
+        return self
+
+
+class MinimalUsage(BaseModel):
+    """별도의 실행 메타데이터 없이 실제 측정된 사용량만 받는 계약."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    task_key: TaskKey
+    model: ModelName
+    effort: Effort
+    tokens: TokenCounts
+
+    @classmethod
+    def from_run(cls, event: RunUsage) -> Self:
+        return cls.model_validate(
+            {
+                "task_key": event.task_key,
+                "model": event.model,
+                "effort": event.effort,
+                "tokens": {
+                    "input": event.input_tokens,
+                    "output": event.output_tokens,
+                    "cached": event.cached_tokens,
+                    "cache_write": event.cache_write_tokens,
+                    "reasoning": event.reasoning_tokens,
+                },
+            }
+        )

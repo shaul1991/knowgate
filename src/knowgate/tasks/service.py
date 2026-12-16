@@ -43,6 +43,13 @@ def _extract_area(labels: list[str]) -> str | None:
     return None
 
 
+def _usage_mode(labels: list[str]) -> str:
+    # 여러 영역이 섞였거나 영역을 확정할 수 없으면 최소 항목만 허용한다.
+    areas = {label for label in labels if label.startswith("area:")}
+    allowed = {"area:startup", "area:personal", "area:oss", "area:infra", "area:research"}
+    return "full" if len(areas) == 1 and areas <= allowed else "minimal"
+
+
 def _extract_requires(labels: list[str]) -> list[str]:
     return [lb.split(":", 1)[1] for lb in labels if lb.startswith("req:")]
 
@@ -239,6 +246,7 @@ class TaskHubService:
         )
         return {
             "claimed": True,
+            "usage_mode": _usage_mode(issue.labels),
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,
@@ -276,6 +284,7 @@ class TaskHubService:
 
         return {
             "handed_off": True,
+            "usage_mode": _usage_mode(issue.labels),
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,
@@ -348,6 +357,7 @@ class TaskHubService:
 
         return {
             "completed": True,
+            "usage_mode": _usage_mode(issue.labels),
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,

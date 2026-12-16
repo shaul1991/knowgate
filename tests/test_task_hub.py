@@ -9,7 +9,6 @@ import pytest
 
 from knowgate.api.app import create_app
 from knowgate.config import Settings
-from knowgate.domain.models import Principal
 from knowgate.tasks import InMemoryTaskStateStore, JiraClient, JiraClientError, TaskClaimConflict, TaskHubService
 from knowgate.tasks.jira_client import adf_to_text, text_to_adf
 from knowgate.tasks.models import TaskComment, TaskItem
@@ -334,3 +333,46 @@ def test_task_hub_blocks_cross_tenant_access_over_http() -> None:
     assert "denied" in denied_result["content"][0]["text"].lower()
     assert "PERSONAL_ONLY" not in denied_result["content"][0]["text"]
 
+
+@pytest.mark.parametrize(
+    ("labels", "mode"),
+    [
+        (["area:personal"], "full"),
+        (["area:oss", "req:any"], "full"),
+        (["area:work-meta"], "minimal"),
+        ([], "minimal"),
+        (["area:new"], "minimal"),
+        (["area:oss", "area:work-meta"], "minimal"),
+        (["area:infra", "area:research"], "minimal"),
+    ],
+)
+def test_usage_mode_only_on_successful_task_receipts(labels: list[str], mode: str) -> None:
+    tracker = FakeJiraTracker()
+    tracker.create_issue(project_key="HUB", summary="Test", labels=labels)
+    app = create_app(
+        Settings(
+            knowgate_storage_backend="memory",
+            knowgate_auth_mode="demo",
+            knowgate_auto_seed=False,
+            knowgate_default_tenant="personal",
+            knowgate_default_workspace="main",
+            knowgate_default_user="owner_demo",
+            knowgate_default_roles="",
+        ),
+        task_hub=TaskHubService(tracker=tracker, state_store=InMemoryTaskStateStore(), default_project="HUB"),
+        serve_http=False,
+    )
+    adapter = app.state.mcp_adapter
+    for name, inputs in (
+        ("claim_task", {}),
+        ("handoff_task", {"summary": "Paused", "next_step": "Verify"}),
+        ("claim_task", {}),
+        ("complete_task", {"summary": "Verified", "artifacts": []}),
+    ):
+        err, result = _mcp_call(
+            adapter, name, {"task_key": "HUB-1", "device": "m1", "agent": "codex", **inputs}
+        )
+        assert not err and result["usage_mode"] == mode
+        if name == "claim_task":
+            err, result = _mcp_call(adapter, name, {"task_key": "HUB-1", "device": "m2", "agent": "codex"})
+            assert err and "usage_mode" not in str(result)

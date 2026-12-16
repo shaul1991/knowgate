@@ -10,9 +10,9 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
-from knowgate.domain.run_usage import RunBatch, RunUsage
+from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
 from knowgate.status.orchestration import (
     DIMENSIONS,
@@ -132,6 +132,11 @@ def register_status_routes(
         run_store = OrchestrationStore(status_service.cfg, status_service.repo)
         app.state.orchestration_store = run_store
 
+        intake = TypeAdapter(RunBatch | MinimalUsage)
+        minimal_schema = MinimalUsage.model_json_schema()
+        minimal_schema["properties"]["tokens"] = minimal_schema.pop("$defs")["TokenCounts"]
+        nonce_pattern = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+
         @app.post(
             "/api/v1/orchestration",
             responses={
@@ -143,26 +148,40 @@ def register_status_routes(
                 503: {"description": "저장 불가"},
             },
             openapi_extra={
+                "parameters": [
+                    {
+                        "in": "header",
+                        "name": "Idempotency-Key",
+                        "required": False,
+                        "description": "최소 항목 한 건을 전송할 때만 필수인 재전송용 무작위 UUIDv4",
+                        "schema": {"type": "string", "pattern": nonce_pattern},
+                    }
+                ],
                 "requestBody": {
                     "required": True,
                     "content": {
                         "application/json": {
                             "schema": {
-                                "type": "object",
-                                "additionalProperties": False,
-                                "required": ["events"],
-                                "properties": {
-                                    "events": {
-                                        "type": "array",
-                                        "minItems": 1,
-                                        "maxItems": 100,
-                                        "items": RunUsage.model_json_schema(),
-                                    }
-                                },
-                            }
+                                "oneOf": [
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": False,
+                                        "required": ["events"],
+                                        "properties": {
+                                            "events": {
+                                                "type": "array",
+                                                "minItems": 1,
+                                                "maxItems": 100,
+                                                "items": RunUsage.model_json_schema(),
+                                            }
+                                        },
+                                    },
+                                    minimal_schema,
+                                ]
+                            },
                         }
                     },
-                }
+                },
             },
         )
         async def ingest_runs(request: Request) -> JSONResponse:
@@ -184,8 +203,16 @@ def register_status_routes(
                     raise HTTPException(413, "Batch too large")
                 body.extend(part)
             try:
-                batch = RunBatch.model_validate_json(body)
-                inserted = await run_in_threadpool(run_store.ingest, tenant_id, device, batch.events)
+                batch = intake.validate_json(body)
+                if isinstance(batch, MinimalUsage):
+                    nonces = request.headers.getlist("idempotency-key")
+                    if len(nonces) != 1 or not re.fullmatch(nonce_pattern, nonces[0]):
+                        raise ValueError("invalid nonce")
+                    size = 1
+                    inserted = await run_in_threadpool(run_store.ingest_minimal, tenant_id, nonces[0], batch)
+                else:
+                    size = len(batch.events)
+                    inserted = await run_in_threadpool(run_store.ingest, tenant_id, device, batch.events)
             except ValueError:
                 raise HTTPException(422, "Invalid usage batch or timestamp") from None
             except DuplicateConflict:
@@ -193,7 +220,7 @@ def register_status_routes(
             except Exception:  # noqa: BLE001 - DB 오류에 포함된 인자도 반환하지 않는다.
                 raise HTTPException(503, "Usage storage unavailable") from None
             return JSONResponse(
-                {"inserted": inserted, "duplicates": len(batch.events) - inserted}, headers=_SECURITY_HEADERS
+                {"inserted": inserted, "duplicates": size - inserted}, headers=_SECURITY_HEADERS
             )
 
         @app.get("/status/api/orchestration")

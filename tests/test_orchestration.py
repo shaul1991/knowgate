@@ -527,3 +527,100 @@ def test_hermes_source_api_collection_and_missing_metrics() -> None:
     assert (group["label"], group["runs"], group["measured"], group["total_tokens"]) == ("hermes", 2, 1, 115)
     assert group["cost_usd"] is None
     assert {e["device"] for e in summary["events"]} == {"server"}
+
+
+def test_minimal_measurement_contract_and_replay() -> None:
+    from knowgate.domain.run_usage import MinimalUsage
+
+    key = "kgu_" + secrets.token_urlsafe(32)
+    cfg = _base_settings(
+        knowgate_status_page_enabled=True,
+        knowgate_orchestration_devices={"testdevice": hashlib.sha256(key.encode()).hexdigest()},
+    )
+    private, jwk = _make_rsa_keypair("nonce")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _: {"keys": [jwk]},
+    )
+    app = create_app(cfg, status_verifier=verifier)
+    client = TestClient(app)
+    reader = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(private, kid="nonce", email="owner@example.com")}
+    writer = {"Authorization": "Bearer " + key}
+    nonce = str(uuid4())
+    headers = {**writer, "Idempotency-Key": nonce}
+    sample = event()
+    minimal = MinimalUsage.from_run(sample).model_dump(mode="json")
+    assert set(minimal) == {"task_key", "model", "effort", "tokens"}
+    assert client.post(WRITE, json=minimal, headers=reader).status_code == 401
+    assert client.post(WRITE, json=minimal, headers=writer).status_code == 422
+    for value in ("", "sensitive-label", "f" * 64, str(uuid4()) + "-extra"):
+        resp = client.post(WRITE, json=minimal, headers={**writer, "Idempotency-Key": value})
+        assert resp.status_code == 422 and "sensitive-label" not in resp.text
+    both = [*writer.items(), ("Idempotency-Key", nonce), ("Idempotency-Key", str(uuid4()))]
+    assert client.post(WRITE, json=minimal, headers=both).status_code == 422
+    for invalid in (
+        {**minimal, "events": []},
+        *(
+            {**minimal, k: "sensitive-label"}
+            for k in ("title", "device", "role", "session", "path", "ended_at")
+        ),
+        *(
+            {**minimal, "tokens": {**minimal["tokens"], k: v}}
+            for k, v in (
+                ("input", True),
+                ("output", "9"),
+                ("input", None),
+                ("cached", 90),
+                ("reasoning", 16),
+                ("text", "sensitive-label"),
+                ("output", -1),
+            )
+        ),
+        {**minimal, "tokens": {}},
+        {**minimal, "model": "sensitive-label"},
+    ):
+        resp = client.post(WRITE, json=invalid, headers=headers)
+        assert resp.status_code == 422 and "sensitive-label" not in resp.text
+    normal = {"events": [sample.model_dump(mode="json")]}
+    assert client.post(WRITE, json=normal, headers=writer).json()["inserted"] == 1
+    before = client.get(READ, headers=reader).json()
+    assert client.post(WRITE, json=minimal, headers=headers).json() == {"inserted": 1, "duplicates": 0}
+    assert client.post(WRITE, json=minimal, headers=headers).json() == {"inserted": 0, "duplicates": 1}
+    assert client.post(WRITE, json={**minimal, "effort": "low"}, headers=headers).status_code == 409
+    after = client.get(READ, headers=reader).json()
+    assert before.pop("minimal")["runs"] == 0
+    result = after.pop("minimal")
+    assert before == after
+    assert result == {"tasks": 1, "runs": 1, "total_tokens": 115, "groups": [{**minimal, "runs": 1}]}
+    assert nonce not in str(app.state.orchestration_store.memory) and nonce not in str(result)
+    assert client.get(READ + "?task=HUB-2", headers=reader).json()["minimal"]["runs"] == 0
+
+
+def test_minimal_memory_concurrency_retention_and_isolation() -> None:
+    from dataclasses import replace
+    from knowgate.domain.run_usage import MinimalUsage
+    from knowgate.status.orchestration import _Received
+
+    store = OrchestrationStore(_base_settings(), object())
+    value = MinimalUsage.from_run(event())
+    same = str(uuid4())
+    with ThreadPoolExecutor(4) as pool:
+        assert sum(pool.map(lambda _: store.ingest_minimal("a", same, value), range(12))) == 1
+    assert store.ingest_minimal("b", same, value) == 1
+    assert store.ingest_minimal("a", str(uuid4()), value) == 1
+    assert store.summary("b", "24h", None, "source")["minimal"]["runs"] == 1
+    for days, runs in [(3, 2), (31, 0)]:
+        for key, (device, entry, cost) in store.memory.items():
+            assert isinstance(entry, _Received) and not device and cost is None
+            store.memory[key] = (
+                device,
+                replace(entry, ended_at=datetime.now(UTC) - timedelta(days=days)),
+                cost,
+            )
+        for window in ("24h", "7d", "30d"):
+            data = store.summary("a", window, None, "device")
+            assert data["minimal"]["runs"] == runs
+            assert data["minimal"]["total_tokens"] == 115 * runs
+            assert not data["events"] and not data["groups"] and data["totals"]["runs"] == 0

@@ -366,6 +366,11 @@
     #agent-view .result-success { color: #6ee7b7; }
     #agent-view .result-failed, #agent-view .result-interrupted { color: #fda4af; }
     #agent-view .meta { line-height: 1.45; }
+    #agent-minimal { margin-bottom: 16px; }
+    #agent-minimal-total { color: #93c5fd; font-variant-numeric: tabular-nums; }
+    #agent-minimal .card-head:last-child { margin: 10px 0 0; }
+    #agent-minimal [hidden], #agent-view [hidden] { display: none; }
+    #agent-detailed-label { margin: 8px 0; }
     #agent-metrics, #usage-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 14px; }
     #agent-metrics strong, #usage-summary strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     #panel-usage td, #panel-usage th { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -579,7 +584,32 @@
           </form>
         </div>
         <div role="status" id="agent-message"></div>
+        <section class="card" id="agent-minimal" hidden>
+          <div class="card-head">
+            <div class="card-title">토큰만 기록한 작업</div>
+            <strong id="agent-minimal-total"></strong>
+          </div>
+          <div class="meta">최근 30일 동안 수신한 기록입니다. 작업 번호로 검색할 수 있습니다. 실행 시각을 수집하지 않아 위 기간 선택과 아래 상세 실행 통계에서 제외됩니다.</div>
+          <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
+          <div class="table-wrap" tabindex="0">
+            <table aria-label="작업별 최소 사용량">
+              <thead><tr>
+                <th>작업</th><th>모델<br>추론 설정</th><th>총 토큰</th>
+                <th>입력<br>캐시 읽기 / 쓰기</th><th>출력<br>추론</th>
+              </tr></thead>
+              <tbody id="agent-minimal-rows"></tbody>
+            </table>
+          </div>
+          <div id="agent-minimal-paging" class="card-head" hidden>
+            <span id="agent-minimal-range" class="meta"></span>
+            <div>
+              <button class="filter-btn" type="button" id="agent-minimal-prev" aria-label="최소 사용량 이전 페이지">이전</button>
+              <button class="filter-btn" type="button" id="agent-minimal-next" aria-label="최소 사용량 다음 페이지">다음</button>
+            </div>
+          </div>
+        </section>
         <div id="agent-report" hidden>
+          <div id="agent-detailed-label" class="card-title" hidden>상세 실행 · 선택 기간</div>
           <div id="agent-metrics" class="grid"></div>
           <section class="card">
             <div class="card-title" id="agent-heading">작업별 비교</div>
@@ -1503,9 +1533,13 @@
       loadUsage();
     }
 
+    let minimalPage;
+
     function initAgentUsage() {
       if (viewSwitch.dataset.orchestration !== "on") return;
       viewSwitch.hidden = false;
+      agentEl("minimal-prev").addEventListener("click", () => minimalPage(-1));
+      agentEl("minimal-next").addEventListener("click", () => minimalPage(1));
       for (const b of viewSwitch.children) b.addEventListener("click", () => {
         viewUsage(b.dataset.view === "agents");
         loadUsage();
@@ -1551,6 +1585,40 @@
       const b = usageNode(cell, "button", task, "agent-link");
       b.type = "button";
       b.addEventListener("click", () => filterAgents(task, "role"));
+    }
+
+    function renderMinimal(data) {
+      const part = data.minimal;
+      const enabled = Boolean(part && part.runs);
+      agentEl("minimal").hidden = !enabled;
+      agentEl("detailed-label").hidden = !enabled;
+      if (!enabled) return;
+      const n = usageNumber;
+      agentEl("minimal-total").textContent = "작업 " + n(part.tasks) + "건 · " +
+        n(part.runs) + "회 · " + n(part.total_tokens) + " 토큰";
+      const body = agentEl("minimal-rows"), limit = 6;
+      const prev = agentEl("minimal-prev"), next = agentEl("minimal-next");
+      const size = part.groups.length;
+      function page(start) {
+        body.replaceChildren();
+        for (const item of part.groups.slice(start, start + limit)) {
+          const row = usageNode(body, "tr", "");
+          const cell = agentCell(row, "");
+          taskLink(cell, item.task_key);
+          usageNode(cell, "div", n(item.runs) + "회 측정", "meta");
+          agentCell(row, shown(item.model), shown(item.effort));
+          const t = item.tokens;
+          agentCell(row, n(t.input + t.output));
+          agentCell(row, n(t.input), fraction(t.cached, t.cache_write));
+          agentCell(row, n(t.output), n(t.reasoning));
+        }
+        agentEl("minimal-paging").hidden = size <= limit;
+        agentEl("minimal-range").textContent = (start + 1) + "–" + Math.min(size, start + limit) + " / " + n(size);
+        prev.disabled = start === 0;
+        next.disabled = start + limit >= size;
+        minimalPage = delta => page(start + delta * limit);
+      }
+      page(0);
     }
 
     function renderAgents(data) {
@@ -1623,6 +1691,7 @@
     async function loadAgents(request) {
       const message = agentEl("message"), report = agentEl("report");
       report.hidden = true;
+      agentEl("minimal").hidden = true;
       message.textContent = "실행 기록을 불러오는 중…";
       const params = new URLSearchParams({window:usageWindow, group:agentGroup, offset:String(agentOffset)});
       if (agentTask) params.set("task", agentTask);
@@ -1631,8 +1700,10 @@
         if (!res.ok) throw new Error(String(res.status));
         const data = await res.json();
         if (request !== usageRequest) return;
+        renderMinimal(data);
         if (!data.totals.runs) {
-          message.textContent = (agentTask || "선택 기간") + "에 연결된 실행 기록이 없습니다.";
+          message.textContent = data.minimal && data.minimal.runs ? "" :
+            (agentTask || "선택 기간") + "에 연결된 실행 기록이 없습니다.";
           return;
         }
         if (!data.events.length && agentOffset) {
