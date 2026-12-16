@@ -34,6 +34,8 @@ class TaskTrackerPort(Protocol):
 
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None: ...
 
+    def link_issues(self, source_key: str, target_key: str, link_type: str) -> None: ...
+
 
 def text_to_adf(text: str) -> dict[str, Any]:
     """Convert plain/markdown-like text into a valid Jira Atlassian Document Format (ADF) payload."""
@@ -228,6 +230,18 @@ class JiraClient:
 
     def add_comment(self, issue_key: str, body_text: str) -> None:
         self._request("POST", f"/rest/api/3/issue/{issue_key}/comment", json_body={"body": text_to_adf(body_text)})
+
+    def link_issues(self, source_key: str, target_key: str, link_type: str) -> None:
+        """Link two issues so the source shows the type's outward text and the target its inward text."""
+        self._request(
+            "POST",
+            "/rest/api/3/issueLink",
+            json_body={
+                "type": {"name": link_type},
+                "inwardIssue": {"key": source_key},
+                "outwardIssue": {"key": target_key},
+            },
+        )
 
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None:
         data = self._request("GET", f"/rest/api/3/issue/{issue_key}/transitions")

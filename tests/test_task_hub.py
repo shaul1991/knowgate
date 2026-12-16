@@ -9,9 +9,10 @@ import pytest
 
 from knowgate.api.app import create_app
 from knowgate.config import Settings
+from knowgate.domain.models import Principal
 from knowgate.tasks import InMemoryTaskStateStore, JiraClient, JiraClientError, TaskClaimConflict, TaskHubService
 from knowgate.tasks.jira_client import adf_to_text, text_to_adf
-from knowgate.tasks.models import TaskComment, TaskItem
+from knowgate.tasks.models import CompleteTaskInput, TaskComment, TaskItem
 
 
 class FakeJiraTracker:
@@ -19,6 +20,8 @@ class FakeJiraTracker:
         self.base_url = base_url
         self._seq = 0
         self.issues: dict[str, TaskItem] = {}
+        self.links: list[tuple[str, str, str]] = []
+        self.link_error: Exception | None = None
         self.last_jql: str = ""
 
     def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
@@ -86,6 +89,12 @@ class FakeJiraTracker:
                 item.status = mapped
                 return mapped
         return None
+
+
+    def link_issues(self, source_key: str, target_key: str, link_type: str) -> None:
+        if self.link_error is not None:
+            raise self.link_error
+        self.links.append((source_key, target_key, link_type))
 
 
 def _mcp_call(adapter: Any, tool_name: str, arguments: dict[str, Any], req_id: int = 1) -> tuple[bool, Any]:
@@ -242,6 +251,58 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
     fu_key = done["followups_created"][0]["key"]
     assert fu_key == "HUB-3"
     assert "Follow-up from HUB-1" in tracker.issues[fu_key].description
+    assert done["followups_created"][0]["linked_to_source"] is True
+    assert tracker.links == [("HUB-1", "HUB-3", "Relates")]
+
+
+@pytest.mark.parametrize(
+    ("link_type", "link_error", "expected_links"),
+    [
+        ("Follow-up", None, [("HUB-1", "HUB-2", "Follow-up"), ("HUB-1", "HUB-3", "Follow-up")]),
+        ("  ", None, []),
+        ("Missing", LookupError("Jira resource not found (/rest/api/3/issueLink)"), []),
+        ("Relates", JiraClientError("Jira API 403 on POST /rest/api/3/issueLink"), []),
+    ],
+)
+def test_complete_task_links_followups_without_blocking_completion(
+    link_type: str, link_error: Exception | None, expected_links: list[tuple[str, str, str]]
+) -> None:
+    tracker = FakeJiraTracker()
+    tracker.link_error = link_error
+    hub = TaskHubService(tracker=tracker, state_store=InMemoryTaskStateStore(), followup_link_type=link_type)
+    principal = Principal(user_id="owner_demo", roles=[], tenant_id="personal", workspace_id="main")
+    tracker.create_issue(project_key="HUB", summary="Source", labels=["area:infra"])
+
+    done = hub.complete_task(
+        principal,
+        CompleteTaskInput(task_key="HUB-1", summary="Done", followups=[{"title": "First"}, {"title": "Second"}]),
+    )
+
+    assert tracker.links == expected_links
+    assert [f["key"] for f in done["followups_created"]] == ["HUB-2", "HUB-3"]
+    assert {f["linked_to_source"] for f in done["followups_created"]} == {bool(expected_links)}
+    assert done["transitioned_to"] == "완료"
+    assert tracker.issues["HUB-1"].comments[-1].body.endswith("Follow-ups: HUB-2, HUB-3")
+
+
+def test_jira_client_links_source_outward_to_followup() -> None:
+    sent: list[tuple[str, str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(201)
+
+    jira = JiraClient(
+        "https://example.atlassian.net", "owner@example.com", "synthetic-token",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    jira.link_issues("HUB-1", "HUB-2", "Follow-up")
+
+    assert sent == [(
+        "POST",
+        "/rest/api/3/issueLink",
+        {"type": {"name": "Follow-up"}, "inwardIssue": {"key": "HUB-1"}, "outwardIssue": {"key": "HUB-2"}},
+    )]
 
 
 def test_store_lease_expiry_allows_takeover() -> None:
