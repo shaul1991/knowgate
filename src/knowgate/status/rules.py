@@ -4,6 +4,7 @@ import json
 import re
 import threading
 import time
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -174,10 +175,58 @@ def _check_version(current: datetime, expected: datetime | None) -> None:
         raise RuleConflict("Rule changed. Reload before editing.")
 
 
+def _restore_target(
+    tenant_id: str, rule_id: UUID, change: dict[str, Any], current: OperatingRule | None,
+    expected_updated_at: datetime | None,
+) -> OperatingRule:
+    """Resolve the exact before-image. Never take replacement fields from the client."""
+    if change["operation"] == "deleted":
+        if current is not None or expected_updated_at is not None:
+            raise RuleConflict("The deleted rule has changed.")
+    elif change["operation"] == "updated":
+        if current is None or expected_updated_at != current.updated_at:
+            raise RuleConflict("Rule changed. Reload before restoring.")
+    else:
+        raise RuleConflict("This event has no prior version.")
+
+    raw = change["before_rule"]
+    try:
+        prior = OperatingRule(
+            id=rule_id, tenant_id=tenant_id, rule_key=change["rule_key"],
+            title=sanitize_rule_text(raw["title"], field_name="title", max_len=140, required=True),
+            description=sanitize_rule_text(raw["description"], field_name="description", max_len=600),
+            category=validate_rule_category(raw["category"]), target=validate_rule_target(raw["target"]),
+            enabled=raw["enabled"], priority=raw["priority"], tags=tuple(normalize_rule_tags(raw["tags"])),
+            match_mode=validate_match_mode(raw["match_mode"]),
+            created_at=datetime.fromisoformat(raw["created_at"]), updated_at=datetime.fromisoformat(raw["updated_at"]),
+        )
+        # Reject lossy normalisation, malformed types and a different rule's snapshot.
+        if (type(prior.enabled) is not bool or type(prior.priority) is not int or not 1 <= prior.priority <= 999
+                or not prior.created_at.tzinfo or not prior.updated_at.tzinfo
+                or prior.snapshot() != {**raw, "created_at": prior.created_at.isoformat(),
+                                        "updated_at": prior.updated_at.isoformat()}):
+            raise ValueError
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        raise RuleConflict("Cannot safely restore this history entry.") from None
+    if current:
+        if current.rule_key != prior.rule_key or current.created_at != prior.created_at:
+            raise RuleConflict("Rule identity changed.")
+        if replace(prior, updated_at=current.updated_at) == current:
+            raise RuleConflict("This version is already current.")
+    return prior
+
+
+def _restore_actor(change_id: int, prior: OperatingRule) -> dict[str, Any]:
+    return {"source": "manual", "restored_from": change_id, "restored_version_at": prior.updated_at.isoformat()}
+
+
 class OperatingRulesStore(Protocol):
     def history(
         self, tenant_id: str, *, rule_id: UUID | None = None, before: int | None = None, limit: int = 20,
     ) -> list[dict[str, Any]]: ...
+    def restore_rule(
+        self, *, tenant_id: str, rule_id: UUID, change_id: int, expected_updated_at: datetime | None,
+    ) -> OperatingRule | None: ...
     def apply_learned(
         self, tenant_id: str, user_id: str, request: LearnedRuleInput, lease: datetime,
     ) -> OperatingRule | None: ...
@@ -233,7 +282,7 @@ class InMemoryOperatingRulesStore:
         self._history: dict[str, list[dict[str, Any]]] = {}
 
     def _record(
-        self, before: OperatingRule | None, after: OperatingRule | None, actor: dict[str, str] | None = None,
+        self, before: OperatingRule | None, after: OperatingRule | None, actor: dict[str, Any] | None = None,
     ) -> None:
         rule = after or before
         assert rule
@@ -251,9 +300,30 @@ class InMemoryOperatingRulesStore:
         self, tenant_id: str, *, rule_id: UUID | None = None, before: int | None = None, limit: int = 20,
     ) -> list[dict[str, Any]]:
         with self._lock:
-            return [e for e in reversed(self._history.get(tenant_id, []))
-                    if (not rule_id or e["rule_id"] == str(rule_id))
-                    and (before is None or e["id"] < before)][:limit]
+            return deepcopy([e for e in reversed(self._history.get(tenant_id, []))
+                             if (not rule_id or e["rule_id"] == str(rule_id))
+                             and (before is None or e["id"] < before)][:limit])
+
+    def restore_rule(
+        self, *, tenant_id: str, rule_id: UUID, change_id: int, expected_updated_at: datetime | None,
+    ) -> OperatingRule | None:
+        with self._lock:
+            history = self._history.get(tenant_id, [])
+            event = next((e for e in reversed(history) if e["id"] == change_id and e["rule_id"] == str(rule_id)), None)
+            if not event:
+                return None
+            current = self._rules.get((tenant_id, rule_id))
+            prior = _restore_target(tenant_id, rule_id, event, current, expected_updated_at)
+            if current is None:
+                latest = next(e for e in reversed(history) if e["rule_key"] == prior.rule_key)
+                if latest["id"] != change_id or any(
+                    r.rule_key == prior.rule_key for (tid, _), r in self._rules.items() if tid == tenant_id
+                ):
+                    raise RuleConflict("Deletion superseded or key already used.")
+            restored = replace(prior, updated_at=datetime.now(timezone.utc))
+            self._record(current, restored, _restore_actor(change_id, prior))
+            self._rules[(tenant_id, rule_id)] = restored
+            return restored
 
     def apply_learned(
         self, tenant_id: str, user_id: str, request: LearnedRuleInput, lease: datetime,
@@ -479,6 +549,66 @@ class PostgresOperatingRulesStore:
                 """, (tenant_id, rule_id, rule_id, before, before, limit),
             )
             return [{**row, "occurred_at": row["occurred_at"].isoformat()} for row in cur.fetchall()]
+
+    def restore_rule(
+        self, *, tenant_id: str, rule_id: UUID, change_id: int, expected_updated_at: datetime | None,
+    ) -> OperatingRule | None:
+        with self._repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            cur.execute(
+                """SELECT operation, rule_key, before_rule FROM public.operating_rule_history
+                   WHERE tenant_id = %s AND rule_id = %s AND id = %s""",
+                (tenant_id, rule_id, change_id),
+            )
+            event = cur.fetchone()
+            if not event:
+                return None
+            cur.execute("SELECT * FROM public.operating_rules WHERE tenant_id = %s AND id = %s FOR UPDATE",
+                        (tenant_id, rule_id))
+            row = cur.fetchone()
+            current = self._row_to_rule(row) if row else None
+            prior = _restore_target(tenant_id, rule_id, event, current, expected_updated_at)
+            actor = _restore_actor(change_id, prior)
+            cur.execute("SELECT set_config('app.rule_actor', %s, true)", (json.dumps(actor),))
+            values = (prior.title, prior.description, prior.category, prior.target, prior.enabled,
+                      prior.priority, list(prior.tags), prior.match_mode, tenant_id, rule_id)
+            if current:
+                cur.execute(
+                    """UPDATE public.operating_rules
+                       SET title = %s, description = %s, category = %s, target = %s, enabled = %s,
+                           priority = %s, tags = %s, match_mode = %s, updated_at = clock_timestamp()
+                       WHERE tenant_id = %s AND id = %s RETURNING *""", values,
+                )
+            else:
+                cur.execute(
+                    """INSERT INTO public.operating_rules
+                       (title, description, category, target, enabled, priority, tags, match_mode,
+                        tenant_id, id, rule_key, created_at, updated_at)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp())
+                       ON CONFLICT DO NOTHING RETURNING *""", (*values, prior.rule_key, prior.created_at),
+                )
+            saved = cur.fetchone()
+            if not saved:
+                raise RuleConflict("Rule changed or key already used.")
+            restored = self._row_to_rule(saved)
+            # Check the trigger while we own the live row and its unique key. Checking before
+            # INSERT alone would miss a concurrent reuse and deletion of the same key.
+            cur.execute(
+                """SELECT id, rule_id, occurred_at, actor FROM public.operating_rule_history
+                   WHERE tenant_id = %s AND rule_key = %s ORDER BY id DESC LIMIT 2""",
+                (tenant_id, prior.rule_key),
+            )
+            audit = cur.fetchone()
+            if (not audit or audit["rule_id"] != rule_id or audit["actor"] != actor
+                    or audit["occurred_at"] != restored.updated_at):
+                raise RuleConflict("Could not verify the restore history entry.")
+            if current is None:
+                previous = cur.fetchone()
+                if not previous or previous["id"] != change_id:
+                    raise RuleConflict("Deletion superseded or key already used.")
+            conn.commit()
+        self._invalidate_tenant_cache(tenant_id)
+        return restored
 
     def apply_learned(
         self, tenant_id: str, user_id: str, request: LearnedRuleInput, lease: datetime,
