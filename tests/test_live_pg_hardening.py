@@ -82,6 +82,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "019_llm_token_usage.sql",
         "020_orchestration_usage.sql",
         "021_provider_incidents.sql",
+        "022_operating_rule_history.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1175,3 +1176,114 @@ def test_incident_api_roles_have_no_access(live: LiveEnv) -> None:
         for role in API_ROLES:
             assert not db.execute("SELECT has_table_privilege(%s, 'public.provider_incidents', "
                                   "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS allowed", (role,)).fetchone()["allowed"]
+
+
+def test_rule_history_atomicity_and_writer_isolation(live: LiveEnv) -> None:
+    from knowgate.status.learned import POLICY_KEY, LearnedRuleInput, RuleConflict
+    from knowgate.status.rules import PostgresOperatingRulesStore
+    from knowgate.tasks.store import PostgresTaskStateStore
+
+    tenant = "rule-owner"
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4) as repo:
+        store = PostgresOperatingRulesStore(repo)
+        tasks = PostgresTaskStateStore(repo)
+        policy = store.create_rule(tenant_id=tenant, rule_key=POLICY_KEY, title="Main", target="mcp")
+        data = {
+            "task_key": "HUB-1", "device": "demo", "agent": "claude",
+            "rule_key": "learned-example", "policy_updated_at": policy.updated_at.isoformat(),
+            "description": "Check sample dates.", "verification": "Matched reference dates.", "dry_run": False,
+        }
+        create = LearnedRuleInput.parse({**data, "action": "create", "tags": ["report"], "title": "Dates"})
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "owner", create, policy.updated_at)
+        claim = dict(tenant_id=tenant, task_key="HUB-1", device="demo", agent="claude", user_id="owner", lease_minutes=5)
+        lease = tasks.claim(**claim).lease_until
+        assert lease
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "other", create, lease)
+        assert store.apply_learned(tenant, "owner", create.model_copy(update={"dry_run": True}), lease) is None
+
+        def save_once(request):
+            try:
+                return store.apply_learned(tenant, "owner", request, lease)
+            except RuleConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            initial, = filter(None, pool.map(save_once, [create] * 4))
+            writes = [LearnedRuleInput.parse({
+                **data, "action": "revise", "expected_id": str(initial.id),
+                "expected_updated_at": initial.updated_at.isoformat(), "description": f"Check sample dates {i}.",
+            }) for i in range(4)]
+            winner, = filter(None, pool.map(save_once, writes))
+        history = store.history(tenant, rule_id=initial.id)
+        edit, first = history
+        assert edit["before_rule"] == first["after_rule"]
+        assert edit["after_rule"]["description"] == winner.description
+        assert edit["actor"] == create.actor()
+        assert not store.history("other", rule_id=initial.id)
+        with pytest.raises(RuleConflict):
+            store.update_rule(tenant_id=tenant, rule_id=initial.id, enabled=False, expected_updated_at=initial.updated_at)
+
+        # Simulate handoff after HTTP authorization but before the database write.
+        next_edit = writes[0].model_copy(update={"description": "Compare dates.", "expected_updated_at": winner.updated_at})
+        tasks.handoff(tenant_id=tenant, task_key="HUB-1", summary="handoff", next_step="review")
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "owner", next_edit, lease)
+        new_lease = tasks.claim(**claim).lease_until
+        assert new_lease
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "owner", next_edit, lease)
+        other = store.create_rule(tenant_id=tenant, title="Other", description="Compare dates.", enabled=False)
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", next_edit, new_lease)
+        store.delete_rule(tenant_id=tenant, rule_id=other.id)
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", next_edit, new_lease)
+        manual = store.update_rule(tenant_id=tenant, rule_id=initial.id, description="Manually edited")
+        assert manual
+        alias = create.model_copy(update={"title": "Other dates", "rule_key": "learned-second",
+                                          "description": winner.description})
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", alias, new_lease)
+        with pytest.raises(PermissionError):
+            change = next_edit.model_copy(update={"expected_updated_at": manual.updated_at, "description": "Test dates."})
+            store.apply_learned(tenant, "owner", change, new_lease)
+        assert store.history(tenant)[0]["actor"] == {"source": "manual"}
+
+        # Fail the trigger. Neither the live edit nor a partial audit row may commit.
+        with pytest.raises(psycopg.errors.InvalidTextRepresentation):
+            with repo._connect() as conn:
+                conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+                conn.execute("SELECT set_config('app.rule_actor', 'invalid', true)")
+                conn.execute("UPDATE public.operating_rules SET enabled = false WHERE id = %s", (initial.id,))
+        assert store.is_rule_enabled(tenant, initial.rule_key)
+        assert store.delete_rule(tenant_id=tenant, rule_id=initial.id)
+        deleted, *older = store.history(tenant, rule_id=initial.id)
+        assert deleted["before_rule"] == older[0]["after_rule"] and len(older) == 3
+        assert deleted["operation"] == "deleted" and deleted["after_rule"] is None
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", create, new_lease)
+
+        with repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'other', true)")
+            assert conn.execute("SELECT id FROM public.operating_rule_history WHERE tenant_id = %s", (tenant,)).fetchone() is None
+            for role in API_ROLES:
+                assert not conn.execute(
+                    "SELECT has_table_privilege(%s, 'public.operating_rule_history', %s) AS allowed",
+                    (role, ALL_TABLE_PRIVS),
+                ).fetchone()["allowed"]
+            assert conn.execute(
+                "SELECT relforcerowsecurity AS forced FROM pg_class WHERE oid='public.operating_rule_history'::regclass"
+            ).fetchone()["forced"]
+        for query in (
+            "DELETE FROM public.operating_rule_history",
+            "UPDATE public.operating_rule_history SET actor = '{}'",
+            """INSERT INTO public.operating_rule_history
+               (tenant_id, rule_id, rule_key, operation, occurred_at, after_rule)
+               VALUES ('other', gen_random_uuid(), 'example', 'created', now(), '{}')""",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                with repo._connect() as conn:
+                    conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+                    conn.execute(query)

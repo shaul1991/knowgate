@@ -7,10 +7,10 @@ import re
 from pathlib import Path
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
 
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
@@ -21,6 +21,7 @@ from knowgate.status.orchestration import (
     OrchestrationStore,
     UsageLimit,
 )
+from knowgate.status.learned import RuleConflict
 from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
 from knowgate.status.service import StatusService
 from knowgate.status.usage import WINDOWS, UsageStore
@@ -52,6 +53,7 @@ class OperatingRuleCreateBody(BaseModel):
 
 
 class OperatingRulePatchBody(BaseModel):
+    expected_updated_at: AwareDatetime | None = None
     title: str | None = Field(default=None, min_length=1, max_length=160)
     description: str | None = Field(default=None, max_length=800)
     category: str | None = Field(default=None, max_length=32)
@@ -320,6 +322,18 @@ def register_status_routes(
                 headers=_SECURITY_HEADERS,
             )
 
+        @app.get("/status/api/rules/history")
+        async def list_rule_history(
+            request: Request, rule_id: UUID | None = None,
+            before: int | None = Query(None, gt=0, le=2**63 - 1), limit: int = Query(20, ge=1, le=50),
+        ) -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            entries = await run_in_threadpool(
+                rules_store.history, tenant_id, rule_id=rule_id, before=before, limit=limit + 1,
+            )
+            cursor = entries[limit - 1]["id"] if len(entries) > limit else None
+            return JSONResponse(content={"changes": entries[:limit], "next_before": cursor}, headers=_SECURITY_HEADERS)
+
         @app.post("/status/api/rules", status_code=201)
         async def create_status_rule(request: Request, body: OperatingRuleCreateBody) -> JSONResponse:
             await run_in_threadpool(_authenticate, request)
@@ -353,6 +367,7 @@ def register_status_routes(
                     rules_store.update_rule,
                     tenant_id=tenant_id,
                     rule_id=rid,
+                    expected_updated_at=body.expected_updated_at,
                     title=body.title,
                     description=body.description,
                     category=body.category,
@@ -362,6 +377,8 @@ def register_status_routes(
                     tags=body.tags,
                     match_mode=body.match_mode,
                 )
+            except RuleConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if updated is None:

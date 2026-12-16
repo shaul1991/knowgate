@@ -349,6 +349,23 @@ def create_app(
     deployed_commit = _read_deployed_commit(cfg)
     mcp_server_version = f"0.1.0+{deployed_commit}" if deployed_commit and deployed_commit != "unknown" else "0.1.0"
 
+    auth_mode = str(cfg.knowgate_auth_mode).strip().lower()
+    token_registry: dict[str, dict] = {}
+    if auth_mode != "demo":
+        parsed_tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
+        if isinstance(parsed_tokens, dict):
+            token_registry = parsed_tokens
+
+    # A per-token grant, never a request header label, role, email session or demo identity.
+    rule_writers = {
+        token for token, binding in token_registry.items()
+        if auth_mode == "token" and cfg.knowgate_jev_profile == "personal"
+        and cfg.knowgate_task_hub_enabled and cfg.knowgate_status_page_enabled
+        and isinstance(binding, dict) and binding.get("allow_learned_rules") is True
+        and binding.get("user_id") == cfg.knowgate_default_user
+        and binding.get("tenant_id", default_tenant) == default_tenant
+        and binding.get("allowed_workspaces") is None
+    }
     mcp_adapter = KnowGateMCPAdapter(
         usage_tenant=usage_store.tenant if recorder is not None else None,
         ask_service=ask_svc,
@@ -357,6 +374,7 @@ def create_app(
         capture_answer=record_mcp_response if evaluation_store is not None else None,
         resolve_skills=resolve_company_skills if skill_store is not None else None,
         task_hub=task_hub_svc,
+        learned_rules_enabled=bool(rule_writers),
         memory_writer=memory_writer_svc,
         rules_store=(
             rules_store
@@ -683,6 +701,7 @@ def create_app(
             caller_tenant=tenant_id,
             caller_membership=membership,
             caller_allowed_workspaces=allowed_ws,
+            allow_learned_rules=bool(authorization and authorization.removeprefix("Bearer ").strip() in rule_writers),
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         method, tool_name, ws_id, c_name, c_ver, summary = parse_mcp_payload_metadata(payload)
@@ -754,14 +773,6 @@ def create_app(
             "chat_provider": chat_model.provider,
             "chat_model": chat_model.model_id,
         }
-
-    auth_mode = str(cfg.knowgate_auth_mode).strip().lower()
-    token_registry: dict[str, dict] = {}
-    if auth_mode != "demo":
-        # 공백만 있는 값도 미설정으로 본다(server 모드는 이메일 인증만으로도 기동할 수 있다)
-        parsed_tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
-        if isinstance(parsed_tokens, dict):
-            token_registry = parsed_tokens
 
     def _parse_roles(raw_roles: str) -> list[str]:
         return [r.strip() for r in raw_roles.split(",") if r.strip()]

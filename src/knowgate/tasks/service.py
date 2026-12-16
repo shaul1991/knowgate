@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Any
 
@@ -24,7 +26,7 @@ from knowgate.tasks.models import (
     TaskItem,
     TaskState,
 )
-from knowgate.tasks.store import TaskStateStore
+from knowgate.tasks.store import InMemoryTaskStateStore, PostgresTaskStateStore, TaskStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -130,6 +132,33 @@ class TaskHubService:
             raise PermissionError("Task Hub access denied for this tenant")
         if self.allowed_users and principal.user_id not in self.allowed_users:
             raise PermissionError("Task Hub access denied for this user")
+
+    @contextmanager
+    def personal_claim(self, principal: Principal, task_key: str, device: str, agent: str) -> Iterator[datetime]:
+        """Verify a live, unambiguous personal claim without copying any tracker text."""
+        self._authorize(principal)
+        if task_key.split("-", 1)[0] != self.default_project:
+            raise PermissionError("Task outside the default project")
+        state = self.state_store.get_state(principal.tenant_id, task_key)
+        if (not state or not state.lease_until or state.lease_until <= datetime.now(timezone.utc)
+                or state.claimed_by_user != principal.user_id or state.claimed_by_device != device
+                or state.claimed_by_agent != agent):
+            raise PermissionError("Active matching task claim required")
+        try:
+            issue = self.tracker.get_issue(task_key)
+        except Exception:
+            raise PermissionError("Cannot verify task eligibility") from None
+        if (issue.key != task_key or issue.status not in _IN_PROGRESS_STATUSES
+                or _usage_mode([label.strip().lower() for label in issue.labels]) != "full"):
+            raise PermissionError("An in-progress personal task is required")
+        if isinstance(self.state_store, InMemoryTaskStateStore):
+            with self.state_store.hold_claim(principal.tenant_id, state):
+                yield state.lease_until
+        elif isinstance(self.state_store, PostgresTaskStateStore):
+            # The SQL store locks the same lease in the rule transaction itself.
+            yield state.lease_until
+        else:
+            raise PermissionError("Cannot guarantee an atomic claim check")
 
     def list_tasks(self, principal: Principal, params: ListTasksInput) -> dict[str, Any]:
         self._authorize(principal)

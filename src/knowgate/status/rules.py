@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import json
 import re
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.status.activity import _has_any_secret, sanitize_summary
+from knowgate.status.learned import POLICY_KEY, LearnedRuleInput, RuleConflict, check_change, duplicate_guidance
 
 VALID_RULE_CATEGORIES = frozenset({"workflow", "sync", "quality", "security", "mcp", "ops"})
 VALID_RULE_TARGETS = frozenset({"all", "mcp", "sync", "ci", "status", "local"})
@@ -146,10 +148,9 @@ class OperatingRule:
     def scope_type(self) -> str:
         return "global" if not self.tags else "tagged"
 
-    def to_dict(self) -> dict[str, Any]:
+    def snapshot(self) -> dict[str, Any]:
         return {
             "id": str(self.id),
-            "tenant_id": self.tenant_id,
             "rule_key": self.rule_key,
             "category": self.category,
             "title": self.title,
@@ -159,14 +160,27 @@ class OperatingRule:
             "priority": self.priority,
             "tags": list(self.tags),
             "match_mode": self.match_mode,
-            "scope_type": self.scope_type,
-            "enforcement": self.enforcement,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        return {**self.snapshot(), "tenant_id": self.tenant_id, "scope_type": self.scope_type,
+                "enforcement": self.enforcement}
+
+
+def _check_version(current: datetime, expected: datetime | None) -> None:
+    if expected is not None and current != expected:
+        raise RuleConflict("Rule changed. Reload before editing.")
+
 
 class OperatingRulesStore(Protocol):
+    def history(
+        self, tenant_id: str, *, rule_id: UUID | None = None, before: int | None = None, limit: int = 20,
+    ) -> list[dict[str, Any]]: ...
+    def apply_learned(
+        self, tenant_id: str, user_id: str, request: LearnedRuleInput, lease: datetime,
+    ) -> OperatingRule | None: ...
     def list_rules(self, tenant_id: str, *, enabled_only: bool = False) -> list[OperatingRule]: ...
     def create_rule(
         self,
@@ -195,6 +209,7 @@ class OperatingRulesStore(Protocol):
         priority: int | None = None,
         tags: list[str] | str | None = None,
         match_mode: str | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> OperatingRule | None: ...
     def delete_rule(self, *, tenant_id: str, rule_id: UUID) -> bool: ...
     def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool: ...
@@ -215,6 +230,58 @@ class InMemoryOperatingRulesStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._rules: dict[tuple[str, UUID], OperatingRule] = {}
+        self._history: dict[str, list[dict[str, Any]]] = {}
+
+    def _record(
+        self, before: OperatingRule | None, after: OperatingRule | None, actor: dict[str, str] | None = None,
+    ) -> None:
+        rule = after or before
+        assert rule
+        entries = self._history.setdefault(rule.tenant_id, [])
+        entries.append({
+            "id": len(entries) + 1, "rule_id": str(rule.id), "rule_key": rule.rule_key,
+            "operation": "deleted" if not after else "updated" if before else "created",
+            "occurred_at": (after.updated_at if after else datetime.now(timezone.utc)).isoformat(),
+            "actor": actor or {"source": "manual"},
+            "before_rule": before.snapshot() if before else None,
+            "after_rule": after.snapshot() if after else None,
+        })
+
+    def history(
+        self, tenant_id: str, *, rule_id: UUID | None = None, before: int | None = None, limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            return [e for e in reversed(self._history.get(tenant_id, []))
+                    if (not rule_id or e["rule_id"] == str(rule_id))
+                    and (before is None or e["id"] < before)][:limit]
+
+    def apply_learned(
+        self, tenant_id: str, user_id: str, request: LearnedRuleInput, lease: datetime,
+    ) -> OperatingRule | None:
+        with self._lock:
+            rules = {rule.rule_key: rule for (tid, _), rule in self._rules.items() if tid == tenant_id}
+            current = rules.get(request.rule_key)
+            last = next((e for e in reversed(self._history.get(tenant_id, []))
+                         if e["rule_key"] == request.rule_key), None)
+            check_change(request, rules.get(POLICY_KEY), current, last)
+            if (
+                any(duplicate_guidance(request, rule.snapshot()) for rule in rules.values())
+                or any(duplicate_guidance(request, e["before_rule"]) for e in self._history.get(tenant_id, [])
+                       if e["before_rule"] and (e["operation"] == "deleted" or e["actor"].get("source") != "agent"))
+            ):
+                raise RuleConflict("Similar guidance already exists or was removed")
+            now = datetime.now(timezone.utc)
+            if lease <= now:
+                raise PermissionError("Active matching task claim required")
+            if request.dry_run:
+                return None
+            rule = (replace(current, description=request.description, updated_at=now) if current else
+                    OperatingRule(id=uuid4(), tenant_id=tenant_id, rule_key=request.rule_key, category="quality",
+                                  title=request.title, description=request.description, target="mcp", enabled=True,
+                                  priority=150, created_at=now, updated_at=now, tags=tuple(request.tags), match_mode="all"))
+            self._rules[(tenant_id, rule.id)] = rule
+            self._record(current, rule, request.actor())
+            return rule
 
     def list_rules(self, tenant_id: str, *, enabled_only: bool = False) -> list[OperatingRule]:
         with self._lock:
@@ -268,6 +335,7 @@ class InMemoryOperatingRulesStore:
                 match_mode=clean_mode,
             )
             self._rules[(tenant_id, rule.id)] = rule
+            self._record(None, rule)
             return rule
 
     def update_rule(
@@ -283,11 +351,13 @@ class InMemoryOperatingRulesStore:
         priority: int | None = None,
         tags: list[str] | str | None = None,
         match_mode: str | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> OperatingRule | None:
         with self._lock:
             existing = self._rules.get((tenant_id, rule_id))
             if existing is None:
                 return None
+            _check_version(existing.updated_at, expected_updated_at)
             updated = OperatingRule(
                 id=existing.id,
                 tenant_id=existing.tenant_id,
@@ -308,11 +378,15 @@ class InMemoryOperatingRulesStore:
                 match_mode=validate_match_mode(match_mode) if match_mode is not None else existing.match_mode,
             )
             self._rules[(tenant_id, rule_id)] = updated
+            self._record(existing, updated)
             return updated
 
     def delete_rule(self, *, tenant_id: str, rule_id: UUID) -> bool:
         with self._lock:
-            return self._rules.pop((tenant_id, rule_id), None) is not None
+            rule = self._rules.pop((tenant_id, rule_id), None)
+            if rule:
+                self._record(rule, None)
+            return rule is not None
 
     def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool:
         with self._lock:
@@ -389,6 +463,91 @@ class PostgresOperatingRulesStore:
             tags=tuple(str(t) for t in raw_tags if str(t).strip()),
             match_mode=str(row.get("match_mode") or "any"),
         )
+
+    def history(
+        self, tenant_id: str, *, rule_id: UUID | None = None, before: int | None = None, limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        with self._repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            cur.execute(
+                """
+                SELECT id, rule_id::text, rule_key, operation, occurred_at, actor, before_rule, after_rule
+                FROM public.operating_rule_history
+                WHERE tenant_id = %s AND (%s::uuid IS NULL OR rule_id = %s)
+                    AND (%s::bigint IS NULL OR id < %s)
+                ORDER BY id DESC LIMIT %s
+                """, (tenant_id, rule_id, rule_id, before, before, limit),
+            )
+            return [{**row, "occurred_at": row["occurred_at"].isoformat()} for row in cur.fetchall()]
+
+    def apply_learned(
+        self, tenant_id: str, user_id: str, request: LearnedRuleInput, lease: datetime,
+    ) -> OperatingRule | None:
+        with self._repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            # Serialize learned writes (including absent keys) and manual policy changes.
+            cur.execute(
+                "SELECT * FROM public.operating_rules WHERE tenant_id = %s AND rule_key = %s FOR UPDATE",
+                (tenant_id, POLICY_KEY),
+            )
+            policy = cur.fetchone()
+            cur.execute(
+                "SELECT * FROM public.operating_rules WHERE tenant_id = %s AND rule_key = %s FOR UPDATE",
+                (tenant_id, request.rule_key),
+            )
+            current = cur.fetchone()
+            cur.execute(
+                """SELECT actor, after_rule FROM public.operating_rule_history
+                   WHERE tenant_id = %s AND rule_key = %s ORDER BY id DESC LIMIT 1""",
+                (tenant_id, request.rule_key),
+            )
+            check_change(request, self._row_to_rule(policy) if policy else None,
+                         self._row_to_rule(current) if current else None, cur.fetchone())
+            cur.execute(
+                """SELECT title, description FROM public.operating_rules WHERE tenant_id = %s
+                   UNION ALL
+                   SELECT before_rule->>'title', before_rule->>'description' FROM public.operating_rule_history
+                   WHERE tenant_id = %s AND before_rule IS NOT NULL
+                     AND (operation = 'deleted' OR actor->>'source' IS DISTINCT FROM 'agent')""",
+                (tenant_id, tenant_id),
+            )
+            if any(duplicate_guidance(request, item) for item in cur):
+                raise RuleConflict("Similar guidance already exists or was removed")
+            # The task may have been handed off while contacting the tracker or waiting for the rule.
+            cur.execute(
+                """SELECT 1 FROM public.task_hub_state
+                   WHERE tenant_id = %s AND task_key = %s AND claimed_by_user = %s
+                     AND claimed_by_device = %s AND claimed_by_agent = %s
+                     AND lease_until = %s AND lease_until > clock_timestamp()
+                   FOR SHARE""",
+                (tenant_id, request.task_key, user_id, request.device, request.agent, lease),
+            )
+            if not cur.fetchone():
+                raise PermissionError("Active matching task claim required")
+            if request.dry_run:
+                return None
+            cur.execute("SELECT set_config('app.rule_actor', %s, true)", (json.dumps(request.actor()),))
+            if current:
+                cur.execute(
+                    """UPDATE public.operating_rules SET description = %s, updated_at = clock_timestamp()
+                       WHERE tenant_id = %s AND id = %s RETURNING *""",
+                    (request.description, tenant_id, current["id"]),
+                )
+            else:
+                cur.execute(
+                    """INSERT INTO public.operating_rules
+                           (id, tenant_id, rule_key, title, description, tags, category, target, priority, match_mode)
+                       VALUES (%s, %s, %s, %s, %s, %s, 'quality', 'mcp', 150, 'all')
+                       ON CONFLICT (tenant_id, rule_key) DO NOTHING RETURNING *""",
+                    (uuid4(), tenant_id, request.rule_key, request.title, request.description, request.tags),
+                )
+            row = cur.fetchone()
+            if row is None:
+                raise RuleConflict("Rule changed. Read operating rules again.")
+            result = self._row_to_rule(row)
+            conn.commit()
+        self._invalidate_tenant_cache(tenant_id)
+        return result
 
     def list_rules(self, tenant_id: str, *, enabled_only: bool = False) -> list[OperatingRule]:
         with self._repo._connect() as conn, conn.cursor() as cur:
@@ -479,6 +638,7 @@ class PostgresOperatingRulesStore:
         priority: int | None = None,
         tags: list[str] | str | None = None,
         match_mode: str | None = None,
+        expected_updated_at: datetime | None = None,
     ) -> OperatingRule | None:
         with self._repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
@@ -487,13 +647,14 @@ class PostgresOperatingRulesStore:
                 SELECT id, tenant_id, rule_key, category, title, description, target, enabled, priority,
                        tags, match_mode, created_at, updated_at
                 FROM public.operating_rules
-                WHERE tenant_id = %s AND id = %s
+                WHERE tenant_id = %s AND id = %s FOR UPDATE
                 """,
                 (tenant_id, rule_id),
             )
             existing = cur.fetchone()
             if not existing:
                 return None
+            _check_version(existing["updated_at"], expected_updated_at)
             new_title = (
                 sanitize_rule_text(title, field_name="title", max_len=140, required=True)
                 if title is not None
@@ -514,7 +675,7 @@ class PostgresOperatingRulesStore:
                 """
                 UPDATE public.operating_rules
                 SET title = %s, description = %s, category = %s, target = %s,
-                    enabled = %s, priority = %s, tags = %s, match_mode = %s, updated_at = now()
+                    enabled = %s, priority = %s, tags = %s, match_mode = %s, updated_at = clock_timestamp()
                 WHERE tenant_id = %s AND id = %s
                 RETURNING id, tenant_id, rule_key, category, title, description, target, enabled, priority,
                           tags, match_mode, created_at, updated_at

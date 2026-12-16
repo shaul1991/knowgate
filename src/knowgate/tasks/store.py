@@ -72,6 +72,15 @@ class InMemoryTaskStateStore:
         self._lock = threading.Lock()
         self._rows: dict[tuple[str, str], TaskState] = {}
 
+    @contextmanager
+    def hold_claim(self, tenant_id: str, expected: TaskState) -> Iterator[None]:
+        """Revalidate after tracker I/O and exclude handoff/completion during a local write."""
+        with self._lock:
+            current = self._rows.get((tenant_id, expected.task_key))
+            if current != expected or not current or not current.lease_until or current.lease_until <= _utc_now():
+                raise PermissionError("Task claim changed during verification")
+            yield
+
     def get_state(self, tenant_id: str, task_key: str) -> TaskState | None:
         with self._lock:
             row = self._rows.get((tenant_id, task_key))

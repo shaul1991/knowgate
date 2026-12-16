@@ -792,6 +792,9 @@ def test_status_operating_rules_crud_and_security() -> None:
     assert r2.json()["rule"]["enabled"] is False
     assert r2.json()["rule"]["title"] == "아카이브 청크 격주 정리"
     assert r2.json()["rule"]["priority"] == 20
+    stale = client.patch(f"/status/api/rules/{rid}", headers=hdrs,
+                         json={"enabled": True, "expected_updated_at": rule["updated_at"]})
+    assert stale.status_code == 409
 
     # enabled_only filter
     r_en = client.get("/status/api/rules?enabled_only=true", headers=hdrs)
@@ -803,6 +806,26 @@ def test_status_operating_rules_crud_and_security() -> None:
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] is True
     assert client.delete(f"/status/api/rules/{rid}", headers=hdrs).status_code == 404
+
+    history = "/status/api/rules/history"
+    assert client.get(history).status_code == 401
+    for params in ({"limit": 51}, {"before": -1}, {"rule_id": "bad"}):
+        assert client.get(history, headers=hdrs, params=params).status_code == 422
+    first = client.get(history, headers=hdrs, params={"limit": 2, "rule_id": rid})
+    assert "no-store" in first.headers["cache-control"]
+    deleted, edited = first.json()["changes"]
+    assert deleted["operation"] == "deleted" and deleted["after_rule"] is None
+    assert deleted["before_rule"] == edited["after_rule"]
+    assert edited["before_rule"]["enabled"] is True and edited["after_rule"]["enabled"] is False
+    assert edited["after_rule"]["title"] == r2.json()["rule"]["title"]
+    assert edited["actor"] == {"source": "manual"}
+    assert edited["occurred_at"] == r2.json()["rule"]["updated_at"]
+    more = client.get(history, headers=hdrs, params={"before": first.json()["next_before"]}).json()
+    assert more["next_before"] is None
+    created, = more["changes"]
+    assert created["operation"] == "created" and created["before_rule"] is None
+    assert created["after_rule"] == edited["before_rule"]
+    assert all(key not in created["after_rule"] for key in ("tenant_id", "email"))
 
 
 def test_mcp_initialize_client_info_propagates_to_tools_call() -> None:
