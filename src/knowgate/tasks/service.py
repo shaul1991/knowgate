@@ -15,7 +15,7 @@ from knowgate.domain.models import (
 )
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
-from knowgate.tasks.jira_client import TaskTrackerPort
+from knowgate.tasks.jira_client import JiraClientError, TaskTrackerPort
 from knowgate.tasks.models import (
     ClaimTaskInput,
     CompleteTaskInput,
@@ -114,6 +114,7 @@ class TaskHubService:
         record_to_knowledge: bool = True,
         worklog_workspace: str = "main",
         default_project: str = "HUB",
+        followup_link_type: str = "Relates",
         allowed_tenant: str | None = None,
         allowed_users: frozenset[str] | None = None,
     ) -> None:
@@ -124,6 +125,7 @@ class TaskHubService:
         self.record_to_knowledge = record_to_knowledge
         self.worklog_workspace = worklog_workspace.strip() or "main"
         self.default_project = default_project.strip().upper() or "HUB"
+        self.followup_link_type = followup_link_type.strip()
         self.allowed_tenant = allowed_tenant.strip() if isinstance(allowed_tenant, str) and allowed_tenant.strip() else None
         self.allowed_users = frozenset(u.strip() for u in (allowed_users or ()) if u.strip())
 
@@ -360,7 +362,9 @@ class TaskHubService:
                     parent_key=issue.parent_key,
                 ),
             )
-            created_followups.append(fu_res["task"])
+            fu_task = fu_res["task"]
+            fu_task["linked_to_source"] = self._link_followup(issue.key, fu_task["key"])
+            created_followups.append(fu_task)
 
         if created_followups:
             lines.append("Follow-ups: " + ", ".join(f["key"] for f in created_followups))
@@ -395,6 +399,17 @@ class TaskHubService:
             "knowledge_indexed": knowledge_indexed,
             "knowledge_document_id": knowledge_document_id,
         }
+
+    def _link_followup(self, source_key: str, followup_key: str) -> bool:
+        # 설명의 "Follow-up from" 문구는 항상 남으므로 연결 실패가 완료 처리를 막지 않게 한다.
+        if not self.followup_link_type:
+            return False
+        try:
+            self.tracker.link_issues(source_key, followup_key, self.followup_link_type)
+        except (JiraClientError, LookupError) as exc:
+            logger.warning("Failed to link follow-up %s to %s: %s", followup_key, source_key, exc)
+            return False
+        return True
 
     def _index_completed_worklog(
         self,

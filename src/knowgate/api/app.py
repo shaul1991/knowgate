@@ -316,6 +316,7 @@ def create_app(
             record_to_knowledge=cfg.knowgate_task_hub_record_to_knowledge,
             worklog_workspace=default_workspace,
             default_project=cfg.knowgate_jira_default_project,
+            followup_link_type=cfg.knowgate_jira_followup_link_type,
             allowed_tenant=default_tenant,
         )
 
