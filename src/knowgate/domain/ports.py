@@ -13,6 +13,7 @@ from knowgate.domain.models import (
     Principal,
     QueryTrace,
     RetrievedChunk,
+    SearchFilters,
 )
 
 
@@ -125,6 +126,7 @@ class KnowledgeRepositoryPort(Protocol):
         query_embedding: list[float],
         embedding_model: str | None = None,
         top_k: int = 20,
+        filters: SearchFilters | None = None,
     ) -> list[RetrievedChunk]: ...
 
     def count_acl_blocked_hits(self, principal: Principal, query_text: str) -> int: ...

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import httpx
 
+from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import ChatRequest, ChatResponse
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -20,7 +21,9 @@ class GeminiEmbeddingAdapter:
         embed_dim: int = 768,
         timeout: float = 30.0,
         task_types: bool = True,
+        recorder: Recorder | None = None,
     ) -> None:
+        self.recorder = recorder
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiEmbeddingAdapter")
         self.api_key = api_key
@@ -59,11 +62,12 @@ class GeminiEmbeddingAdapter:
         }
         if task_type:
             payload["taskType"] = task_type
-        with httpx.Client(timeout=self.timeout) as client:
+        with track(self.recorder, "gemini", self._model_id, "embed") as call, httpx.Client(timeout=self.timeout) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-        return data["embedding"]["values"]
+            call.read(data)
+            return data["embedding"]["values"]
 
 
 class GeminiChatAdapter:
@@ -74,7 +78,11 @@ class GeminiChatAdapter:
         api_key: str,
         chat_model: str = "gemini-3.8-flash",
         timeout: float = 30.0,
+        recorder: Recorder | None = None,
+        rates: tuple[float, float] | None = None,
     ) -> None:
+        self.recorder = recorder
+        self.rates = rates
         if not api_key:
             raise ValueError("GEMINI_API_KEY is required for GeminiChatAdapter")
         self.api_key = api_key
@@ -97,21 +105,19 @@ class GeminiChatAdapter:
             "contents": [{"role": "user", "parts": [{"text": request.user_prompt}]}],
             "generationConfig": {"temperature": request.temperature},
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with track(self.recorder, self.provider, self._model_id, "chat") as call, httpx.Client(timeout=self.timeout) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-
-        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
-        usage = data.get("usageMetadata", {})
-        in_tok = float(usage.get("promptTokenCount", 0))
-        out_tok = float(usage.get("candidatesTokenCount", 0))
-        cost_usd = round((in_tok * 0.15 + out_tok * 0.60) / 1_000_000, 6)
+            call.read(data)
+            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        in_tok = float(call.input_tokens or 0)
+        out_tok = float(call.output_tokens or 0)
         return ChatResponse(
             text=text,
             provider=self.provider,
             model_id=self._model_id,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=cost_usd,
+            cost_usd=float(call.estimate(self.rates) or 0),
         )

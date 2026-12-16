@@ -7,6 +7,8 @@ from typing import Any
 
 import httpx
 
+from knowgate.adapters.ai.usage import Recorder, track
+
 DEFAULT_JEV_API_URL = "https://api.typesafe.ai/v1/systemone"
 MAX_STATE_CHARS = 2000
 
@@ -14,6 +16,11 @@ _SECRET_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bATATT3x[A-Za-z0-9_=-]{10,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b", re.IGNORECASE),
     re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"),
 )
@@ -68,7 +75,9 @@ class JevSystemOneClient:
         api_url: str = DEFAULT_JEV_API_URL,
         model: str = "jev-latest",
         timeout: float = 5.0,
+        recorder: Recorder | None = None,
     ) -> None:
+        self.recorder = recorder
         self.api_key = api_key.strip()
         self.api_url = api_url
         self.model = model
@@ -99,15 +108,16 @@ class JevSystemOneClient:
             "Content-Type": "application/json",
         }
         try:
-            with httpx.Client(timeout=self.timeout) as client:
+            with track(self.recorder, "jev", self.model, "classify") as call, httpx.Client(timeout=self.timeout) as client:
                 resp = client.post(self.api_url, headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
+                call.read(data)
+                if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+                    call.failed = True
+                    return JevDecisionResult(ok=False, reason="invalid_response")
         except Exception:
             return JevDecisionResult(ok=False, reason="request_error")
-
-        if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
-            return JevDecisionResult(ok=False, reason="invalid_response")
 
         parsed: dict[str, JevAnswer] = {}
         for q_key, raw_ans in data["answers"].items():

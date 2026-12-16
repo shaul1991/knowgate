@@ -39,14 +39,19 @@ def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassif
         )
     else:
         repo = InMemoryKnowledgeRepository()
-    embedder, _, _ = build_ai_ports(cfg)
+    recorder = None
+    if cfg.knowgate_status_page_enabled and isinstance(repo, PostgresKnowledgeRepository):
+        from knowgate.status.usage import UsageStore
+
+        recorder = UsageStore(cfg, repo).record
+    embedder, _, _ = build_ai_ports(cfg, recorder)
     knowledge_svc = KnowledgeService(
         repo=repo,
         connector=MarkdownFileConnector(),
         embedder=embedder,
         freshness=GitHashFreshnessAdapter(),
     )
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg, recorder), profile=cfg.knowgate_jev_profile)
     return knowledge_svc, jev_classifier
 
 
@@ -191,6 +196,14 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_purge.add_argument("--dry-run", action="store_true", help="삭제하지 않고 대상 문서·청크 수만 출력")
     p_purge.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
+    p_rchk = sub.add_parser(
+        "rule-check",
+        help="/status 운영 규칙 활성 여부 확인 (활성/미등록 시 exit 0, 명시적 OFF 시 exit 1)",
+    )
+    p_rchk.add_argument("rule_key", help="확인할 운영 규칙 키 (예: sync-5min-change-detect, ops-archive-purge)")
+    p_rchk.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
+    p_rchk.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
     p_tokens = sub.add_parser(
         "tokens",
         help="이메일 인증으로 발급한 개인 API 토큰 조회·회수·비상 발급 (postgres 백엔드)",
@@ -269,6 +282,13 @@ def _run_sync(
     jev_classifier: KnowGateJevClassifier | None,
 ) -> int:
     roles = [r.strip() for r in args.roles.split(",") if r.strip()]
+    auto_path_tags = True
+    if isinstance(knowledge_svc.repo, PostgresKnowledgeRepository):
+        from knowgate.status.rules import PostgresOperatingRulesStore
+
+        auto_path_tags = PostgresOperatingRulesStore(knowledge_svc.repo, flag_cache_ttl=0.0).is_rule_enabled(
+            args.tenant, "sync-path-auto-tags", default=True
+        )
     try:
         report = sync_markdown_folder(
             knowledge_svc,
@@ -283,6 +303,7 @@ def _run_sync(
             dry_run=args.dry_run,
             recommend=args.recommend,
             jev_classifier=jev_classifier if args.recommend else None,
+            auto_path_tags=auto_path_tags,
         )
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -603,6 +624,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         return _run_tokens(args, cfg)
 
     try:
+        # sync --tenant 재정의도 사용량에 동일하게 반영한다.
+        if args.command == "sync" and args.tenant != cfg.knowgate_default_tenant:
+            cfg = cfg.model_copy(update={"knowgate_default_tenant": args.tenant})
         knowledge_svc, jev_classifier = _build_services(cfg)
     except RuntimeError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -617,6 +641,19 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
             return _run_status(args, cfg, knowledge_svc)
         if args.command == "purge-archived":
             return _run_purge_archived(args, cfg, knowledge_svc)
+        if args.command == "rule-check":
+            enabled = True
+            if isinstance(knowledge_svc.repo, PostgresKnowledgeRepository):
+                from knowgate.status.rules import PostgresOperatingRulesStore
+
+                enabled = PostgresOperatingRulesStore(knowledge_svc.repo, flag_cache_ttl=0.0).is_rule_enabled(
+                    args.tenant, args.rule_key, default=True
+                )
+            if args.as_json:
+                print(json.dumps({"tenant_id": args.tenant, "rule_key": args.rule_key, "enabled": enabled}))
+            else:
+                print(f"{args.rule_key}={'enabled' if enabled else 'disabled'}")
+            return 0 if enabled else 1
         return 1
     except (RuntimeError, psycopg.Error) as exc:
         print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)

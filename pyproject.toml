@@ -6,7 +6,11 @@ build-backend = "hatchling.build"
 name = "knowgate"
 version = "0.1.0"
 description = "Production RAG Support Assistant (Work AI) with Knowledge Tiers, RLS Pre-filtering, Citations, Abstention, and Git Hash Code-Doc Drift Detection"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11"
+authors = [{ name = "shaul1991" }]
+keywords = ["rag", "mcp", "pgvector", "postgres", "rls", "fastapi", "llm", "knowledge-base"]
 dependencies = [
     "fastapi>=0.115.0",
     "uvicorn[standard]>=0.32.0",
@@ -17,6 +21,9 @@ dependencies = [
     "psycopg-pool>=3.2.0",
     "python-multipart>=0.0.12",
     "pyyaml>=6.0.2",
+    "markdown-it-py>=4.3.0",
+    "pyjwt[crypto]>=2.9.0",
+    "pdfplumber>=0.11.0",
 ]
 
 [project.optional-dependencies]
@@ -24,9 +31,18 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
 ]
+docling = [
+    "docling>=2.0.0",
+]
 
 [project.scripts]
 knowgate = "knowgate.cli:main"
+knowgate-usage = "knowgate.usage_collect:main"
+
+[project.urls]
+Homepage = "https://github.com/shaul1991/knowgate"
+Repository = "https://github.com/shaul1991/knowgate"
+Issues = "https://github.com/shaul1991/knowgate/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/knowgate"]

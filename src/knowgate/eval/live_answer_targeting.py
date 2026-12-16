@@ -157,16 +157,11 @@ def _database_info(database_url: str) -> dict:
     return {"postgres": postgres, "pgvector": pgvector, "forced_rls": forced_rls}
 
 
-def run_live(settings: Settings, database_url: str) -> dict:
-    if settings.knowgate_embed_provider != "gemini":
-        raise EvaluationError("Set KNOWGATE_EMBED_PROVIDER=gemini for live embeddings.")
-    if settings.knowgate_chat_provider not in {"gemini", "openai_compat", "claude_cli", "agy_cli"}:
-        raise EvaluationError("Set KNOWGATE_CHAT_PROVIDER to a real chat adapter.")
-
-    cases, _ = load_eval_suite(SUITE)
-    tenant = f"eval-{uuid4().hex}"
-    tokens = {token_urlsafe(24): case for case in cases}
-    cfg = settings.model_copy(update={
+def _evaluation_settings(
+    settings: Settings, database_url: str, tenant: str, tokens: dict[str, EvalCase],
+) -> Settings:
+    """Preserve model credentials, but never route a synthetic run to configured service integrations."""
+    return settings.model_copy(update={
         "knowgate_deployment": "local",
         "knowgate_storage_backend": "postgres",
         "knowgate_database_url": database_url,
@@ -180,11 +175,36 @@ def run_live(settings: Settings, database_url: str) -> dict:
             for token, case in tokens.items()
         }),
         "knowgate_auth_email_enabled": False,
+        "knowgate_auth_oidc_enabled": False,
         "knowgate_evaluation_enabled": False,
+        "knowgate_status_page_enabled": False,
+        "knowgate_incidents_enabled": False,
+        "knowgate_task_hub_enabled": False,
+        "knowgate_memory_write_enabled": False,
+        "knowgate_slack_bot_enabled": False,
+        "knowgate_teams_bot_enabled": False,
+        "knowgate_jev_profile": "company",
+        "knowgate_rerank_provider": "deterministic",
+        "knowgate_rerank_threshold": 0.28,
+        "knowgate_top_k": 5,
+        "gemini_embed_task_types": True,
         "jev_api_key": "",
         "typesafe_api_key": "",
     })
 
+
+def run_live(settings: Settings, database_url: str) -> dict:
+    if not database_url.strip():
+        raise EvaluationError(f"Set {DATABASE_ENV} to a disposable evaluation database.")
+    if settings.knowgate_embed_provider != "gemini":
+        raise EvaluationError("Set KNOWGATE_EMBED_PROVIDER=gemini for live embeddings.")
+    if settings.knowgate_chat_provider not in {"gemini", "openai_compat", "claude_cli", "agy_cli"}:
+        raise EvaluationError("Set KNOWGATE_CHAT_PROVIDER to a real chat adapter.")
+
+    cases, _ = load_eval_suite(SUITE)
+    tenant = f"eval-{uuid4().hex}"
+    tokens = {token_urlsafe(24): case for case in cases}
+    cfg = _evaluation_settings(settings, database_url, tenant, tokens)
     app = create_app(cfg)
     ask = app.state.ask_service
     repo = app.state.repo

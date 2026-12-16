@@ -1,0 +1,2390 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>KnowGate Personal — System Status</title>
+  <style>
+    :root {
+      --bg: #0b1020;
+      --panel: #131a2e;
+      --panel-2: #18213a;
+      --border: #232e4d;
+      --text: #e6ecff;
+      --muted: #8fa0c9;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --fail: #ef4444;
+      --off: #64748b;
+      --accent: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      overflow-x: clip;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 22px 18px 48px; }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 12.5px; margin-top: 3px; word-break: break-word; }
+    .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button.action-btn {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button.action-btn.primary {
+      background: #2563eb;
+      border-color: #3b82f6;
+      color: #fff;
+    }
+    button.action-btn:disabled { opacity: 0.55; cursor: wait; }
+
+    .banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin-bottom: 14px;
+    }
+    .banner-left { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+    .pill.ok { background: rgba(34, 197, 94, 0.16); color: #86efac; }
+    .pill.configured { background: rgba(96, 165, 250, 0.16); color: #93c5fd; }
+    .pill.warn, .pill.degraded { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .pill.fail, .pill.down { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
+    .pill.off { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    /* Sticky 4-tab bar */
+    .tabs-shell {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--bg);
+      padding: 6px 0 12px;
+      margin-bottom: 6px;
+    }
+    .tablist {
+      display: flex;
+      gap: 6px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 5px;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
+    }
+    .tablist::-webkit-scrollbar { display: none; }
+    .tab-btn {
+      flex: 1 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+    .tab-btn[aria-selected="true"] {
+      background: #1d2b53;
+      border-color: #355091;
+      color: #fff;
+    }
+    .tab-badge {
+      background: rgba(143, 160, 201, 0.18);
+      color: var(--text);
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    .tab-btn[aria-selected="true"] .tab-badge {
+      background: rgba(59, 130, 246, 0.35);
+      color: #dbeafe;
+    }
+    .tab-panel[hidden] { display: none; }
+
+    section { margin-bottom: 18px; }
+    h2 {
+      font-size: 12.5px;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin: 0 0 10px;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 6px;
+    }
+    .card-title { font-weight: 600; font-size: 14.5px; }
+    .meta { color: var(--muted); font-size: 12px; margin-top: 5px; word-break: break-word; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 12px; }
+
+    .table-wrap {
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      margin-top: 8px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td {
+      padding: 9px 10px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 11.5px;
+      white-space: nowrap;
+    }
+    td.nowrap { white-space: nowrap; }
+    td.summary-cell { min-width: 160px; max-width: 320px; word-break: break-word; }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .chip {
+      background: #1b2440;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11.5px;
+    }
+    .error-box {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+      padding: 10px 14px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-size: 13px;
+      display: none;
+    }
+
+    @media (max-width: 640px) {
+      .wrap { padding: 14px 12px 36px; }
+      header { flex-direction: column; align-items: stretch; gap: 10px; }
+      h1 { font-size: 18px; }
+      .actions { display: grid; grid-template-columns: auto 1fr; width: 100%; }
+      button.action-btn { padding: 9px 10px; font-size: 12.5px; text-align: center; }
+      .banner { padding: 11px 12px; gap: 6px; }
+      .grid { grid-template-columns: 1fr; gap: 10px; }
+      .card { padding: 12px; }
+      .tab-btn { padding: 7px 10px; font-size: 12.5px; }
+      th, td { padding: 7px 8px; font-size: 12px; }
+      .mono { font-size: 11.5px; }
+    }
+    .rules-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .rules-form input, .rules-form select, .rules-form textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    .rules-form textarea { grid-column: 1 / -1; min-height: 62px; resize: vertical; }
+    .rules-form-actions { grid-column: 1 / -1; display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+    .filter-bar { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0 12px; }
+    .filter-btn {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .filter-btn[aria-pressed="true"] { background: #1d2b53; border-color: #355091; color: #fff; }
+    .rule-list { display: flex; flex-direction: column; gap: 10px; }
+    .rule-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 13px 15px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .rule-item.disabled .rule-title-row, .rule-item.disabled .rule-desc { opacity: 0.72; }
+    .rules-heading, .history-header, .history-heading, .rule-trail {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .rules-heading { margin-bottom: 12px; }
+    .rules-heading h2 { margin: 0; }
+    .rule-trail { justify-content: flex-start; margin-top: 10px; color: var(--muted); font-size: 12px; }
+    .rule-trail time, .history-heading time { font-variant-numeric: tabular-nums; }
+    .history-link {
+      border: 0; border-radius: 4px; cursor: pointer; background: transparent; color: #93c5fd;
+      padding: 3px 0; font-size: 12px; font-weight: 600;
+    }
+    .history-link:hover { text-decoration: underline; }
+    #rule-history, #rule-restore {
+      width: min(870px, 95vw); max-height: 88dvh; color: var(--text); background: var(--bg);
+      border: 1px solid var(--border); padding: 0; border-radius: 16px;
+      box-shadow: 0 20px 90px #0009; overscroll-behavior: contain; overflow-wrap: anywhere;
+    }
+    #rule-history::backdrop, #rule-restore::backdrop { background: rgb(0 5 15 / 68%); }
+    #rule-restore { width: min(760px, 95vw); }
+    #rule-history button:focus-visible, #rule-restore button:focus-visible {
+      outline: 2px solid #93c5fd; outline-offset: 2px;
+    }
+    #rule-history button { scroll-margin-top: 110px; }
+    .history-heading button.restore-link {
+      margin-left: auto; padding: 6px 10px; font-size: 12px; color: #bfdbfe;
+      background: #192945; border-color: #3c577c; min-height: 30px;
+    }
+    .history-heading button.restore-link:hover { background: #243c60; border-color: #93c5fd; }
+    .restore-body { padding: 18px 20px; font-size: 13px; line-height: 1.65; }
+    .restore-body h3 { margin: 0 0 6px; font-size: 17px; }
+    #restore-name { font-size: 14px; font-weight: 600; }
+    #restore-warning:not(:empty) { margin-top: 12px; border-radius: 8px; padding: 8px 12px;
+      background: #372b20; color: #fde68a; }
+    #restore-state:not(:empty), #history-notice:not(:empty) { margin: 8px 0; color: #bfdbfe; }
+    #history-notice:not(:empty) { margin: 0 0 12px; font-size: 13px; }
+    #history-notice[data-tone="warning"], #restore-state[data-tone="warning"] { color: #fde68a; }
+    .restore-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px;
+      border-top: 1px solid var(--border); background: var(--panel); }
+    .restore-actions button { min-height: 38px; }
+    .history-header { position: sticky; top: 0; padding: 16px 20px; background: var(--panel);
+      border-bottom: 1px solid var(--border); flex-wrap: nowrap; }
+    .history-header h3 { font-size: 16px; line-height: 1.4; margin: 0; }
+    .history-body { padding: 16px 20px; }
+    .history-entry { padding: 15px; margin-bottom: 12px; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 11px; font-size: 13px; }
+    .history-heading { justify-content: flex-start; font-weight: 600; color: #cbd5e1; font-size: 12px; }
+    .history-number { color: var(--muted); font-variant-numeric: tabular-nums; }
+    .history-entry h4 { margin: 8px 0 0; font-size: 14px; }
+    .change-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-top: 10px; }
+    .change-value { background: var(--panel-2); border-radius: 7px; padding: 10px 12px; line-height: 1.65; }
+    .change-value:only-child { grid-column: 1 / -1; }
+    .change-value strong { display: block; font-size: 12px; margin-bottom: 3px; color: var(--muted); }
+    .change-value.before { border-left: 3px solid #f78c9e; }
+    .change-value.after { border-left: 3px solid #56d9b3; }
+    .before strong { color: #fda4af; }
+    .after strong { color: #6ee7b7; }
+    .change-value mark { background: #924158a6; color: #fff; border-radius: 3px; }
+    .after mark { background: #116c58; }
+    #history-more { width: 100%; margin-top: 6px; }
+    @media (max-width: 620px) {
+      .history-body, .history-entry, .history-header, .restore-body, .restore-actions { padding: 12px; }
+      #rule-history button { scroll-margin-top: 160px; }
+      .change-grid { grid-template-columns: minmax(0,1fr); gap: 6px; }
+      .history-header button { flex-shrink: 0; }
+    }
+    .rule-main { flex: 1 1 280px; min-width: 0; }
+    .rule-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .rule-title { font-weight: 700; font-size: 14px; }
+    .rule-desc { color: var(--muted); font-size: 12.5px; margin-top: 5px; word-break: break-word; }
+    .rule-controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .mini-btn {
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      padding: 5px 9px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .mini-btn.toggle-on { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+    .mini-btn.toggle-off { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
+    .mini-btn.danger { color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+    .rules-msg { font-size: 12.5px; margin-top: 8px; color: #93c5fd; min-height: 18px; }
+    .tag-chips-row { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; align-items: center; }
+    .tag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      background: rgba(59, 130, 246, 0.16);
+      border: 1px solid rgba(59, 130, 246, 0.35);
+      color: #bfdbfe;
+    }
+    .tag-chip.global {
+      background: rgba(34, 197, 94, 0.12);
+      border-color: rgba(34, 197, 94, 0.32);
+      color: #86efac;
+    }
+    .tag-chip.matched {
+      background: rgba(245, 158, 11, 0.22);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fde68a;
+    }
+    .tag-chip.clickable { cursor: pointer; }
+    .tag-chip.clickable:hover { filter: brightness(1.15); }
+    .enforce-badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .enforce-badge.runtime { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
+    .enforce-badge.ai_mcp { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.38); }
+    .sim-bar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .sim-bar input {
+      flex: 1 1 220px;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 10px;
+      font-size: 13px;
+    }
+    #usage-views[hidden] { display: none; }
+    #agent-view section { margin-top: 14px; scroll-margin-top: 72px; }
+    #agent-view .table-wrap { scrollbar-width: thin; scrollbar-color: #506084 var(--bg); }
+    #agent-view .table-wrap:focus-visible { outline: 2px solid #93c5fd; }
+    #agent-view .agent-scroll { display: none; }
+    @media (max-width: 960px) {
+      #agent-view .agent-scroll { display: block; }
+      #agent-view :is(th, td):first-child { position: sticky; left: 0; background: var(--panel); box-shadow: 1px 0 var(--border); }
+      #agent-view td:first-child { min-width: 116px; max-width: 125px; }
+    }
+    #agent-search { display: flex; flex-wrap: wrap; gap: 6px; }
+    #agent-search input { width: 125px; border: 1px solid var(--border); background: var(--bg); color: var(--text); border-radius: 6px; padding: 5px 8px; }
+    #agent-view .agent-link { background: none; border: none; color: #93c5fd; cursor: pointer; padding: 0; font-weight: bold; }
+    #agent-view .agent-link:hover { text-decoration: underline; }
+    #agent-view button:disabled { opacity: .55; cursor: default; }
+    #agent-view .result-success { color: #6ee7b7; }
+    #agent-view .result-failed, #agent-view .result-interrupted { color: #fda4af; }
+    #agent-view .meta { line-height: 1.45; }
+    #agent-cache-bar {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px;
+      border-block: 1px solid var(--border); padding: 10px 0; margin-bottom: 12px;
+    }
+    #agent-cache {
+      display: flex; border: 1px solid var(--border); border-radius: 9px;
+      padding: 3px; gap: 2px; background: var(--panel);
+    }
+    #agent-cache .filter-btn { border: 0; border-radius: 6px; padding: 6px 12px; }
+    #agent-cache [aria-pressed="true"] { color: #fff; background: #234eb1; }
+    #agent-cache .filter-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+    #agent-cache-note { flex: 1 1 340px; }
+    #agent-cache-note .meta { margin-top: 0; }
+    #agent-formula { font-size: 13px; font-weight: 600; }
+    #agent-metrics .basis strong { color: #93c5fd; }
+    #agent-metrics .meta { display: block; }
+    #agent-minimal .card-head:first-child > :last-child { text-align: right; }
+    @media (max-width: 520px) {
+      #agent-cache { width: 100%; }
+      #agent-cache .filter-btn { flex: 1 0 auto; min-height: 34px; padding: 5px 4px; }
+      #agent-minimal .card-head:first-child > :last-child { text-align: left; }
+    }
+    #agent-minimal { margin-bottom: 16px; }
+    #agent-minimal-total { color: #93c5fd; font-variant-numeric: tabular-nums; }
+    #agent-minimal .card-head:last-child { margin: 10px 0 0; }
+    #agent-minimal [hidden], #agent-view [hidden] { display: none; }
+    #agent-detailed-label { margin: 8px 0; }
+    #agent-metrics, #usage-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 14px; }
+    #agent-metrics strong, #usage-summary strong { display: block; font-size: 21px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    #panel-usage td, #panel-usage th { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    #panel-usage :is(td,th):first-child { text-align: left; }
+    #panel-usage td:first-child { white-space: normal; min-width: 160px; overflow-wrap: anywhere; }
+    .usage-detail td { color: #a9bcdc; background: var(--bg); }
+    .usage-detail td:first-child { padding-left: 24px; }
+    .usage-bar { display: block; margin-top: 6px; height: 4px; background: #60a5fa; border-radius: 3px; }
+    @media (max-width: 760px) {
+      #agent-metrics, #usage-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      #agent-metrics strong, #usage-summary strong { font-size: 17px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>KnowGate Personal Status</h1>
+        <div class="sub" id="viewer-line">Loading authenticated status...</div>
+      </div>
+      <div class="actions">
+        <button id="btn-passive" class="action-btn" type="button">새로고침</button>
+        <button id="btn-live" class="action-btn primary" type="button">전체 라이브 점검</button>
+      </div>
+    </header>
+
+    <div id="error-box" class="error-box"></div>
+
+    <div class="banner">
+      <div class="banner-left">
+        <span id="overall-pill" class="pill configured"><span class="dot"></span><span id="overall-text">LOADING</span></span>
+        <span class="sub" id="checked-at" style="margin-top: 0;"></span>
+      </div>
+      <div class="mono" id="runtime-meta"></div>
+    </div>
+
+    <div class="tabs-shell">
+      <div class="tablist" role="tablist" aria-label="Status sections">
+        <button id="tab-overview" class="tab-btn" role="tab" type="button" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
+          개요
+        </button>
+        <button id="tab-clients" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-clients" data-tab="clients">
+          기기·세션 <span class="tab-badge" id="badge-clients">0</span>
+        </button>
+        <button id="tab-activity" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-activity" data-tab="activity">
+          호출 내역 <span class="tab-badge" id="badge-activity">0</span>
+        </button>
+        <button id="tab-usage" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-usage" data-tab="usage">
+          토큰·비용
+        </button>
+        <button id="tab-database" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-database" data-tab="database">
+          DB·인덱스 <span class="tab-badge" id="badge-database">0</span>
+        </button>
+        <button id="tab-rules" class="tab-btn" role="tab" type="button" aria-selected="false" aria-controls="panel-rules" data-tab="rules">
+          운영 규칙 <span class="tab-badge" id="badge-rules">0</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+      <section id="incident-section" hidden>
+        <h2>Gemini 장애 및 복구</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" id="incident-summary"></div>
+            <div class="meta" id="incident-channels"></div>
+          </div>
+          <div id="incident-list"></div>
+        </div>
+      </section>
+      <section>
+        <h2>AI Pipeline Components</h2>
+        <div class="grid" id="ai-grid"></div>
+      </section>
+
+      <section>
+        <h2>Integrations &amp; Tools</h2>
+        <div class="grid" id="int-grid"></div>
+        <div class="card" style="margin-top: 12px;">
+          <div class="card-head">
+            <div class="card-title">Registered MCP Tools (<span id="mcp-count">0</span>)</div>
+            <div class="mono" id="trace-summary"></div>
+          </div>
+          <div class="chips" id="mcp-chips"></div>
+        </div>
+      </section>
+    </div>
+
+    <div id="panel-clients" class="tab-panel" role="tabpanel" aria-labelledby="tab-clients" hidden>
+      <section>
+        <h2>Connected Clients &amp; Devices (7d)</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">MCP Clients (<span id="clients-count">0</span>)</div>
+            <div class="mono meta" id="clients-version-summary" style="margin-top: 0;">Header: X-KnowGate-Client</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Client / Device</th>
+                  <th>Header</th>
+                  <th>Client &amp; Version</th>
+                  <th>Schema Sync</th>
+                  <th>24h / 7d</th>
+                  <th>Err</th>
+                  <th>Last Tool</th>
+                  <th>Last Seen (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="clients-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Task Hub Sessions &amp; Leases</h2>
+        <div class="card">
+          <div class="table-wrap" style="margin-top: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Ticket</th>
+                  <th>Lease</th>
+                  <th>Device</th>
+                  <th>Agent</th>
+                  <th>Lease / Updated (UTC)</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="sessions-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div id="panel-activity" class="tab-panel" role="tabpanel" aria-labelledby="tab-activity" hidden>
+      <section>
+        <h2>Recent MCP Activity (Last 20)</h2>
+        <div class="card">
+          <div class="table-wrap" style="margin-top: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Client / Device</th>
+                  <th>Tool / Method</th>
+                  <th>WS</th>
+                  <th>Status</th>
+                  <th>Latency</th>
+                  <th>Summary</th>
+                </tr>
+              </thead>
+              <tbody id="events-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h2>Recent RAG Queries (Last 10)</h2>
+        <div class="card">
+          <div class="table-wrap" style="margin-top: 0;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time (UTC)</th>
+                  <th>Workspace</th>
+                  <th>Result</th>
+                  <th>Latency</th>
+                  <th>Query Preview</th>
+                </tr>
+              </thead>
+              <tbody id="queries-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div id="panel-usage" class="tab-panel" role="tabpanel" aria-labelledby="tab-usage" hidden>
+      <div class="card-head">
+        <div class="card-title" id="usage-heading">모델별 사용량</div>
+        <div id="usage-views" class="filter-bar" role="group" aria-label="사용량 출처" data-orchestration="off" hidden>
+          <button type="button" class="filter-btn" data-view="server" aria-pressed="true">KnowGate 호출</button>
+          <button type="button" class="filter-btn" data-view="agents" aria-pressed="false">에이전트 작업</button>
+        </div>
+        <div class="filter-bar" role="group" aria-label="집계 기간" id="usage-window">
+          <button type="button" class="filter-btn" data-window="24h" aria-pressed="true">최근 24시간</button>
+          <button type="button" class="filter-btn" data-window="7d" aria-pressed="false">7일</button>
+          <button type="button" class="filter-btn" data-window="30d" aria-pressed="false">30일</button>
+        </div>
+      </div>
+      <div id="server-view">
+        <div id="usage-summary" class="grid"></div>
+        <div class="card">
+          <div id="usage-message" role="status"></div>
+          <div class="table-wrap" id="usage-table" hidden>
+            <table aria-label="모델별 토큰 사용량과 예상 비용">
+              <thead><tr>
+                <th>모델 / 공급자</th><th>호출</th><th>실패</th><th>토큰 집계</th>
+                <th>입력</th><th>출력</th><th>총 토큰</th><th>예상 비용 (USD)</th>
+              </tr></thead>
+              <tbody id="usage-body"></tbody>
+            </table>
+          </div>
+          <div class="meta">KnowGate가 보낸 요청만 포함합니다. 토큰 수가 없는 호출은 합계에서 제외하며, 총 토큰은 공급자 보고값을 우선합니다.</div>
+          <div class="meta">예상 비용은 호출 당시 설정한 단가 기준입니다. 할인·무료 한도에 따라 청구액과 다를 수 있습니다.</div>
+        </div>
+      </div>
+      <div id="agent-view" hidden>
+        <div class="card-head">
+          <div id="agent-groups" class="filter-bar" role="group" aria-label="비교 기준"></div>
+          <form id="agent-search">
+            <input type="search" aria-label="HUB 작업 키" placeholder="HUB 번호" maxlength="16" autocomplete="off">
+            <button class="filter-btn">조회</button>
+            <button class="filter-btn" type="reset">전체 작업</button>
+          </form>
+        </div>
+        <div id="agent-cache-bar">
+          <div id="agent-cache" role="group" aria-label="캐시 집계 기준" aria-describedby="agent-formula">
+            <button type="button" class="filter-btn" data-cache="all" aria-pressed="true">캐시 포함</button>
+            <button type="button" class="filter-btn" data-cache="exclude_read" aria-pressed="false">읽기 제외</button>
+            <button type="button" class="filter-btn" data-cache="exclude" aria-pressed="false">읽기·쓰기 제외</button>
+          </div>
+          <div id="agent-cache-note">
+            <div id="agent-formula" aria-live="polite"></div>
+            <div class="meta">현재 등록 단가로 환산한 예상액입니다. 실제 청구액·구독 차감량과 다를 수 있습니다.</div>
+          </div>
+        </div>
+        <div role="status" id="agent-message"></div>
+        <section class="card" id="agent-minimal" hidden>
+          <div class="card-head">
+            <div class="card-title">토큰만 기록한 작업</div>
+            <div>
+              <strong id="agent-minimal-total"></strong>
+              <div id="agent-minimal-counts" class="meta"></div>
+            </div>
+          </div>
+          <div class="meta">최근 30일 수신분에 캐시 기준을 적용합니다. 실행 시각이 없어 기간 선택과 상세 실행 통계에서 제외됩니다. 비용은 조회 시에만 환산합니다.</div>
+          <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
+          <div class="table-wrap" tabindex="0">
+            <table aria-label="작업별 최소 사용량">
+              <thead><tr>
+                <th>작업</th><th>모델<br>추론 설정</th><th>합계 토큰</th>
+                <th>입력<br>원본 읽기 / 쓰기</th><th>출력<br>추론</th><th>API 환산액<br>산정 / 실행</th>
+              </tr></thead>
+              <tbody id="agent-minimal-rows"></tbody>
+            </table>
+          </div>
+          <div id="agent-minimal-paging" class="card-head" hidden>
+            <span id="agent-minimal-range" class="meta"></span>
+            <div>
+              <button class="filter-btn" type="button" id="agent-minimal-prev" aria-label="최소 사용량 이전 페이지">이전</button>
+              <button class="filter-btn" type="button" id="agent-minimal-next" aria-label="최소 사용량 다음 페이지">다음</button>
+            </div>
+          </div>
+        </section>
+        <div id="agent-report" hidden>
+          <div id="agent-detailed-label" class="card-title" hidden>상세 실행 · 선택 기간</div>
+          <div id="agent-metrics" class="grid"></div>
+          <section class="card">
+            <div class="card-title" id="agent-heading">작업별 비교</div>
+            <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
+            <div class="table-wrap" tabindex="0">
+              <table aria-label="에이전트 실행 비교">
+                <thead><tr>
+                  <th id="agent-dimension">작업</th><th>합계 토큰<br>입력 / 출력 · 추론</th><th>원본 적중률<br>읽기 / 쓰기</th>
+                  <th>API 환산액<br>산정 / 실행</th><th>시도 성공률<br>실패 / 중단</th>
+                  <th>최종 단계 성공률<br>성공 / 확정</th><th>재시도 토큰<br>재시도 환산액</th>
+                  <th>실행 시간 합<br>경과 시간</th>
+                </tr></thead>
+                <tbody id="agent-summary"></tbody>
+              </table>
+            </div>
+            <div class="meta">입력·합계·환산액에 선택한 캐시 기준을 적용합니다. 읽기·쓰기 수와 적중률은 원본 기준이며, 추론은 출력에 포함됩니다.</div>
+            <div class="meta">기록 비용은 수집 당시 CLI 추정값 또는 등록 단가 기준입니다. — 는 계산에 필요한 기록이나 단가가 없다는 뜻입니다.</div>
+          </section>
+          <section class="card">
+            <div class="card-head">
+              <div class="card-title">실행 내역</div>
+              <div id="agent-paging">
+                <span id="agent-range" class="meta"></span>
+                <button class="filter-btn" id="agent-prev" type="button">이전</button>
+                <button class="filter-btn" id="agent-next" type="button">다음</button>
+              </div>
+            </div>
+            <div class="meta agent-scroll">표를 가로로 밀어 나머지 항목을 확인하세요.</div>
+            <div class="table-wrap" tabindex="0">
+              <table aria-label="작업별 실행 내역">
+                <thead><tr>
+                  <th>작업 · 역할<br>단계 / 시도</th><th>실행 모델<br>추론 설정</th><th>결과<br>검수 판정</th>
+                  <th>합계 토큰<br>API 환산액</th><th>입력<br>원본 읽기 / 쓰기</th><th>출력<br>추론</th>
+                  <th>기기<br>도구</th><th>종료 시각<br>소요 시간</th>
+                </tr></thead>
+                <tbody id="agent-events"></tbody>
+              </table>
+            </div>
+            <div class="meta">연결된 기기의 실행만 표시합니다. 작업 성공률은 조회한 작업에서 각 단계의 마지막 시도가 모두 성공한 비율입니다. 상위 실행이나 결과가 누락된 작업은 제외합니다.</div>
+            <div class="meta">↳ 표시는 연결된 하위 실행입니다. 메인 턴의 성공은 정상 종료를 뜻합니다. 병렬 실행의 시간을 더한 값과 첫 시작부터 마지막 종료까지의 경과 시간은 다를 수 있습니다.</div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="panel-database" class="tab-panel" role="tabpanel" aria-labelledby="tab-database" hidden>
+      <section>
+        <h2>PostgreSQL &amp; Search Indexes</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" id="db-title">Database</div>
+            <span id="db-pill" class="pill configured"><span class="dot"></span><span id="db-status">-</span></span>
+          </div>
+          <div class="meta mono" id="db-meta"></div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Workspace</th>
+                  <th>Active</th>
+                  <th>Chunks</th>
+                  <th>Tagged</th>
+                  <th>Dated</th>
+                  <th>Archived</th>
+                  <th>Last Updated (UTC)</th>
+                </tr>
+              </thead>
+              <tbody id="ws-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <div id="panel-rules" class="tab-panel" role="tabpanel" aria-labelledby="tab-rules" hidden>
+      <section>
+        <div class="rules-heading">
+          <h2>Operating Rules &amp; Automation Policy</h2>
+          <button type="button" class="action-btn" id="history-all" aria-haspopup="dialog">전체 변경 이력</button>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" id="rule-form-heading">새 운영 규칙 추가</div>
+            <div class="mono meta" id="rules-stats" style="margin-top: 0;">활성 0 / 전체 0</div>
+          </div>
+          <form id="rule-form" class="rules-form">
+            <input type="hidden" id="rule-edit-id" value="" />
+            <input type="text" id="rule-title" placeholder="규칙 제목 (예: 작업 시작 전 ask_knowgate 선조회)" maxlength="140" required />
+            <select id="rule-category" aria-label="Category">
+              <option value="workflow">workflow (워크플로)</option>
+              <option value="sync">sync (동기화·색인)</option>
+              <option value="quality">quality (검색·인용 품질)</option>
+              <option value="security">security (보안·권한)</option>
+              <option value="mcp">mcp (AI 클라이언트)</option>
+              <option value="ops">ops (백업·유지보수)</option>
+            </select>
+            <select id="rule-target" aria-label="Target">
+              <option value="all">all (전체)</option>
+              <option value="mcp">mcp (AI 에이전트)</option>
+              <option value="sync">sync (자동 동기화)</option>
+              <option value="ci">ci (GitHub Actions)</option>
+              <option value="status">status (모니터링)</option>
+              <option value="local">local (로컬 기기)</option>
+            </select>
+            <input type="number" id="rule-priority" value="100" min="1" max="999" placeholder="우선순위 (1~999)" />
+            <input type="text" id="rule-tags" placeholder="태그 (쉼표 구분, 예: python, postgres, docker — 비우면 공통·항상 적용)" maxlength="240" />
+            <select id="rule-match-mode" aria-label="Tag Match Mode">
+              <option value="any">태그 매칭: ANY (하나라도 일치)</option>
+              <option value="all">태그 매칭: ALL (모두 일치)</option>
+            </select>
+            <textarea id="rule-desc" placeholder="규칙 상세 기준, 적용 방법, 확인 지표를 기록하세요 (비밀번호·토큰 등 시크릿 입력 금지)" maxlength="600"></textarea>
+            <div class="rules-form-actions">
+              <button type="button" id="rule-cancel-btn" class="action-btn" hidden>취소</button>
+              <button type="submit" id="rule-submit-btn" class="action-btn primary">+ 규칙 추가</button>
+            </div>
+          </form>
+          <div id="rules-feedback" class="rules-msg"></div>
+        </div>
+
+        <div class="sim-bar">
+          <input type="text" id="rule-sim-tags" placeholder="태그 매칭 미리보기 (예: python, postgres, knowgate — 프로젝트/언어/인프라 태그 입력)" />
+          <button type="button" id="rule-sim-btn" class="action-btn primary">매칭 확인</button>
+          <button type="button" id="rule-sim-clear" class="action-btn">전체 보기</button>
+          <div id="rule-available-tags" class="tag-chips-row" style="flex-basis: 100%; margin-top: 2px;"></div>
+          <div id="rule-sim-summary" class="mono meta" style="flex-basis: 100%; margin-top: 0;"></div>
+        </div>
+
+        <div class="filter-bar" id="rules-filter-bar" role="group" aria-label="Rule category filter">
+          <button type="button" class="filter-btn" data-cat="all" aria-pressed="true">전체</button>
+          <button type="button" class="filter-btn" data-cat="workflow" aria-pressed="false">workflow</button>
+          <button type="button" class="filter-btn" data-cat="sync" aria-pressed="false">sync</button>
+          <button type="button" class="filter-btn" data-cat="quality" aria-pressed="false">quality</button>
+          <button type="button" class="filter-btn" data-cat="security" aria-pressed="false">security</button>
+          <button type="button" class="filter-btn" data-cat="mcp" aria-pressed="false">mcp</button>
+          <button type="button" class="filter-btn" data-cat="ops" aria-pressed="false">ops</button>
+        </div>
+        <div id="rules-list" class="rule-list"></div>
+        <dialog id="rule-history" aria-labelledby="history-title">
+          <div class="history-header">
+            <div>
+              <h3 id="history-title">변경 이력</h3>
+              <div class="sub" id="history-context"></div>
+            </div>
+            <button type="button" class="action-btn" id="history-close" autofocus>닫기</button>
+          </div>
+          <div class="history-body">
+            <div id="history-notice" role="status"></div>
+            <div id="history-entries"></div>
+            <div class="sub" id="history-message" role="status"></div>
+            <button type="button" class="action-btn" id="history-more" hidden>이전 변경 더 보기</button>
+          </div>
+        </dialog>
+        <dialog id="rule-restore" aria-labelledby="restore-title" aria-describedby="restore-name restore-time">
+          <div class="restore-body">
+            <h3 id="restore-title" tabindex="-1"></h3>
+            <div id="restore-name"></div>
+            <div id="restore-time" class="sub"></div>
+            <div id="restore-state" role="status"></div>
+            <div id="restore-diff"></div>
+            <div id="restore-warning"></div>
+          </div>
+          <div class="restore-actions">
+            <button type="button" class="action-btn" id="restore-cancel" autofocus>취소</button>
+            <button type="button" class="action-btn primary" id="restore-submit" hidden>복원하기</button>
+          </div>
+        </dialog>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const TAB_IDS = ["overview", "clients", "activity", "usage", "database", "rules"];
+
+    function activateTab(tabName, updateHash) {
+      const target = TAB_IDS.includes(tabName) ? tabName : "overview";
+      for (const id of TAB_IDS) {
+        const btn = document.getElementById("tab-" + id);
+        const panel = document.getElementById("panel-" + id);
+        const active = id === target;
+        if (btn) {
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+          btn.tabIndex = active ? 0 : -1;
+        }
+        if (panel) {
+          panel.hidden = !active;
+        }
+      }
+      if (target === "usage") loadUsage();
+      if (target === "rules") loadRules();
+      if (updateHash) {
+        try {
+          history.replaceState(null, "", "#" + target);
+        } catch (_e) {
+          window.location.hash = target;
+        }
+      }
+    }
+
+    function initTabs() {
+      const buttons = TAB_IDS.map((id) => document.getElementById("tab-" + id)).filter(Boolean);
+      for (const btn of buttons) {
+        btn.addEventListener("click", () => activateTab(btn.dataset.tab, true));
+        btn.addEventListener("keydown", (e) => {
+          const idx = TAB_IDS.indexOf(btn.dataset.tab);
+          if (idx < 0) return;
+          let next = null;
+          if (e.key === "ArrowRight") next = TAB_IDS[(idx + 1) % TAB_IDS.length];
+          else if (e.key === "ArrowLeft") next = TAB_IDS[(idx - 1 + TAB_IDS.length) % TAB_IDS.length];
+          else if (e.key === "Home") next = TAB_IDS[0];
+          else if (e.key === "End") next = TAB_IDS[TAB_IDS.length - 1];
+          if (next) {
+            e.preventDefault();
+            activateTab(next, true);
+            const nextBtn = document.getElementById("tab-" + next);
+            if (nextBtn) nextBtn.focus();
+          }
+        });
+      }
+      window.addEventListener("hashchange", () => {
+        const hashTab = (window.location.hash || "").replace(/^#/, "");
+        activateTab(hashTab, false);
+      });
+      const initial = (window.location.hash || "").replace(/^#/, "");
+      activateTab(initial || "overview", false);
+    }
+
+    function makePill(status, labelText) {
+      const span = document.createElement("span");
+      span.className = "pill " + (status || "off");
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      const txt = document.createElement("span");
+      txt.textContent = labelText || (status || "unknown").toUpperCase();
+      span.appendChild(dot);
+      span.appendChild(txt);
+      return span;
+    }
+
+    function renderCards(containerId, items) {
+      const el = document.getElementById(containerId);
+      el.textContent = "";
+      for (const item of items) {
+        const card = document.createElement("div");
+        card.className = "card";
+
+        const head = document.createElement("div");
+        head.className = "card-head";
+        const title = document.createElement("div");
+        title.className = "card-title";
+        title.textContent = item.name || item.id;
+        head.appendChild(title);
+        head.appendChild(makePill(item.status));
+        card.appendChild(head);
+
+        const parts = [];
+        if (item.provider) parts.push("provider: " + item.provider);
+        if (item.model) parts.push("model: " + item.model);
+        if (item.profile) parts.push("profile: " + item.profile);
+        if (item.project) parts.push("project: " + item.project);
+        if (typeof item.latency_ms === "number") parts.push("latency: " + item.latency_ms + " ms");
+
+        if (parts.length) {
+          const m = document.createElement("div");
+          m.className = "meta mono";
+          m.textContent = parts.join(" | ");
+          card.appendChild(m);
+        }
+        if (item.detail) {
+          const d = document.createElement("div");
+          d.className = "meta";
+          d.textContent = item.detail;
+          card.appendChild(d);
+        }
+        el.appendChild(card);
+      }
+    }
+
+    function renderEmptyRow(bodyEl, cols, msg) {
+      const row = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = cols;
+      td.className = "meta";
+      td.textContent = msg;
+      row.appendChild(td);
+      bodyEl.appendChild(row);
+    }
+
+    function shortTs(iso) {
+      if (!iso) return "-";
+      return String(iso).replace("T", " ").replace(/\.\d+\+00:00$/, "Z").replace("+00:00", "Z");
+    }
+
+    function renderIncidents(state) {
+      document.getElementById("incident-section").hidden = !state;
+      if (!state) return;
+      const rows = state.items || [];
+      const active = rows.filter(item => item.status === "fail").length;
+      document.getElementById("incident-summary").textContent = state.unavailable
+        ? "장애 기록 조회 실패" : active ? "미복구 " + active + "건"
+        : rows.length ? "모두 복구됨" : "기록된 장애 없음";
+      document.getElementById("incident-channels").textContent = state.unavailable ? ""
+        : "알림 설정  ·  Sentry " + (state.sentry ? "ON" : "OFF") +
+          "  ·  Discord " + (state.discord ? "ON" : "OFF");
+      const list = document.getElementById("incident-list");
+      list.replaceChildren();
+      for (const row of rows) {
+        const block = document.createElement("div");
+        block.className = "meta";
+        block.append(makePill(row.status, row.recovered_at ? "복구" : "장애"),
+          "  " + row.name + (row.http_status ? " · HTTP " + row.http_status : "") +
+          " · " + row.failures + "회", document.createElement("br"), row.detail,
+          document.createElement("br"), "시작 " + shortTs(row.started_at) +
+          " · 마지막 실패 " + shortTs(row.last_failed_at) +
+          (row.recovered_at ? " · 복구 " + shortTs(row.recovered_at) : ""));
+        list.appendChild(block);
+      }
+    }
+
+    async function loadStatus(live) {
+      const btnP = document.getElementById("btn-passive");
+      const btnL = document.getElementById("btn-live");
+      const errBox = document.getElementById("error-box");
+      btnP.disabled = true;
+      btnL.disabled = true;
+      errBox.style.display = "none";
+
+      try {
+        const resp = await fetch("/status/api?live=" + (live ? "true" : "false"), {
+          credentials: "same-origin",
+          cache: "no-store",
+        });
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status + " — authentication or server error");
+        }
+        const data = await resp.json();
+
+        const viewer = data.viewer || {};
+        document.getElementById("viewer-line").textContent =
+          "Verified via Cloudflare Access (" + (viewer.email || "-") + ") · Mode: " + data.mode.toUpperCase();
+
+        const overallPill = document.getElementById("overall-pill");
+        overallPill.className = "pill " + data.overall;
+        document.getElementById("overall-text").textContent = data.overall.toUpperCase();
+        document.getElementById("checked-at").textContent =
+          shortTs(data.checked_at) + " (" + data.check_duration_ms + " ms" + (data.cached ? ", cached" : "") + ")";
+
+        const rt = data.runtime || {};
+        document.getElementById("runtime-meta").textContent =
+          "commit=" + (rt.deployed_commit || "-") +
+          (rt.tools_hash ? " · tools=" + rt.tools_hash : "") +
+          " · tenant=" + (rt.tenant_id || "-") +
+          " · jev=" + (rt.jev_profile || "-") +
+          " · rerank=" + (rt.rerank_provider || "-");
+
+        renderIncidents(data.incidents);
+        renderCards("ai-grid", data.ai_components || []);
+        renderCards("int-grid", data.integrations || []);
+
+        const mcp = data.mcp || {};
+        document.getElementById("mcp-count").textContent = String(mcp.tool_count || 0);
+        const chips = document.getElementById("mcp-chips");
+        chips.textContent = "";
+        for (const t of (mcp.tools || [])) {
+          const c = document.createElement("span");
+          c.className = "chip mono";
+          c.textContent = t;
+          chips.appendChild(c);
+        }
+
+        const db = data.database || {};
+        const tr = db.traces_24h || {};
+        document.getElementById("trace-summary").textContent =
+          "24h queries: " + (tr.total ?? 0) +
+          " (answered " + (tr.answered ?? 0) + ", abstained " + (tr.abstained ?? 0) +
+          (tr.avg_total_ms != null ? ", avg " + tr.avg_total_ms + "ms" : "") + ")";
+
+        document.getElementById("db-title").textContent = "Database (" + (db.backend || "-") + ")";
+        const dbPill = document.getElementById("db-pill");
+        dbPill.className = "pill " + (db.status || "off");
+        document.getElementById("db-status").textContent = (db.status || "unknown").toUpperCase();
+
+        const extPairs = Object.entries(db.extensions || {}).map(([k, v]) => k + "@" + v).join(", ");
+        document.getElementById("db-meta").textContent =
+          "latency=" + (db.latency_ms ?? "-") + "ms · forced_rls=" + String(db.forced_rls) +
+          (extPairs ? " · ext=[" + extPairs + "]" : "") +
+          ((db.indexes || []).length ? " · indexes=" + db.indexes.length : "") +
+          (db.error ? " · error=" + db.error : "");
+
+        const workspaces = db.workspaces || [];
+        document.getElementById("badge-database").textContent = String(workspaces.length);
+        const tbody = document.getElementById("ws-body");
+        tbody.textContent = "";
+        if (!workspaces.length) {
+          renderEmptyRow(tbody, 7, "등록된 워크스페이스가 없습니다.");
+        } else {
+          for (const w of workspaces) {
+            const row = document.createElement("tr");
+            for (const val of [
+              w.workspace_id,
+              String(w.active_docs),
+              String(w.active_chunks),
+              String(w.tagged_docs),
+              String(w.dated_docs),
+              String(w.archived_docs),
+              shortTs(w.last_updated_at),
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono nowrap";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            tbody.appendChild(row);
+          }
+        }
+
+        const act = data.activity || {};
+        const clients = act.clients_7d || [];
+        const vs = act.version_summary || {};
+        document.getElementById("clients-count").textContent = String(clients.length);
+        document.getElementById("badge-clients").textContent = String(clients.length);
+        document.getElementById("clients-version-summary").textContent =
+          "outdated=" + String(vs.outdated_clients ?? 0) +
+          " · stale_schema=" + String(vs.stale_schema_clients ?? 0) +
+          " · unlabeled=" + String(vs.unlabeled_clients ?? 0);
+        const cBody = document.getElementById("clients-body");
+        cBody.textContent = "";
+        if (!clients.length) {
+          renderEmptyRow(cBody, 8, "최근 7일간 기록된 MCP 접속 내역이 없습니다.");
+        } else {
+          for (const c of clients) {
+            const row = document.createElement("tr");
+            const tdId = document.createElement("td");
+            tdId.className = "mono nowrap";
+            tdId.textContent = c.client_id || "-";
+            row.appendChild(tdId);
+
+            const tdTag = document.createElement("td");
+            tdTag.className = "nowrap";
+            tdTag.appendChild(makePill(c.labeled ? "ok" : "warn", c.labeled ? "OK" : "누락"));
+            row.appendChild(tdTag);
+
+            const tdVer = document.createElement("td");
+            tdVer.className = "mono nowrap";
+            const nameVer = [c.client_name || "-", c.client_version || ""].filter(Boolean).join(" ");
+            const verTxt = document.createElement("span");
+            verTxt.textContent = nameVer + " ";
+            tdVer.appendChild(verTxt);
+            if (c.version_status === "outdated") {
+              tdVer.appendChild(makePill("warn", "구버전" + (c.latest_client_version ? " → " + c.latest_client_version : "")));
+            } else if (c.version_status === "latest") {
+              tdVer.appendChild(makePill("ok", "최신"));
+            } else {
+              tdVer.appendChild(makePill("off", "미확인"));
+            }
+            row.appendChild(tdVer);
+
+            const tdSchema = document.createElement("td");
+            tdSchema.className = "mono nowrap";
+            if (c.schema_status === "current") {
+              tdSchema.appendChild(makePill("ok", "최신"));
+            } else if (c.schema_status === "stale") {
+              tdSchema.appendChild(makePill("warn", "재연결 필요"));
+            } else {
+              tdSchema.appendChild(makePill("off", "미확인"));
+            }
+            const refMeta = c.last_schema_commit || c.last_schema_hash || "";
+            if (refMeta) {
+              const sm = document.createElement("span");
+              sm.className = "meta";
+              sm.textContent = " " + refMeta;
+              tdSchema.appendChild(sm);
+            }
+            row.appendChild(tdSchema);
+
+            for (const val of [
+              String(c.calls_24h ?? 0) + " / " + String(c.calls_7d ?? 0),
+              String(c.errors_24h ?? 0),
+              c.last_tool || c.last_method || "-",
+              shortTs(c.last_seen_at),
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono nowrap";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            cBody.appendChild(row);
+          }
+        }
+
+        const sessions = act.task_sessions || [];
+        const sBody = document.getElementById("sessions-body");
+        sBody.textContent = "";
+        if (!sessions.length) {
+          renderEmptyRow(sBody, 6, "기록된 Task Hub 세션/선점 이력이 없습니다.");
+        } else {
+          for (const s of sessions) {
+            const row = document.createElement("tr");
+            const tdKey = document.createElement("td");
+            tdKey.className = "mono nowrap";
+            tdKey.textContent = s.task_key || "-";
+            row.appendChild(tdKey);
+
+            const tdLease = document.createElement("td");
+            tdLease.appendChild(makePill(s.active_lease ? "ok" : "off"));
+            row.appendChild(tdLease);
+
+            for (const val of [
+              s.device || "-",
+              s.agent || "-",
+              shortTs(s.active_lease ? s.lease_until : s.updated_at),
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono nowrap";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            const tdSum = document.createElement("td");
+            tdSum.className = "summary-cell";
+            tdSum.textContent = s.summary_preview || "-";
+            row.appendChild(tdSum);
+            sBody.appendChild(row);
+          }
+        }
+
+        const events = act.recent_events || [];
+        document.getElementById("badge-activity").textContent = String(events.length);
+        const eBody = document.getElementById("events-body");
+        eBody.textContent = "";
+        if (!events.length) {
+          renderEmptyRow(eBody, 7, "최근 MCP 도구 호출 기록이 없습니다.");
+        } else {
+          for (const ev of events) {
+            const row = document.createElement("tr");
+            for (const val of [
+              shortTs(ev.created_at),
+              ev.client_id || "-",
+              ev.tool_name || ev.mcp_method || "-",
+              ev.workspace_id || "-",
+            ]) {
+              const td = document.createElement("td");
+              td.className = "mono nowrap";
+              td.textContent = val;
+              row.appendChild(td);
+            }
+            const tdSt = document.createElement("td");
+            tdSt.appendChild(makePill(ev.status === "ok" ? "ok" : "fail"));
+            row.appendChild(tdSt);
+
+            const tdLat = document.createElement("td");
+            tdLat.className = "mono nowrap";
+            tdLat.textContent = ev.latency_ms != null ? ev.latency_ms + "ms" : "-";
+            row.appendChild(tdLat);
+
+            const tdSum = document.createElement("td");
+            tdSum.className = "summary-cell";
+            tdSum.textContent = ev.summary || "-";
+            row.appendChild(tdSum);
+            eBody.appendChild(row);
+          }
+        }
+
+        const queries = act.recent_queries || [];
+        const qBody = document.getElementById("queries-body");
+        qBody.textContent = "";
+        if (!queries.length) {
+          renderEmptyRow(qBody, 5, "최근 RAG 질의 기록이 없습니다.");
+        } else {
+          for (const q of queries) {
+            const row = document.createElement("tr");
+            const tdTs = document.createElement("td");
+            tdTs.className = "mono nowrap";
+            tdTs.textContent = shortTs(q.created_at);
+            row.appendChild(tdTs);
+
+            const tdWs = document.createElement("td");
+            tdWs.className = "mono nowrap";
+            tdWs.textContent = q.workspace_id || "-";
+            row.appendChild(tdWs);
+
+            const tdRes = document.createElement("td");
+            tdRes.appendChild(makePill(q.abstained ? "warn" : "ok"));
+            row.appendChild(tdRes);
+
+            const tdLat = document.createElement("td");
+            tdLat.className = "mono nowrap";
+            tdLat.textContent = q.total_ms != null ? q.total_ms + "ms" : "-";
+            row.appendChild(tdLat);
+
+            const tdPrev = document.createElement("td");
+            tdPrev.className = "summary-cell";
+            tdPrev.textContent = q.query_preview || "-";
+            row.appendChild(tdPrev);
+            qBody.appendChild(row);
+          }
+        }
+        if (data.rules_summary) {
+          document.getElementById("badge-rules").textContent = String(data.rules_summary.enabled || 0);
+        }
+      } catch (err) {
+        errBox.textContent = "상태 조회 실패: " + (err && err.message ? err.message : String(err));
+        errBox.style.display = "block";
+      } finally {
+        btnP.disabled = false;
+        btnL.disabled = false;
+      }
+    }
+
+    let currentRules = [];
+    let availableRuleTags = [];
+    let activeRuleCat = "all";
+    let simTagsQuery = "";
+    let simAppliedTags = [];
+    let editVersion = null;
+
+    function resetRuleForm() {
+      editVersion = null;
+      document.getElementById("rule-edit-id").value = "";
+      document.getElementById("rule-title").value = "";
+      document.getElementById("rule-desc").value = "";
+      document.getElementById("rule-category").value = "workflow";
+      document.getElementById("rule-target").value = "all";
+      document.getElementById("rule-priority").value = "100";
+      document.getElementById("rule-tags").value = "";
+      document.getElementById("rule-match-mode").value = "any";
+      document.getElementById("rule-form-heading").textContent = "새 운영 규칙 추가";
+      document.getElementById("rule-submit-btn").textContent = "+ 규칙 추가";
+      document.getElementById("rule-cancel-btn").hidden = true;
+    }
+
+    function renderAvailableTagChips() {
+      const box = document.getElementById("rule-available-tags");
+      box.textContent = "";
+      if (!availableRuleTags.length) return;
+      const lbl = document.createElement("span");
+      lbl.className = "meta";
+      lbl.style.marginTop = "0";
+      lbl.textContent = "등록된 태그:";
+      box.appendChild(lbl);
+      for (const tag of availableRuleTags) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tag-chip clickable" + (simAppliedTags.includes(tag) ? " matched" : "");
+        btn.textContent = "#" + tag;
+        btn.addEventListener("click", () => {
+          const inp = document.getElementById("rule-sim-tags");
+          const existing = inp.value.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+          const next = existing.includes(tag) ? existing.filter((x) => x !== tag) : [...existing, tag];
+          inp.value = next.join(", ");
+          simTagsQuery = inp.value.trim();
+          loadRules();
+        });
+        box.appendChild(btn);
+      }
+    }
+
+    const historyDialog = document.getElementById("rule-history");
+    const historyEntries = document.getElementById("history-entries");
+    const historyMessage = document.getElementById("history-message");
+    const historyMore = document.getElementById("history-more");
+    const historyNotice = document.getElementById("history-notice");
+    let historyRequest;
+    let historyRule = null;
+
+    const ruleClock = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+    });
+
+    function historyNode(tag, className, text) {
+      const node = document.createElement(tag);
+      node.className = className;
+      node.textContent = text || "";
+      return node;
+    }
+
+    function ruleTime(value, label = "") {
+      const time = historyNode("time", "", label + ruleClock.format(new Date(value)) + " KST");
+      time.dateTime = value;
+      return time;
+    }
+
+    const ruleFields = {
+      title: "제목", description: "설명", enabled: "활성 상태", category: "분류", target: "적용 대상",
+      tags: "태그", match_mode: "태그 조건", priority: "우선순위"
+    };
+
+    function fieldValue(name, value) {
+      if (name === "enabled") return value ? "ON" : "OFF";
+      if (name === "tags") return value.length ? value.map(t => "#" + t).join(" ") : "공통";
+      if (name === "match_mode") return value === "all" ? "모두 일치" : "하나 이상 일치";
+      return value === "" ? "(비어 있음)" : String(value);
+    }
+
+    // Align whole words so separate edits are highlighted independently on both sides.
+    function compareWords(left, right, before, after) {
+      const a = before.split(" "), b = after.split(" ");
+      const lengths = Array.from({length: a.length + 1}, () => new Uint16Array(b.length + 1));
+      for (let i = a.length - 1; i >= 0; i--) {
+        for (let j = b.length - 1; j >= 0; j--) {
+          lengths[i][j] = a[i] === b[j] ? lengths[i + 1][j + 1] + 1
+            : Math.max(lengths[i + 1][j], lengths[i][j + 1]);
+        }
+      }
+      let i = 0, j = 0;
+      while (i < a.length || j < b.length) {
+        if (i < a.length && j < b.length && a[i] === b[j]) {
+          left.append(a[i++] + " ");
+          right.append(b[j++] + " ");
+        } else if (j === b.length || (i < a.length && lengths[i + 1][j] >= lengths[i][j + 1])) {
+          left.append(historyNode("mark", "", a[i++]), " ");
+        } else {
+          right.append(historyNode("mark", "", b[j++]), " ");
+        }
+      }
+    }
+
+    function changedFields(before, after) {
+      return Object.keys(ruleFields).filter(key => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+    }
+
+    function addFieldComparison(parent, before, after, leftLabel, rightLabel) {
+      const fields = changedFields(before, after);
+      for (const key of fields) {
+        const grid = historyNode("div", "change-grid");
+        const left = historyNode("div", "change-value before");
+        const right = historyNode("div", "change-value after");
+        left.append(historyNode("strong", "", ruleFields[key] + " · " + leftLabel));
+        right.append(historyNode("strong", "", ruleFields[key] + " · " + rightLabel));
+        compareWords(left, right, fieldValue(key, before[key]), fieldValue(key, after[key]));
+        grid.append(left, right);
+        parent.append(grid);
+      }
+      return fields.length;
+    }
+
+    function renderRuleChange(change, showTitle, latest) {
+      const { before_rule: before, after_rule: after, actor } = change;
+      const rule = after || before;
+      const entry = historyNode("article", "history-entry");
+      const head = historyNode("div", "history-heading");
+      const [tone, label] = actor.restored_from ? ["ok", before ? "롤백" : "삭제 복원"]
+        : !before ? ["ok", "등록"] : !after ? ["fail", "삭제"] : ["configured", "수정"];
+      const source = actor.agent || "관리 화면";
+      head.append(makePill(tone, label), historyNode("span", "history-number", "#" + change.id),
+        ruleTime(change.occurred_at), "·",
+        [source, actor.device, actor.task_key, actor.imported && "이전 기록 복원"].filter(Boolean).join(" · "));
+      const canRestore = before && latest.rule_id === change.rule_id && Number.isSafeInteger(change.id) && (after
+        ? latest.after_rule && changedFields(latest.after_rule, before).length
+        : latest.id === change.id);
+      if (canRestore) {
+        const button = historyNode("button", "action-btn restore-link",
+          after ? "이 변경 전으로 되돌리기" : "삭제 직전으로 복원");
+        button.type = "button";
+        button.setAttribute("aria-haspopup", "dialog");
+        button.setAttribute("aria-label", button.textContent + " · #" + change.id + " · " + rule.title + " · " +
+          ruleClock.format(new Date(change.occurred_at)) + " KST");
+        button.addEventListener("click", () => previewRestore(change));
+        head.append(button);
+      }
+      entry.append(head);
+      if (actor.restored_from) {
+        const origin = historyNode("div", "sub");
+        origin.append(ruleTime(actor.restored_version_at), " 버전으로 복원 · 원본 변경 #" + actor.restored_from);
+        entry.append(origin);
+      }
+      if (showTitle || (!before && rule.title !== historyDialog.dataset.ruleTitle)) {
+        entry.append(historyNode("h4", "", rule.title));
+      }
+      if (actor.verification) entry.append(historyNode("div", "sub", "검증 근거 · " + actor.verification));
+      if (!before || !after) {
+        const box = historyNode("div", "change-value " + (after ? "after" : "before"));
+        box.append(historyNode("strong", "", !after ? "삭제 직전 내용" : actor.restored_from ? "복원 내용" : "등록 내용"),
+          rule.description || "(설명 없음)");
+        box.append(historyNode("div", "sub", [rule.category, rule.target, "P" + rule.priority,
+          fieldValue("enabled", rule.enabled), fieldValue("tags", rule.tags),
+          rule.tags.length && fieldValue("match_mode", rule.match_mode)].filter(Boolean).join(" · ")));
+        const grid = historyNode("div", "change-grid");
+        grid.append(box);
+        entry.append(grid);
+      } else if (!addFieldComparison(entry, before, after, "변경 전", "변경 후")) {
+        entry.append(historyNode("div", "sub", "내용 변경 없이 저장됨"));
+      }
+      return entry;
+    }
+
+    function showHistoryContext(rule) {
+      historyRule = rule;
+      historyDialog.dataset.ruleTitle = rule?.title || "";
+      document.getElementById("history-title").textContent = rule ? rule.title + " · 변경 이력" : "전체 변경 이력";
+      const context = document.getElementById("history-context");
+      context.textContent = "";
+      if (rule) {
+        context.append(ruleTime(rule.created_at, "등록 "));
+        if (rule.updated_at !== rule.created_at) context.append(" · ", ruleTime(rule.updated_at, "마지막 수정 "));
+      } else {
+        context.textContent = "삭제된 규칙 포함 · 최근 변경순 · 이력 저장을 시작하기 전의 일부 변경은 표시되지 않습니다.";
+      }
+    }
+
+    function openRuleHistory(rule, notice = "", tone = "") {
+      historyRequest?.abort();
+      historyRequest = new AbortController();
+      const { signal } = historyRequest;
+      historyNotice.textContent = notice;
+      historyNotice.dataset.tone = tone;
+      showHistoryContext(rule);
+      historyEntries.replaceChildren();
+      historyMore.hidden = true;
+      if (!historyDialog.open) historyDialog.showModal();
+      else document.getElementById("history-close").focus();
+      historyDialog.scrollTop = 0;
+      const latestByKey = new Map();
+      let cursor = null;
+      async function loadPage() {
+        historyMore.disabled = true;
+        historyMessage.textContent = "변경 이력을 불러오는 중…";
+        const query = new URLSearchParams();
+        if (rule) query.set("rule_id", rule.id);
+        if (cursor) query.set("before", cursor);
+        try {
+          const response = await fetch("/status/api/rules/history?" + query, { credentials: "same-origin", signal });
+          if (!response.ok) throw new Error();
+          const page = await response.json();
+          if (signal.aborted) return;
+          if (rule && !cursor && page.changes[0]) {
+            const newest = page.changes[0];
+            if (newest.after_rule) showHistoryContext(newest.after_rule);
+            else document.getElementById("history-context").replaceChildren(ruleTime(newest.occurred_at, "삭제 "));
+          }
+          const entries = page.changes.map(change => {
+            if (!latestByKey.has(change.rule_key)) latestByKey.set(change.rule_key, change);
+            return renderRuleChange(change, !rule, latestByKey.get(change.rule_key));
+          });
+          historyEntries.append(...entries);
+          cursor = page.next_before;
+          historyMore.hidden = !cursor;
+          historyMore.textContent = "이전 변경 더 보기";
+          historyMessage.textContent = "";
+          if (!historyEntries.childElementCount) {
+            historyMessage.textContent = rule
+              ? "이력 저장을 시작하기 전에 등록된 규칙입니다. 이전 문구는 남아 있지 않습니다."
+              : "아직 저장된 변경 이력이 없습니다.";
+          } else if (rule && !cursor && page.changes.at(-1)?.operation !== "created") {
+            historyMessage.textContent = "이력 저장을 시작하기 전의 변경 내역은 남아 있지 않습니다.";
+          }
+        } catch {
+          if (signal.aborted) return;
+          historyMessage.textContent = "이력을 불러오지 못했습니다. 접속 상태와 로그인 여부를 확인하세요.";
+          historyMore.textContent = "다시 시도";
+          historyMore.hidden = false;
+        } finally {
+          if (!signal.aborted) historyMore.disabled = false;
+        }
+      }
+      historyMore.addEventListener("click", loadPage, { signal });
+      loadPage();
+    }
+
+    const restoreDialog = document.getElementById("rule-restore");
+    const restoreSubmit = document.getElementById("restore-submit");
+    const restoreCancel = document.getElementById("restore-cancel");
+    const restoreState = document.getElementById("restore-state");
+    let restorePlan = null;
+
+    function restoreUnavailable(message) {
+      restoreState.dataset.tone = "warning";
+      restoreState.textContent = message;
+      restoreCancel.textContent = "닫기";
+    }
+
+    async function previewRestore(change) {
+      if (restoreDialog.open) return;
+      const prior = change.before_rule;
+      const deleted = change.operation === "deleted";
+      const diff = document.getElementById("restore-diff");
+      const warning = document.getElementById("restore-warning");
+      const title = document.getElementById("restore-title");
+      const plan = { change, ready: false, pending: false };
+      restorePlan = plan;
+      title.textContent = deleted ? "삭제된 규칙을 복원할까요?" : "이 버전으로 되돌릴까요?";
+      document.getElementById("restore-name").textContent = prior.title;
+      document.getElementById("restore-time").replaceChildren(
+        ruleTime(prior.updated_at, "복원할 버전 "), " · 변경 #" + change.id + " 직전");
+      restoreState.textContent = "현재 규칙과 비교하는 중…";
+      restoreState.dataset.tone = "";
+      diff.replaceChildren();
+      warning.textContent = "";
+      restoreSubmit.hidden = true;
+      restoreCancel.textContent = "취소";
+      restoreDialog.showModal();
+      title.focus();
+      try {
+        // A tag simulation excludes nonmatching and disabled rules. Never infer deletion from it.
+        const res = await fetch("/status/api/rules", {
+          credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(12000)
+        });
+        if (!res.ok) throw new Error();
+        const { rules } = await res.json();
+        if (restorePlan !== plan || !restoreDialog.open) return;
+        const current = rules.find(r => r.id === change.rule_id);
+        if (deleted ? rules.some(r => r.id === change.rule_id || r.rule_key === change.rule_key)
+                    : !current || current.rule_key !== change.rule_key) {
+          restoreUnavailable("규칙이 변경되었거나 같은 키가 사용 중입니다. 최신 이력을 확인해 주세요.");
+          return;
+        }
+        if (deleted) {
+          const card = historyNode("div", "change-value after");
+          card.append(historyNode("strong", "", "삭제 직전 내용"), prior.description || "(설명 없음)");
+          for (const key of ["category", "target", "tags", "match_mode", "priority"]) {
+            card.append(historyNode("div", "sub", ruleFields[key] + " · " + fieldValue(key, prior[key])));
+          }
+          diff.append(card);
+        } else if (!addFieldComparison(diff, current, prior, "현재", "복원 후")) {
+          restoreUnavailable("선택한 버전이 현재 규칙과 같습니다. 변경할 내용이 없습니다.");
+          return;
+        }
+        const state = deleted ? "삭제됨" : fieldValue("enabled", current.enabled);
+        restoreState.textContent = "활성 상태 " + state + " → " + fieldValue("enabled", prior.enabled);
+        if (current) restoreState.append(" · ", ruleTime(current.updated_at, "현재 버전 "));
+        const notes = ["기존 이력은 유지되고 복원도 새 이력으로 남습니다."];
+        if (prior.rule_key === "workflow-ai-rule-maintenance") {
+          notes.unshift("모든 기기의 AI 지침 관리 기준에 적용됩니다.");
+        } else if (current?.enforcement === "runtime" || deleted) {
+          notes.unshift(deleted ? "서버 동작에 연결된 규칙이면 삭제 전의 설정도 다시 적용됩니다."
+                               : "이 규칙은 서버 동작에 직접 연결되어 있습니다.");
+        }
+        if (prior.rule_key.startsWith("learned-")) {
+          notes.push("직접 복원한 지침은 AI가 자동으로 수정하지 않습니다.");
+        }
+        if (document.getElementById("rule-edit-id").value === prior.id) {
+          notes.push("편집 중인 초안은 유지됩니다. 복원 후에는 최신 규칙을 다시 열어 수정하세요.");
+        }
+        warning.textContent = notes.join(" ");
+        plan.version = current?.updated_at ?? null;
+        plan.ready = true;
+        restoreSubmit.textContent = deleted ? "규칙 복원" : "이 버전으로 복원";
+        restoreSubmit.hidden = false;
+      } catch {
+        if (restorePlan === plan && restoreDialog.open) {
+          restoreUnavailable("현재 규칙을 확인하지 못했습니다. 창을 닫고 다시 시도해 주세요.");
+        }
+      }
+    }
+
+    async function submitRestore() {
+      const plan = restorePlan;
+      if (!restoreDialog.open || !plan?.ready || plan.pending) return;
+      plan.pending = true;
+      restoreSubmit.disabled = restoreCancel.disabled = true;
+      restoreSubmit.textContent = "복원 중…";
+      let notice = "복원 결과를 확인하지 못했습니다. 다시 시도하기 전에 최신 이력을 확인해 주세요.";
+      let tone = "warning";
+      let scope = historyRule;
+      try {
+        const url = "/status/api/rules/" + encodeURIComponent(plan.change.rule_id) + "/restore";
+        const res = await fetch(url, {
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ change_id: plan.change.id, expected_updated_at: plan.version }),
+          signal: AbortSignal.timeout(15000)
+        });
+        if (res.status === 409 || res.status === 404) {
+          notice = "복원하지 않았습니다. 규칙이 바뀌었거나 복원할 수 없는 버전입니다. 최신 이력을 확인해 주세요.";
+        } else if (res.status === 401 || res.status === 403) {
+          notice = "복원 권한을 확인하지 못했습니다. 로그인 상태를 확인해 주세요.";
+        } else if (res.ok) {
+          const { rule } = await res.json();
+          if (rule.id !== plan.change.rule_id || changedFields(rule, plan.change.before_rule).length) {
+            throw new Error();
+          }
+          if (scope) scope = rule;
+          notice = "‘" + rule.title + "’ 규칙을 복원했습니다. 기존 이력은 그대로 남아 있습니다.";
+          tone = "ok";
+        }
+      } catch {
+        // An interrupted response may have committed. Refresh both views without replaying the write.
+      } finally {
+        restorePlan = null;
+        restoreSubmit.disabled = restoreCancel.disabled = false;
+        restoreDialog.close();
+        openRuleHistory(scope, notice, tone);
+        loadRules();
+      }
+    }
+
+    function renderRules() {
+      const listEl = document.getElementById("rules-list");
+      listEl.textContent = "";
+      const filtered = activeRuleCat === "all"
+        ? currentRules
+        : currentRules.filter((r) => r.category === activeRuleCat);
+      const enabledCount = currentRules.filter((r) => r.enabled).length;
+      const globalCnt = currentRules.filter((r) => !r.tags || !r.tags.length).length;
+      const taggedCnt = currentRules.length - globalCnt;
+      if (!simTagsQuery) {
+        document.getElementById("badge-rules").textContent = String(enabledCount);
+      }
+      document.getElementById("rules-stats").textContent =
+        "활성 " + enabledCount + " / 전체 " + currentRules.length + " (공통 " + globalCnt + " · 태그 " + taggedCnt + ")";
+
+      const simSum = document.getElementById("rule-sim-summary");
+      if (simAppliedTags.length) {
+        const gMatch = currentRules.filter((r) => r.matched_by === "global").length;
+        const tMatch = currentRules.filter((r) => r.matched_by === "tags").length;
+        simSum.textContent =
+          "매칭 미리보기 [" + simAppliedTags.join(", ") + "] -> 적용 규칙 " + currentRules.length +
+          "개 (공통 " + gMatch + " + 태그 일치 " + tMatch + ") · MCP get_operating_rules 결과와 동일";
+      } else {
+        simSum.textContent = "빈 태그 = 모든 프로젝트·AI에 공통 적용 · 태그 지정 = 해당 태그 컨텍스트에만 적용";
+      }
+      renderAvailableTagChips();
+
+      if (!filtered.length) {
+        const empty = document.createElement("div");
+        empty.className = "card meta";
+        empty.textContent = simTagsQuery
+          ? "해당 태그 조건에 일치하는 활성 규칙이 없습니다."
+          : "등록된 운영 규칙이 없습니다. 위 입력란에서 규칙을 추가하세요.";
+        listEl.appendChild(empty);
+        return;
+      }
+
+      for (const rule of filtered) {
+        const item = document.createElement("div");
+        item.className = "rule-item" + (rule.enabled ? "" : " disabled");
+
+        const main = document.createElement("div");
+        main.className = "rule-main";
+
+        const titleRow = document.createElement("div");
+        titleRow.className = "rule-title-row";
+        titleRow.appendChild(makePill(rule.enabled ? "ok" : "off", rule.enabled ? "ON" : "OFF"));
+
+        const enfBadge = document.createElement("span");
+        const isRt = rule.enforcement === "runtime";
+        enfBadge.className = "enforce-badge " + (isRt ? "runtime" : "ai_mcp");
+        enfBadge.textContent = isRt ? "런타임 자동연동" : "AI 지침 연동";
+        titleRow.appendChild(enfBadge);
+
+        const titleSpan = document.createElement("span");
+        titleSpan.className = "rule-title";
+        titleSpan.textContent = rule.title;
+        titleRow.appendChild(titleSpan);
+
+        const metaChip = document.createElement("span");
+        metaChip.className = "mono meta";
+        metaChip.style.marginTop = "0";
+        metaChip.textContent = "[" + rule.category + " · " + rule.target + " · P" + rule.priority + "]";
+        titleRow.appendChild(metaChip);
+        main.appendChild(titleRow);
+
+        const tagRow = document.createElement("div");
+        tagRow.className = "tag-chips-row";
+        const rTags = Array.isArray(rule.tags) ? rule.tags : [];
+        const matchedTags = Array.isArray(rule.matched_tags) ? rule.matched_tags : [];
+        if (!rTags.length) {
+          const gChip = document.createElement("span");
+          gChip.className = "tag-chip global";
+          gChip.textContent = "공통 · 항상 적용";
+          tagRow.appendChild(gChip);
+        } else {
+          const modeLbl = document.createElement("span");
+          modeLbl.className = "mono meta";
+          modeLbl.style.marginTop = "0";
+          modeLbl.textContent = (rule.match_mode === "all" ? "ALL:" : "ANY:");
+          tagRow.appendChild(modeLbl);
+          for (const t of rTags) {
+            const chip = document.createElement("span");
+            chip.className = "tag-chip" + (matchedTags.includes(t) ? " matched" : "");
+            chip.textContent = "#" + t;
+            tagRow.appendChild(chip);
+          }
+        }
+        main.appendChild(tagRow);
+
+        if (rule.description) {
+          const desc = document.createElement("div");
+          desc.className = "rule-desc";
+          desc.textContent = rule.description;
+          main.appendChild(desc);
+        }
+        const trail = document.createElement("div");
+        trail.className = "rule-trail";
+        const changed = rule.created_at !== rule.updated_at;
+        const historyLink = document.createElement("button");
+        historyLink.type = "button";
+        historyLink.className = "history-link";
+        historyLink.dataset.ruleId = rule.id;
+        historyLink.textContent = "변경 이력 보기";
+        historyLink.setAttribute("aria-label", rule.title + " 변경 이력 보기");
+        historyLink.setAttribute("aria-haspopup", "dialog");
+        historyLink.addEventListener("click", () => openRuleHistory(rule));
+        trail.append(ruleTime(rule.updated_at, changed ? "마지막 수정 " : "등록 "), "·", historyLink);
+        main.appendChild(trail);
+        item.appendChild(main);
+
+        const controls = document.createElement("div");
+        controls.className = "rule-controls";
+
+        const toggleBtn = document.createElement("button");
+        toggleBtn.type = "button";
+        toggleBtn.className = "mini-btn " + (rule.enabled ? "toggle-on" : "toggle-off");
+        toggleBtn.textContent = rule.enabled ? "끄기" : "켜기";
+        toggleBtn.addEventListener("click", async () => {
+          await patchRule(rule.id, { enabled: !rule.enabled, expected_updated_at: rule.updated_at });
+        });
+        controls.appendChild(toggleBtn);
+
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "mini-btn";
+        editBtn.textContent = "수정";
+        editBtn.addEventListener("click", () => {
+          editVersion = rule.updated_at;
+          document.getElementById("rule-edit-id").value = rule.id;
+          document.getElementById("rule-title").value = rule.title;
+          document.getElementById("rule-desc").value = rule.description || "";
+          document.getElementById("rule-category").value = rule.category || "workflow";
+          document.getElementById("rule-target").value = rule.target || "all";
+          document.getElementById("rule-priority").value = String(rule.priority || 100);
+          document.getElementById("rule-tags").value = rTags.join(", ");
+          document.getElementById("rule-match-mode").value = rule.match_mode || "any";
+          document.getElementById("rule-form-heading").textContent = "운영 규칙 수정";
+          document.getElementById("rule-submit-btn").textContent = "변경 저장";
+          document.getElementById("rule-cancel-btn").hidden = false;
+          document.getElementById("rule-title").focus();
+        });
+        controls.appendChild(editBtn);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "mini-btn danger";
+        delBtn.textContent = "삭제";
+        delBtn.addEventListener("click", async () => {
+          if (!window.confirm("이 운영 규칙을 삭제할까요? 변경 이력은 보존됩니다.\n" + rule.title)) return;
+          await deleteRule(rule.id);
+        });
+        controls.appendChild(delBtn);
+
+        item.appendChild(controls);
+        listEl.appendChild(item);
+      }
+    }
+
+    let rulesRequest = 0;
+    async function loadRules() {
+      const request = ++rulesRequest;
+      const fb = document.getElementById("rules-feedback");
+      try {
+        const url = simTagsQuery
+          ? "/status/api/rules?tags=" + encodeURIComponent(simTagsQuery)
+          : "/status/api/rules";
+        const res = await fetch(url, { credentials: "same-origin" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (request !== rulesRequest) return;
+        currentRules = data.rules || [];
+        availableRuleTags = data.available_tags || [];
+        simAppliedTags = data.applied_tags || [];
+        if (data.summary && simTagsQuery) {
+          document.getElementById("badge-rules").textContent = String(data.summary.enabled || 0);
+        }
+        renderRules();
+      } catch (err) {
+        if (request !== rulesRequest) return;
+        fb.textContent = "규칙 조회 실패: " + (err && err.message ? err.message : String(err));
+      }
+    }
+
+    async function patchRule(id, payload) {
+      const fb = document.getElementById("rules-feedback");
+      fb.textContent = "저장 중...";
+      try {
+        const res = await fetch("/status/api/rules/" + encodeURIComponent(id), {
+          method: "PATCH",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (res.status === 409) {
+          await loadRules();
+          throw new Error("다른 변경이 저장되었습니다. 변경 이력을 확인하고 수정을 다시 열어 주세요.");
+        }
+        if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+        fb.textContent = "규칙이 업데이트되었습니다.";
+        await loadRules();
+        return true;
+      } catch (err) {
+        fb.textContent = "수정 실패: " + (err && err.message ? err.message : String(err));
+        return false;
+      }
+    }
+
+    async function deleteRule(id) {
+      const fb = document.getElementById("rules-feedback");
+      fb.textContent = "삭제 중...";
+      try {
+        const res = await fetch("/status/api/rules/" + encodeURIComponent(id), {
+          method: "DELETE",
+          credentials: "same-origin",
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+        if (document.getElementById("rule-edit-id").value === id) resetRuleForm();
+        fb.textContent = "규칙이 삭제되었습니다.";
+        await loadRules();
+      } catch (err) {
+        fb.textContent = "삭제 실패: " + (err && err.message ? err.message : String(err));
+      }
+    }
+
+    function initRulesUi() {
+      document.getElementById("history-all").addEventListener("click", () => openRuleHistory(null));
+      document.getElementById("history-close").addEventListener("click", () => historyDialog.close());
+      historyDialog.addEventListener("close", () => {
+        if (historyDialog.open) return;
+        historyRequest?.abort();
+        const opener = historyRule && document.querySelector('.history-link[data-rule-id="' + historyRule.id + '"]');
+        (opener || document.getElementById("history-all")).focus();
+      });
+      restoreCancel.addEventListener("click", () => restoreDialog.close());
+      restoreDialog.addEventListener("cancel", event => {
+        if (restorePlan?.pending) event.preventDefault();
+      });
+      restoreDialog.addEventListener("close", () => {
+        if (!restoreDialog.open) restorePlan = null;
+      });
+      restoreSubmit.addEventListener("click", submitRestore);
+      const form = document.getElementById("rule-form");
+      const fb = document.getElementById("rules-feedback");
+      document.getElementById("rule-cancel-btn").addEventListener("click", () => {
+        resetRuleForm();
+        fb.textContent = "";
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const editId = document.getElementById("rule-edit-id").value.trim();
+        const payload = {
+          title: document.getElementById("rule-title").value.trim(),
+          description: document.getElementById("rule-desc").value.trim(),
+          category: document.getElementById("rule-category").value,
+          target: document.getElementById("rule-target").value,
+          priority: Number(document.getElementById("rule-priority").value || 100),
+          tags: document.getElementById("rule-tags").value.trim(),
+          match_mode: document.getElementById("rule-match-mode").value,
+        };
+        if (!payload.title) return;
+        if (editId) {
+          if (await patchRule(editId, { ...payload, expected_updated_at: editVersion })) resetRuleForm();
+          return;
+        }
+        fb.textContent = "규칙 추가 중...";
+        try {
+          const res = await fetch("/status/api/rules", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || "HTTP " + res.status);
+          resetRuleForm();
+          fb.textContent = "새 규칙이 추가되었습니다.";
+          await loadRules();
+        } catch (err) {
+          fb.textContent = "추가 실패: " + (err && err.message ? err.message : String(err));
+        }
+      });
+
+      const filterBtns = document.querySelectorAll("#rules-filter-bar .filter-btn");
+      for (const btn of filterBtns) {
+        btn.addEventListener("click", () => {
+          activeRuleCat = btn.dataset.cat || "all";
+          for (const b of filterBtns) {
+            b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+          }
+          renderRules();
+        });
+      }
+
+      const simInput = document.getElementById("rule-sim-tags");
+      document.getElementById("rule-sim-btn").addEventListener("click", () => {
+        simTagsQuery = simInput.value.trim();
+        loadRules();
+      });
+      simInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          simTagsQuery = simInput.value.trim();
+          loadRules();
+        }
+      });
+      document.getElementById("rule-sim-clear").addEventListener("click", () => {
+        simInput.value = "";
+        simTagsQuery = "";
+        simAppliedTags = [];
+        loadRules();
+      });
+    }
+
+    let usageWindow = "24h";
+    let usageRequest = 0;
+    const usageNumber = value => value == null ? "—" : value.toLocaleString("ko-KR");
+    const usageCost = value => value == null ? "—" :
+      (value > 0 && value < 0.000001 ? "< $0.000001" : "$" + value.toFixed(6));
+    const usageOps = {chat: "채팅", rerank: "재정렬", embed: "임베딩", classify: "분류"};
+
+    function usageNode(parent, tag, text, cls) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      if (cls) node.className = cls;
+      parent.appendChild(node);
+      return node;
+    }
+
+    const agentEl = id => document.getElementById("agent-" + id);
+    const agentDimensions = {task_key:"작업", model:"모델", role:"역할", effort:"추론 레벨", device:"기기", source:"도구"};
+    const agentPhases = {implementation:"구현", deployment:"배포", analysis:"분석", verification:"검증", review:"검수"};
+    const agentResults = {success:"성공", failed:"실패", interrupted:"중단", unknown:"미확인"};
+    const shown = value => !value || value === "unknown" ? "—" : value;
+    const percent = ratio => ratio == null ? "—" : (100 * ratio).toFixed(1) + "%";
+    const fraction = (a,b) => usageNumber(a) + " / " + usageNumber(b);
+    const successRate = (a,b) => percent(b ? a / b : null);
+    const duration = ms => {
+      if (ms == null) return "—";
+      if (ms < 1000) return ms + "ms";
+      const seconds = Math.round(ms / 1000);
+      return (seconds >= 3600 ? Math.floor(seconds / 3600) + "시간 " : "") +
+        (seconds >= 60 ? Math.floor(seconds % 3600 / 60) + "분 " : "") + seconds % 60 + "초";
+    };
+    const agentSearch = agentEl("search");
+    const agentInput = agentSearch.querySelector("input");
+    const viewSwitch = document.getElementById("usage-views");
+    let agentView = false, agentGroup = "task_key", agentTask = "", agentOffset = 0;
+    let agentCache = "all";
+    const cacheBasis = {
+      all: "전체 입력 + 출력",
+      exclude_read: "전체 입력 − 캐시 읽기 + 출력",
+      exclude: "전체 입력 − 캐시 읽기 − 캐시 쓰기 + 출력"
+    };
+
+    function chooseCache(mode) {
+      agentCache = mode;
+      agentOffset = 0;
+      for (const b of agentEl("cache").children) b.setAttribute("aria-pressed", String(b.dataset.cache === mode));
+      agentEl("formula").textContent = cacheBasis[mode];
+    }
+
+    function viewUsage(agents) {
+      agentView = agents;
+      document.getElementById("server-view").hidden = agents;
+      agentEl("view").hidden = !agents;
+      document.getElementById("usage-heading").textContent = agents ? "오케스트레이션 사용량" : "모델별 사용량";
+      for (const b of viewSwitch.children) b.setAttribute("aria-pressed", String((b.dataset.view === "agents") === agents));
+    }
+
+    function filterAgents(task, group) {
+      agentOffset = 0;
+      agentTask = task;
+      agentInput.value = task;
+      agentGroup = group;
+      agentInput.setCustomValidity("");
+      for (const b of agentEl("groups").children) b.setAttribute("aria-pressed", String(b.dataset.group === group));
+      loadUsage();
+    }
+
+    let minimalPage;
+
+    function initAgentUsage() {
+      if (viewSwitch.dataset.orchestration !== "on") return;
+      viewSwitch.hidden = false;
+      const query = new URLSearchParams(location.search);
+      const agents = query.get("view") === "agents";
+      if (agents && /^HUB-[1-9][0-9]{0,11}$/.test(query.get("task"))) {
+        agentTask = query.get("task");
+        agentInput.value = agentTask;
+        agentGroup = "role";
+      }
+      if (agents && Array.from(usageButtons).some(b => b.dataset.window === query.get("window"))) {
+        usageWindow = query.get("window");
+        for (const b of usageButtons) b.setAttribute("aria-pressed", String(b.dataset.window === usageWindow));
+      }
+      const mode = query.get("cache");
+      chooseCache(agents && Object.hasOwn(cacheBasis, mode) ? mode : "all");
+      for (const b of agentEl("cache").children) b.addEventListener("click", () => {
+        if (agentCache === b.dataset.cache) return;
+        chooseCache(b.dataset.cache);
+        loadUsage();
+      });
+      agentEl("minimal-prev").addEventListener("click", () => minimalPage(-1));
+      agentEl("minimal-next").addEventListener("click", () => minimalPage(1));
+      for (const b of viewSwitch.children) b.addEventListener("click", () => {
+        viewUsage(b.dataset.view === "agents");
+        loadUsage();
+      });
+      for (const [key,label] of Object.entries(agentDimensions)) {
+        const b = usageNode(agentEl("groups"), "button", label, "filter-btn");
+        b.type = "button";
+        b.dataset.group = key;
+        b.setAttribute("aria-pressed", String(key === agentGroup));
+        b.addEventListener("click", () => filterAgents(agentTask, key));
+      }
+      agentSearch.addEventListener("submit", e => {
+        e.preventDefault();
+        let key = agentInput.value.trim().toUpperCase();
+        if (/^[0-9]+$/.test(key)) key = "HUB-" + key;
+        if (key && !/^HUB-[1-9][0-9]{0,11}$/.test(key)) {
+          agentInput.setCustomValidity("HUB-123 형태로 입력하세요.");
+          agentInput.reportValidity();
+          return;
+        }
+        filterAgents(key, key ? "role" : "task_key");
+      });
+      agentInput.addEventListener("input", () => agentInput.setCustomValidity(""));
+      agentSearch.addEventListener("reset", e => {
+        e.preventDefault();
+        agentInput.setCustomValidity("");
+        filterAgents("", "task_key");
+      });
+      for (const [id, delta] of [["prev",-50], ["next",50]]) agentEl(id).addEventListener("click", () => {
+        agentOffset = Math.max(0, agentOffset + delta);
+        loadUsage();
+      });
+      viewUsage(agents);
+    }
+
+    function agentCell(row, value, detail) {
+      const cell = usageNode(row, "td", value);
+      if (detail) usageNode(cell, "div", detail, "meta");
+      return cell;
+    }
+
+    function taskLink(cell, task) {
+      const b = usageNode(cell, "button", task, "agent-link");
+      b.type = "button";
+      b.addEventListener("click", () => filterAgents(task, "role"));
+    }
+
+    function renderMinimal(data) {
+      const part = data.minimal;
+      const enabled = Boolean(part && part.runs);
+      agentEl("minimal").hidden = !enabled;
+      agentEl("detailed-label").hidden = !enabled;
+      if (!enabled) return;
+      const n = usageNumber;
+      const selected = part.selected;
+      agentEl("minimal-total").textContent = "작업 " + n(part.tasks) + "건 · " +
+        n(selected.total_tokens) + " 토큰 · " + usageCost(selected.cost_usd);
+      agentEl("minimal-counts").textContent = fraction(selected.measured, part.runs) + "회 측정 · " +
+        fraction(selected.priced, part.runs) + "회 산정";
+      const body = agentEl("minimal-rows"), limit = 6;
+      const prev = agentEl("minimal-prev"), next = agentEl("minimal-next");
+      const size = part.groups.length;
+      function page(start) {
+        body.replaceChildren();
+        for (const item of part.groups.slice(start, start + limit)) {
+          const row = usageNode(body, "tr", "");
+          const cell = agentCell(row, "");
+          taskLink(cell, item.task_key);
+          const chosen = item.selected;
+          usageNode(cell, "div", fraction(chosen.measured, item.runs) + "회 측정", "meta");
+          agentCell(row, shown(item.model), shown(item.effort));
+          const t = item.tokens;
+          agentCell(row, n(chosen.total_tokens));
+          agentCell(row, n(chosen.input_tokens), fraction(t.cached, t.cache_write));
+          agentCell(row, n(chosen.output_tokens), n(chosen.reasoning_tokens));
+          agentCell(row, usageCost(chosen.cost_usd), fraction(chosen.priced, item.runs));
+        }
+        agentEl("minimal-paging").hidden = size <= limit;
+        agentEl("minimal-range").textContent = (start + 1) + "–" + Math.min(size, start + limit) + " / " + n(size);
+        prev.disabled = start === 0;
+        next.disabled = start + limit >= size;
+        minimalPage = delta => page(start + delta * limit);
+      }
+      page(0);
+    }
+
+    function renderAgents(data) {
+      const t = data.totals, n = usageNumber;
+      const s = t.selected;
+      const metrics = agentEl("metrics");
+      metrics.replaceChildren();
+      const cards = [
+        ["합계 토큰", n(s.total_tokens), fraction(s.measured,t.runs) + "회 측정",
+          "입력 " + n(s.input_tokens) + " · 출력 " + n(s.output_tokens)],
+        ["API 환산액 (USD)", usageCost(s.cost_usd), fraction(s.priced,t.runs) + "회 산정",
+          "기록 비용 " + usageCost(t.cost_usd) + " (" + n(t.priced) + "회)"],
+        ["원본 캐시 적중률", percent(t.cache_ratio), "읽기 " + n(t.cached_tokens) + " · 쓰기 " + n(t.cache_write_tokens),
+          "원본 " + n(t.total_tokens) + " 토큰 · 적중률 " + n(t.cache_known) + "회 기준"],
+        ["작업 성공률", successRate(t.task_success,t.task_known),
+          fraction(t.task_success,t.task_known) + "건 성공 · 미확정 " + (t.tasks-t.task_known) + "건"],
+        ["시도 성공률", successRate(t.success,t.known), fraction(t.success,t.known) + "회 성공 · 미확정 " + (t.runs-t.known) + "회"],
+        ["재시도 " + n(t.retries) + "회", n(s.retry_tokens), "토큰 · " + fraction(s.retry_measured,t.retries) + "회 측정"],
+        ["재시도 환산액", usageCost(s.retry_cost_usd), fraction(s.retry_priced,t.retries) + "회 산정"],
+        ["실행 시간 합", duration(t.duration_ms), "경과 " + duration(t.elapsed_ms)]
+      ];
+      for (const [index, [label, value, detail, more]] of cards.entries()) {
+        const card = usageNode(metrics, "div", "", "card");
+        if (index < 2) card.classList.add("basis");
+        usageNode(card, "span", label, "meta");
+        usageNode(card, "strong", value);
+        usageNode(card, "span", detail, "meta");
+        if (more) usageNode(card, "span", more, "meta");
+      }
+      const title = agentDimensions[data.group];
+      agentEl("heading").textContent = (data.task || "전체 작업") + " · " + title + "별 비교";
+      agentEl("dimension").textContent = title;
+      const groups = agentEl("summary");
+      groups.replaceChildren();
+      for (const g of data.groups) {
+        const choice = g.selected;
+        const row = usageNode(groups, "tr", "");
+        const cell = agentCell(row, data.group === "task_key" ? "" : shown(g.label));
+        if (data.group === "task_key") taskLink(cell, g.label);
+        usageNode(cell, "div", fraction(choice.measured,g.runs) + "회 측정 · 재시도 " + g.retries, "meta");
+        if (choice.total_tokens && s.total_tokens) {
+          const bar = usageNode(cell, "span", "", "usage-bar");
+          bar.style.width = 100 * choice.total_tokens / s.total_tokens + "%";
+        }
+        const amount = agentCell(row, n(choice.total_tokens), fraction(choice.input_tokens,choice.output_tokens));
+        usageNode(amount, "div", "추론 " + n(choice.reasoning_tokens), "meta");
+        agentCell(row, percent(g.cache_ratio), fraction(g.cached_tokens,g.cache_write_tokens));
+        const price = agentCell(row, usageCost(choice.cost_usd), fraction(choice.priced,g.runs));
+        if (g.cost_usd != null) usageNode(price, "div", "기록 " + usageCost(g.cost_usd) + " (" + n(g.priced) + "회)", "meta");
+        agentCell(row, successRate(g.success,g.known), fraction(g.failed,g.interrupted));
+        agentCell(row, successRate(g.final_success,g.final_known), fraction(g.final_success,g.final_known));
+        const retry = agentCell(row, n(choice.retry_tokens), usageCost(choice.retry_cost_usd));
+        if (g.retries) usageNode(retry, "div", fraction(choice.retry_priced,g.retries) + "회 산정", "meta");
+        agentCell(row, duration(g.duration_ms), duration(g.elapsed_ms));
+      }
+      const body = agentEl("events");
+      body.replaceChildren();
+      for (const r of data.events) {
+        const row = usageNode(body, "tr", "");
+        const cell = agentCell(row, "");
+        taskLink(cell, r.task_key);
+        cell.append((r.parent_id ? " ↳ " : " · ") + r.role);
+        usageNode(cell, "div", [agentPhases[r.phase], r.attempt + "차"].filter(Boolean).join(" · "), "meta");
+        const model = agentCell(row, shown(r.model), shown(r.effort));
+        if (r.requested_model !== "unknown") usageNode(model, "div", "요청 " + r.requested_model, "meta");
+        agentCell(row, agentResults[r.result], r.verdict).className = "result-" + r.result;
+        const price = agentCell(row, n(r.selected.total_tokens), usageCost(r.selected.cost_usd));
+        if (r.cost_usd != null) usageNode(price, "div", "기록 " + usageCost(r.cost_usd), "meta");
+        agentCell(row, n(r.selected.input_tokens), fraction(r.cached_tokens,r.cache_write_tokens));
+        agentCell(row, n(r.selected.output_tokens), n(r.selected.reasoning_tokens));
+        agentCell(row, r.device, r.source);
+        agentCell(row, new Date(r.ended_at).toLocaleString("ko-KR", {month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}), duration(r.duration_ms));
+      }
+      agentEl("range").textContent = (data.offset + 1) + "–" + (data.offset + data.events.length) + " / " + n(t.runs);
+      agentEl("prev").disabled = !data.offset;
+      agentEl("next").disabled = data.offset + data.events.length >= t.runs;
+    }
+
+    async function loadAgents(request) {
+      const message = agentEl("message"), report = agentEl("report");
+      report.hidden = true;
+      agentEl("minimal").hidden = true;
+      message.textContent = "실행 기록을 불러오는 중…";
+      const params = new URLSearchParams({window:usageWindow, group:agentGroup, offset:String(agentOffset), cache:agentCache});
+      if (agentTask) params.set("task", agentTask);
+      try {
+        const res = await fetch("/status/api/orchestration?" + params, {cache:"no-store"});
+        if (!res.ok) throw new Error(String(res.status));
+        const data = await res.json();
+        if (request !== usageRequest) return;
+        if (data.cache !== agentCache) throw new Error("cache");
+        renderMinimal(data);
+        const partial = [data.totals, data.minimal].some(p =>
+          p.runs && (p.selected.measured < p.runs || p.selected.priced < p.runs));
+        const note = partial ? "일부 실행은 토큰 내역이나 단가가 없어 계산에서 빠졌습니다. 측정·산정 건수를 확인하세요." : "";
+        if (!data.totals.runs) {
+          message.textContent = data.minimal && data.minimal.runs ? note :
+            (agentTask || "선택 기간") + "에 연결된 실행 기록이 없습니다.";
+          return;
+        }
+        if (!data.events.length && agentOffset) {
+          agentOffset = 0;
+          return loadUsage();
+        }
+        renderAgents(data);
+        message.textContent = note;
+        report.hidden = false;
+      } catch (e) {
+        if (request === usageRequest) message.textContent = e.message === "413" ?
+          "기간을 줄이거나 HUB 번호로 조회하세요." : "실행 기록 조회 실패. 새로고침으로 다시 시도하세요.";
+      }
+    }
+
+    async function loadUsage() {
+      if (document.getElementById("panel-usage").hidden) return;
+      const request = ++usageRequest;
+      if (agentView) return loadAgents(request);
+      const summary = document.getElementById("usage-summary");
+      const body = document.getElementById("usage-body");
+      const table = document.getElementById("usage-table");
+      const message = document.getElementById("usage-message");
+      message.textContent = "사용량을 불러오는 중…";
+      table.hidden = true;
+      summary.replaceChildren();
+      body.replaceChildren();
+      try {
+        const res = await fetch("/status/api/usage?window=" + usageWindow, {cache: "no-store"});
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (request !== usageRequest) return;
+        const t = data.totals;
+        const n = usageNumber;
+        const stats = [
+          ["총 토큰", n(t.total_tokens), n(t.measured_calls) + " / " + n(t.calls) + "회 집계"],
+          ["입력 토큰", n(t.input_tokens), "출력 " + n(t.output_tokens) + " 토큰"],
+          ["전체 호출", n(t.calls) + "회", "모델 " + data.models.length + "개 · 실패 " + n(t.failures) + "회"],
+          ["예상 비용", usageCost(t.cost_usd), n(t.priced_calls) + " / " + n(t.calls) + "회 산정"]
+        ];
+        for (const [label, value, detail] of stats) {
+          const card = usageNode(summary, "div", "", "card");
+          usageNode(card, "span", label, "meta");
+          usageNode(card, "strong", value);
+          usageNode(card, "span", detail, "meta");
+        }
+        message.className = "meta";
+        message.textContent = !t.calls ? "이 기간에 기록된 모델 호출이 없습니다." :
+          "막대는 총 토큰 비중을 표시합니다. — 표시는 수치 미제공입니다." + (data.storage === "memory" ? " · 메모리 모드 최근 10,000회 이내" : "");
+        table.hidden = !t.calls;
+        for (const m of data.models) {
+          const ops = Object.entries(m.operations);
+          function addRow(label, r, detail) {
+            const row = usageNode(body, "tr", "", detail ? "usage-detail" : "");
+            const cell = usageNode(row, "td", label);
+            if (!detail) {
+              const suffix = ops.length === 1 ? " · " + (usageOps[ops[0][0]] || ops[0][0]) : "";
+              usageNode(cell, "div", m.provider + suffix, "meta");
+              if (t.total_tokens && r.total_tokens) {
+                const bar = usageNode(cell, "span", "", "usage-bar");
+                bar.style.width = (100 * r.total_tokens / t.total_tokens) + "%";
+              }
+            }
+            for (const v of [n(r.calls), n(r.failures), n(r.measured_calls) + "/" + n(r.calls),
+                             n(r.input_tokens), n(r.output_tokens), n(r.total_tokens)]) usageNode(row, "td", v);
+            const price = usageNode(row, "td", r.cost_usd == null && !m.rate_configured ? "단가 미설정" : usageCost(r.cost_usd));
+            if (r.priced_calls && r.priced_calls < r.calls) usageNode(price, "div", n(r.priced_calls) + "회 산정", "meta");
+          }
+          addRow(m.model, m, false);
+          if (ops.length > 1) for (const [op, r] of ops) addRow(usageOps[op] || op, r, true);
+        }
+      } catch (_) {
+        if (request === usageRequest) message.textContent = "사용량 조회 실패. 새로고침으로 다시 시도하세요.";
+      }
+    }
+
+    const usageButtons = document.querySelectorAll("#usage-window button");
+    for (const button of usageButtons) button.addEventListener("click", () => {
+      agentOffset = 0;
+      usageWindow = button.dataset.window;
+      for (const b of usageButtons) b.setAttribute("aria-pressed", String(b === button));
+      loadUsage();
+    });
+
+    initAgentUsage();
+    initTabs();
+    initRulesUi();
+    document.getElementById("btn-passive").addEventListener("click", () => { loadStatus(false); loadRules(); loadUsage(); });
+    document.getElementById("btn-live").addEventListener("click", () => { loadStatus(true).then(loadUsage); loadRules(); });
+    loadStatus(false);
+    if (document.getElementById("panel-rules").hidden) loadRules();
+  </script>
+</body>
+</html>

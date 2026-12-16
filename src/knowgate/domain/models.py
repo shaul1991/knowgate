@@ -2,10 +2,25 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+
+def _normalize_tags_list(values: list[str] | None) -> list[str] | None:
+    if values is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        tag = raw.strip().lstrip("#").lower()
+        if tag and tag not in seen:
+            seen.add(tag)
+            cleaned.append(tag)
+    return cleaned
 
 
 class KnowledgeTier(StrEnum):
@@ -52,12 +67,14 @@ class DocumentRecord(BaseModel):
     owner_id: str
     allowed_roles: list[str] = Field(default_factory=list)
     scope_labels: dict[str, str] = Field(default_factory=dict)  # AND 교집합 조건 (비어있으면 전사 기본)
+    tags: list[str] = Field(default_factory=list)  # 검색·분류용 정규화 태그 (tags/stack/domain/topics/aliases)
     status: DocumentStatus = DocumentStatus.ACTIVE
     doc_version: str = "v1"
     effective_date: date | None = None
     valid_until: date | None = None
     source_type: str = "upload"
     source_filename: str
+    raw_content: str | None = Field(default=None, exclude=True)
     linked_repo: str | None = None
     linked_paths: list[str] = Field(default_factory=list)
     verified_commit_sha: str | None = None
@@ -67,6 +84,11 @@ class DocumentRecord(BaseModel):
     drift_summary: str | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_doc_tags(cls, v: list[str]) -> list[str]:
+        return _normalize_tags_list(v) or []
 
 
 class ChunkRecord(BaseModel):
@@ -85,7 +107,23 @@ class ChunkRecord(BaseModel):
     owner_id: str
     allowed_roles: list[str] = Field(default_factory=list)
     scope_labels: dict[str, str] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
     doc_status: DocumentStatus = DocumentStatus.ACTIVE
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_chunk_tags(cls, v: list[str]) -> list[str]:
+        return _normalize_tags_list(v) or []
+
+
+class SearchFilters(BaseModel):
+    """선택적 검색 필터(태그·기간·다중 워크스페이스). 비어 있으면 기존 동작과 동일."""
+
+    tags: list[str] = Field(default_factory=list)
+    tag_match: Literal["any", "all"] = "any"
+    date_from: date | None = None
+    date_to: date | None = None
+    workspaces: list[str] = Field(default_factory=list)
 
 
 class RetrievedChunk(BaseModel):
@@ -93,6 +131,7 @@ class RetrievedChunk(BaseModel):
     document: DocumentRecord
     dense_score: float = 0.0
     lexical_score: float = 0.0
+    trigram_score: float = 0.0
     rrf_score: float = 0.0
     rerank_score: float = 0.0
 
@@ -135,7 +174,10 @@ class AskResponse(BaseModel):
     query_intent: str | None = None
     query_intent_confidence: float | None = None
     query_intent_source: str | None = None
+    routed_workspaces: list[str] = Field(default_factory=list)
+    applied_filters: dict[str, Any] = Field(default_factory=dict)
     knowledge_layers_used: list[str] = Field(default_factory=list)
+    context_layers_seen: list[str] = Field(default_factory=list)  # LLM 프롬프트 컨텍스트에 실제 투입된 모든 계층(미인용 포함)
     citations: list[Citation] = Field(default_factory=list)
     drift_warnings: list[str] = Field(default_factory=list)
     latency_ms: dict[str, float] = Field(default_factory=dict)
@@ -180,6 +222,7 @@ class DocumentCreateRequest(BaseModel):
     owner_id: str = "system"
     allowed_roles: list[str] = Field(default_factory=list)
     scope_labels: dict[str, str] = Field(default_factory=dict)
+    tags: list[str] = Field(default_factory=list)
     status: DocumentStatus = DocumentStatus.ACTIVE
     doc_version: str = "v1"
     effective_date: date | None = None
@@ -192,18 +235,29 @@ class DocumentCreateRequest(BaseModel):
     linked_paths: list[str] = Field(default_factory=list)
     verified_commit_sha: str | None = None
 
+    @field_validator("tags")
+    @classmethod
+    def _norm_create_tags(cls, v: list[str]) -> list[str]:
+        return _normalize_tags_list(v) or []
+
 
 class DocumentPatchRequest(BaseModel):
     title: str | None = None
     tier: KnowledgeTier | None = None
     allowed_roles: list[str] | None = None
     scope_labels: dict[str, str] | None = None
+    tags: list[str] | None = None
     status: DocumentStatus | None = None
     doc_version: str | None = None
     valid_until: date | None = None
     linked_repo: str | None = None
     linked_paths: list[str] | None = None
     drift_status: DriftStatus | None = None
+
+    @field_validator("tags")
+    @classmethod
+    def _norm_patch_tags(cls, v: list[str] | None) -> list[str] | None:
+        return _normalize_tags_list(v)
 
 
 class FeedbackRequest(BaseModel):

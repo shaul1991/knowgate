@@ -1,0 +1,127 @@
+# Using KnowGate with GitHub & Jira (Reference Architecture & 10 Use Cases)
+
+> 🌐 **Guide**: Practical adoption playbook for solo multi-AI developers and engineering teams already using **GitHub** and **Jira**.
+
+Instead of replacing your existing tools, **KnowGate** sits between **GitHub** (permanent source of truth for code, ADRs, runbooks, and Markdown notes) and **Jira** (task status, leases, and handoffs) to provide a **permission-first, citation-verified knowledge & task gateway** for every AI client (Claude Code, Codex CLI, Gemini CLI, Cursor, Antigravity) and team chat channel (Slack, Microsoft Teams).
+
+---
+
+## 1. Three-Layer Reference Architecture
+
+```mermaid
+flowchart TB
+    subgraph SSoT["GitHub (Source of Truth)"]
+        Code["Application Code & PRs"]
+        Docs["ADRs · Runbooks · Markdown Notes"]
+        Actions["GitHub Actions (5-Line git-sync)"]
+    end
+
+    subgraph Gateway["KnowGate (PG16 Forced RLS + MCP + Status Rules)"]
+        Sync["Incremental Sync (Path Auto-Tags + SHA + PDF Tables)"]
+        Drift["Zero-LLM-Cost Code-Doc Drift"]
+        Ask["Permission-First RAG (Forced RLS + Citations + Neutral Abstention)"]
+        Rules["/status Operating Rules & Telemetry"]
+    end
+
+    subgraph State["Jira (Task Hub State Engine)"]
+        Issues["Issues · Sprints · Cross-Device Leases"]
+    end
+
+    subgraph Clients["AI Coding Agents & Team Channels"]
+        AI["Claude Code · Codex · Gemini · Cursor · Antigravity (/mcp)"]
+        Chat["Slack (auto-ephemeral) · MS Teams (DM-guarded)"]
+    end
+
+    Code --> Actions -->|"POST /api/v1/signals/git-sync ($0)"| Drift
+    Docs -->|"knowgate sync / GitHub Write-Through"| Sync
+    Sync --> Ask
+    Drift --> Ask
+    Issues <-->|"list / get_context / claim / handoff / complete"| Ask
+    Issues -->|"complete_task -> auto worklog RAG"| Ask
+    Ask <--> AI
+    Ask <--> Chat
+    Rules -.->|"Toggle & track operational standards"| Gateway
+```
+
+---
+
+## 2. Built-In GitHub & Jira Integration Options
+
+| Option | Env / Endpoint | What It Does Out of the Box |
+| --- | --- | --- |
+| **Zero-Cost Code–Doc Drift** | `POST /api/v1/signals/git-sync` + `verify_knowgate_document` | GitHub Actions sends changed file paths on push; matching docs flip to `stale_suspected` with warning banners until verified ($0 LLM cost) |
+| **GitHub Write-Through Memory** | `KNOWGATE_MEMORY_WRITE_ENABLED=true`, `KNOWGATE_MEMORY_GITHUB_TOKEN`, `KNOWGATE_MEMORY_GITHUB_REPOS` | MCP `save_memory` indexes immediately into PostgreSQL AND commits Markdown back to your GitHub repo (works even in read-only containers) |
+| **Jira Cloud Task Hub MCP** | `KNOWGATE_TASK_HUB_ENABLED=true`, `KNOWGATE_JIRA_*` | Exposes `list_tasks`, `get_task_context`, `create_task`, `claim_task` (device/agent lease), `handoff_task`, and `complete_task` over `/mcp` |
+| **Completed Worklog Auto-RAG** | `KNOWGATE_TASK_HUB_RECORD_TO_KNOWLEDGE=true` | Every `complete_task` summary & artifact link is automatically indexed into RAG so completed tickets become searchable institutional memory |
+| **Path-Aware Auto-Tagging** | `knowgate sync <dir> --prune` | Extracts YAML frontmatter tags + relative directory slugs (`devices/macbook/setup.md` → `devices`, `macbook`) and `YYYY-MM-DD` dates automatically |
+| **`/status` Operating Rules UI** | `KNOWGATE_STATUS_PAGE_ENABLED=true` + `/status/api/rules` | Manage, toggle ON/OFF, edit, and delete operational rules directly in the Cloudflare-Access-protected `/status` dashboard |
+
+---
+
+## 3. Ten Concrete Use Cases
+
+### Engineering Teams (GitHub + Jira)
+
+1. **Instant Stale-Runbook Alerts on PR Merge ($0 LLM Cost)**
+   - Add [`.github/workflows/knowgate-drift.yml`](../.github/workflows/knowgate-drift.yml) (5-line step) to application repos.
+   - When `src/refund/**` changes on `main`, linked runbooks automatically receive a `stale_suspected` warning banner in AI & Slack answers until a maintainer updates the doc and calls `verify_knowgate_document`.
+
+2. **One-Call Ticket Context Injection (`get_task_context`)**
+   - Before writing code on `PROJ-123`, Claude Code / Codex / Gemini calls `get_task_context("PROJ-123")`.
+   - KnowGate returns the Jira description, prior handoff summary, and related ADRs/postmortems from RAG in one round-trip.
+
+3. **Role-Isolated AI Assistance Without Enterprise Paywalls (MIT SSO + Forced RLS)**
+   - Contractors, general developers, on-call SREs, and security admins authenticate via MIT-free OIDC/SSO (Google Workspace, Okta, Entra ID).
+   - PostgreSQL 16 Forced RLS prevents unauthorized roles from retrieving restricted `L2_GROUP` runbooks or `L1_PERSONAL` notes — returning neutral abstention with zero existence leakage.
+
+4. **Side-Channel-Safe Slack & MS Teams Support Bots**
+   - Public L3 policy answers post in-channel (`in_channel`), while any L1/L2 or mixed-context answer automatically downgrades to `ephemeral` (Slack) or `dm_required` (Teams).
+
+5. **Real-Time Architecture & Error-Code Enforcement During PR Authoring**
+   - Sync `docs/` on every merge; AI agents query `ask_knowgate` over `/mcp` for error-code dictionaries, migration rules, and SLA tables (including uploaded PDFs parsed into GFM tables via `pdfplumber`).
+
+6. **Institutional Memory That Writes Itself (`complete_task` → Worklog RAG)**
+   - When engineers close tasks via `complete_task` with PR links and verified metrics, future questions like *"Why did we cap the DB pool at 5?"* retrieve the exact ticket key, PR, and evidence.
+
+### Solo Multi-AI & Multi-Device Developers (Personal Second Brain)
+
+7. **Cross-AI / Cross-Device Relay Handoffs**
+   - Start a design in Claude Code on a laptop (`claim_task`), hand off via `handoff_task(summary, next_step, git_ref)`, and resume seamlessly in Codex CLI or Gemini CLI on another machine via `get_task_context`.
+
+8. **Vendor-Lock-Free Obsidian / GitHub Second Brain**
+   - Mount your notes via `KNOWGATE_NOTES_DIR` or sync from a private GitHub repo; use `save_memory` so new decisions are indexed immediately in PostgreSQL AND committed to GitHub Markdown.
+
+9. **Evidence-Backed Career Notes & Annual Reviews**
+   - Completed Jira worklogs and timestamped notes accumulate verified metrics, architecture trade-offs, and troubleshooting outcomes for frictionless resume/review drafting.
+
+10. **Zero-Friction Day 1 → Day 30 Adoption Path**
+    - **Day 1**: `docker compose up --build` (zero cloud, zero API keys, live PG16 Forced RLS + `/demo`).
+    - **Day 3**: Swap in Gemini / OpenAI / local Ollama + mount `KNOWGATE_NOTES_DIR` + connect `/mcp`.
+    - **Day 7**: Enable Jira Task Hub + GitHub `git-sync` drift + `save_memory` write-through.
+    - **Day 30**: Move to `deploy/docker-compose.selfhost.yml` with OIDC SSO, Slack/Teams bots, and `/status` Operating Rules.
+
+---
+
+## 4. Quick Configuration Templates
+
+### Jira Task Hub + GitHub Write-Through (`.env` snippet)
+
+```bash
+KNOWGATE_TASK_HUB_ENABLED=true
+KNOWGATE_JIRA_BASE_URL=https://your-org.atlassian.net
+KNOWGATE_JIRA_EMAIL=you@example.com
+KNOWGATE_JIRA_API_TOKEN=<jira-api-token>
+KNOWGATE_JIRA_DEFAULT_PROJECT=HUB
+KNOWGATE_TASK_HUB_RECORD_TO_KNOWLEDGE=true
+
+KNOWGATE_MEMORY_WRITE_ENABLED=true
+KNOWGATE_MEMORY_GITHUB_TOKEN=<fine-grained-github-pat>
+KNOWGATE_MEMORY_GITHUB_REPOS='{"main":"your-user/knowledge"}'
+```
+
+### Operational Hygiene Best Practices (Recommended `/status` Rules)
+
+1. **Archive Purge Schedule**: Periodically run `knowgate purge-archived --older-than-days 14 --yes` + `VACUUM ANALYZE document_chunks` so stale archived chunks do not bloat vector/FTS retrieval latency.
+2. **Read Before Writing**: Query `ask_knowgate` before starting non-trivial tasks, and persist durable decisions via `save_memory`.
+3. **Fast Incremental Sync**: Run lightweight Git HEAD change detection (e.g., every 5 minutes) and invoke `knowgate sync --prune` only when commits change.
+4. **Monitor Citation Abstentions**: Track `UNSUPPORTED_CLAIM` rates in `query_traces` and `/status` to keep prompt/citation quality high.

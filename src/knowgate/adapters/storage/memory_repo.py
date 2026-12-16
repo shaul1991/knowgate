@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import math
+import threading
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from knowgate.adapters.ai.deterministic import tokenize
+from knowgate.adapters.ai.deterministic import char_ngrams, tokenize
 from knowgate.domain.models import (
     ChunkRecord,
     DocumentPatchRequest,
@@ -15,6 +17,7 @@ from knowgate.domain.models import (
     Principal,
     QueryTrace,
     RetrievedChunk,
+    SearchFilters,
 )
 
 
@@ -32,9 +35,14 @@ def _scope_matches(doc_labels: dict[str, str], req_context: dict[str, str]) -> b
     return all(req_context.get(k) == v for k, v in doc_labels.items())
 
 
-def _rls_allows(chunk: ChunkRecord, principal: Principal) -> bool:
+def _rls_allows(chunk: ChunkRecord, principal: Principal, workspaces: list[str] | None = None) -> bool:
     """PostgreSQL Forced RLS 정책과 100% 동일한 2축(AuthZ × Scope AND 교집합) Pre-filtering."""
-    if chunk.tenant_id != principal.tenant_id or chunk.workspace_id != principal.workspace_id:
+    if chunk.tenant_id != principal.tenant_id:
+        return False
+    if workspaces:
+        if chunk.workspace_id not in workspaces:
+            return False
+    elif chunk.workspace_id != principal.workspace_id:
         return False
     if chunk.doc_status != DocumentStatus.ACTIVE:
         return False
@@ -49,6 +57,27 @@ def _rls_allows(chunk: ChunkRecord, principal: Principal) -> bool:
     return False
 
 
+def _matches_filters(chunk: ChunkRecord, doc: DocumentRecord | None, filters: SearchFilters | None) -> bool:
+    if filters is None:
+        return True
+    if filters.tags:
+        wanted = {t.strip().lower() for t in filters.tags if t.strip()}
+        have = {t.strip().lower() for t in chunk.tags if t.strip()}
+        if wanted:
+            if filters.tag_match == "all":
+                if not wanted.issubset(have):
+                    return False
+            elif not (wanted & have):
+                return False
+    if (filters.date_from is not None or filters.date_to is not None) and doc is not None:
+        doc_date = doc.effective_date or doc.updated_at.date()
+        if filters.date_from is not None and doc_date < filters.date_from:
+            return False
+        if filters.date_to is not None and doc_date > filters.date_to:
+            return False
+    return True
+
+
 # 보관 문서 정리 기간 상한(일). PostgreSQL 저장소의 MAX_PURGE_OLDER_THAN_DAYS와 같은 값을 유지한다.
 MAX_PURGE_OLDER_THAN_DAYS = 36500
 
@@ -60,12 +89,50 @@ class InMemoryKnowledgeRepository:
         self._docs: dict[UUID, DocumentRecord] = {}
         self._chunks: dict[UUID, ChunkRecord] = {}
         self._traces: dict[UUID, QueryTrace] = {}
+        self._memory_lock = threading.RLock()
 
     def save_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> DocumentRecord:
         self._docs[doc.id] = doc
         for ch in chunks:
             self._chunks[ch.id] = ch
         return doc
+
+    def atomic_upsert_memory(
+        self,
+        *,
+        tenant_id: str,
+        workspace_id: str,
+        owner_id: str,
+        source_filename: str,
+        archive_previous: bool,
+        builder: Callable[[str | None, list[str]], tuple[DocumentRecord, list[ChunkRecord]]],
+    ) -> tuple[DocumentRecord, int, int]:
+        """동일 (tenant, workspace, owner, source_filename)에 대해 읽기·적재·아카이브를 원자적으로 직렬화한다."""
+        with self._memory_lock:
+            existing_docs = sorted(
+                (
+                    d
+                    for d in self._docs.values()
+                    if d.tenant_id == tenant_id
+                    and d.workspace_id == workspace_id
+                    and d.owner_id == owner_id
+                    and d.source_type == "mcp_memory"
+                    and d.source_filename == source_filename
+                    and d.status == DocumentStatus.ACTIVE
+                ),
+                key=lambda d: d.created_at,
+                reverse=True,
+            )
+            prev_raw = existing_docs[0].raw_content if existing_docs else None
+            prev_tags = list(existing_docs[0].tags) if existing_docs else []
+            new_doc, new_chunks = builder(prev_raw, prev_tags)
+            self.save_document(new_doc, new_chunks)
+            archived = 0
+            if archive_previous:
+                for old_doc in existing_docs:
+                    self.patch_document(old_doc.id, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+                    archived += 1
+            return new_doc, len(new_chunks), archived
 
     def get_document(self, doc_id: UUID) -> DocumentRecord | None:
         return self._docs.get(doc_id)
@@ -96,6 +163,7 @@ class InMemoryKnowledgeRepository:
                         "tier": updated.tier,
                         "allowed_roles": list(updated.allowed_roles),
                         "scope_labels": dict(updated.scope_labels),
+                        "tags": list(updated.tags),
                         "doc_status": updated.status,
                     }
                 )
@@ -148,9 +216,16 @@ class InMemoryKnowledgeRepository:
         query_embedding: list[float],
         embedding_model: str | None = None,
         top_k: int = 20,
+        filters: SearchFilters | None = None,
     ) -> list[RetrievedChunk]:
-        # 1. Pre-filtering (RLS): 허용되지 않은 청크는 후보 풀에 아예 진입 불가
-        allowed = [ch for ch in self._chunks.values() if _rls_allows(ch, principal)]
+        # 1. Pre-filtering (RLS + optional tags/date/multi-workspace): 허용되지 않은 청크는 후보 풀에 진입 불가
+        workspaces = filters.workspaces if filters and filters.workspaces else None
+        allowed = [
+            ch
+            for ch in self._chunks.values()
+            if _rls_allows(ch, principal, workspaces=workspaces)
+            and _matches_filters(ch, self._docs.get(ch.document_id), filters)
+        ]
         if not allowed:
             return []
 
@@ -164,8 +239,10 @@ class InMemoryKnowledgeRepository:
                 )
 
         q_tokens = set(tokenize(query_text))
+        q_ngrams = char_ngrams(query_text)
         dense_scored: list[tuple[ChunkRecord, float]] = []
         lex_scored: list[tuple[ChunkRecord, float]] = []
+        trgm_scored: list[tuple[ChunkRecord, float]] = []
 
         for ch in allowed:
             d_score = _cosine(query_embedding, ch.embedding)
@@ -175,13 +252,21 @@ class InMemoryKnowledgeRepository:
             l_score = len(q_tokens & c_tokens) / max(len(q_tokens), 1)
             lex_scored.append((ch, l_score))
 
+            if q_ngrams:
+                c_ngrams = char_ngrams(ch.contextual_text)
+                t_score = len(q_ngrams & c_ngrams) / max(len(q_ngrams), 1)
+                if t_score >= 0.15:
+                    trgm_scored.append((ch, t_score))
+
         dense_scored.sort(key=lambda x: x[1], reverse=True)
         lex_scored.sort(key=lambda x: x[1], reverse=True)
+        trgm_scored.sort(key=lambda x: x[1], reverse=True)
 
         dense_rank = {ch.id: (rank, score) for rank, (ch, score) in enumerate(dense_scored[:30], start=1)}
         lex_rank = {ch.id: (rank, score) for rank, (ch, score) in enumerate(lex_scored[:30], start=1)}
+        trgm_rank = {ch.id: (rank, score) for rank, (ch, score) in enumerate(trgm_scored[:30], start=1)}
 
-        candidate_ids = set(dense_rank.keys()) | set(lex_rank.keys())
+        candidate_ids = set(dense_rank.keys()) | set(lex_rank.keys()) | set(trgm_rank.keys())
         results: list[RetrievedChunk] = []
         rrf_k = 60
         for cid in candidate_ids:
@@ -189,13 +274,19 @@ class InMemoryKnowledgeRepository:
             doc = self._docs[ch.document_id]
             dr, ds = dense_rank.get(cid, (999, 0.0))
             lr, ls = lex_rank.get(cid, (999, 0.0))
-            rrf = (1.0 / (rrf_k + dr) if dr < 999 else 0.0) + (1.0 / (rrf_k + lr) if lr < 999 else 0.0)
+            tr, ts = trgm_rank.get(cid, (999, 0.0))
+            rrf = (
+                (1.0 / (rrf_k + dr) if dr < 999 else 0.0)
+                + (1.0 / (rrf_k + lr) if lr < 999 else 0.0)
+                + (0.85 / (rrf_k + tr) if tr < 999 else 0.0)
+            )
             results.append(
                 RetrievedChunk(
                     chunk=ch,
                     document=doc,
                     dense_score=round(ds, 4),
                     lexical_score=round(ls, 4),
+                    trigram_score=round(ts, 4),
                     rrf_score=round(rrf, 6),
                 )
             )

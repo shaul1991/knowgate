@@ -1,9 +1,11 @@
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+UsageRate = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False, strict=True)]
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _PROJECT_ENV_FILE = _PROJECT_ROOT / ".env"
@@ -60,6 +62,10 @@ class Settings(BaseSettings):
     jev_api_url: str = "https://api.typesafe.ai/v1/systemone"
     jev_model: str = "jev-latest"
     jev_timeout: float = 5.0
+    # Jev 분류 프로필: company(사내 엔지니어링 기본) | personal(개인 세컨드브레인 워크스페이스·유형 라우팅)
+    knowgate_jev_profile: Literal["company", "personal"] = "company"
+    # 개인 세컨드브레인 다중 워크스페이스 통합 검색/자동 라우팅 허용 목록(쉼표 구분)
+    knowgate_personal_workspaces: str = "main,family,personal,ops"
 
     knowgate_rerank_threshold: float = 0.28
     knowgate_top_k: int = 5
@@ -124,8 +130,79 @@ class Settings(BaseSettings):
     knowgate_smtp_from_name: str = "KnowGate"
     knowgate_smtp_timeout: float = Field(default=20.0, gt=0, le=120)
 
+    # Personal Task Hub (Jira Cloud REST v3 백엔드, 기본 꺼짐: 회사 인스턴스에 노출되지 않음)
+    knowgate_task_hub_enabled: bool = False
+    knowgate_jira_base_url: str = ""
+    knowgate_jira_email: str = ""
+    knowgate_jira_api_token: SecretStr = SecretStr("")
+    knowgate_jira_default_project: str = "HUB"
+    knowgate_jira_timeout: float = Field(default=15.0, gt=0, le=60)
+    knowgate_task_hub_record_to_knowledge: bool = True
+
+    # Personal Second Brain MCP 쓰기 도구(save_memory, 기본 꺼짐: 회사 인스턴스에 노출되지 않음)
+    knowgate_memory_write_enabled: bool = False
+    # 선택적 GitHub Contents API write-through (read-only 컨테이너에서도 SSoT GitHub 저장소에 동시 기록)
+    knowgate_memory_github_token: SecretStr = SecretStr("")
+    knowgate_memory_github_repos: str = "{}"  # JSON: {"main": "owner/repo", "family": "owner/repo"}
+    knowgate_memory_github_branch: str = "main"
+    knowgate_memory_github_timeout: float = Field(default=15.0, gt=0, le=60)
+
+    # Personal Status Dashboard (/status, /status/api — 기본 꺼짐: 회사 인스턴스 미노출)
+    knowgate_status_page_enabled: bool = False
+    knowgate_incidents_enabled: bool = False
+    knowgate_sentry_dsn: SecretStr = SecretStr("")
+    knowgate_discord_webhook: SecretStr = SecretStr("")
+    # 공급자/모델 → 입력·출력 100만 토큰당 USD. 미설정 시 비용은 미상이다.
+    knowgate_usage_rates: dict[str, tuple[UsageRate, UsageRate]] = Field(default_factory=dict)
+    # 기기별 전용 수집 키의 SHA-256. 평문 키와 테넌트는 요청 본문에서 받지 않는다.
+    knowgate_orchestration_devices: dict[str, str] = Field(default_factory=dict)
+    # 일반 입력, 캐시 읽기, 캐시 쓰기, 출력 순 (USD/1M)
+    knowgate_orchestration_rates: dict[str, tuple[UsageRate, UsageRate, UsageRate, UsageRate]] = Field(default_factory=dict)
+    knowgate_status_cf_access_team_domain: str = ""  # 예: example.cloudflareaccess.com
+    knowgate_status_cf_access_aud: str = ""          # Cloudflare Access Application AUD 태그
+    knowgate_status_allowed_emails: str = ""         # 쉼표 구분 허용 Google 이메일 목록
+    knowgate_deployed_commit: str = ""
+    knowgate_deployed_commit_file: str = "/app/DEPLOYED_COMMIT"
+
+    # Opt-in Slack / Microsoft Teams 챗봇 어댑터 (기본 꺼짐: 미설정 시 404 fail-closed)
+    knowgate_slack_bot_enabled: bool = False
+    knowgate_slack_signing_secret: SecretStr = SecretStr("")
+    knowgate_slack_bot_token: SecretStr = SecretStr("")
+    knowgate_slack_api_base_url: str = "https://slack.com/api"
+    knowgate_slack_user_roles_json: str = "{}"  # JSON: {"U123" or "user@co.com": ["ops_oncall"] or {"user_id": "...", "roles": [...]}}
+    knowgate_slack_default_roles: str = "dev_general"
+    knowgate_slack_workspace_id: str = ""
+
+    knowgate_teams_bot_enabled: bool = False
+    knowgate_teams_app_id: str = ""
+    knowgate_teams_jwks_url: str = "https://login.botframework.com/v1/.well-known/keys"
+    knowgate_teams_issuer: str = "https://api.botframework.com"
+    knowgate_teams_user_roles_json: str = "{}"
+    knowgate_teams_default_roles: str = "dev_general"
+    knowgate_teams_workspace_id: str = ""
+
+    # Opt-in MIT 무료 OIDC / SSO (Google Workspace · Okta · Microsoft Entra ID · 표준 OIDC, 기본 꺼짐: 404 fail-closed)
+    knowgate_auth_oidc_enabled: bool = False
+    knowgate_auth_oidc_provider_name: str = "SSO"
+    knowgate_auth_oidc_issuer: str = ""  # 예: https://accounts.google.com 또는 https://your-org.okta.com/oauth2/default
+    knowgate_auth_oidc_client_id: str = ""
+    knowgate_auth_oidc_client_secret: SecretStr = SecretStr("")
+    knowgate_auth_oidc_redirect_uri: str = ""  # 비우면 KNOWGATE_PUBLIC_BASE_URL + /auth/oidc/callback
+    knowgate_auth_oidc_scopes: str = "openid email profile"
+    knowgate_auth_oidc_groups_claim: str = "groups"
+    knowgate_auth_oidc_group_roles_json: str = "{}"  # JSON: {"eng-oncall": ["ops_oncall"], "engineering": ["dev_general"]}
+    knowgate_auth_oidc_authorize_url: str = ""  # 선택: 비우면 OIDC Discovery로 자동 조회
+    knowgate_auth_oidc_token_url: str = ""
+    knowgate_auth_oidc_jwks_url: str = ""
+
     @field_validator(
-        "knowgate_authz_mode", "knowgate_auth_mode", "knowgate_deployment", "knowgate_smtp_security", "knowgate_storage_backend", mode="before"
+        "knowgate_authz_mode",
+        "knowgate_auth_mode",
+        "knowgate_deployment",
+        "knowgate_smtp_security",
+        "knowgate_storage_backend",
+        "knowgate_jev_profile",
+        mode="before",
     )
     @classmethod
     def _normalize_modes(cls, v: object) -> object:
@@ -163,6 +240,14 @@ class Settings(BaseSettings):
 
     def default_roles_list(self) -> list[str]:
         return [r for r in self.knowgate_default_roles.split(",") if r]
+
+    def personal_workspaces_list(self) -> list[str]:
+        seen: list[str] = []
+        for raw in self.knowgate_personal_workspaces.split(","):
+            ws = raw.strip()
+            if ws and ws not in seen:
+                seen.append(ws)
+        return seen or [self.knowgate_default_workspace]
 
     def auth_token_roles_list(self) -> list[str]:
         """이메일 인증으로 발급하는 토큰의 역할(비어 있으면 KNOWGATE_DEFAULT_ROLES)."""

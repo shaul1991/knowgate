@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import inspect
 import logging
+import threading
+import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
@@ -36,6 +39,7 @@ from knowgate.domain.models import (
     KnowledgeTier,
     Principal,
     QueryTrace,
+    SearchFilters,
 )
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
@@ -48,10 +52,36 @@ from knowgate.services.jev_classifier import (
     QueryIntentResult,
 )
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import GitHubContentsMemorySink, PersonalMemoryWriter
 from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
 from knowgate.skills.store import CompanySkillStore
+from knowgate.status import (
+    CloudflareAccessVerifier,
+    InMemoryMcpActivityStore,
+    InMemoryOperatingRulesStore,
+    McpActivityEvent,
+    PostgresMcpActivityStore,
+    PostgresOperatingRulesStore,
+    StatusService,
+    register_status_routes,
+)
+from knowgate.status.activity import (
+    extract_client_ip,
+    extract_protocol_version,
+    parse_mcp_payload_metadata,
+    sanitize_client_label,
+)
+from knowgate.status.cf_access import parse_allowed_emails
+from knowgate.status.usage import UsageStore
+from knowgate.status.service import _read_deployed_commit
+from knowgate.tasks import (
+    InMemoryTaskStateStore,
+    JiraClient,
+    PostgresTaskStateStore,
+    TaskHubService,
+)
 
 
 class AskRequest(BaseModel):
@@ -61,6 +91,10 @@ class AskRequest(BaseModel):
     # 생략하면 인증된 신원의 tenant(토큰 바인딩·demo 헤더). 값을 주면 그 tenant와 같아야 한다(교차 테넌트 403)
     tenant_id: str | None = None
     context: dict[str, str] = {}  # AND Scope 매칭 컨텍스트 (예: {"env":"prod","project":"bigsmile-2026"})
+    tags: list[str] = []
+    tag_match: Literal["any", "all"] = "any"
+    date_from: date | None = None
+    date_to: date | None = None
 
 
 class VerifyRequest(BaseModel):
@@ -151,6 +185,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     email_auth: EmailAuthService | None = None,
+    task_hub: TaskHubService | None = None,
+    status_verifier: CloudflareAccessVerifier | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -176,13 +212,26 @@ def create_app(
     else:
         repo = InMemoryKnowledgeRepository()
 
-    embedder, reranker, chat_model = build_ai_ports(cfg)
+    rules_store = (
+        PostgresOperatingRulesStore(repo)
+        if isinstance(repo, PostgresKnowledgeRepository)
+        else InMemoryOperatingRulesStore()
+    )
+
+    usage_store = UsageStore(cfg, repo)
+    recorder = usage_store.record if cfg.knowgate_status_page_enabled else None
+    embedder, reranker, chat_model = build_ai_ports(cfg, recorder)
 
     connector = MarkdownFileConnector()
     freshness = GitHashFreshnessAdapter()
     tools = EmptyToolRegistry()
 
-    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg))
+    personal_workspaces = (
+        cfg.personal_workspaces_list()
+        if cfg.knowgate_jev_profile == "personal"
+        else [default_workspace]
+    )
+    jev_classifier = KnowGateJevClassifier(build_jev_client(cfg, recorder), profile=cfg.knowgate_jev_profile)
     knowledge_svc = KnowledgeService(repo=repo, connector=connector, embedder=embedder, freshness=freshness)
     trace_svc = TraceService(repo)
     ask_svc = AskService(
@@ -194,6 +243,11 @@ def create_app(
         rerank_threshold=cfg.knowgate_rerank_threshold,
         top_k=cfg.knowgate_top_k,
         jev_classifier=jev_classifier,
+        jev_profile=cfg.knowgate_jev_profile,
+        personal_workspaces=personal_workspaces,
+        bracket_group_citations_fn=lambda tid: rules_store.is_rule_enabled(
+            tid, "quality-citation-abstention", default=True
+        ),
     )
 
     if cfg.knowgate_auto_seed and cfg.knowgate_storage_backend == "memory":
@@ -236,23 +290,132 @@ def create_app(
             raise PermissionError("Company authentication required")
         return skill_store.published(Reviewer(principal.tenant_id, email, False, ()), context)
 
+    task_hub_svc: TaskHubService | None = task_hub
+    if task_hub_svc is None and cfg.knowgate_task_hub_enabled:
+        jira_token = cfg.knowgate_jira_api_token.get_secret_value()
+        if not cfg.knowgate_jira_base_url.strip() or not cfg.knowgate_jira_email.strip() or not jira_token.strip():
+            raise RuntimeError(
+                "Task Hub 활성화 시 KNOWGATE_JIRA_BASE_URL, KNOWGATE_JIRA_EMAIL, KNOWGATE_JIRA_API_TOKEN이 필요합니다."
+            )
+        jira_client = JiraClient(
+            base_url=cfg.knowgate_jira_base_url,
+            email=cfg.knowgate_jira_email,
+            api_token=jira_token,
+            timeout=cfg.knowgate_jira_timeout,
+        )
+        task_state_store = (
+            PostgresTaskStateStore(repo)
+            if isinstance(repo, PostgresKnowledgeRepository)
+            else InMemoryTaskStateStore()
+        )
+        task_hub_svc = TaskHubService(
+            tracker=jira_client,
+            state_store=task_state_store,
+            ask_service=ask_svc,
+            knowledge_service=knowledge_svc,
+            record_to_knowledge=cfg.knowgate_task_hub_record_to_knowledge,
+            worklog_workspace=default_workspace,
+            default_project=cfg.knowgate_jira_default_project,
+            allowed_tenant=default_tenant,
+        )
+
+    memory_writer_svc: PersonalMemoryWriter | None = None
+    if cfg.knowgate_memory_write_enabled:
+        gh_sink: GitHubContentsMemorySink | None = None
+        gh_token = cfg.knowgate_memory_github_token.get_secret_value().strip()
+        if gh_token:
+            try:
+                parsed_repos = json.loads((cfg.knowgate_memory_github_repos or "").strip() or "{}")
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("KNOWGATE_MEMORY_GITHUB_REPOS must be a valid JSON object") from exc
+            if not isinstance(parsed_repos, dict):
+                raise RuntimeError("KNOWGATE_MEMORY_GITHUB_REPOS must be a JSON object mapping workspace_id to owner/repo")
+            if parsed_repos:
+                gh_sink = GitHubContentsMemorySink(
+                    token=gh_token,
+                    workspace_repos={str(k): str(v) for k, v in parsed_repos.items()},
+                    branch=cfg.knowgate_memory_github_branch,
+                    timeout=cfg.knowgate_memory_github_timeout,
+                )
+        memory_writer_svc = PersonalMemoryWriter(
+            knowledge_service=knowledge_svc,
+            jev_classifier=jev_classifier if cfg.knowgate_jev_profile == "personal" else None,
+            allowed_tenant=default_tenant,
+            allowed_workspaces=personal_workspaces,
+            default_workspace=default_workspace,
+            sink=gh_sink,
+        )
+
+    deployed_commit = _read_deployed_commit(cfg)
+    mcp_server_version = f"0.1.0+{deployed_commit}" if deployed_commit and deployed_commit != "unknown" else "0.1.0"
+
+    auth_mode = str(cfg.knowgate_auth_mode).strip().lower()
+    token_registry: dict[str, dict] = {}
+    if auth_mode != "demo":
+        parsed_tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
+        if isinstance(parsed_tokens, dict):
+            token_registry = parsed_tokens
+
+    # A per-token grant, never a request header label, role, email session or demo identity.
+    rule_writers = {
+        token for token, binding in token_registry.items()
+        if auth_mode == "token" and cfg.knowgate_jev_profile == "personal"
+        and cfg.knowgate_task_hub_enabled and cfg.knowgate_status_page_enabled
+        and isinstance(binding, dict) and binding.get("allow_learned_rules") is True
+        and binding.get("user_id") == cfg.knowgate_default_user
+        and binding.get("tenant_id", default_tenant) == default_tenant
+        and binding.get("allowed_workspaces") is None
+    }
     mcp_adapter = KnowGateMCPAdapter(
+        usage_tenant=usage_store.tenant if recorder is not None else None,
         ask_service=ask_svc,
         knowledge_service=knowledge_svc,
         defaults=identity_defaults,
         capture_answer=record_mcp_response if evaluation_store is not None else None,
         resolve_skills=resolve_company_skills if skill_store is not None else None,
+        task_hub=task_hub_svc,
+        learned_rules_enabled=bool(rule_writers),
+        memory_writer=memory_writer_svc,
+        rules_store=(
+            rules_store
+            if (cfg.knowgate_status_page_enabled or cfg.knowgate_task_hub_enabled or cfg.knowgate_memory_write_enabled)
+            else None
+        ),
+        personal_workspaces=personal_workspaces,
+        allow_multi_workspace=(cfg.knowgate_jev_profile == "personal"),
+        server_version=mcp_server_version,
     )
 
     # server 모드 HTTP 기동: 요청을 받기 전에 DB 접속 롤 권한을 확인한다(특권 롤이면 기동 거부)
     verify_db_on_startup = (
         serve_http and cfg.knowgate_deployment == "server" and cfg.knowgate_storage_backend == "postgres"
     )
+    # 로컬 Docker 온보딩(local + demo + default/eng-ops) 전용 멱등 자동 시딩:
+    # server 모드나 token 모드, 또는 커스텀 테넌트/워크스페이스에서는 절대 실행하지 않는다.
+    should_seed_postgres = (
+        serve_http
+        and cfg.knowgate_auto_seed
+        and cfg.knowgate_storage_backend == "postgres"
+        and cfg.knowgate_deployment == "local"
+        and str(cfg.knowgate_auth_mode).strip().lower() == "demo"
+        and default_tenant == "default"
+        and default_workspace == "eng-ops"
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if verify_db_on_startup:
             await run_in_threadpool(verify_repository_on_startup, repo)
+        if should_seed_postgres:
+            def _seed_postgres_if_empty() -> None:
+                if not repo.list_documents(tenant_id="default", workspace_id="eng-ops"):
+                    seed_dir = Path(__file__).resolve().parents[3] / "seed" / "eng_ops"
+                    loaded = load_seed_pack(knowledge_svc, seed_dir)
+                    logging.getLogger(__name__).info(
+                        "Auto-seeded %d eng_ops demo documents into PostgreSQL", loaded
+                    )
+
+            await run_in_threadpool(_seed_postgres_if_empty)
         if member_store is not None:
             await run_in_threadpool(member_store.initialize, evaluation_admins)
         yield
@@ -275,22 +438,140 @@ def create_app(
     app.state.mcp_adapter = mcp_adapter
     app.state.jev_classifier = jev_classifier
 
-    # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED): 켜졌을 때만 로그인 경로와 발급 토큰 확인을 연결한다.
-    # postgres 백엔드는 지식 저장소의 연결 풀을 공유한다(DB 접속은 첫 사용 때).
+    # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED) 및 옵트인 MIT 무료 OIDC/SSO(KNOWGATE_AUTH_OIDC_ENABLED):
+    # 켜졌을 때만 로그인 경로와 발급 토큰 확인을 연결한다(미설정·설정 오류 시 404 fail-closed).
     auth_service: EmailAuthService | None = None
-    if cfg.knowgate_auth_email_enabled and serve_http:
-        from knowgate.auth.factory import build_email_auth_service
-        from knowgate.auth.web import register_email_auth_routes
+    oidc_service = None
+    if (cfg.knowgate_auth_email_enabled or cfg.knowgate_auth_oidc_enabled) and serve_http:
+        if cfg.knowgate_auth_email_enabled:
+            from knowgate.auth.factory import build_email_auth_service
 
-        auth_service = email_auth or build_email_auth_service(cfg, repository=repo)
-        register_email_auth_routes(
-            app,
-            auth_service,
-            public_base_url=cfg.knowgate_public_base_url,
-            mcp_server_name=cfg.knowgate_mcp_server_name,
-            register_verified=member_store.register_verified if member_store is not None else None,
-        )
+            auth_service = email_auth or build_email_auth_service(cfg, repository=repo)
+        elif cfg.knowgate_auth_oidc_enabled:
+            # OIDC 단독 모드(SMTP 미설정): 토큰·브라우저 세션 저장소만 연결한다
+            from knowgate.auth.factory import build_token_resolver
+
+            if email_auth is not None:
+                auth_service = email_auth
+            elif cfg.knowgate_auth_pepper.get_secret_value().strip():
+                auth_service = build_token_resolver(cfg, repository=repo)
+
+        if cfg.knowgate_auth_oidc_enabled and auth_service is not None:
+            try:
+                from knowgate.auth.oidc import OidcSsoService, register_oidc_routes
+
+                oidc_service = OidcSsoService(
+                    auth_service=auth_service,
+                    pepper=cfg.knowgate_auth_pepper.get_secret_value(),
+                    issuer=cfg.knowgate_auth_oidc_issuer,
+                    client_id=cfg.knowgate_auth_oidc_client_id,
+                    client_secret=cfg.knowgate_auth_oidc_client_secret.get_secret_value(),
+                    redirect_uri=cfg.knowgate_auth_oidc_redirect_uri,
+                    provider_name=cfg.knowgate_auth_oidc_provider_name,
+                    scopes=cfg.knowgate_auth_oidc_scopes,
+                    groups_claim=cfg.knowgate_auth_oidc_groups_claim,
+                    group_roles_json=cfg.knowgate_auth_oidc_group_roles_json,
+                    authorize_url=cfg.knowgate_auth_oidc_authorize_url,
+                    token_url=cfg.knowgate_auth_oidc_token_url,
+                    jwks_url=cfg.knowgate_auth_oidc_jwks_url,
+                    public_base_url=cfg.knowgate_public_base_url,
+                    mcp_server_name=cfg.knowgate_mcp_server_name,
+                    is_server=(cfg.knowgate_deployment == "server"),
+                )
+                register_oidc_routes(
+                    app,
+                    oidc_service,
+                    register_verified=member_store.register_verified if member_store is not None else None,
+                    register_login_page=(not cfg.knowgate_auth_email_enabled),
+                )
+                app.state.oidc_service = oidc_service
+            except ValueError as exc:
+                logger.warning(
+                    "OIDC SSO가 활성화되었으나 설정이 미비/유효하지 않아 /auth/oidc/* 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+                oidc_service = None
+                if not cfg.knowgate_auth_email_enabled:
+                    auth_service = None
+
+        if cfg.knowgate_auth_email_enabled and auth_service is not None:
+            from knowgate.auth.web import register_email_auth_routes
+
+            register_email_auth_routes(
+                app,
+                auth_service,
+                public_base_url=cfg.knowgate_public_base_url,
+                mcp_server_name=cfg.knowgate_mcp_server_name,
+                register_verified=member_store.register_verified if member_store is not None else None,
+                oidc_provider_name=oidc_service.provider_name if oidc_service is not None else None,
+            )
     app.state.auth_service = auth_service
+    if cfg.knowgate_deployment != "server" and str(cfg.knowgate_auth_mode).strip().lower() == "demo" and serve_http:
+        from knowgate.demo import register_demo_routes
+
+        register_demo_routes(app)
+    activity_store = (
+        PostgresMcpActivityStore(repo)
+        if isinstance(repo, PostgresKnowledgeRepository)
+        else InMemoryMcpActivityStore()
+    )
+    app.state.usage_store = usage_store
+    app.state.activity_store = activity_store
+    app.state.rules_store = rules_store
+    # initialize 때 전달된 clientInfo(name/version)를 후속 tools/call·tools/list 로그에 이어주기 위한 경량 TTL 캐시
+    mcp_client_info_lock = threading.Lock()
+    mcp_client_info_cache: dict[tuple[str, str, str, str], tuple[float, str, str]] = {}
+    mcp_client_info_ttl_s = 86400.0
+    mcp_client_info_max = 512
+    if cfg.knowgate_status_page_enabled and serve_http:
+        effective_status_verifier = status_verifier
+        if effective_status_verifier is None:
+            try:
+                allowed_status_emails = parse_allowed_emails(cfg.knowgate_status_allowed_emails)
+                if (
+                    not cfg.knowgate_status_cf_access_team_domain.strip()
+                    or not cfg.knowgate_status_cf_access_aud.strip()
+                    or not allowed_status_emails
+                ):
+                    raise ValueError("missing required Cloudflare Access settings")
+                effective_status_verifier = CloudflareAccessVerifier(
+                    team_domain=cfg.knowgate_status_cf_access_team_domain,
+                    aud=cfg.knowgate_status_cf_access_aud,
+                    allowed_emails=allowed_status_emails,
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Status 페이지가 활성화되었으나 Cloudflare Access 설정이 미비/유효하지 않아 "
+                    "/status 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+                effective_status_verifier = None
+        if effective_status_verifier is not None:
+            status_svc = StatusService(
+                cfg=cfg,
+                repo=repo,
+                embedder=embedder,
+                reranker=reranker,
+                chat_model=chat_model,
+                jev_classifier=jev_classifier,
+                task_hub=task_hub_svc,
+                mcp_tools=[str(t["name"]) for t in mcp_adapter._tools_spec],
+                memory_write_enabled=(memory_writer_svc is not None),
+                github_sink_enabled=(memory_writer_svc is not None and memory_writer_svc.sink is not None),
+                personal_workspaces=personal_workspaces,
+                activity_store=activity_store,
+                rules_store=rules_store,
+                tools_hash=mcp_adapter.tools_hash,
+                server_version=mcp_adapter.server_version,
+            )
+            register_status_routes(
+                app,
+                status_svc,
+                verifier=effective_status_verifier,
+                usage_store=usage_store,
+                rules_store=rules_store,
+            )
+            app.state.status_service = status_svc
     if evaluation_store is not None and auth_service is not None:
         from knowgate.eval.company_projects import CompanyProjectStore
         from knowgate.eval.company_web import register_company_evaluation
@@ -302,6 +583,69 @@ def create_app(
             member_store=member_store,
             skill_store=skill_store,
         )
+
+    # Opt-in Slack 챗봇 어댑터 (/integrations/slack/commands, /events — 미설정 시 404 fail-closed)
+    if cfg.knowgate_slack_bot_enabled:
+        slack_secret = cfg.knowgate_slack_signing_secret.get_secret_value().strip()
+        if not slack_secret:
+            logger.warning(
+                "Slack 봇이 활성화되었으나 KNOWGATE_SLACK_SIGNING_SECRET이 비어 있어 "
+                "/integrations/slack/* 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+        else:
+            try:
+                from knowgate.integrations.slack import SlackBotAdapter, register_slack_routes
+
+                slack_adapter = SlackBotAdapter(
+                    ask_service=ask_svc,
+                    signing_secret=slack_secret,
+                    tenant_id=default_tenant,
+                    workspace_id=cfg.knowgate_slack_workspace_id.strip() or default_workspace,
+                    bot_token=cfg.knowgate_slack_bot_token.get_secret_value().strip(),
+                    api_base_url=cfg.knowgate_slack_api_base_url,
+                    user_roles_json=cfg.knowgate_slack_user_roles_json,
+                    default_roles=cfg.knowgate_slack_default_roles,
+                )
+                register_slack_routes(app, slack_adapter)
+                app.state.slack_adapter = slack_adapter
+            except ValueError as exc:
+                logger.warning(
+                    "Slack 봇 설정이 유효하지 않아 /integrations/slack/* 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+
+    # Opt-in Microsoft Teams 챗봇 어댑터 (/integrations/teams/messages — 미설정 시 404 fail-closed)
+    if cfg.knowgate_teams_bot_enabled:
+        teams_app_id = cfg.knowgate_teams_app_id.strip()
+        if not teams_app_id:
+            logger.warning(
+                "Teams 봇이 활성화되었으나 KNOWGATE_TEAMS_APP_ID가 비어 있어 "
+                "/integrations/teams/messages 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+        else:
+            try:
+                from knowgate.integrations.teams import TeamsBotAdapter, TeamsTokenVerifier, register_teams_routes
+
+                teams_verifier = TeamsTokenVerifier(
+                    app_id=teams_app_id,
+                    jwks_url=cfg.knowgate_teams_jwks_url,
+                    issuer=cfg.knowgate_teams_issuer,
+                )
+                teams_adapter = TeamsBotAdapter(
+                    ask_service=ask_svc,
+                    verifier=teams_verifier,
+                    tenant_id=default_tenant,
+                    workspace_id=cfg.knowgate_teams_workspace_id.strip() or default_workspace,
+                    user_roles_json=cfg.knowgate_teams_user_roles_json,
+                    default_roles=cfg.knowgate_teams_default_roles,
+                )
+                register_teams_routes(app, teams_adapter)
+                app.state.teams_adapter = teams_adapter
+            except ValueError as exc:
+                logger.warning(
+                    "Teams 봇 설정이 유효하지 않아 /integrations/teams/messages 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
 
     @app.middleware("http")
     async def mcp_transport_guard(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -326,8 +670,21 @@ def create_app(
                 )
         return await call_next(request)
 
+    def _token_allowed_workspaces(authorization: str | None) -> list[str] | None:
+        if auth_mode == "demo" or not authorization or not authorization.startswith("Bearer "):
+            return None
+        raw_tok = authorization[len("Bearer "):].strip()
+        bound = token_registry.get(raw_tok) if raw_tok else None
+        if not isinstance(bound, dict) or "allowed_workspaces" not in bound or bound["allowed_workspaces"] is None:
+            return None
+        raw_ws = bound.get("allowed_workspaces")
+        if not isinstance(raw_ws, list):
+            return []
+        return [str(w).strip() for w in raw_ws if isinstance(w, str) and w.strip()]
+
     @app.post("/mcp", response_model=None)
     def mcp_endpoint(
+        request: Request,
         payload: dict,
         authorization: str | None = Header(default=None),
         x_demo_user: str = Header(default=demo_user_default),
@@ -335,13 +692,69 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict | Response:
         user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        t0 = time.perf_counter()
         resp = mcp_adapter.handle_jsonrpc(
             payload,
             caller_user=user_id,
             caller_roles=roles,
             caller_tenant=tenant_id,
             caller_membership=membership,
+            caller_allowed_workspaces=allowed_ws,
+            allow_learned_rules=bool(authorization and authorization.removeprefix("Bearer ").strip() in rule_writers),
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        method, tool_name, ws_id, c_name, c_ver, summary = parse_mcp_payload_metadata(payload)
+        if method in ("initialize", "tools/call", "tools/list"):
+            c_label = sanitize_client_label(request.headers.get("x-knowgate-client"))
+            c_ip = extract_client_ip(
+                request.headers,
+                request.client.host if request.client else None,
+            )
+            ua_raw = request.headers.get("user-agent") or ""
+            sess_key = (request.headers.get("mcp-session-id") or "").strip()[:64]
+            cache_key = (tenant_id, user_id, sess_key or c_label or ua_raw[:80], c_ip)
+            now_mono = time.monotonic()
+            with mcp_client_info_lock:
+                if method == "initialize" and c_name:
+                    if len(mcp_client_info_cache) >= mcp_client_info_max:
+                        oldest_k = min(mcp_client_info_cache, key=lambda k: mcp_client_info_cache[k][0])
+                        mcp_client_info_cache.pop(oldest_k, None)
+                    mcp_client_info_cache[cache_key] = (now_mono, c_name, c_ver)
+                elif not c_name:
+                    cached = mcp_client_info_cache.get(cache_key)
+                    if cached and (now_mono - cached[0]) <= mcp_client_info_ttl_s:
+                        c_name, c_ver = cached[1], cached[2]
+            is_err = isinstance(resp, dict) and (
+                "error" in resp
+                or (isinstance(resp.get("result"), dict) and bool(resp["result"].get("isError")))
+            )
+            try:
+                activity_store.record(
+                    McpActivityEvent(
+                        tenant_id=tenant_id,
+                        user_id=user_id,
+                        mcp_method=method,
+                        client_label=c_label,
+                        client_name=c_name,
+                        client_version=c_ver,
+                        protocol_version=extract_protocol_version(
+                            payload,
+                            request.headers.get("mcp-protocol-version"),
+                        ),
+                        server_commit=deployed_commit if deployed_commit != "unknown" else "",
+                        tools_hash=mcp_adapter.tools_hash,
+                        tool_name=tool_name,
+                        workspace_id=ws_id,
+                        status="error" if is_err else "ok",
+                        latency_ms=elapsed_ms,
+                        client_ip=c_ip,
+                        user_agent=ua_raw,
+                        summary=summary,
+                    )
+                )
+            except Exception as exc:
+                logger.warning("MCP activity log write failed: %s", type(exc).__name__)
         if resp is None:
             # JSON-RPC 2.0 Notification 규격: 알림에는 RPC 응답 본문을 반환하지 않음 (HTTP 202 Accepted)
             return Response(status_code=202)
@@ -361,18 +774,10 @@ def create_app(
             "chat_model": chat_model.model_id,
         }
 
-    auth_mode = str(cfg.knowgate_auth_mode).strip().lower()
-    token_registry: dict[str, dict] = {}
-    if auth_mode != "demo":
-        # 공백만 있는 값도 미설정으로 본다(server 모드는 이메일 인증만으로도 기동할 수 있다)
-        parsed_tokens = json.loads((cfg.knowgate_api_tokens or "").strip() or "{}")
-        if isinstance(parsed_tokens, dict):
-            token_registry = parsed_tokens
-
     def _parse_roles(raw_roles: str) -> list[str]:
         return [r.strip() for r in raw_roles.split(",") if r.strip()]
 
-    def _resolve_identity(
+    def _authenticate_identity(
         authorization: str | None,
         x_demo_user: str,
         x_demo_roles: str,
@@ -414,6 +819,14 @@ def create_app(
                     )
             return user_id, [str(r) for r in bound.get("roles", [])], tenant_id, None
         return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant, None
+
+    def _resolve_identity(
+        authorization: str | None, x_demo_user: str, x_demo_roles: str, x_demo_tenant: str,
+    ) -> tuple[str, list[str], str, MembershipSnapshot | None]:
+        identity = _authenticate_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        # FastAPI 요청 컨텍스트 안에서 인증 후 결정한 테넌트만 사용한다.
+        usage_store.tenant.set(identity[2])
+        return identity
 
     def _workspace_roles(
         roles: list[str], membership: MembershipSnapshot | None, workspace_id: str,
@@ -491,15 +904,40 @@ def create_app(
         # tenant를 명시했을 때만 신원 tenant와 비교한다(생략하면 신원 tenant 사용)
         if req.tenant_id and req.tenant_id != tenant_id:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
-        workspace_id = req.workspace_id or default_workspace
+        allow_auto_default = cfg.knowgate_jev_profile == "personal" and membership is None
+        raw_ws = req.workspace_id.strip() if isinstance(req.workspace_id, str) else ""
+        workspace_id = raw_ws or ("auto" if allow_auto_default else default_workspace)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if workspace_id in ("auto", "all") and not allow_auto_default:
+            raise HTTPException(status_code=403, detail="Multi-workspace routing is not enabled")
+        if allowed_ws is not None and workspace_id not in ("auto", "all") and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
+        scoped_workspaces: list[str] = []
+        if workspace_id in ("auto", "all"):
+            scoped_workspaces = [w for w in personal_workspaces if allowed_ws is None or w in allowed_ws]
+            if not scoped_workspaces:
+                raise HTTPException(status_code=403, detail="Workspace access denied")
+        filters: SearchFilters | None = None
+        if req.tags or req.date_from is not None or req.date_to is not None or scoped_workspaces:
+            filters = SearchFilters(
+                tags=[t.strip().lower() for t in req.tags if t.strip()],
+                tag_match=req.tag_match,
+                date_from=req.date_from,
+                date_to=req.date_to,
+                workspaces=scoped_workspaces,
+            )
         principal = Principal(
             user_id=user_id,
-            roles=_workspace_roles(roles, membership, workspace_id),
+            roles=roles if workspace_id in ("auto", "all") else _workspace_roles(roles, membership, workspace_id),
             tenant_id=tenant_id,
             workspace_id=workspace_id,
             context=req.context,
         )
-        return ask_svc.ask(principal, req.query)
+        return (
+            ask_svc.ask(principal, req.query, filters=filters)
+            if filters is not None
+            else ask_svc.ask(principal, req.query)
+        )
 
     @app.post("/api/v1/classify/query-intent", response_model=QueryIntentResult)
     def classify_query_intent_endpoint(
@@ -543,6 +981,9 @@ def create_app(
         if "workspace_id" not in req.model_fields_set:
             update["workspace_id"] = default_workspace
         req = req.model_copy(update=update)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and req.workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         roles = _workspace_roles(roles, membership, req.workspace_id)
         if req.tier == KnowledgeTier.PERSONAL:
             req = req.model_copy(update={"owner_id": user_id})
@@ -568,6 +1009,9 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         roles = _workspace_roles(roles, membership, workspace_id)
         try:
             parsed_tier = KnowledgeTier(tier)
@@ -588,8 +1032,33 @@ def create_app(
                 raise ValueError("scope_labels must be a JSON object of string key-values")
         except (json.JSONDecodeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        raw_bytes = await file.read()
-        content = raw_bytes.decode("utf-8", errors="replace")
+        from knowgate.adapters.connectors.pdf_parser import (
+            DEFAULT_MAX_PDF_BYTES,
+            extract_pdf_to_markdown,
+            is_pdf_payload,
+        )
+
+        raw_bytes = await file.read(DEFAULT_MAX_PDF_BYTES + 1)
+        if len(raw_bytes) > DEFAULT_MAX_PDF_BYTES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Upload exceeds maximum size ({DEFAULT_MAX_PDF_BYTES} bytes)",
+            )
+        pdf_meta: dict[str, object] | None = None
+
+        if is_pdf_payload(file.filename, raw_bytes):
+            try:
+                parsed_pdf = extract_pdf_to_markdown(raw_bytes)
+            except (ValueError, RuntimeError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid PDF upload: {exc}") from exc
+            content = parsed_pdf.markdown
+            pdf_meta = {
+                "engine": parsed_pdf.engine,
+                "page_count": parsed_pdf.page_count,
+                "table_count": parsed_pdf.table_count,
+            }
+        else:
+            content = raw_bytes.decode("utf-8", errors="replace")
         req = DocumentCreateRequest(
             title=title,
             content=content,
@@ -603,11 +1072,12 @@ def create_app(
             source_type="upload",
             source_filename=file.filename or "upload.md",
         )
-        doc, chunk_count = knowledge_svc.ingest_document(req)
+        doc, chunk_count = await run_in_threadpool(knowledge_svc.ingest_document, req)
         recommendation: DocumentClassificationRecommendation | None = None
         if recommend_classification:
             try:
-                recommendation = jev_classifier.recommend_document_classification(
+                recommendation = await run_in_threadpool(
+                    jev_classifier.recommend_document_classification,
                     title=title,
                     excerpt=content,
                     source_hint=file.filename or "",
@@ -616,11 +1086,16 @@ def create_app(
                 recommendation = DocumentClassificationRecommendation(
                     source="fallback:classifier_error",
                 )
-        return {
+        result: dict[str, object] = {
             "document": doc,
             "chunk_count": chunk_count,
             "classification_recommendation": recommendation,
         }
+        if pdf_meta is not None:
+            result["pdf_meta"] = pdf_meta
+        return result
+
+    eval_cache: dict[str, dict] = {}
 
     @app.get("/api/v1/evals/run")
     def run_eval_endpoint(
@@ -633,20 +1108,40 @@ def create_app(
         _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if not suite or "/" in suite or "\\" in suite or ".." in suite:
             raise HTTPException(status_code=400, detail="Invalid eval suite name")
-        from knowgate.eval.runner import check_release_gate, run_benchmark
+        from knowgate.eval.runner import build_benchmark_payload, run_benchmark
 
         try:
             naive, kg, gate_cfg = run_benchmark(suite=suite)
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=f"Eval suite not found: {suite}") from exc
-        violations = check_release_gate(kg, gate_cfg)
-        return {
-            "suite": suite,
-            "gate_passed": len(violations) == 0,
-            "violations": violations,
-            "naive": {"passed": naive.passed, "total": naive.total, "rates": naive.category_pass_rates},
-            "knowgate": {"passed": kg.passed, "total": kg.total, "rates": kg.category_pass_rates},
-        }
+        payload = build_benchmark_payload(naive, kg, gate_cfg)
+        eval_cache[suite] = payload
+        return payload
+
+    @app.get("/api/v1/evals/latest")
+    def latest_eval_endpoint(
+        suite: str = "eng_ops",
+        refresh: bool = False,
+        authorization: str | None = Header(default=None),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
+    ) -> dict:
+        if cfg.knowgate_deployment == "server" or auth_mode != "demo" or refresh:
+            _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        else:
+            _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        if not suite or "/" in suite or "\\" in suite or ".." in suite:
+            raise HTTPException(status_code=400, detail="Invalid eval suite name")
+        if refresh or suite not in eval_cache:
+            from knowgate.eval.runner import build_benchmark_payload, run_benchmark
+
+            try:
+                naive, kg, gate_cfg = run_benchmark(suite=suite)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=f"Eval suite not found: {suite}") from exc
+            eval_cache[suite] = build_benchmark_payload(naive, kg, gate_cfg)
+        return eval_cache[suite]
 
     @app.get("/api/v1/documents", response_model=list[DocumentRecord])
     def list_documents(
@@ -661,6 +1156,9 @@ def create_app(
         user_id, roles, caller_tenant, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
         if tenant_id and tenant_id != caller_tenant:
             raise HTTPException(status_code=403, detail="Cross-tenant access denied")
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         roles = _workspace_roles(roles, membership, workspace_id)
         try:
             req_context = json.loads(context)
@@ -697,6 +1195,9 @@ def create_app(
             if not existing or (existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id):
                 raise HTTPException(status_code=404, detail="Document not found")
 
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and existing.workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         _workspace_roles(roles, membership, existing.workspace_id)
         updated = knowledge_svc.patch_document(doc_id, patch)
         assert updated is not None
@@ -712,6 +1213,15 @@ def create_app(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict:
         _, _, tenant_id = _require_admin(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
+        if not rules_store.is_rule_enabled(tenant_id, "ci-github-drift-signal", default=True):
+            return {
+                "affected_count": 0,
+                "affected_document_ids": [],
+                "drift_status": "disabled_by_rule",
+            }
         affected = knowledge_svc.handle_git_sync_signal(signal, tenant_id=tenant_id, workspace_id=workspace_id)
         return {
             "affected_count": len(affected),
@@ -734,6 +1244,9 @@ def create_app(
             existing.tier == KnowledgeTier.PERSONAL and existing.owner_id != user_id
         ):
             raise HTTPException(status_code=404, detail="Document not found")
+        allowed_ws = _token_allowed_workspaces(authorization)
+        if allowed_ws is not None and existing.workspace_id not in allowed_ws:
+            raise HTTPException(status_code=403, detail="Workspace access denied")
         sha = req.commit_sha if req else None
         updated = knowledge_svc.verify_document(doc_id, commit_sha=sha)
         assert updated is not None

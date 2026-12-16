@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -9,6 +10,7 @@ from knowgate.domain.models import KnowledgeTier
 
 INTENT_CONFIDENCE_THRESHOLD = 0.70
 DOC_AUTO_CONFIDENCE_THRESHOLD = 0.85
+PERSONAL_ROUTE_CONFIDENCE_THRESHOLD = 0.70
 MAX_DOC_EXCERPT_CHARS = 1200
 
 
@@ -21,10 +23,46 @@ class QueryIntent(StrEnum):
     UNKNOWN = "UNKNOWN"
 
 
+class PersonalQueryIntent(StrEnum):
+    FACT_LOOKUP = "FACT_LOOKUP"
+    TIMELINE_EVENT = "TIMELINE_EVENT"
+    RESUME_CAREER = "RESUME_CAREER"
+    TASK_HISTORY = "TASK_HISTORY"
+    BROAD_SYNTHESIS = "BROAD_SYNTHESIS"
+    UNKNOWN = "UNKNOWN"
+
+
+class PersonalMemoryType(StrEnum):
+    SSOT = "ssot"
+    EVENT_LOG = "event_log"
+    CAREER_NOTE = "career_note"
+    RESEARCH = "research"
+    RAW_SKIP = "raw_skip"
+
+
 class QueryIntentResult(BaseModel):
     intent: QueryIntent = QueryIntent.UNKNOWN
     confidence: float | None = None
     source: str = "fallback"  # jev | fallback:<reason> | low_confidence
+
+
+class PersonalQueryRoutingResult(BaseModel):
+    target_workspace: str = "all"  # one of allowed workspaces or "all"
+    intent: PersonalQueryIntent = PersonalQueryIntent.UNKNOWN
+    workspace_confidence: float | None = None
+    intent_confidence: float | None = None
+    source: str = "fallback"
+
+
+class PersonalDocumentClassification(BaseModel):
+    workspace: str = "main"
+    memory_type: PersonalMemoryType = PersonalMemoryType.EVENT_LOG
+    sensitivity: Literal["safe", "work_meta_only"] = "safe"
+    requires_abstraction: bool = False
+    workspace_confidence: float | None = None
+    memory_type_confidence: float | None = None
+    suggested_tags: list[str] = Field(default_factory=list)
+    source: str = "fallback"
 
 
 class DocumentClassificationRecommendation(BaseModel):
@@ -77,16 +115,104 @@ _DOC_CLASSIFICATION_QUESTIONS = {
 
 _VALID_DOMAINS = {"payment", "settlement", "order", "infra", "security", "general"}
 
+_PERSONAL_WORKSPACE_DESCRIPTIONS: dict[str, str] = {
+    "main": (
+        "Career notes, resume achievements, technical research, security baselines, software architecture, "
+        "and completed task worklogs (커리어, 이력서, 기술 리서치, 아키텍처, 완료 작업 기록)."
+    ),
+    "family": (
+        "Family health records, child medication/fever logs, hospital visits, insurance claims, and family schedules "
+        "(가족, 아이, 바다, 병원, 해열제, 약, 실손 보험, 진료 기록)."
+    ),
+    "personal": (
+        "Personal daily journal, life reflections, personal profile, preferences, personal decisions, and to-do history "
+        "(일기, 저널, 개인 프로필, 선호, 개인 결정 기록)."
+    ),
+    "ops": (
+        "Devices (workstations, home-lab, cloud-servers), SSH/Docker/Caddy/Cloudflare Access/MCP configuration, "
+        "KnowGate server deployment, backup/sync cron, monitoring status, and server infrastructure "
+        "(서버 배포, 맥북, 도커, 설정, 인프라, 모니터링)."
+    ),
+    "all": "Cross-domain query spanning multiple areas, broad life/work history, or ambiguous workspace.",
+}
+
+
+def _build_personal_query_questions(allowed_workspaces: list[str]) -> dict[str, dict[str, object]]:
+    ws_criteria: dict[str, str] = {}
+    for ws in allowed_workspaces:
+        ws_criteria[ws] = _PERSONAL_WORKSPACE_DESCRIPTIONS.get(
+            ws, f"Personal knowledge documents stored in workspace '{ws}'."
+        )
+    ws_criteria["all"] = _PERSONAL_WORKSPACE_DESCRIPTIONS["all"]
+    return {
+        "target_workspace": {
+            "type": "choice",
+            "instructions": "Select the best personal second-brain workspace to answer this user query, or 'all' if it spans multiple domains.",
+            "criteria": ws_criteria,
+        },
+        "personal_intent": {
+            "type": "choice",
+            "instructions": "Classify the user's intent for a personal second-brain knowledge search.",
+            "criteria": {
+                "FACT_LOOKUP": "Looking up a specific fact, config value, dosage, address, rule, or setting.",
+                "TIMELINE_EVENT": "Searching a date-based event, journal entry, medical visit, or chronological log.",
+                "RESUME_CAREER": "Drafting a resume, summarizing career impact, tech stack choices, or engineering projects.",
+                "TASK_HISTORY": "Reviewing past completed tasks, decisions, PRs, handoffs, or work history.",
+                "BROAD_SYNTHESIS": "General open-ended synthesis, brainstorming, or multi-document summary.",
+            },
+        },
+    }
+
+
+def _build_personal_doc_questions(allowed_workspaces: list[str]) -> dict[str, dict[str, object]]:
+    ws_criteria: dict[str, str] = {}
+    for ws in allowed_workspaces:
+        ws_criteria[ws] = _PERSONAL_WORKSPACE_DESCRIPTIONS.get(
+            ws, f"Personal knowledge documents stored in workspace '{ws}'."
+        )
+    return {
+        "workspace": {
+            "type": "choice",
+            "instructions": "Select the target workspace for storing this personal second-brain note.",
+            "criteria": ws_criteria,
+        },
+        "memory_type": {
+            "type": "choice",
+            "instructions": "Classify how this note should be curated in the second brain.",
+            "criteria": {
+                "ssot": "Current baseline, configuration, profile, architecture rule, or living reference that supersedes prior state.",
+                "event_log": "Dated event, journal entry, family health/visit/claim record, or worklog appended over time.",
+                "career_note": "Technical implementation, architecture decision, troubleshooting, or measurable engineering impact for resume/career.",
+                "research": "Market, competitor, technology, or structured comparative investigation with sources.",
+                "raw_skip": "Ephemeral chitchat, temporary scratch text, or low-signal noise not worth indexing.",
+            },
+        },
+        "sensitivity": {
+            "type": "choice",
+            "instructions": "Detect whether this text contains proprietary employer secrets (internal URLs, confidential source code, customer data, credentials) that must be abstracted.",
+            "criteria": {
+                "safe": "Personal, family, public/open-source, or already properly abstracted technical note safe for personal storage.",
+                "work_meta_only": "Contains concrete employer proprietary names, internal URLs, private client data, or confidential business figures requiring abstraction.",
+            },
+        },
+    }
+
 
 class KnowGateJevClassifier:
-    """순수 JevSystemOneClient 기반 KnowGate 2축 분류 서비스.
+    """순수 JevSystemOneClient 기반 KnowGate 분류 서비스 (company / personal 프로필 지원).
 
-    1. 질의 의도 분류 (`classify_query_intent`)
-    2. 문서 계층·도메인 스코프 자동 분류 추천 (`recommend_document_classification`, Fail-Closed)
+    - company 프로필: 사내 질의 의도 분류 + 문서 계층·도메인 Fail-Closed 추천
+    - personal 프로필: 개인 세컨드브레인 워크스페이스 라우팅 + 메모리 유형/민감도 분류
     """
 
-    def __init__(self, jev_client: JevSystemOneClient) -> None:
+    def __init__(
+        self,
+        jev_client: JevSystemOneClient,
+        *,
+        profile: Literal["company", "personal"] = "company",
+    ) -> None:
         self.jev_client = jev_client
+        self.profile = profile
 
     def classify_query_intent(self, query: str) -> QueryIntentResult:
         res = self.jev_client.decide(query, _QUERY_INTENT_QUESTIONS)
@@ -196,5 +322,128 @@ class KnowGateJevClassifier:
             domain_confidence=dom_conf,
             requires_human_approval=False,
             approval_reason="고신뢰(>=0.85) 보수 경계 분류 — 자동 추천 적용 가능",
+            source="jev",
+        )
+
+    def classify_personal_query(
+        self,
+        query: str,
+        allowed_workspaces: list[str] | None = None,
+    ) -> PersonalQueryRoutingResult:
+        """개인 세컨드브레인 질의를 워크스페이스·검색 의도로 자동 라우팅한다."""
+        workspaces = [w.strip() for w in (allowed_workspaces or ["main", "family", "personal", "ops"]) if w.strip()]
+        if not workspaces:
+            workspaces = ["main"]
+        questions = _build_personal_query_questions(workspaces)
+        res = self.jev_client.decide(query, questions)
+        if not res.ok:
+            return PersonalQueryRoutingResult(
+                target_workspace="all" if len(workspaces) > 1 else workspaces[0],
+                intent=PersonalQueryIntent.UNKNOWN,
+                source=f"fallback:{res.reason}",
+            )
+
+        ws_ans = res.answers.get("target_workspace")
+        intent_ans = res.answers.get("personal_intent")
+
+        raw_ws = (ws_ans.choice or "").strip() if ws_ans else ""
+        ws_conf = ws_ans.confidence if ws_ans else None
+        if raw_ws in workspaces and ws_conf is not None and ws_conf >= PERSONAL_ROUTE_CONFIDENCE_THRESHOLD:
+            target_ws = raw_ws
+        else:
+            target_ws = "all" if len(workspaces) > 1 else workspaces[0]
+
+        raw_intent = (intent_ans.choice or "").strip().upper() if intent_ans else ""
+        intent_conf = intent_ans.confidence if intent_ans else None
+        try:
+            parsed_intent = PersonalQueryIntent(raw_intent)
+        except ValueError:
+            parsed_intent = PersonalQueryIntent.UNKNOWN
+        if intent_conf is None or intent_conf < INTENT_CONFIDENCE_THRESHOLD:
+            parsed_intent = PersonalQueryIntent.UNKNOWN
+
+        return PersonalQueryRoutingResult(
+            target_workspace=target_ws,
+            intent=parsed_intent,
+            workspace_confidence=ws_conf,
+            intent_confidence=intent_conf,
+            source="jev",
+        )
+
+    def classify_personal_document(
+        self,
+        title: str,
+        excerpt: str,
+        *,
+        source_hint: str = "",
+        allowed_workspaces: list[str] | None = None,
+        default_workspace: str = "main",
+    ) -> PersonalDocumentClassification:
+        """개인 세컨드브레인 노트/이벤트의 워크스페이스·저장 유형·민감도를 판별한다."""
+        workspaces = [w.strip() for w in (allowed_workspaces or ["main", "family", "personal", "ops"]) if w.strip()]
+        fallback_ws = default_workspace if default_workspace in workspaces else (workspaces[0] if workspaces else "main")
+
+        state_parts = [f"Title: {title.strip()}"]
+        if source_hint.strip():
+            state_parts.append(f"Source: {source_hint.strip()}")
+        state_parts.append(f"Excerpt:\n{excerpt.strip()[:MAX_DOC_EXCERPT_CHARS]}")
+        state = "\n".join(state_parts)
+
+        questions = _build_personal_doc_questions(workspaces or [fallback_ws])
+        res = self.jev_client.decide(state, questions)
+        if not res.ok:
+            # 시크릿이 감지돼 차단된 경우 Fail-Closed로 추상화/차단 플래그를 켠다.
+            return PersonalDocumentClassification(
+                workspace=fallback_ws,
+                memory_type=PersonalMemoryType.EVENT_LOG,
+                sensitivity="work_meta_only" if res.reason == "blocked_secret" else "safe",
+                requires_abstraction=(res.reason == "blocked_secret"),
+                source=f"fallback:{res.reason}",
+            )
+
+        ws_ans = res.answers.get("workspace")
+        mem_ans = res.answers.get("memory_type")
+        sens_ans = res.answers.get("sensitivity")
+
+        raw_ws = (ws_ans.choice or "").strip() if ws_ans else ""
+        ws_conf = ws_ans.confidence if ws_ans else None
+        chosen_ws = (
+            raw_ws
+            if raw_ws in workspaces and ws_conf is not None and ws_conf >= PERSONAL_ROUTE_CONFIDENCE_THRESHOLD
+            else fallback_ws
+        )
+
+        raw_mem = (mem_ans.choice or "").strip().lower() if mem_ans else ""
+        mem_conf = mem_ans.confidence if mem_ans else None
+        try:
+            chosen_mem = PersonalMemoryType(raw_mem)
+        except ValueError:
+            chosen_mem = PersonalMemoryType.EVENT_LOG
+        if mem_conf is None or mem_conf < INTENT_CONFIDENCE_THRESHOLD:
+            chosen_mem = PersonalMemoryType.EVENT_LOG
+
+        raw_sens = (sens_ans.choice or "").strip().lower() if sens_ans else "safe"
+        sens_conf = sens_ans.confidence if sens_ans else None
+        if raw_sens == "work_meta_only" and (sens_conf is None or sens_conf >= 0.60):
+            sensitivity: Literal["safe", "work_meta_only"] = "work_meta_only"
+            requires_abstraction = True
+        else:
+            sensitivity = "safe"
+            requires_abstraction = False
+
+        suggested_tags: list[str] = [chosen_mem.value]
+        if chosen_ws not in suggested_tags:
+            suggested_tags.append(chosen_ws)
+        if requires_abstraction:
+            suggested_tags.append("work-meta")
+
+        return PersonalDocumentClassification(
+            workspace=chosen_ws,
+            memory_type=chosen_mem,
+            sensitivity=sensitivity,
+            requires_abstraction=requires_abstraction,
+            workspace_confidence=ws_conf,
+            memory_type_confidence=mem_conf,
+            suggested_tags=suggested_tags,
             source="jev",
         )

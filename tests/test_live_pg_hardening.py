@@ -11,6 +11,8 @@ service_role, BYPASSRLS 확인용 롤과 그 멤버 롤)을 만들고, 끝나면
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 import json
 import os
 import secrets
@@ -39,8 +41,10 @@ from knowgate.domain.models import (
     DocumentStatus,
     KnowledgeTier,
     Principal,
+    SearchFilters,
 )
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import PersonalMemoryWriter, SaveMemoryInput
 
 ADMIN_URL = os.getenv("KNOWGATE_LIVE_PG_ADMIN_URL", "")
 
@@ -66,7 +70,21 @@ def _apply(conn: psycopg.Connection[Any], name: str) -> None:
 
 
 def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
-    for name in ("001_init.sql", "002_supabase_hardening.sql", "001_init.sql", "002_supabase_hardening.sql"):
+    order = (
+        "001_init.sql",
+        "002_supabase_hardening.sql",
+        "013_task_hub.sql",
+        "014_second_brain_search.sql",
+        "015_mcp_activity.sql",
+        "016_mcp_activity_versions.sql",
+        "017_operating_rules.sql",
+        "018_operating_rules_tags.sql",
+        "019_llm_token_usage.sql",
+        "020_orchestration_usage.sql",
+        "021_provider_incidents.sql",
+        "022_operating_rule_history.sql",
+    )
+    for name in order + order:
         _apply(conn, name)
 
 
@@ -606,3 +624,751 @@ def test_purge_removes_only_archived_documents(live: LiveEnv, capsys: pytest.Cap
     assert (out["documents"], out["chunks"], out["dry_run"]) == (1, n_dep, False)
     assert _chunk_count(admin, deprecated) == 0
     assert _chunk_count(admin, active) > 0
+
+
+# ---------------------------------------------------------------------------
+# 6. 014_second_brain_search: pg_trgm, 태그/기간 필터, 다중 워크스페이스 RLS, 무손실 append
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("db_kind", ["plain", "supa"])
+def test_second_brain_live_pg_search_rls_and_lossless_append(live: LiveEnv, db_kind: str) -> None:
+    db = live.plain_db if db_kind == "plain" else live.supa_db
+    ws_main = f"sb-main-{uuid4().hex[:6]}"
+    ws_fam = f"sb-fam-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=1) as repo:
+        svc = _svc(repo)
+        embedder = DeterministicEmbeddingAdapter()
+        svc.ingest_document(
+            DocumentCreateRequest(
+                title="세컨드 브레인 검색",
+                content="PostgreSQL pg_trgm 하이브리드 검색 엔진 구축",
+                tier=KnowledgeTier.PERSONAL,
+                owner_id="shaul",
+                tags=["Career", "Postgres"],
+                effective_date=date(2026, 12, 15),
+                workspace_id=ws_main,
+                tenant_id="personal",
+                source_filename="career.md",
+            )
+        )
+        svc.ingest_document(
+            DocumentCreateRequest(
+                title="바다 해열제 기록",
+                content="바다 체온 38.5도 맥시부펜 복용",
+                tier=KnowledgeTier.PERSONAL,
+                owner_id="shaul",
+                tags=["family", "health"],
+                effective_date=date(2026, 12, 6),
+                workspace_id=ws_fam,
+                tenant_id="personal",
+                source_filename="med.md",
+            )
+        )
+
+        owner = Principal(user_id="shaul", roles=["owner"], tenant_id="personal", workspace_id=ws_main)
+        intruder = Principal(user_id="intruder", roles=["owner"], tenant_id="personal", workspace_id=ws_main)
+
+        # 1) 다중 워크스페이스 + 한국어 복합어 trigram 검색
+        multi = repo.hybrid_search(
+            owner,
+            "세컨드브레인",
+            embedder.embed("세컨드브레인"),
+            filters=SearchFilters(workspaces=[ws_main, ws_fam]),
+        )
+        assert any(h.document.workspace_id == ws_main and h.trigram_score > 0 for h in multi)
+
+        # 2) 다중 워크스페이스 조회 직후 단일 연결 풀 재사용 시 app.workspace_ids가 누출되지 않는다
+        single = repo.hybrid_search(owner, "맥시부펜", embedder.embed("맥시부펜"))
+        assert all(h.document.workspace_id == ws_main for h in single)
+
+        # 3) 태그(대소문자 무관 정규화) + 기간 필터
+        filtered_upper = repo.hybrid_search(
+            owner,
+            "검색",
+            embedder.embed("검색"),
+            filters=SearchFilters(workspaces=[ws_main, ws_fam], tags=["Career"]),
+        )
+        assert len(filtered_upper) == 1 and filtered_upper[0].document.workspace_id == ws_main
+
+        filtered = repo.hybrid_search(
+            owner,
+            "복용",
+            embedder.embed("복용"),
+            filters=SearchFilters(
+                workspaces=[ws_main, ws_fam],
+                tags=["family"],
+                date_from=date(2026, 12, 1),
+                date_to=date(2026, 12, 10),
+            ),
+        )
+        assert len(filtered) == 1 and filtered[0].document.workspace_id == ws_fam
+
+        # 4) 타 사용자 RLS 차단
+        assert (
+            repo.hybrid_search(
+                intruder,
+                "세컨드브레인",
+                embedder.embed("세컨드브레인"),
+                filters=SearchFilters(workspaces=[ws_main, ws_fam]),
+            )
+            == []
+        )
+
+        # 5) raw_content 무손실 append 검증
+        writer = PersonalMemoryWriter(svc, allowed_tenant="personal", allowed_workspaces=[ws_main, ws_fam])
+        writer.save_memory(
+            owner,
+            SaveMemoryInput(
+                title="가족 일지",
+                content="### 아침\n해열제 5ml",
+                workspace_id=ws_fam,
+                memory_type="event_log",
+                mode="append",
+                memory_key="fam-log",
+                effective_date="2026-12-14",
+                source_agent="muse",
+            ),
+        )
+        writer.save_memory(
+            owner,
+            SaveMemoryInput(
+                title="가족 일지",
+                content="정상 회복",
+                workspace_id=ws_fam,
+                memory_type="event_log",
+                mode="append",
+                memory_key="fam-log",
+                effective_date="2026-12-15",
+                source_agent="claude",
+            ),
+        )
+        active = [
+            d
+            for d in svc.list_documents("personal", ws_fam)
+            if d.source_type == "mcp_memory" and d.status == DocumentStatus.ACTIVE
+        ]
+        assert len(active) == 1
+        assert "## 2026-12-14 (muse)" in (active[0].raw_content or "")
+        assert "### 아침" in (active[0].raw_content or "")
+        assert "## 2026-12-15 (claude)" in (active[0].raw_content or "")
+
+    # 6) 다중 스레드 동시 append 시 pg_advisory_xact_lock으로 유실 0건 보장
+    ws_conc = f"sb-conc-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=6) as conc_repo:
+        conc_svc = _svc(conc_repo)
+        conc_writer = PersonalMemoryWriter(conc_svc, allowed_tenant="personal", allowed_workspaces=[ws_conc])
+        owner_conc = Principal(user_id="shaul", roles=["owner"], tenant_id="personal", workspace_id=ws_conc)
+
+        def _ap(tag: str) -> bool:
+            return bool(
+                conc_writer.save_memory(
+                    owner_conc,
+                    SaveMemoryInput(
+                        title="동시 로그",
+                        content=f"ENTRY-{tag}.",
+                        workspace_id=ws_conc,
+                        memory_type="event_log",
+                        mode="append",
+                        memory_key="conc-k",
+                        effective_date="2026-12-15",
+                    ),
+                )["saved"]
+            )
+
+        assert _ap("base") is True
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            assert all(ex.map(_ap, [str(i) for i in range(6)]))
+        assert _ap("final") is True
+
+        active_conc = [
+            d for d in conc_svc.list_documents("personal", ws_conc) if d.status == DocumentStatus.ACTIVE
+        ]
+        assert len(active_conc) == 1
+        body = active_conc[0].raw_content or ""
+        for k in ["base", "0", "1", "2", "3", "4", "5", "final"]:
+            assert f"ENTRY-{k}." in body
+
+
+def test_status_service_postgres_check(live: LiveEnv) -> None:
+    """실제 PG16(knowgate_app 비슈퍼유저 + Forced RLS)에서 StatusService._check_database()가 정상 동작한다."""
+    from knowgate.adapters.ai.deterministic import DeterministicChatAdapter, DeterministicRerankerAdapter
+    from knowgate.status.service import StatusService
+
+    db = live.plain_db
+    ws = f"status-ws-{uuid4().hex[:6]}"
+    with PostgresKnowledgeRepository(live.app_url(db), pool_max_size=4) as repo:
+        svc = _svc(repo)
+        svc.ingest_document(
+            DocumentCreateRequest(
+                title="상태 점검 테스트 문서",
+                content="pgvector와 pg_trgm 하이브리드 검색 테스트 내용입니다.",
+                tier=KnowledgeTier.PERSONAL,
+                owner_id="shaul",
+                tags=["ops", "status"],
+                workspace_id=ws,
+                tenant_id="personal",
+                source_filename="status.md",
+                effective_date=date(2026, 12, 15),
+            )
+        )
+        cfg = Settings(
+            _env_file=None,
+            knowgate_deployment="local",
+            knowgate_storage_backend="postgres",
+            knowgate_default_tenant="personal",
+            knowgate_default_workspace="main",
+            knowgate_personal_workspaces=f"main,{ws}",
+            knowgate_auto_seed=False,
+        )
+        status_svc = StatusService(
+            cfg=cfg,
+            repo=repo,
+            embedder=DeterministicEmbeddingAdapter(),
+            reranker=DeterministicRerankerAdapter(),
+            chat_model=DeterministicChatAdapter(),
+            jev_classifier=None,
+            task_hub=None,
+            mcp_tools=["ask_knowgate", "save_memory"],
+            memory_write_enabled=True,
+            github_sink_enabled=False,
+            personal_workspaces=["main", ws],
+        )
+        report = status_svc.collect(live=False)
+        db_sec = report["database"]
+        assert db_sec["backend"] == "postgres"
+        assert db_sec["status"] == "ok", db_sec
+        assert db_sec["forced_rls"] is True
+        assert "vector" in db_sec["extensions"]
+        assert "pg_trgm" in db_sec["extensions"]
+        for expected_idx in ("idx_chunks_fts", "idx_chunks_hnsw", "idx_chunks_tags", "idx_chunks_trgm", "idx_documents_tags"):
+            assert expected_idx in db_sec["indexes"]
+        ws_entry = next(w for w in db_sec["workspaces"] if w["workspace_id"] == ws)
+        assert ws_entry["active_docs"] == 1
+        assert ws_entry["tagged_docs"] == 1
+        assert ws_entry["dated_docs"] == 1
+        assert ws_entry["active_chunks"] >= 1
+        assert db_sec["traces_24h"]["total"] >= 0
+
+        # 015_mcp_activity.sql + Forced RLS 테넌트 격리 + 013 task_hub_state 최근 세션 조회 검증
+        from knowgate.status.activity import McpActivityEvent, PostgresMcpActivityStore
+        from knowgate.tasks.store import PostgresTaskStateStore
+
+        act_store = PostgresMcpActivityStore(repo)
+        act_store.record(
+            McpActivityEvent(
+                tenant_id="personal",
+                user_id="shaul",
+                mcp_method="initialize",
+                client_label="laptop-a/agy",
+                client_name="antigravity",
+                client_version="1.2.0",
+                protocol_version="2025-11-25",
+                server_commit="abc1234",
+                tools_hash="curhash12345",
+                status="ok",
+                latency_ms=12.4,
+                client_ip="198.51.100.7",
+                summary="proto=2025-11-25",
+            )
+        )
+        act_store.record(
+            McpActivityEvent(
+                tenant_id="personal",
+                user_id="shaul",
+                mcp_method="initialize",
+                client_label="laptop-b/agy",
+                client_name="antigravity",
+                client_version="1.1.0",
+                protocol_version="2025-03-26",
+                server_commit="old1111",
+                tools_hash="oldhash00000",
+                status="ok",
+                latency_ms=14.0,
+                client_ip="198.51.100.8",
+                summary="proto=2025-03-26",
+            )
+        )
+        act_store.record(
+            McpActivityEvent(
+                tenant_id="other-tenant",
+                user_id="other",
+                mcp_method="tools/call",
+                client_label="other-dev/claude",
+                tool_name="ask_knowgate",
+                status="ok",
+                latency_ms=50.0,
+            )
+        )
+        clients = act_store.summarize_clients("personal", days=7)
+        by_cid = {c["client_id"]: c for c in clients}
+        assert set(by_cid.keys()) == {"laptop-a/agy", "laptop-b/agy"}
+        assert by_cid["laptop-a/agy"]["calls_24h"] == 1
+        assert by_cid["laptop-a/agy"]["last_ip"] == "198.51.100.7"
+        assert by_cid["laptop-a/agy"]["client_version"] == "1.2.0"
+        assert by_cid["laptop-a/agy"]["last_schema_hash"] == "curhash12345"
+        assert act_store.recent_events("other-tenant")[0]["client_id"] == "other-dev/claude"
+        assert len(act_store.recent_events("personal")) == 2
+
+        task_store = PostgresTaskStateStore(repo)
+        task_store.claim(
+            tenant_id="personal",
+            task_key="HUB-26",
+            device="laptop-a",
+            agent="agy",
+            user_id="shaul",
+            lease_minutes=30,
+        )
+        recent_tasks = task_store.list_recent_states("personal", limit=5)
+        assert len(recent_tasks) == 1
+        assert recent_tasks[0].task_key == "HUB-26"
+        assert task_store.list_recent_states("other-tenant", limit=5) == []
+
+        status_svc.activity_store = act_store
+        status_svc.tools_hash = "curhash12345"
+        rep_with_act = status_svc.collect(live=False)
+        enriched = {c["client_id"]: c for c in rep_with_act["activity"]["clients_7d"]}
+        assert enriched["laptop-a/agy"]["version_status"] == "latest"
+        assert enriched["laptop-a/agy"]["schema_status"] == "current"
+        assert enriched["laptop-b/agy"]["version_status"] == "outdated"
+        assert enriched["laptop-b/agy"]["schema_status"] == "stale"
+        assert rep_with_act["activity"]["version_summary"]["outdated_clients"] == 1
+        assert rep_with_act["activity"]["version_summary"]["stale_schema_clients"] == 1
+        assert len(rep_with_act["activity"]["recent_events"]) == 2
+
+        # 017 + 018 operating_rules Forced RLS 테넌트 격리 & 태그 매칭·실시간 플래그 검증
+        from knowgate.status.rules import PostgresOperatingRulesStore
+
+        rules_store = PostgresOperatingRulesStore(repo)
+        r_personal = rules_store.create_rule(
+            tenant_id="personal",
+            rule_key="ops-archive-purge",
+            title="아카이브 청크 정리",
+            description="14일 경과 archived 정리",
+            category="ops",
+            target="sync",
+            priority=10,
+        )
+        r_py_pg = rules_store.create_rule(
+            tenant_id="personal",
+            title="Python + Postgres Forced RLS 규칙",
+            category="security",
+            target="mcp",
+            priority=20,
+            tags=["python", "postgres"],
+            match_mode="all",
+        )
+        r_react = rules_store.create_rule(
+            tenant_id="personal",
+            title="React 프론트엔드 규칙",
+            category="workflow",
+            target="mcp",
+            priority=30,
+            tags=["react", "typescript"],
+            match_mode="any",
+        )
+        r_other = rules_store.create_rule(
+            tenant_id="other-tenant",
+            title="타 테넌트 규칙",
+            category="security",
+            tags=["python"],
+        )
+        assert {r.id for r in rules_store.list_rules("personal")} == {r_personal.id, r_py_pg.id, r_react.id}
+        assert [r.id for r in rules_store.list_rules("other-tenant")] == [r_other.id]
+        # 태그 매칭(공통 + ALL 일치만 포함, react/타 테넌트 제외)
+        matched_py = rules_store.match_rules("personal", context_tags=["python"])
+        assert [m["id"] for m in matched_py] == [str(r_personal.id)]
+        matched_py_pg = rules_store.match_rules("personal", context_tags=["python", "postgres"])
+        assert [m["id"] for m in matched_py_pg] == [str(r_personal.id), str(r_py_pg.id)]
+        assert rules_store.is_rule_enabled("personal", "ops-archive-purge") is True
+        # 크로스 테넌트 수정/삭제 불가 (Forced RLS 차단)
+        assert rules_store.update_rule(tenant_id="personal", rule_id=r_other.id, enabled=False) is None
+        assert rules_store.delete_rule(tenant_id="personal", rule_id=r_other.id) is False
+        # 본인 테넌트 토글 시 캐시 즉시 무효화 및 반영
+        toggled = rules_store.update_rule(tenant_id="personal", rule_id=r_personal.id, enabled=False)
+        assert toggled is not None and toggled.enabled is False
+        assert rules_store.is_rule_enabled("personal", "ops-archive-purge") is False
+        for rid in (r_personal.id, r_py_pg.id, r_react.id):
+            assert rules_store.delete_rule(tenant_id="personal", rule_id=rid) is True
+        assert rules_store.list_rules("personal") == []
+        assert len(rules_store.list_rules("other-tenant")) == 1
+
+
+def test_model_usage_pg_rls_and_windows(live: LiveEnv) -> None:
+    from knowgate.adapters.ai.usage import ModelCall
+    from knowgate.status.usage import UsageStore
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1)
+    cfg = Settings(_env_file=None, knowgate_default_tenant="alpha", knowgate_usage_rates={"gemini/demo": (1, 2)})
+    store = UsageStore(cfg, repo)
+    try:
+        store.record(ModelCall("gemini", "demo", "chat", 100, 20, 120))
+        with _admin(live.plain_db) as db:
+            flags = db.execute("SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                               "WHERE oid='public.llm_token_usage'::regclass").fetchone()
+            assert flags and all(flags.values())
+            db.execute("UPDATE public.llm_token_usage SET created_at=now()-interval '2 days' WHERE tenant_id='alpha'")
+        store.record(ModelCall("gemini", "demo", "rerank", 7, 3, 10))
+        store.tenant.set("beta")
+        store.record(ModelCall("jev", "other", "classify", failed=True))
+        assert store.summary("alpha", "24h")["totals"]["total_tokens"] == 10
+        week = store.summary("alpha", "7d")
+        assert week["totals"]["total_tokens"] == 130
+        assert week["totals"]["cost_usd"] == pytest.approx(0.000153)
+        assert len(week["models"]) == 1
+        assert store.summary("beta", "30d")["totals"]["failures"] == 1
+        with repo._connect() as conn:
+            assert conn.execute("SELECT * FROM public.llm_token_usage").fetchall() == []
+            conn.execute("SELECT set_config('app.tenant_id', 'alpha', true)")
+            assert len(conn.execute("SELECT * FROM public.llm_token_usage").fetchall()) == 2
+            assert conn.execute("DELETE FROM public.llm_token_usage WHERE tenant_id='beta'").rowcount == 0
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'alpha', true)")
+            conn.execute("INSERT INTO public.llm_token_usage (tenant_id, provider, model, operation, failed) "
+                         "VALUES ('beta','gemini','demo','chat',false)")
+    finally:
+        repo.close()
+
+
+def test_orchestration_pg_concurrency_and_rls(live: LiveEnv) -> None:
+    from datetime import datetime, timezone
+    from knowgate.domain.run_usage import RunUsage
+    from knowgate.status.orchestration import DuplicateConflict, OrchestrationStore
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4)
+    store = OrchestrationStore(Settings(_env_file=None), repo)
+    now = datetime.now(timezone.utc)
+    sample = RunUsage(
+        task_key="HUB-1",
+        event_id="a" * 64,
+        step_id="a" * 64,
+        role="main",
+        source="claude",
+        result="success",
+        started_at=now,
+        ended_at=now,
+        input_tokens=123,
+        output_tokens=10,
+        reported_cost_usd=0.0123,
+    )
+    try:
+        repo.open()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            assert sum(pool.map(lambda _: store.ingest("alpha", "desktop", [sample]), range(12))) == 1
+        assert store.ingest("beta", "laptop", [sample]) == 1
+        extra = sample.model_copy(update={"event_id": "0" * 64, "step_id": "0" * 64})
+        with pytest.raises(DuplicateConflict):
+            store.ingest("alpha", "desktop", [extra, sample.model_copy(update={"input_tokens": 0})])
+        with pytest.raises(DuplicateConflict):
+            store.ingest("alpha", "desktop", [sample.model_copy(update={"event_id": "d" * 64})])
+        data = store.summary("alpha", "24h", "HUB-1", "role")
+        assert data["totals"]["total_tokens"] == 133 and data["totals"]["cost_usd"] == pytest.approx(0.0123)
+        assert data["storage"] == "postgres" and data["events"][0]["device"] == "desktop"
+        with _admin(live.supa_db) as db:
+            flags = db.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                "WHERE oid='public.orchestration_usage'::regclass"
+            ).fetchone()
+            assert flags and all(flags.values())
+            for role in API_ROLES:
+                denied = db.execute(
+                    "SELECT has_table_privilege(%s,'public.orchestration_usage',%s) AS allowed",
+                    (role, ALL_TABLE_PRIVS),
+                ).fetchone()
+                assert denied and not denied["allowed"]
+        with repo._connect() as conn:
+            assert not conn.execute("SELECT * FROM public.orchestration_usage").fetchall()
+            conn.execute("SELECT set_config('app.tenant_id','alpha',true)")
+            assert len(conn.execute("SELECT * FROM public.orchestration_usage").fetchall()) == 1
+            assert conn.execute("DELETE FROM public.orchestration_usage WHERE tenant_id='beta'").rowcount == 0
+        for query in (
+            "UPDATE public.orchestration_usage SET device='test'",
+            "INSERT INTO public.orchestration_usage (tenant_id,event_id,task_key,device,ended_at,metrics) "
+            "VALUES ('beta',repeat('b',64),'HUB-2','laptop',now(),'{}')",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), repo._connect() as conn:
+                conn.execute("SELECT set_config('app.tenant_id','alpha',true)")
+                conn.execute(query)
+    finally:
+        repo.close()
+
+
+def test_minimal_pg_retention_opaque_replay_and_rls(live: LiveEnv) -> None:
+    from uuid import uuid4
+    from knowgate.domain.run_usage import MinimalUsage
+    from knowgate.status.orchestration import DuplicateConflict, OrchestrationStore
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4)
+    store = OrchestrationStore(Settings(_env_file=None), repo)
+    value = MinimalUsage.model_validate(
+        {
+            "task_key": "HUB-7",
+            "model": "gpt-5-demo",
+            "effort": "low",
+            "tokens": {"input": 111, "output": 3, "reasoning": 2},
+        }
+    )
+    nonce = str(uuid4())
+    try:
+        with ThreadPoolExecutor(4) as pool:
+            assert sum(pool.map(lambda _: store.ingest_minimal("red", nonce, value), range(8))) == 1
+        with pytest.raises(DuplicateConflict):
+            store.ingest_minimal("red", nonce, value.model_copy(update={"effort": "high"}))
+        assert store.ingest_minimal("blue", nonce, value) == 1
+        with repo._connect() as conn:
+            assert not conn.execute("SELECT * FROM public.orchestration_usage").fetchall()
+            conn.execute("SELECT set_config('app.tenant_id','red',true)")
+            (row,) = conn.execute("SELECT * FROM public.orchestration_usage").fetchall()
+            assert row["device"] == "" and row["cost_usd"] is None and nonce not in str(row)
+            assert row["metrics"] == value.model_dump(mode="json", exclude_none=True)
+        with _admin(live.supa_db) as conn:
+            conn.execute(
+                "UPDATE public.orchestration_usage SET ended_at=now()-interval '3 days' WHERE tenant_id='red'"
+            )
+        assert store.ingest_minimal("red", nonce, value) == 0
+        assert store.ingest_minimal("red", str(uuid4()), value) == 1
+        for period in ("24h", "7d", "30d"):
+            result = store.summary("red", period, "HUB-7", "role")
+            assert result["minimal"]["total_tokens"] == 228
+            assert result["minimal"]["groups"][0]["runs"] == 2
+            assert result["events"] == result["groups"] == []
+            assert store.summary("blue", period, None, "model")["minimal"]["runs"] == 1
+        with _admin(live.supa_db) as conn:
+            assert (
+                conn.execute(
+                    "UPDATE public.orchestration_usage SET ended_at=now()-interval '31 days' "
+                    "WHERE tenant_id='red' AND ended_at < now()-interval '2 days'"
+                ).rowcount
+                == 1
+            )
+        assert store.summary("red", "30d", None, "device")["minimal"]["runs"] == 1
+    finally:
+        repo.close()
+
+
+def test_provider_incident_isolation(live: LiveEnv) -> None:
+    from knowgate.adapters.ai.usage import ModelCall
+    from knowgate.status.incidents import Incidents
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1)
+    cfg = Settings(_env_file=None, knowgate_default_tenant="alpha")
+    try:
+        monitor = Incidents(cfg, repo)
+        failure = ModelCall("gemini", "demo", "embed", failed=True, reason="monthly_cap", http_status=429)
+        monitor.observe("alpha", failure)
+        monitor.observe("alpha", failure)
+        assert Incidents(cfg, repo).snapshot()["items"][0]["failures"] == 2
+        with repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'beta', true)")
+            assert not conn.execute("SELECT * FROM public.provider_incidents").fetchall()
+            assert conn.execute("UPDATE public.provider_incidents SET failures=9").rowcount == 0
+        monitor.observe("alpha", ModelCall("gemini", "demo", "embed"))
+        assert Incidents(cfg, repo).snapshot()["items"][0]["recovered_at"]
+    finally:
+        repo.close()
+
+
+def test_incident_api_roles_have_no_access(live: LiveEnv) -> None:
+    with _admin(live.supa_db) as db:
+        flags = db.execute("SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                           "WHERE oid='public.provider_incidents'::regclass").fetchone()
+        assert flags and all(flags.values())
+        for role in API_ROLES:
+            assert not db.execute("SELECT has_table_privilege(%s, 'public.provider_incidents', "
+                                  "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS allowed", (role,)).fetchone()["allowed"]
+
+
+@pytest.fixture(scope="module")
+def rule_history_schema(live: LiveEnv) -> None:
+    # The base fixture only installs 001 and 002 when selecting just the rule tests.
+    with _admin(live.supa_db) as admin:
+        if not admin.execute("SELECT to_regclass('public.operating_rule_history') AS t").fetchone()["t"]:
+            admin.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+            _apply_all_twice(admin)
+
+
+@pytest.mark.usefixtures("rule_history_schema")
+def test_rule_restore_transactions(live: LiveEnv) -> None:
+    from dataclasses import replace
+
+    from knowgate.status.learned import RuleConflict
+    from knowgate.status.rules import PostgresOperatingRulesStore
+
+    tenant = "rollback"
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4) as repo:
+        store = PostgresOperatingRulesStore(repo, flag_cache_ttl=600)
+        first = store.create_rule(tenant_id=tenant, rule_key="ops-archive-purge", title="First", enabled=False)
+        ref = dict(tenant_id=tenant, rule_id=first.id)
+        edit = store.update_rule(**ref, title="Second", enabled=True, priority=42, match_mode="all",
+                                 target="sync", category="ops", description="Details", tags=["a", "b"])
+        assert edit and store.is_rule_enabled(tenant, first.rule_key)
+        history = store.history(tenant)
+        change_id = history[0]["id"]
+        args = dict(change_id=change_id, expected_updated_at=edit.updated_at)
+        assert store.restore_rule(tenant_id="other", rule_id=first.id, **args) is None
+        assert store.restore_rule(tenant_id=tenant, rule_id=uuid4(), **args) is None
+        with pytest.raises(RuleConflict):
+            store.restore_rule(**ref, change_id=change_id, expected_updated_at=first.updated_at)
+
+        # Deliberately fail the history insert in this disposable DB. Neither change may commit.
+        with _admin(live.supa_db) as admin:
+            admin.execute("ALTER TABLE operating_rule_history ADD CONSTRAINT reject_restore "
+                          "CHECK (NOT (actor ? 'restored_from')) NOT VALID")
+            try:
+                with pytest.raises(psycopg.errors.CheckViolation):
+                    store.restore_rule(**ref, **args)
+            finally:
+                admin.execute("ALTER TABLE operating_rule_history DROP CONSTRAINT reject_restore")
+            admin.execute("ALTER TABLE operating_rules DISABLE TRIGGER operating_rule_audit")
+            try:
+                with pytest.raises(RuleConflict):
+                    store.restore_rule(**ref, **args)
+            finally:
+                admin.execute("ALTER TABLE operating_rules ENABLE TRIGGER operating_rule_audit")
+        assert store.list_rules(tenant) == [edit] and store.history(tenant) == history
+
+        def attempt(params):
+            try:
+                return store.restore_rule(**ref, **params)
+            except RuleConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            restored, = filter(None, pool.map(attempt, [args] * 4))
+        assert restored == replace(first, updated_at=restored.updated_at)
+        assert not store.is_rule_enabled(tenant, first.rule_key)
+        event, *earlier = store.history(tenant)
+        assert earlier == history and event["before_rule"] == history[0]["after_rule"]
+        assert event["actor"]["source"] == "manual" and event["actor"]["restored_from"] == change_id
+        assert store.delete_rule(**ref)
+        assert store.is_rule_enabled(tenant, first.rule_key, default=True)
+        deletion = store.history(tenant)[0]
+        assert deletion["actor"] == {"source": "manual"}
+        request = dict(change_id=deletion["id"], expected_updated_at=None)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            recovered, = filter(None, pool.map(attempt, [request] * 4))
+        assert recovered == replace(first, updated_at=recovered.updated_at)
+        assert not store.is_rule_enabled(tenant, first.rule_key)
+        assert len(store.history(tenant)) == 5
+        assert store.delete_rule(**ref)
+        latest = store.history(tenant)[0]
+        assert attempt(request) is None
+        other = store.create_rule(tenant_id=tenant, rule_key=first.rule_key, title="Reused")
+        assert attempt(dict(change_id=latest["id"], expected_updated_at=None)) is None
+        assert store.list_rules(tenant) == [other]
+        assert store.delete_rule(tenant_id=tenant, rule_id=other.id)
+        before = store.history(tenant)
+        assert attempt(dict(change_id=latest["id"], expected_updated_at=None)) is None
+        assert store.list_rules(tenant) == [] and store.history(tenant) == before
+
+
+@pytest.mark.usefixtures("rule_history_schema")
+def test_rule_history_atomicity_and_writer_isolation(live: LiveEnv) -> None:
+    from knowgate.status.learned import POLICY_KEY, LearnedRuleInput, RuleConflict
+    from knowgate.status.rules import PostgresOperatingRulesStore
+    from knowgate.tasks.store import PostgresTaskStateStore
+
+    tenant = "rule-owner"
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4) as repo:
+        store = PostgresOperatingRulesStore(repo)
+        tasks = PostgresTaskStateStore(repo)
+        policy = store.create_rule(tenant_id=tenant, rule_key=POLICY_KEY, title="Main", target="mcp")
+        data = {
+            "task_key": "HUB-1", "device": "demo", "agent": "claude",
+            "rule_key": "learned-example", "policy_updated_at": policy.updated_at.isoformat(),
+            "description": "Check sample dates.", "verification": "Matched reference dates.", "dry_run": False,
+        }
+        create = LearnedRuleInput.parse({**data, "action": "create", "tags": ["report"], "title": "Dates"})
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "owner", create, policy.updated_at)
+        claim = dict(tenant_id=tenant, task_key="HUB-1", device="demo", agent="claude", user_id="owner", lease_minutes=5)
+        lease = tasks.claim(**claim).lease_until
+        assert lease
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "other", create, lease)
+        assert store.apply_learned(tenant, "owner", create.model_copy(update={"dry_run": True}), lease) is None
+
+        def save_once(request):
+            try:
+                return store.apply_learned(tenant, "owner", request, lease)
+            except RuleConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            initial, = filter(None, pool.map(save_once, [create] * 4))
+            writes = [LearnedRuleInput.parse({
+                **data, "action": "revise", "expected_id": str(initial.id),
+                "expected_updated_at": initial.updated_at.isoformat(), "description": f"Check sample dates {i}.",
+            }) for i in range(4)]
+            winner, = filter(None, pool.map(save_once, writes))
+        history = store.history(tenant, rule_id=initial.id)
+        edit, first = history
+        assert edit["before_rule"] == first["after_rule"]
+        assert edit["after_rule"]["description"] == winner.description
+        assert edit["actor"] == create.actor()
+        assert not store.history("other", rule_id=initial.id)
+        with pytest.raises(RuleConflict):
+            store.update_rule(tenant_id=tenant, rule_id=initial.id, enabled=False, expected_updated_at=initial.updated_at)
+
+        # Simulate handoff after HTTP authorization but before the database write.
+        next_edit = writes[0].model_copy(update={"description": "Compare dates.", "expected_updated_at": winner.updated_at})
+        tasks.handoff(tenant_id=tenant, task_key="HUB-1", summary="handoff", next_step="review")
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "owner", next_edit, lease)
+        new_lease = tasks.claim(**claim).lease_until
+        assert new_lease
+        with pytest.raises(PermissionError):
+            store.apply_learned(tenant, "owner", next_edit, lease)
+        other = store.create_rule(tenant_id=tenant, title="Other", description="Compare dates.", enabled=False)
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", next_edit, new_lease)
+        store.delete_rule(tenant_id=tenant, rule_id=other.id)
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", next_edit, new_lease)
+        manual = store.update_rule(tenant_id=tenant, rule_id=initial.id, description="Manually edited")
+        assert manual
+        alias = create.model_copy(update={"title": "Other dates", "rule_key": "learned-second",
+                                          "description": winner.description})
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", alias, new_lease)
+        with pytest.raises(PermissionError):
+            change = next_edit.model_copy(update={"expected_updated_at": manual.updated_at, "description": "Test dates."})
+            store.apply_learned(tenant, "owner", change, new_lease)
+        assert store.history(tenant)[0]["actor"] == {"source": "manual"}
+
+        # Fail the trigger. Neither the live edit nor a partial audit row may commit.
+        with pytest.raises(psycopg.errors.InvalidTextRepresentation):
+            with repo._connect() as conn:
+                conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+                conn.execute("SELECT set_config('app.rule_actor', 'invalid', true)")
+                conn.execute("UPDATE public.operating_rules SET enabled = false WHERE id = %s", (initial.id,))
+        assert store.is_rule_enabled(tenant, initial.rule_key)
+        assert store.delete_rule(tenant_id=tenant, rule_id=initial.id)
+        deleted, *older = store.history(tenant, rule_id=initial.id)
+        assert deleted["before_rule"] == older[0]["after_rule"] and len(older) == 3
+        assert deleted["operation"] == "deleted" and deleted["after_rule"] is None
+        with pytest.raises(RuleConflict):
+            store.apply_learned(tenant, "owner", create, new_lease)
+
+        with repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'other', true)")
+            assert conn.execute("SELECT id FROM public.operating_rule_history WHERE tenant_id = %s", (tenant,)).fetchone() is None
+            for role in API_ROLES:
+                assert not conn.execute(
+                    "SELECT has_table_privilege(%s, 'public.operating_rule_history', %s) AS allowed",
+                    (role, ALL_TABLE_PRIVS),
+                ).fetchone()["allowed"]
+            assert conn.execute(
+                "SELECT relforcerowsecurity AS forced FROM pg_class WHERE oid='public.operating_rule_history'::regclass"
+            ).fetchone()["forced"]
+        for query in (
+            "DELETE FROM public.operating_rule_history",
+            "UPDATE public.operating_rule_history SET actor = '{}'",
+            """INSERT INTO public.operating_rule_history
+               (tenant_id, rule_id, rule_key, operation, occurred_at, after_rule)
+               VALUES ('other', gen_random_uuid(), 'example', 'created', now(), '{}')""",
+        ):
+            with pytest.raises(psycopg.errors.InsufficientPrivilege):
+                with repo._connect() as conn:
+                    conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
+                    conn.execute(query)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import httpx
 
+from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import ChatRequest, ChatResponse
 
 
@@ -14,7 +15,11 @@ class OpenAICompatibleChatAdapter:
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         timeout: float = 30.0,
+        recorder: Recorder | None = None,
+        rates: tuple[float, float] | None = None,
     ) -> None:
+        self.recorder = recorder
+        self.rates = rates
         self.api_key = api_key
         self._model_id = model
         self.base_url = base_url.rstrip("/")
@@ -41,20 +46,19 @@ class OpenAICompatibleChatAdapter:
                 {"role": "user", "content": request.user_prompt},
             ],
         }
-        with httpx.Client(timeout=self.timeout) as client:
+        with track(self.recorder, self.provider, self._model_id, "chat") as call, httpx.Client(timeout=self.timeout) as client:
             resp = client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
-
-        text = data["choices"][0]["message"]["content"].strip()
-        usage = data.get("usage", {})
-        in_tok = float(usage.get("prompt_tokens", 0))
-        out_tok = float(usage.get("completion_tokens", 0))
+            call.read(data)
+            text = data["choices"][0]["message"]["content"].strip()
+        in_tok = float(call.input_tokens or 0)
+        out_tok = float(call.output_tokens or 0)
         return ChatResponse(
             text=text,
             provider=self.provider,
             model_id=self._model_id,
             input_tokens=in_tok,
             output_tokens=out_tok,
-            cost_usd=0.0,
+            cost_usd=float(call.estimate(self.rates) or 0),
         )

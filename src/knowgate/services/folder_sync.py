@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,9 @@ DEFAULT_SKIP_DIRS = frozenset(
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 _PRIVATE_KEY_RE = re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----")
 _H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
+_ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_WIKILINK_RE = re.compile(r"^\[\[(.+?)\]\]$")
+MAX_DOC_TAGS = 40
 
 
 class SyncFileResult(BaseModel):
@@ -122,6 +126,107 @@ def _extract_scope_labels(meta: dict[str, Any], default_scope: dict[str, str]) -
     return merged
 
 
+def _normalize_doc_tag(raw: Any) -> str | None:
+    if raw is None or isinstance(raw, (dict, list, bool)):
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    wiki = _WIKILINK_RE.match(text)
+    if wiki:
+        text = wiki.group(1).split("|", 1)[0].strip()
+    text = text.lstrip("#").strip().lower()
+    if not text or len(text) > 64:
+        return None
+    return text
+
+
+_SKIP_PATH_TAG_SEGMENTS = frozenset({"mcp", "docs", "notes", "readme", "index", "misc", "tmp"})
+
+
+def _extract_path_tags(rel_posix: str) -> list[str]:
+    """상대 디렉터리 경로 세그먼트에서 검색용 정규화 태그를 자동 추출한다(예: devices/macbook-m4/dev.md -> ['devices', 'macbook-m4'])."""
+    if not rel_posix:
+        return []
+    parts = Path(rel_posix).parts[:-1]  # 파일명 제외, 디렉터리 경로만 태그로 사용
+    out: list[str] = []
+    seen: set[str] = set()
+    for seg in parts:
+        cleaned = seg.strip().lower()
+        if not cleaned or cleaned.startswith(".") or len(cleaned) < 2:
+            continue
+        if cleaned in _SKIP_PATH_TAG_SEGMENTS or cleaned.isdigit() or _ISO_DATE_RE.fullmatch(cleaned):
+            continue
+        norm = _normalize_doc_tag(cleaned)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _extract_doc_tags(meta: dict[str, Any], rel_posix: str = "") -> list[str]:
+    """YAML frontmatter의 tags, stack, domain, topics, aliases, type, role과 디렉터리 경로 세그먼트를 정규화 태그 배열로 수집한다."""
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        norm = _normalize_doc_tag(val)
+        if norm and norm not in seen and len(collected) < MAX_DOC_TAGS:
+            seen.add(norm)
+            collected.append(norm)
+
+    for key in ("tags", "stack", "domain", "topics", "aliases"):
+        raw = meta.get(key)
+        if isinstance(raw, list):
+            for item in raw:
+                _add(item)
+        elif isinstance(raw, str):
+            for part in raw.split(","):
+                _add(part)
+
+    for key in ("type", "role", "scope"):
+        raw = meta.get(key)
+        if isinstance(raw, str):
+            _add(raw)
+
+    for path_tag in _extract_path_tags(rel_posix):
+        _add(path_tag)
+
+    return collected
+
+
+def _parse_date_value(raw: Any) -> date | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    if isinstance(raw, str):
+        m = _ISO_DATE_RE.search(raw.strip())
+        if m:
+            try:
+                return date.fromisoformat(m.group(1))
+            except ValueError:
+                return None
+    return None
+
+
+def _extract_effective_date(meta: dict[str, Any], rel_posix: str) -> date | None:
+    for key in ("effective_date", "date", "updated"):
+        parsed = _parse_date_value(meta.get(key))
+        if parsed is not None:
+            return parsed
+    # 파일명·경로에 포함된 YYYY-MM-DD (예: personal/journal/2026-12-15.md, health/bada-2026-12-06.md)
+    m = _ISO_DATE_RE.search(rel_posix)
+    if m:
+        try:
+            return date.fromisoformat(m.group(1))
+        except ValueError:
+            return None
+    return None
+
+
 def _compute_sync_sha(
     *,
     title: str,
@@ -129,12 +234,15 @@ def _compute_sync_sha(
     owner_id: str,
     allowed_roles: list[str],
     scope_labels: dict[str, str],
+    tags: list[str] | None = None,
+    effective_date: date | None = None,
+    valid_until: date | None = None,
     status: DocumentStatus,
     doc_version: str,
     body: str,
     embedding_model: str = "",
 ) -> str:
-    # 임베딩 모델(공간)이 바뀌면 내용이 같아도 다시 임베딩하도록 판정 해시에 포함한다.
+    # 임베딩 모델(공간)과 메타데이터(태그·날짜)가 바뀌면 재색인하도록 판정 해시에 포함한다.
     payload = json.dumps(
         {
             "embedding_model": embedding_model,
@@ -143,6 +251,9 @@ def _compute_sync_sha(
             "owner_id": owner_id,
             "allowed_roles": sorted(allowed_roles),
             "scope_labels": dict(sorted(scope_labels.items())),
+            "tags": list(tags or []),
+            "effective_date": effective_date.isoformat() if effective_date else None,
+            "valid_until": valid_until.isoformat() if valid_until else None,
             "status": status.value,
             "doc_version": doc_version,
             "body": body,
@@ -169,6 +280,8 @@ def sync_markdown_folder(
     dry_run: bool = False,
     recommend: bool = False,
     jev_classifier: KnowGateJevClassifier | None = None,
+    include_pdf: bool = False,
+    auto_path_tags: bool = True,
 ) -> FolderSyncReport:
     """로컬 폴더 / Obsidian Vault의 Markdown(.md) 문서를 KnowGate에 멱등 동기화한다.
 
@@ -187,11 +300,18 @@ def sync_markdown_folder(
     # 임베딩 공간 식별자(모델·taskType 포함). 바뀌면 내용이 같아도 재임베딩 대상이 된다.
     embedding_model_id = str(getattr(getattr(knowledge_service, "embedder", None), "model_id", "") or "")
 
+    all_ws_docs = knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
     existing_docs = [
         d
-        for d in knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
+        for d in all_ws_docs
         if d.source_type == "local_sync" and d.linked_repo == root_key and d.status == DocumentStatus.ACTIVE
     ]
+    active_mcp_memory_paths: set[str] = set()
+    for d in all_ws_docs:
+        if d.source_type == "mcp_memory" and d.status == DocumentStatus.ACTIVE and d.source_filename:
+            active_mcp_memory_paths.add(d.source_filename)
+            if d.source_filename.startswith("mcp/"):
+                active_mcp_memory_paths.add(f"mcp/{workspace_id}/{d.source_filename[len('mcp/'):]}")
     existing_by_path: dict[str, list[Any]] = {}
     for d in existing_docs:
         existing_by_path.setdefault(d.source_filename, []).append(d)
@@ -204,6 +324,7 @@ def sync_markdown_folder(
     )
     seen_active_paths: set[str] = set()
 
+    allowed_suffixes = MARKDOWN_SUFFIXES | ({".pdf"} if include_pdf else frozenset())
     candidates: list[Path] = []
     for path in sorted(root_path.rglob("*")):
         rel_parts = path.relative_to(root_path).parts
@@ -211,7 +332,7 @@ def sync_markdown_folder(
             continue
         if path.name.startswith("."):
             continue
-        if path.suffix.lower() not in MARKDOWN_SUFFIXES:
+        if path.suffix.lower() not in allowed_suffixes:
             continue
         if not path.is_file():
             continue
@@ -220,6 +341,17 @@ def sync_markdown_folder(
     for file_path in candidates:
         rel_path = file_path.relative_to(root_path)
         rel_posix = rel_path.as_posix()
+
+        if rel_posix in active_mcp_memory_paths:
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action="skipped_ignored",
+                    reason="Already indexed as active mcp_memory document",
+                )
+            )
+            continue
 
         try:
             resolved_file = file_path.resolve(strict=True)
@@ -240,7 +372,26 @@ def sync_markdown_folder(
             )
             continue
 
-        raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+        if file_path.suffix.lower() == ".pdf":
+            from knowgate.adapters.connectors.pdf_parser import DEFAULT_MAX_PDF_BYTES, extract_pdf_to_markdown
+
+            try:
+                if resolved_file.stat().st_size > DEFAULT_MAX_PDF_BYTES:
+                    raise ValueError(f"PDF payload exceeds limit ({DEFAULT_MAX_PDF_BYTES} bytes)")
+                parsed_pdf = extract_pdf_to_markdown(resolved_file.read_bytes())
+            except (ValueError, RuntimeError, OSError) as exc:
+                report.skipped += 1
+                report.files.append(
+                    SyncFileResult(
+                        path=rel_posix,
+                        action="skipped_ignored",
+                        reason=f"Invalid PDF: {exc}",
+                    )
+                )
+                continue
+            raw_text = parsed_pdf.markdown
+        else:
+            raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
         if _PRIVATE_KEY_RE.search(raw_text):
             report.skipped += 1
             report.files.append(
@@ -264,6 +415,20 @@ def sync_markdown_folder(
                 )
             )
             continue
+
+        # 공유 GitHub 저장소 write-through 파일(mcp/...)은 frontmatter workspace가 일치할 때만 색인
+        if rel_posix.startswith("mcp/"):
+            fm_ws = meta.get("workspace")
+            if isinstance(fm_ws, str) and fm_ws.strip() and fm_ws.strip() != workspace_id:
+                report.skipped += 1
+                report.files.append(
+                    SyncFileResult(
+                        path=rel_posix,
+                        action="skipped_ignored",
+                        reason=f"Belongs to workspace '{fm_ws.strip()}'",
+                    )
+                )
+                continue
 
         if meta.get("knowgate_ignore") is True or not body.strip():
             report.skipped += 1
@@ -305,6 +470,9 @@ def sync_markdown_folder(
             )
             continue
         doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
+        tags = _extract_doc_tags(meta, rel_posix if auto_path_tags else "")
+        effective_date = _extract_effective_date(meta, rel_posix)
+        valid_until = _parse_date_value(meta.get("valid_until"))
 
         status = DocumentStatus.ACTIVE
         if isinstance(meta.get("status"), str):
@@ -334,6 +502,9 @@ def sync_markdown_folder(
             owner_id=owner_id,
             allowed_roles=roles,
             scope_labels=scope_labels,
+            tags=tags,
+            effective_date=effective_date,
+            valid_until=valid_until,
             status=status,
             doc_version=doc_version,
             body=body,
@@ -373,8 +544,11 @@ def sync_markdown_folder(
                 owner_id=owner_id,
                 allowed_roles=roles,
                 scope_labels=scope_labels,
+                tags=tags,
                 status=status,
                 doc_version=doc_version,
+                effective_date=effective_date,
+                valid_until=valid_until,
                 workspace_id=workspace_id,
                 tenant_id=tenant_id,
                 source_type="local_sync",

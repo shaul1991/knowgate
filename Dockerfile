@@ -5,13 +5,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY pyproject.toml ./
+COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY seed ./seed
+COPY eval_suites/answer_targeting/01_wrong_target.jsonl eval_suites/answer_targeting/gate.json ./eval_suites/answer_targeting/
 
 # 코드는 root 소유(읽기 전용)로 두고, 실행은 권한 없는 사용자(uid 10001)로 한다.
+# 호스트 umask가 엄격(예: 077)해도 uid 10001이 /app/src·/app/seed를 읽을 수 있도록 a+rX 권한을 명시한다.
 RUN pip install --no-cache-dir -e . \
     && python -m compileall -q /app/src \
+    && chmod -R a+rX /app/src /app/seed /app/eval_suites \
     && useradd --system --uid 10001 --no-create-home --shell /usr/sbin/nologin knowgate
 
 USER 10001:10001
