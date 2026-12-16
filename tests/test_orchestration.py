@@ -478,3 +478,52 @@ def test_final_step_counted_only_for_last_attempt_group() -> None:
         assert sum(g["final_known"] for g in data["groups"]) == data["totals"]["final_known"] == 1
         assert sum(g["success"] for g in data["groups"]) == 1
         assert sum(g["runs"] for g in data["groups"]) == 2
+
+
+def test_hermes_source_api_collection_and_missing_metrics() -> None:
+    private, jwk = _make_rsa_keypair("agent")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda url: {"keys": [jwk]},
+    )
+    key = "kgu_" + secrets.token_urlsafe(32)
+    settings = _base_settings(
+        knowgate_status_page_enabled=True,
+        knowgate_orchestration_devices={"server": hashlib.sha256(key.encode()).hexdigest()},
+    )
+    client = TestClient(create_app(settings, status_verifier=verifier))
+    viewer = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(private, kid="agent", email="owner@example.com")}
+    writer = {"Authorization": "Bearer " + key}
+    rows = [
+        {**event().model_dump(mode="json"), "source": "hermes"},
+        {
+            **event(
+                2,
+                model="unknown",
+                input_tokens=None,
+                cached_tokens=None,
+                output_tokens=None,
+                cache_write_tokens=None,
+                reasoning_tokens=None,
+            ).model_dump(mode="json"),
+            "source": "hermes",
+        },
+    ]
+    for source in ("other", "agent/text"):
+        assert (
+            client.post(WRITE, headers=writer, json={"events": [{**rows[0], "source": source}]}).status_code
+            == 422
+        )
+    response = client.post(WRITE, headers=writer, json={"events": rows})
+    assert response.status_code == 200
+    assert response.json() == {"duplicates": 0, "inserted": 2}
+    records = collect(Path("."), Bindings.model_validate({"tasks": [{"task_key": "HUB-1", "records": rows}]}))
+    assert all(r.source == "hermes" for r in records)
+    assert client.post(WRITE, headers=writer, json={"events": rows}).json()["inserted"] == 0
+    summary = client.get(READ + "?group=source", headers=viewer).json()
+    (group,) = summary["groups"]
+    assert (group["label"], group["runs"], group["measured"], group["total_tokens"]) == ("hermes", 2, 1, 115)
+    assert group["cost_usd"] is None
+    assert {e["device"] for e in summary["events"]} == {"server"}
