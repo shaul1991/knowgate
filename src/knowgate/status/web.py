@@ -10,7 +10,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import AwareDatetime, BaseModel, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
@@ -50,6 +50,13 @@ class OperatingRuleCreateBody(BaseModel):
     rule_key: str | None = Field(default=None, max_length=64)
     tags: list[str] | str = Field(default_factory=list)
     match_mode: str = Field(default="any", max_length=16)
+
+
+class OperatingRuleRestoreBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    change_id: int = Field(strict=True, gt=0, le=2**63 - 1, description="변경 직전으로 되돌릴 이력 번호")
+    expected_updated_at: AwareDatetime | None = Field(description="현재 수정 시각. 최신 삭제의 복원에만 null 사용")
 
 
 class OperatingRulePatchBody(BaseModel):
@@ -333,6 +340,24 @@ def register_status_routes(
             )
             cursor = entries[limit - 1]["id"] if len(entries) > limit else None
             return JSONResponse(content={"changes": entries[:limit], "next_before": cursor}, headers=_SECURITY_HEADERS)
+
+        @app.post("/status/api/rules/{rule_id}/restore", responses={
+            404: {"description": "해당 규칙의 기록이 없음"},
+            409: {"description": "버전 충돌 또는 복원할 수 없는 기록"},
+        })
+        async def restore_status_rule(request: Request, rule_id: UUID, body: OperatingRuleRestoreBody) -> JSONResponse:
+            """선택한 변경 직전의 값을 새 버전으로 기록합니다."""
+            await run_in_threadpool(_authenticate, request)
+            try:
+                restored = await run_in_threadpool(
+                    rules_store.restore_rule, tenant_id=tenant_id, rule_id=rule_id,
+                    change_id=body.change_id, expected_updated_at=body.expected_updated_at,
+                )
+            except RuleConflict as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            if not restored:
+                raise HTTPException(status_code=404, detail="Rule history entry not found")
+            return JSONResponse(content={"rule": restored.to_dict()}, headers=_SECURITY_HEADERS)
 
         @app.post("/status/api/rules", status_code=201)
         async def create_status_rule(request: Request, body: OperatingRuleCreateBody) -> JSONResponse:

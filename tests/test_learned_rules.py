@@ -136,6 +136,11 @@ def test_learned_create_revise_and_protect_manual_edits(agent):
     rid = UUID(created["id"])
     last, first = store.history("personal", rule_id=rid)
     assert last["actor"]["agent"] == agent and last["before_rule"] == first["after_rule"]
+    restored = store.restore_rule(tenant_id="personal", rule_id=rid, change_id=last["id"],
+                                  expected_updated_at=datetime.fromisoformat(updated["updated_at"]))
+    assert restored.description == created["description"]
+    _call(client, {**_revise(args, restored.to_dict()), "description": "Check another period."}, error=True)
+    assert store.history("personal", rule_id=rid)[0]["actor"]["source"] == "manual"
     for flag in (False, True):
         manual = store.update_rule(tenant_id="personal", rule_id=rid, enabled=flag)
         _call(client, {**_revise(args, manual.to_dict()), "description": "Check a manual rule."}, error=True)

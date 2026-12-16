@@ -287,12 +287,33 @@
       padding: 3px 0; font-size: 12px; font-weight: 600;
     }
     .history-link:hover { text-decoration: underline; }
-    #rule-history {
+    #rule-history, #rule-restore {
       width: min(870px, 95vw); max-height: 88dvh; color: var(--text); background: var(--bg);
       border: 1px solid var(--border); padding: 0; border-radius: 16px;
       box-shadow: 0 20px 90px #0009; overscroll-behavior: contain; overflow-wrap: anywhere;
     }
-    #rule-history::backdrop { background: rgb(0 5 15 / 68%); }
+    #rule-history::backdrop, #rule-restore::backdrop { background: rgb(0 5 15 / 68%); }
+    #rule-restore { width: min(760px, 95vw); }
+    #rule-history button:focus-visible, #rule-restore button:focus-visible {
+      outline: 2px solid #93c5fd; outline-offset: 2px;
+    }
+    #rule-history button { scroll-margin-top: 110px; }
+    .history-heading button.restore-link {
+      margin-left: auto; padding: 6px 10px; font-size: 12px; color: #bfdbfe;
+      background: #192945; border-color: #3c577c; min-height: 30px;
+    }
+    .history-heading button.restore-link:hover { background: #243c60; border-color: #93c5fd; }
+    .restore-body { padding: 18px 20px; font-size: 13px; line-height: 1.65; }
+    .restore-body h3 { margin: 0 0 6px; font-size: 17px; }
+    #restore-name { font-size: 14px; font-weight: 600; }
+    #restore-warning:not(:empty) { margin-top: 12px; border-radius: 8px; padding: 8px 12px;
+      background: #372b20; color: #fde68a; }
+    #restore-state:not(:empty), #history-notice:not(:empty) { margin: 8px 0; color: #bfdbfe; }
+    #history-notice:not(:empty) { margin: 0 0 12px; font-size: 13px; }
+    #history-notice[data-tone="warning"], #restore-state[data-tone="warning"] { color: #fde68a; }
+    .restore-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 20px;
+      border-top: 1px solid var(--border); background: var(--panel); }
+    .restore-actions button { min-height: 38px; }
     .history-header { position: sticky; top: 0; padding: 16px 20px; background: var(--panel);
       border-bottom: 1px solid var(--border); flex-wrap: nowrap; }
     .history-header h3 { font-size: 16px; line-height: 1.4; margin: 0; }
@@ -300,6 +321,7 @@
     .history-entry { padding: 15px; margin-bottom: 12px; background: var(--panel);
       border: 1px solid var(--border); border-radius: 11px; font-size: 13px; }
     .history-heading { justify-content: flex-start; font-weight: 600; color: #cbd5e1; font-size: 12px; }
+    .history-number { color: var(--muted); font-variant-numeric: tabular-nums; }
     .history-entry h4 { margin: 8px 0 0; font-size: 14px; }
     .change-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-top: 10px; }
     .change-value { background: var(--panel-2); border-radius: 7px; padding: 10px 12px; line-height: 1.65; }
@@ -313,7 +335,8 @@
     .after mark { background: #116c58; }
     #history-more { width: 100%; margin-top: 6px; }
     @media (max-width: 620px) {
-      .history-body, .history-entry, .history-header { padding: 12px; }
+      .history-body, .history-entry, .history-header, .restore-body, .restore-actions { padding: 12px; }
+      #rule-history button { scroll-margin-top: 160px; }
       .change-grid { grid-template-columns: minmax(0,1fr); gap: 6px; }
       .history-header button { flex-shrink: 0; }
     }
@@ -844,9 +867,24 @@
             <button type="button" class="action-btn" id="history-close" autofocus>닫기</button>
           </div>
           <div class="history-body">
+            <div id="history-notice" role="status"></div>
             <div id="history-entries"></div>
             <div class="sub" id="history-message" role="status"></div>
             <button type="button" class="action-btn" id="history-more" hidden>이전 변경 더 보기</button>
+          </div>
+        </dialog>
+        <dialog id="rule-restore" aria-labelledby="restore-title" aria-describedby="restore-name restore-time">
+          <div class="restore-body">
+            <h3 id="restore-title" tabindex="-1"></h3>
+            <div id="restore-name"></div>
+            <div id="restore-time" class="sub"></div>
+            <div id="restore-state" role="status"></div>
+            <div id="restore-diff"></div>
+            <div id="restore-warning"></div>
+          </div>
+          <div class="restore-actions">
+            <button type="button" class="action-btn" id="restore-cancel" autofocus>취소</button>
+            <button type="button" class="action-btn primary" id="restore-submit" hidden>복원하기</button>
           </div>
         </dialog>
       </section>
@@ -1342,7 +1380,9 @@
     const historyEntries = document.getElementById("history-entries");
     const historyMessage = document.getElementById("history-message");
     const historyMore = document.getElementById("history-more");
+    const historyNotice = document.getElementById("history-notice");
     let historyRequest;
+    let historyRule = null;
 
     const ruleClock = new Intl.DateTimeFormat("sv-SE", {
       timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit",
@@ -1397,23 +1437,62 @@
       }
     }
 
-    function renderRuleChange(change, showTitle) {
+    function changedFields(before, after) {
+      return Object.keys(ruleFields).filter(key => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+    }
+
+    function addFieldComparison(parent, before, after, leftLabel, rightLabel) {
+      const fields = changedFields(before, after);
+      for (const key of fields) {
+        const grid = historyNode("div", "change-grid");
+        const left = historyNode("div", "change-value before");
+        const right = historyNode("div", "change-value after");
+        left.append(historyNode("strong", "", ruleFields[key] + " · " + leftLabel));
+        right.append(historyNode("strong", "", ruleFields[key] + " · " + rightLabel));
+        compareWords(left, right, fieldValue(key, before[key]), fieldValue(key, after[key]));
+        grid.append(left, right);
+        parent.append(grid);
+      }
+      return fields.length;
+    }
+
+    function renderRuleChange(change, showTitle, latest) {
       const { before_rule: before, after_rule: after, actor } = change;
       const rule = after || before;
       const entry = historyNode("article", "history-entry");
       const head = historyNode("div", "history-heading");
-      const [tone, label] = !before ? ["ok", "등록"] : !after ? ["fail", "삭제"] : ["configured", "수정"];
+      const [tone, label] = actor.restored_from ? ["ok", before ? "롤백" : "삭제 복원"]
+        : !before ? ["ok", "등록"] : !after ? ["fail", "삭제"] : ["configured", "수정"];
       const source = actor.agent || "관리 화면";
-      head.append(makePill(tone, label), ruleTime(change.occurred_at), "·",
+      head.append(makePill(tone, label), historyNode("span", "history-number", "#" + change.id),
+        ruleTime(change.occurred_at), "·",
         [source, actor.device, actor.task_key, actor.imported && "이전 기록 복원"].filter(Boolean).join(" · "));
+      const canRestore = before && latest.rule_id === change.rule_id && Number.isSafeInteger(change.id) && (after
+        ? latest.after_rule && changedFields(latest.after_rule, before).length
+        : latest.id === change.id);
+      if (canRestore) {
+        const button = historyNode("button", "action-btn restore-link",
+          after ? "이 변경 전으로 되돌리기" : "삭제 직전으로 복원");
+        button.type = "button";
+        button.setAttribute("aria-haspopup", "dialog");
+        button.setAttribute("aria-label", button.textContent + " · #" + change.id + " · " + rule.title + " · " +
+          ruleClock.format(new Date(change.occurred_at)) + " KST");
+        button.addEventListener("click", () => previewRestore(change));
+        head.append(button);
+      }
       entry.append(head);
+      if (actor.restored_from) {
+        const origin = historyNode("div", "sub");
+        origin.append(ruleTime(actor.restored_version_at), " 버전으로 복원 · 원본 변경 #" + actor.restored_from);
+        entry.append(origin);
+      }
       if (showTitle || (!before && rule.title !== historyDialog.dataset.ruleTitle)) {
         entry.append(historyNode("h4", "", rule.title));
       }
       if (actor.verification) entry.append(historyNode("div", "sub", "검증 근거 · " + actor.verification));
       if (!before || !after) {
         const box = historyNode("div", "change-value " + (after ? "after" : "before"));
-        box.append(historyNode("strong", "", after ? "등록 내용" : "삭제 직전 내용"),
+        box.append(historyNode("strong", "", !after ? "삭제 직전 내용" : actor.restored_from ? "복원 내용" : "등록 내용"),
           rule.description || "(설명 없음)");
         box.append(historyNode("div", "sub", [rule.category, rule.target, "P" + rule.priority,
           fieldValue("enabled", rule.enabled), fieldValue("tags", rule.tags),
@@ -1421,27 +1500,14 @@
         const grid = historyNode("div", "change-grid");
         grid.append(box);
         entry.append(grid);
-      } else {
-        const fields = Object.keys(ruleFields).filter(key => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
-        if (!fields.length) entry.append(historyNode("div", "sub", "내용 변경 없이 저장됨"));
-        for (const key of fields) {
-          const grid = historyNode("div", "change-grid");
-          const left = historyNode("div", "change-value before");
-          const right = historyNode("div", "change-value after");
-          left.append(historyNode("strong", "", ruleFields[key] + " · 변경 전"));
-          right.append(historyNode("strong", "", ruleFields[key] + " · 변경 후"));
-          compareWords(left, right, fieldValue(key, before[key]), fieldValue(key, after[key]));
-          grid.append(left, right);
-          entry.append(grid);
-        }
+      } else if (!addFieldComparison(entry, before, after, "변경 전", "변경 후")) {
+        entry.append(historyNode("div", "sub", "내용 변경 없이 저장됨"));
       }
       return entry;
     }
 
-    function openRuleHistory(rule) {
-      historyRequest?.abort();
-      historyRequest = new AbortController();
-      const { signal } = historyRequest;
+    function showHistoryContext(rule) {
+      historyRule = rule;
       historyDialog.dataset.ruleTitle = rule?.title || "";
       document.getElementById("history-title").textContent = rule ? rule.title + " · 변경 이력" : "전체 변경 이력";
       const context = document.getElementById("history-context");
@@ -1452,10 +1518,21 @@
       } else {
         context.textContent = "삭제된 규칙 포함 · 최근 변경순 · 이력 저장을 시작하기 전의 일부 변경은 표시되지 않습니다.";
       }
+    }
+
+    function openRuleHistory(rule, notice = "", tone = "") {
+      historyRequest?.abort();
+      historyRequest = new AbortController();
+      const { signal } = historyRequest;
+      historyNotice.textContent = notice;
+      historyNotice.dataset.tone = tone;
+      showHistoryContext(rule);
       historyEntries.replaceChildren();
       historyMore.hidden = true;
-      historyDialog.showModal();
+      if (!historyDialog.open) historyDialog.showModal();
+      else document.getElementById("history-close").focus();
       historyDialog.scrollTop = 0;
+      const latestByKey = new Map();
       let cursor = null;
       async function loadPage() {
         historyMore.disabled = true;
@@ -1468,7 +1545,16 @@
           if (!response.ok) throw new Error();
           const page = await response.json();
           if (signal.aborted) return;
-          historyEntries.append(...page.changes.map(c => renderRuleChange(c, !rule)));
+          if (rule && !cursor && page.changes[0]) {
+            const newest = page.changes[0];
+            if (newest.after_rule) showHistoryContext(newest.after_rule);
+            else document.getElementById("history-context").replaceChildren(ruleTime(newest.occurred_at, "삭제 "));
+          }
+          const entries = page.changes.map(change => {
+            if (!latestByKey.has(change.rule_key)) latestByKey.set(change.rule_key, change);
+            return renderRuleChange(change, !rule, latestByKey.get(change.rule_key));
+          });
+          historyEntries.append(...entries);
           cursor = page.next_before;
           historyMore.hidden = !cursor;
           historyMore.textContent = "이전 변경 더 보기";
@@ -1491,6 +1577,132 @@
       }
       historyMore.addEventListener("click", loadPage, { signal });
       loadPage();
+    }
+
+    const restoreDialog = document.getElementById("rule-restore");
+    const restoreSubmit = document.getElementById("restore-submit");
+    const restoreCancel = document.getElementById("restore-cancel");
+    const restoreState = document.getElementById("restore-state");
+    let restorePlan = null;
+
+    function restoreUnavailable(message) {
+      restoreState.dataset.tone = "warning";
+      restoreState.textContent = message;
+      restoreCancel.textContent = "닫기";
+    }
+
+    async function previewRestore(change) {
+      if (restoreDialog.open) return;
+      const prior = change.before_rule;
+      const deleted = change.operation === "deleted";
+      const diff = document.getElementById("restore-diff");
+      const warning = document.getElementById("restore-warning");
+      const title = document.getElementById("restore-title");
+      const plan = { change, ready: false, pending: false };
+      restorePlan = plan;
+      title.textContent = deleted ? "삭제된 규칙을 복원할까요?" : "이 버전으로 되돌릴까요?";
+      document.getElementById("restore-name").textContent = prior.title;
+      document.getElementById("restore-time").replaceChildren(
+        ruleTime(prior.updated_at, "복원할 버전 "), " · 변경 #" + change.id + " 직전");
+      restoreState.textContent = "현재 규칙과 비교하는 중…";
+      restoreState.dataset.tone = "";
+      diff.replaceChildren();
+      warning.textContent = "";
+      restoreSubmit.hidden = true;
+      restoreCancel.textContent = "취소";
+      restoreDialog.showModal();
+      title.focus();
+      try {
+        // A tag simulation excludes nonmatching and disabled rules. Never infer deletion from it.
+        const res = await fetch("/status/api/rules", {
+          credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(12000)
+        });
+        if (!res.ok) throw new Error();
+        const { rules } = await res.json();
+        if (restorePlan !== plan || !restoreDialog.open) return;
+        const current = rules.find(r => r.id === change.rule_id);
+        if (deleted ? rules.some(r => r.id === change.rule_id || r.rule_key === change.rule_key)
+                    : !current || current.rule_key !== change.rule_key) {
+          restoreUnavailable("규칙이 변경되었거나 같은 키가 사용 중입니다. 최신 이력을 확인해 주세요.");
+          return;
+        }
+        if (deleted) {
+          const card = historyNode("div", "change-value after");
+          card.append(historyNode("strong", "", "삭제 직전 내용"), prior.description || "(설명 없음)");
+          for (const key of ["category", "target", "tags", "match_mode", "priority"]) {
+            card.append(historyNode("div", "sub", ruleFields[key] + " · " + fieldValue(key, prior[key])));
+          }
+          diff.append(card);
+        } else if (!addFieldComparison(diff, current, prior, "현재", "복원 후")) {
+          restoreUnavailable("선택한 버전이 현재 규칙과 같습니다. 변경할 내용이 없습니다.");
+          return;
+        }
+        const state = deleted ? "삭제됨" : fieldValue("enabled", current.enabled);
+        restoreState.textContent = "활성 상태 " + state + " → " + fieldValue("enabled", prior.enabled);
+        if (current) restoreState.append(" · ", ruleTime(current.updated_at, "현재 버전 "));
+        const notes = ["기존 이력은 유지되고 복원도 새 이력으로 남습니다."];
+        if (prior.rule_key === "workflow-ai-rule-maintenance") {
+          notes.unshift("모든 기기의 AI 지침 관리 기준에 적용됩니다.");
+        } else if (current?.enforcement === "runtime" || deleted) {
+          notes.unshift(deleted ? "서버 동작에 연결된 규칙이면 삭제 전의 설정도 다시 적용됩니다."
+                               : "이 규칙은 서버 동작에 직접 연결되어 있습니다.");
+        }
+        if (prior.rule_key.startsWith("learned-")) {
+          notes.push("직접 복원한 지침은 AI가 자동으로 수정하지 않습니다.");
+        }
+        if (document.getElementById("rule-edit-id").value === prior.id) {
+          notes.push("편집 중인 초안은 유지됩니다. 복원 후에는 최신 규칙을 다시 열어 수정하세요.");
+        }
+        warning.textContent = notes.join(" ");
+        plan.version = current?.updated_at ?? null;
+        plan.ready = true;
+        restoreSubmit.textContent = deleted ? "규칙 복원" : "이 버전으로 복원";
+        restoreSubmit.hidden = false;
+      } catch {
+        if (restorePlan === plan && restoreDialog.open) {
+          restoreUnavailable("현재 규칙을 확인하지 못했습니다. 창을 닫고 다시 시도해 주세요.");
+        }
+      }
+    }
+
+    async function submitRestore() {
+      const plan = restorePlan;
+      if (!restoreDialog.open || !plan?.ready || plan.pending) return;
+      plan.pending = true;
+      restoreSubmit.disabled = restoreCancel.disabled = true;
+      restoreSubmit.textContent = "복원 중…";
+      let notice = "복원 결과를 확인하지 못했습니다. 다시 시도하기 전에 최신 이력을 확인해 주세요.";
+      let tone = "warning";
+      let scope = historyRule;
+      try {
+        const url = "/status/api/rules/" + encodeURIComponent(plan.change.rule_id) + "/restore";
+        const res = await fetch(url, {
+          method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ change_id: plan.change.id, expected_updated_at: plan.version }),
+          signal: AbortSignal.timeout(15000)
+        });
+        if (res.status === 409 || res.status === 404) {
+          notice = "복원하지 않았습니다. 규칙이 바뀌었거나 복원할 수 없는 버전입니다. 최신 이력을 확인해 주세요.";
+        } else if (res.status === 401 || res.status === 403) {
+          notice = "복원 권한을 확인하지 못했습니다. 로그인 상태를 확인해 주세요.";
+        } else if (res.ok) {
+          const { rule } = await res.json();
+          if (rule.id !== plan.change.rule_id || changedFields(rule, plan.change.before_rule).length) {
+            throw new Error();
+          }
+          if (scope) scope = rule;
+          notice = "‘" + rule.title + "’ 규칙을 복원했습니다. 기존 이력은 그대로 남아 있습니다.";
+          tone = "ok";
+        }
+      } catch {
+        // An interrupted response may have committed. Refresh both views without replaying the write.
+      } finally {
+        restorePlan = null;
+        restoreSubmit.disabled = restoreCancel.disabled = false;
+        restoreDialog.close();
+        openRuleHistory(scope, notice, tone);
+        loadRules();
+      }
     }
 
     function renderRules() {
@@ -1595,6 +1807,7 @@
         const historyLink = document.createElement("button");
         historyLink.type = "button";
         historyLink.className = "history-link";
+        historyLink.dataset.ruleId = rule.id;
         historyLink.textContent = "변경 이력 보기";
         historyLink.setAttribute("aria-label", rule.title + " 변경 이력 보기");
         historyLink.setAttribute("aria-haspopup", "dialog");
@@ -1651,7 +1864,9 @@
       }
     }
 
+    let rulesRequest = 0;
     async function loadRules() {
+      const request = ++rulesRequest;
       const fb = document.getElementById("rules-feedback");
       try {
         const url = simTagsQuery
@@ -1660,6 +1875,7 @@
         const res = await fetch(url, { credentials: "same-origin" });
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
+        if (request !== rulesRequest) return;
         currentRules = data.rules || [];
         availableRuleTags = data.available_tags || [];
         simAppliedTags = data.applied_tags || [];
@@ -1668,6 +1884,7 @@
         }
         renderRules();
       } catch (err) {
+        if (request !== rulesRequest) return;
         fb.textContent = "규칙 조회 실패: " + (err && err.message ? err.message : String(err));
       }
     }
@@ -1718,7 +1935,20 @@
     function initRulesUi() {
       document.getElementById("history-all").addEventListener("click", () => openRuleHistory(null));
       document.getElementById("history-close").addEventListener("click", () => historyDialog.close());
-      historyDialog.addEventListener("close", () => { historyRequest?.abort(); });
+      historyDialog.addEventListener("close", () => {
+        if (historyDialog.open) return;
+        historyRequest?.abort();
+        const opener = historyRule && document.querySelector('.history-link[data-rule-id="' + historyRule.id + '"]');
+        (opener || document.getElementById("history-all")).focus();
+      });
+      restoreCancel.addEventListener("click", () => restoreDialog.close());
+      restoreDialog.addEventListener("cancel", event => {
+        if (restorePlan?.pending) event.preventDefault();
+      });
+      restoreDialog.addEventListener("close", () => {
+        if (!restoreDialog.open) restorePlan = null;
+      });
+      restoreSubmit.addEventListener("click", submitRestore);
       const form = document.getElementById("rule-form");
       const fb = document.getElementById("rules-feedback");
       document.getElementById("rule-cancel-btn").addEventListener("click", () => {

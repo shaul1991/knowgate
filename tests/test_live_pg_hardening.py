@@ -1178,6 +1178,91 @@ def test_incident_api_roles_have_no_access(live: LiveEnv) -> None:
                                   "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS allowed", (role,)).fetchone()["allowed"]
 
 
+@pytest.fixture(scope="module")
+def rule_history_schema(live: LiveEnv) -> None:
+    # The base fixture only installs 001 and 002 when selecting just the rule tests.
+    with _admin(live.supa_db) as admin:
+        if not admin.execute("SELECT to_regclass('public.operating_rule_history') AS t").fetchone()["t"]:
+            admin.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+            _apply_all_twice(admin)
+
+
+@pytest.mark.usefixtures("rule_history_schema")
+def test_rule_restore_transactions(live: LiveEnv) -> None:
+    from dataclasses import replace
+
+    from knowgate.status.learned import RuleConflict
+    from knowgate.status.rules import PostgresOperatingRulesStore
+
+    tenant = "rollback"
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4) as repo:
+        store = PostgresOperatingRulesStore(repo, flag_cache_ttl=600)
+        first = store.create_rule(tenant_id=tenant, rule_key="ops-archive-purge", title="First", enabled=False)
+        ref = dict(tenant_id=tenant, rule_id=first.id)
+        edit = store.update_rule(**ref, title="Second", enabled=True, priority=42, match_mode="all",
+                                 target="sync", category="ops", description="Details", tags=["a", "b"])
+        assert edit and store.is_rule_enabled(tenant, first.rule_key)
+        history = store.history(tenant)
+        change_id = history[0]["id"]
+        args = dict(change_id=change_id, expected_updated_at=edit.updated_at)
+        assert store.restore_rule(tenant_id="other", rule_id=first.id, **args) is None
+        assert store.restore_rule(tenant_id=tenant, rule_id=uuid4(), **args) is None
+        with pytest.raises(RuleConflict):
+            store.restore_rule(**ref, change_id=change_id, expected_updated_at=first.updated_at)
+
+        # Deliberately fail the history insert in this disposable DB. Neither change may commit.
+        with _admin(live.supa_db) as admin:
+            admin.execute("ALTER TABLE operating_rule_history ADD CONSTRAINT reject_restore "
+                          "CHECK (NOT (actor ? 'restored_from')) NOT VALID")
+            try:
+                with pytest.raises(psycopg.errors.CheckViolation):
+                    store.restore_rule(**ref, **args)
+            finally:
+                admin.execute("ALTER TABLE operating_rule_history DROP CONSTRAINT reject_restore")
+            admin.execute("ALTER TABLE operating_rules DISABLE TRIGGER operating_rule_audit")
+            try:
+                with pytest.raises(RuleConflict):
+                    store.restore_rule(**ref, **args)
+            finally:
+                admin.execute("ALTER TABLE operating_rules ENABLE TRIGGER operating_rule_audit")
+        assert store.list_rules(tenant) == [edit] and store.history(tenant) == history
+
+        def attempt(params):
+            try:
+                return store.restore_rule(**ref, **params)
+            except RuleConflict:
+                return None
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            restored, = filter(None, pool.map(attempt, [args] * 4))
+        assert restored == replace(first, updated_at=restored.updated_at)
+        assert not store.is_rule_enabled(tenant, first.rule_key)
+        event, *earlier = store.history(tenant)
+        assert earlier == history and event["before_rule"] == history[0]["after_rule"]
+        assert event["actor"]["source"] == "manual" and event["actor"]["restored_from"] == change_id
+        assert store.delete_rule(**ref)
+        assert store.is_rule_enabled(tenant, first.rule_key, default=True)
+        deletion = store.history(tenant)[0]
+        assert deletion["actor"] == {"source": "manual"}
+        request = dict(change_id=deletion["id"], expected_updated_at=None)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            recovered, = filter(None, pool.map(attempt, [request] * 4))
+        assert recovered == replace(first, updated_at=recovered.updated_at)
+        assert not store.is_rule_enabled(tenant, first.rule_key)
+        assert len(store.history(tenant)) == 5
+        assert store.delete_rule(**ref)
+        latest = store.history(tenant)[0]
+        assert attempt(request) is None
+        other = store.create_rule(tenant_id=tenant, rule_key=first.rule_key, title="Reused")
+        assert attempt(dict(change_id=latest["id"], expected_updated_at=None)) is None
+        assert store.list_rules(tenant) == [other]
+        assert store.delete_rule(tenant_id=tenant, rule_id=other.id)
+        before = store.history(tenant)
+        assert attempt(dict(change_id=latest["id"], expected_updated_at=None)) is None
+        assert store.list_rules(tenant) == [] and store.history(tenant) == before
+
+
+@pytest.mark.usefixtures("rule_history_schema")
 def test_rule_history_atomicity_and_writer_isolation(live: LiveEnv) -> None:
     from knowgate.status.learned import POLICY_KEY, LearnedRuleInput, RuleConflict
     from knowgate.status.rules import PostgresOperatingRulesStore

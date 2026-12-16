@@ -827,6 +827,33 @@ def test_status_operating_rules_crud_and_security() -> None:
     assert created["after_rule"] == edited["before_rule"]
     assert all(key not in created["after_rule"] for key in ("tenant_id", "email"))
 
+    restore = f"/status/api/rules/{rid}/restore"
+    undo_delete = {"change_id": deleted["id"], "expected_updated_at": None}
+    assert client.post(restore, json=undo_delete).status_code == 401
+    for invalid in (
+        {"change_id": deleted["id"]}, {**undo_delete, "enabled": True},
+        {**undo_delete, "change_id": True}, {**undo_delete, "change_id": -1},
+        {**undo_delete, "change_id": 2**63}, {**undo_delete, "expected_updated_at": "2025-01-01T10:00:00"},
+    ):
+        assert client.post(restore, headers=hdrs, json=invalid).status_code == 422
+    assert client.post(restore, headers=hdrs, json={**undo_delete, "change_id": 2**62}).status_code == 404
+    recovered = client.post(restore, headers=hdrs, json=undo_delete)
+    assert recovered.status_code == 200 and "no-store" in recovered.headers["cache-control"]
+    current = recovered.json()["rule"]
+    assert current == {**r2.json()["rule"], "updated_at": current["updated_at"]}
+    assert client.post(restore, headers=hdrs, json=undo_delete).status_code == 409
+    undo_edit = {"change_id": edited["id"], "expected_updated_at": current["updated_at"]}
+    assert client.post(restore, headers=hdrs, json={**undo_edit, "expected_updated_at": None}).status_code == 409
+    previous = client.post(restore, headers=hdrs, json=undo_edit)
+    assert previous.status_code == 200
+    assert previous.json()["rule"]["enabled"] is True
+    assert client.post(restore, headers=hdrs, json=undo_edit).status_code == 409
+    events = client.get(history, headers=hdrs).json()["changes"]
+    assert len(events) == 5
+    assert events[0]["actor"]["restored_from"] == edited["id"]
+    assert events[1]["actor"]["restored_from"] == deleted["id"]
+    assert events[2:] == [deleted, edited, created]
+
 
 def test_mcp_initialize_client_info_propagates_to_tools_call() -> None:
     app = create_app(_base_settings(knowgate_status_page_enabled=False))
