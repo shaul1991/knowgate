@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from knowgate.adapters.ai.jev_client import _contains_secret
+from knowgate.adapters.ai.failure import REASONS, classify
 from knowgate.adapters.ai.reranker import GeminiRerankerAdapter
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.config import Settings
@@ -34,7 +34,6 @@ from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
 
-_SECRET_URL_RE = re.compile(r"(key|token|password|secret)=[^&\s]+", re.IGNORECASE)
 _COMMIT_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _SEMVER_RE = re.compile(r"^v?(\d+(?:\.\d+){1,3})")
 
@@ -50,11 +49,8 @@ def _semver_key(raw: str) -> tuple[int, ...] | None:
 
 
 def _safe_error(exc: Exception) -> str:
-    msg = f"{type(exc).__name__}: {exc}"
-    msg = _SECRET_URL_RE.sub(r"\1=***", msg)
-    if _contains_secret(msg):
-        return f"{type(exc).__name__}: (redacted)"
-    return " ".join(msg.split())[:240]
+    reason, code = classify(exc)
+    return (f"HTTP {code} · " if code else "") + REASONS[reason]
 
 
 def _read_deployed_commit(cfg: Settings) -> str:

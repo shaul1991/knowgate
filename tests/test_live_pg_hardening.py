@@ -81,6 +81,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "018_operating_rules_tags.sql",
         "019_llm_token_usage.sql",
         "020_orchestration_usage.sql",
+        "021_provider_incidents.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1142,3 +1143,35 @@ def test_minimal_pg_retention_opaque_replay_and_rls(live: LiveEnv) -> None:
         assert store.summary("red", "30d", None, "device")["minimal"]["runs"] == 1
     finally:
         repo.close()
+
+
+def test_provider_incident_isolation(live: LiveEnv) -> None:
+    from knowgate.adapters.ai.usage import ModelCall
+    from knowgate.status.incidents import Incidents
+
+    repo = PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1)
+    cfg = Settings(_env_file=None, knowgate_default_tenant="alpha")
+    try:
+        monitor = Incidents(cfg, repo)
+        failure = ModelCall("gemini", "demo", "embed", failed=True, reason="monthly_cap", http_status=429)
+        monitor.observe("alpha", failure)
+        monitor.observe("alpha", failure)
+        assert Incidents(cfg, repo).snapshot()["items"][0]["failures"] == 2
+        with repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'beta', true)")
+            assert not conn.execute("SELECT * FROM public.provider_incidents").fetchall()
+            assert conn.execute("UPDATE public.provider_incidents SET failures=9").rowcount == 0
+        monitor.observe("alpha", ModelCall("gemini", "demo", "embed"))
+        assert Incidents(cfg, repo).snapshot()["items"][0]["recovered_at"]
+    finally:
+        repo.close()
+
+
+def test_incident_api_roles_have_no_access(live: LiveEnv) -> None:
+    with _admin(live.supa_db) as db:
+        flags = db.execute("SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                           "WHERE oid='public.provider_incidents'::regclass").fetchone()
+        assert flags and all(flags.values())
+        for role in API_ROLES:
+            assert not db.execute("SELECT has_table_privilege(%s, 'public.provider_incidents', "
+                                  "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS allowed", (role,)).fetchone()["allowed"]

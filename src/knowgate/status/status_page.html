@@ -454,6 +454,16 @@
     </div>
 
     <div id="panel-overview" class="tab-panel" role="tabpanel" aria-labelledby="tab-overview">
+      <section id="incident-section" hidden>
+        <h2>Gemini 장애 및 복구</h2>
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title" id="incident-summary"></div>
+            <div class="meta" id="incident-channels"></div>
+          </div>
+          <div id="incident-list"></div>
+        </div>
+      </section>
       <section>
         <h2>AI Pipeline Components</h2>
         <div class="grid" id="ai-grid"></div>
@@ -905,6 +915,32 @@
       return String(iso).replace("T", " ").replace(/\.\d+\+00:00$/, "Z").replace("+00:00", "Z");
     }
 
+    function renderIncidents(state) {
+      document.getElementById("incident-section").hidden = !state;
+      if (!state) return;
+      const rows = state.items || [];
+      const active = rows.filter(item => item.status === "fail").length;
+      document.getElementById("incident-summary").textContent = state.unavailable
+        ? "장애 기록 조회 실패" : active ? "미복구 " + active + "건"
+        : rows.length ? "모두 복구됨" : "기록된 장애 없음";
+      document.getElementById("incident-channels").textContent = state.unavailable ? ""
+        : "알림 설정  ·  Sentry " + (state.sentry ? "ON" : "OFF") +
+          "  ·  Discord " + (state.discord ? "ON" : "OFF");
+      const list = document.getElementById("incident-list");
+      list.replaceChildren();
+      for (const row of rows) {
+        const block = document.createElement("div");
+        block.className = "meta";
+        block.append(makePill(row.status, row.recovered_at ? "복구" : "장애"),
+          "  " + row.name + (row.http_status ? " · HTTP " + row.http_status : "") +
+          " · " + row.failures + "회", document.createElement("br"), row.detail,
+          document.createElement("br"), "시작 " + shortTs(row.started_at) +
+          " · 마지막 실패 " + shortTs(row.last_failed_at) +
+          (row.recovered_at ? " · 복구 " + shortTs(row.recovered_at) : ""));
+        list.appendChild(block);
+      }
+    }
+
     async function loadStatus(live) {
       const btnP = document.getElementById("btn-passive");
       const btnL = document.getElementById("btn-live");
@@ -941,6 +977,7 @@
           " · jev=" + (rt.jev_profile || "-") +
           " · rerank=" + (rt.rerank_provider || "-");
 
+        renderIncidents(data.incidents);
         renderCards("ai-grid", data.ai_components || []);
         renderCards("int-grid", data.integrations || []);
 

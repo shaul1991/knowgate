@@ -1,6 +1,7 @@
 """테넌트별 모델 사용량. 미제공 수치와 실제 0을 구분한다."""
 from __future__ import annotations
 
+import logging
 import threading
 from collections import deque
 from contextvars import ContextVar
@@ -11,6 +12,7 @@ from knowgate.adapters.ai.usage import ModelCall
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.config import Settings
 from knowgate.status.activity import sanitize_summary
+from knowgate.status.incidents import Incidents
 
 WINDOWS = {"24h": 24, "7d": 168, "30d": 720}
 _METRICS = ("input_tokens", "output_tokens", "total_tokens", "cost_usd")
@@ -37,9 +39,15 @@ class UsageStore:
         self._lock = threading.Lock()
         self._events: deque[tuple[datetime, str, dict[str, Any]]] = deque(maxlen=10000)
         self._writes = 0
+        self.incidents = Incidents(cfg, self._pg) if cfg.knowgate_incidents_enabled and cfg.knowgate_status_page_enabled else None
 
     def record(self, call: ModelCall) -> None:
         tenant = self.tenant.get()
+        if self.incidents:
+            try:
+                self.incidents.observe(tenant, call)
+            except Exception:
+                logging.getLogger(__name__).warning("Provider incident recording failed")
         rates = self._rates.get(f"{call.provider}/{call.model}")
         cost = call.estimate(rates)
         row = {

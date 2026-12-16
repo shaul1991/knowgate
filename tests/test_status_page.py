@@ -1060,3 +1060,26 @@ def test_status_usage_auth_and_request_tenant(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(app.state.usage_store, "summary", unavailable)
     res = client.get(path, headers=headers)
     assert res.status_code == 503 and "private" not in res.text
+
+
+def test_recorded_incidents_degrade_passive_status_until_recovery() -> None:
+    from knowgate.adapters.ai.usage import ModelCall
+
+    private, jwk = _make_rsa_keypair("incident")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com", aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}), jwks_fetcher=lambda url: {"keys": [jwk]},
+    )
+    cfg = _base_settings(knowgate_status_page_enabled=True, knowgate_incidents_enabled=True)
+    app = create_app(cfg, status_verifier=verifier)
+    client = TestClient(app)
+    headers = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(private, kid="incident", email="owner@example.com")}
+    assert client.get("/status/api").status_code == 401
+    app.state.usage_store.record(ModelCall("gemini", "demo", "embed", failed=True, reason="monthly_cap", http_status=429))
+    data = client.get("/status/api", headers=headers).json()
+    assert data["overall"] == "degraded"
+    assert "월 지출 한도" in data["incidents"]["items"][0]["detail"]
+    app.state.usage_store.record(ModelCall("gemini", "demo", "embed"))
+    data = client.get("/status/api", headers=headers).json()
+    assert data["overall"] == "ok"
+    assert data["incidents"]["items"][0]["recovered_at"]
