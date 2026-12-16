@@ -808,6 +808,8 @@ python -m pytest -q -rs tests/test_live_pg_feedback.py
 
 실제 결정적 어댑터로 별도 suite를 실행한 구현 시점 결과는 **1/3 통과, exit 1**입니다. `target-002`와 `target-003`에서 금지된 캠페인 인용을 검출했습니다. 실패 기대값을 완화하지 않았으며 이 suite는 남은 검색/생성 품질 문제를 드러내는 재현 자료입니다. 기존 `eng_ops` suite의 게이트와 독립입니다.
 
+PostgreSQL과 실제 모델을 사용하는 [대상 식별 평가](docs/eval/answer-targeting-live.md)는 같은 문항을 REST와 MCP로 각각 실행합니다. 검색 후보, 리랭크 순서, 생성 여부와 인용을 비교할 수 있습니다. 폐기용 DB가 필요하며 모델 사용료가 발생할 수 있습니다.
+
 ### 로컬 평가 화면 (`review_web`)
 
 관찰 결과를 포함한 비공개 JSONL을 준비하면 브라우저에서 사례별 기대 기준과 실제 결과를 비교하고 판정을 저장할 수 있습니다. 별도 DB를 지정하지 않으면 `~/.local/state/knowgate/evaluation/reviews.sqlite3`에 저장되며, 서버는 루프백 주소에만 바인딩합니다.

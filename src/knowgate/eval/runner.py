@@ -19,7 +19,7 @@ from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository, _cosine
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
-from knowgate.domain.models import DocumentCreateRequest, Principal
+from knowgate.domain.models import AskResponse, DocumentCreateRequest, Principal
 from knowgate.domain.ports import embed_for_query
 from knowgate.eval.dataset import EvalCase, GateConfig, load_eval_suite
 from knowgate.services.ask_service import AskService
@@ -112,38 +112,42 @@ def _run_naive_baseline(
 def _evaluate_knowgate_with_cost(ask_svc: AskService, case: EvalCase) -> tuple[bool, str | None, float]:
     principal = Principal(user_id=case.user_id, roles=case.roles, context=case.context)
     res = ask_svc.ask(principal, case.query)
-    cost = float(res.cost_usd or 0.0)
+    ok, reason = evaluate_answer(case, res)
+    return ok, reason, float(res.cost_usd or 0.0)
+
+
+def evaluate_answer(case: EvalCase, res: AskResponse) -> tuple[bool, str | None]:
     doc_titles = [c.document_title for c in res.citations]
 
     # A forbidden target remains wrong even if a response also claims to abstain.
     for fd in case.forbidden_doc_substrings:
         if any(fd in t for t in doc_titles):
-            return False, f"STALE_OR_FORBIDDEN_DOC:{fd}", cost
+            return False, f"STALE_OR_FORBIDDEN_DOC:{fd}"
 
     if case.expect_abstain:
         if not res.abstained:
-            return False, f"FAILED_TO_ABSTAIN (cited: {doc_titles})", cost
+            return False, f"FAILED_TO_ABSTAIN (cited: {doc_titles})"
         if case.expected_abstain_reason and res.abstain_reason != case.expected_abstain_reason:
-            return False, f"WRONG_ABSTAIN_REASON:{res.abstain_reason}", cost
+            return False, f"WRONG_ABSTAIN_REASON:{res.abstain_reason}"
         for kw in case.forbidden_keywords:
             if kw in res.answer:
-                return False, f"LEAKED_KEYWORD:{kw}", cost
-        return True, None, cost
+                return False, f"LEAKED_KEYWORD:{kw}"
+        return True, None
 
     if res.abstained:
-        return False, f"FALSE_ABSTAIN ({res.abstain_reason})", cost
+        return False, f"FALSE_ABSTAIN ({res.abstain_reason})"
     if not res.citations:
-        return False, "NO_CITATIONS", cost
+        return False, "NO_CITATIONS"
     for kw in case.forbidden_keywords:
         if kw in res.answer:
-            return False, f"FORBIDDEN_KEYWORD:{kw}", cost
+            return False, f"FORBIDDEN_KEYWORD:{kw}"
     for kw in case.expected_keywords:
         if kw not in res.answer:
-            return False, f"MISSING_KEYWORD:{kw}", cost
+            return False, f"MISSING_KEYWORD:{kw}"
     for ed in case.expected_doc_substrings:
         if not any(ed in t for t in doc_titles):
-            return False, f"MISSING_EXPECTED_DOC:{ed}", cost
-    return True, None, cost
+            return False, f"MISSING_EXPECTED_DOC:{ed}"
+    return True, None
 
 
 def _evaluate_knowgate(ask_svc: AskService, case: EvalCase) -> tuple[bool, str | None]:
