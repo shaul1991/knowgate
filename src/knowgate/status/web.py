@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, TypeAdapter
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
 from knowgate.status.orchestration import (
+    CACHE_MODES,
     DIMENSIONS,
     DuplicateConflict,
     OrchestrationStore,
@@ -230,18 +231,26 @@ def register_status_routes(
             group: str = "task_key",
             task: str | None = None,
             offset: str = "0",
+            cache: str | None = None,
         ) -> JSONResponse:
-            """기본 테넌트의 기간별 집계와 최근 실행을 조회한다."""
+            """기간별 실행을 조회한다. cache를 지정하면 원본과 함께 selected에 토큰과 환산 비용을 제공한다.
+
+            all은 캐시 포함, exclude_read는 읽기 제외, exclude는 읽기와 쓰기 제외다.
+            """
             await run_in_threadpool(_authenticate, request)
             if (
                 window not in WINDOWS
                 or group not in DIMENSIONS
+                or (cache is not None and cache not in CACHE_MODES)
+                or len(request.query_params.getlist("cache")) > 1
                 or not re.fullmatch(r"[0-9]{1,5}", offset)
                 or (task is not None and not re.fullmatch(r"HUB-[1-9][0-9]{0,11}", task))
             ):
                 raise HTTPException(400, "Invalid usage filter")
             try:
-                data = await run_in_threadpool(run_store.summary, tenant_id, window, task, group, int(offset))
+                data = await run_in_threadpool(
+                    run_store.summary, tenant_id, window, task, group, int(offset), cache
+                )
             except UsageLimit:
                 raise HTTPException(413, "Narrow the window or select a task") from None
             except Exception:  # noqa: BLE001 - 상세 정보 노출 방지

@@ -20,7 +20,7 @@ from test_status_page import (
     create_app,
 )
 
-from knowgate.domain.run_usage import RunUsage
+from knowgate.domain.run_usage import MinimalUsage, RunUsage
 from knowgate.status.orchestration import (
     DIMENSIONS,
     DuplicateConflict,
@@ -82,6 +82,9 @@ def test_auth_isolation_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     assert client.post(WRITE, headers=viewer).status_code == 401
     assert client.post(WRITE, headers={"Authorization": "Bearer tok"}, content=b"!").status_code == 401
     assert client.get(READ, headers=writer).status_code == 401
+    assert client.get(READ + "?cache=invalid", headers=writer).status_code == 401
+    for query in ("cache=", "cache=unknown", "cache=exclude&cache=all"):
+        assert client.get(READ + "?" + query, headers=viewer).status_code == 400
     assert client.post("/mcp", headers=writer, json={}).status_code == 401
     assert client.get("/api/v1/documents", headers=writer).status_code == 401
     assert client.post(WRITE, headers=writer, content="{}").status_code == 415
@@ -123,6 +126,16 @@ def test_auth_isolation_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     res = client.get(READ + "?group=device&task=HUB-1", headers=viewer)
     assert "no-store" in res.headers["Cache-Control"]
     assert digest not in res.text and key not in res.text and res.json()["groups"][0]["label"] == "desktop"
+    assert "selected" not in res.json()["totals"] and "cache" not in res.json()
+    for cache, total in (("all", 115), ("exclude_read", 65), ("exclude", 45)):
+        out = client.get(READ + "?group=device&task=HUB-1&cache=" + cache, headers=viewer)
+        data = out.json()
+        assert out.status_code == 200 and data["cache"] == cache
+        assert data["events"][0]["selected"]["total_tokens"] == total
+        assert data["totals"]["selected"]["priced"] == 0
+        assert data["groups"][0]["selected"]["cost_usd"] is None
+        assert data["totals"]["total_tokens"] == 115 and "no-store" in out.headers["Cache-Control"]
+        assert key not in out.text and digest not in out.text
     assert app.state.orchestration_store.summary("other", "30d", None, "device")["events"] == []
     assert client.get("/status/api/usage", headers=viewer).json()["models"] == []
     assert 'data-orchestration="on"' in client.get("/status", headers=viewer).text
@@ -137,6 +150,100 @@ def test_auth_isolation_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
         client.post(WRITE, headers=writer, json={"events": [fields]}),
     ):
         assert response.status_code == 503 and "personal-text" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("mode", "inputs", "micros"), [("all", 100, 530), ("exclude_read", 50, 520), ("exclude", 30, 420)]
+)
+def test_cache_basis_preserves_originals_and_retries(mode: str, inputs: int, micros: int) -> None:
+    store = OrchestrationStore(
+        _base_settings(knowgate_orchestration_rates={"codex/gpt-5-demo": (4, 0.2, 5, 20)}), object()
+    )
+    first = event(reported_cost_usd=1.25, result="failed")
+    second = event(2, attempt=2, step_id=first.step_id, reported_cost_usd=0.75)
+    assert store.ingest("a", "desktop", [first, second]) == 2
+    original = store.summary("a", "7d", "HUB-1", "model")
+    for group in DIMENSIONS:
+        data = store.summary("a", "7d", "HUB-1", group, cache=mode)
+        for raw in (data["totals"], data["groups"][0]):
+            assert {k: v for k, v in raw.items() if k not in {"label", "selected"}} == original["totals"]
+            view = raw["selected"]
+            assert view["measured"] == view["priced"] == 2
+            assert view["total_tokens"] == 2 * (inputs + 15)
+            assert view["input_tokens"] == inputs * 2 and view["output_tokens"] == 30
+            assert view["reasoning_tokens"] == 20
+            assert view["cost_usd"] == pytest.approx(2 * micros / 1e6)
+            assert view["retry_tokens"] == inputs + 15 and view["retry_measured"] == view["retry_priced"] == 1
+            assert view["retry_cost_usd"] == pytest.approx(micros / 1e6)
+        assert data["totals"]["cache_ratio"] == 0.5 and data["totals"]["cost_usd"] == 2
+        for row in data["events"]:
+            assert row["selected"]["input_tokens"] == inputs
+            assert row["selected"]["cost_usd"] == pytest.approx(micros / 1e6)
+    assert store.summary("a", "7d", "HUB-1", "model") == original
+
+
+def test_cache_missing_zero_and_paging() -> None:
+    store = OrchestrationStore(
+        _base_settings(knowgate_orchestration_rates={"codex/gpt-5-demo": (4, 0.2, 5, 20)}), object()
+    )
+    events = [
+        event(1, task_key="HUB-2", cache_write_tokens=None),
+        event(2, task_key="HUB-3", cached_tokens=None, reported_cost_usd=0.2),
+        event(
+            3,
+            task_key="HUB-4",
+            input_tokens=0,
+            cached_tokens=0,
+            cache_write_tokens=0,
+            output_tokens=0,
+            reasoning_tokens=0,
+        ),
+        event(4, task_key="HUB-5", model="unknown", input_tokens=400, cached_tokens=380),
+        event(5, task_key="HUB-6", input_tokens=None),
+        event(6, task_key="HUB-7", output_tokens=None),
+    ]
+    store.ingest("a", "laptop", events + [event(i) for i in range(7, 58)])
+    page = store.summary("a", "30d", None, "task_key", 50, "exclude")
+    assert len(page["events"]) == 7
+    selected = page["totals"]["selected"]
+    assert selected["measured"] == 53 and selected["priced"] == 52
+    assert selected["total_tokens"] == 51 * 45 + 15
+    assert selected["output_tokens"] == 52 * 15 and selected["cost_usd"] == pytest.approx(51 * 420e-6)
+    assert [g["label"] for g in page["groups"]][:3] == ["HUB-1", "HUB-5", "HUB-4"]
+    rows = {g["label"]: g["selected"] for g in page["groups"]}
+    assert rows["HUB-4"]["cost_usd"] == rows["HUB-4"]["total_tokens"] == 0
+    for key in ("HUB-2", "HUB-3", "HUB-6", "HUB-7"):
+        assert rows[key]["total_tokens"] is rows[key]["cost_usd"] is None
+    part = store.summary("a", "7d", "HUB-2", "model", cache="exclude_read")["totals"]["selected"]
+    assert part["total_tokens"] == 65 and part["cost_usd"] is None
+    assert store.summary("b", "7d", None, "model", cache="exclude")["totals"]["selected"]["measured"] == 0
+    with pytest.raises(ValueError):
+        store.summary("a", "30d", None, "task_key", cache="invalid")
+
+
+def test_minimal_cache_per_measurement_rates_and_ambiguity() -> None:
+    rates = (4, 0.2, 5, 20)
+    cfg = _base_settings(knowgate_orchestration_rates={"codex/gpt-5-demo": rates})
+    store = OrchestrationStore(cfg, object())
+    for run in (event(), event(2, cache_write_tokens=None), event(3, task_key="HUB-2", cached_tokens=0)):
+        store.ingest_minimal("a", str(uuid4()), MinimalUsage.from_run(run))
+    original = store.summary("a", "24h", None, "model")["minimal"]
+    assert original["total_tokens"] == 345 and "selected" not in original
+    part = store.summary("a", "24h", None, "role", cache="exclude")["minimal"]
+    assert [g["task_key"] for g in part["groups"]] == ["HUB-2", "HUB-1"]
+    assert part["selected"]["total_tokens"] == 140 and part["selected"]["measured"] == 2
+    assert part["selected"]["cost_usd"] == pytest.approx(0.00104)
+    group = part["groups"][1]
+    assert group["runs"] == 2 and group["selected"]["total_tokens"] == 45
+    assert group["tokens"]["cache_write"] is None and group["selected"]["priced"] == 1
+    assert set(group) == {"task_key", "model", "effort", "tokens", "runs", "selected"}
+    cfg.knowgate_orchestration_rates["hermes/gpt-5-demo"] = rates
+    matched = store.summary("a", "30d", "HUB-1", "device", cache="exclude_read")["minimal"]["selected"]
+    assert matched["total_tokens"] == 130 and matched["cost_usd"] == pytest.approx(520e-6)
+    cfg.knowgate_orchestration_rates["hermes/gpt-5-demo"] = (1, 2, 3, 4)
+    unknown = store.summary("a", "7d", "HUB-1", "source", cache="all")["minimal"]["selected"]
+    assert unknown["total_tokens"] == 230 and unknown["cost_usd"] is None and not unknown["priced"]
+    assert store.summary("a", "24h", None, "model")["minimal"] == original
 
 
 def test_metrics_retries_filters_and_atomic_replay() -> None:
@@ -534,8 +641,6 @@ def test_hermes_source_api_collection_and_missing_metrics() -> None:
 
 
 def test_minimal_measurement_contract_and_replay() -> None:
-    from knowgate.domain.run_usage import MinimalUsage
-
     key = "kgu_" + secrets.token_urlsafe(32)
     cfg = _base_settings(
         knowgate_status_page_enabled=True,
@@ -605,7 +710,7 @@ def test_minimal_measurement_contract_and_replay() -> None:
 
 def test_minimal_memory_concurrency_retention_and_isolation() -> None:
     from dataclasses import replace
-    from knowgate.domain.run_usage import MinimalUsage
+
     from knowgate.status.orchestration import _Received
 
     store = OrchestrationStore(_base_settings(), object())
