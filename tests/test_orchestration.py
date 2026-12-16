@@ -209,7 +209,11 @@ def _lines(file: Path, *entries: dict[str, Any]) -> None:
     file.write_text("".join(json.dumps(e) + "\n" for e in entries))
 
 
-def test_explicit_turn_and_dispatch_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("effort", "expected"),
+    [("xhigh", "xhigh"), ("ultra", "ultra"), ("unrecognized", "unknown"), (None, "unknown")],
+)
+def test_explicit_turn_and_dispatch_evidence(tmp_path: Path, effort: str | None, expected: str) -> None:
     sid, tid, sid2 = (str(uuid4()) for _ in range(3))
     now = datetime.now(UTC).isoformat()
     ref = {"session": sid, "turn": tid, "phase": "deployment"}
@@ -248,7 +252,7 @@ def test_explicit_turn_and_dispatch_evidence(tmp_path: Path) -> None:
     _lines(
         tmp_path / f".codex/sessions/2026/01/01/log-{sid}.jsonl",
         entry("event_msg", type="task_started"),
-        entry("turn_context", effort="xhigh"),
+        entry("turn_context", effort=effort),
         usage(10),
         usage(40),
         {"type": "turn_context", "payload": {"turn_id": str(uuid4()), "effort": "minimal"}},
@@ -297,7 +301,7 @@ def test_explicit_turn_and_dispatch_evidence(tmp_path: Path) -> None:
         }
         _envelope(file.with_suffix(".json"), r)
     events = collect(tmp_path, bindings)
-    assert len(events) == 3 and events[0].input_tokens == 40 and events[0].effort == "xhigh"
+    assert len(events) == 3 and events[0].input_tokens == 40 and events[0].effort == expected
     assert (
         events[1].input_tokens == 9
         and events[1].reported_cost_usd == 0.01
@@ -550,7 +554,7 @@ def test_minimal_measurement_contract_and_replay() -> None:
     writer = {"Authorization": "Bearer " + key}
     nonce = str(uuid4())
     headers = {**writer, "Idempotency-Key": nonce}
-    sample = event()
+    sample = event(effort="ultra")
     minimal = MinimalUsage.from_run(sample).model_dump(mode="json")
     assert set(minimal) == {"task_key", "model", "effort", "tokens"}
     assert client.post(WRITE, json=minimal, headers=reader).status_code == 401
@@ -580,6 +584,7 @@ def test_minimal_measurement_contract_and_replay() -> None:
         ),
         {**minimal, "tokens": {}},
         {**minimal, "model": "sensitive-label"},
+        {**minimal, "effort": "sensitive-label"},
     ):
         resp = client.post(WRITE, json=invalid, headers=headers)
         assert resp.status_code == 422 and "sensitive-label" not in resp.text
