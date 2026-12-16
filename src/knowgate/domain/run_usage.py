@@ -49,7 +49,9 @@ Role = Literal[
     "review-claude",
     "review-codex",
 ]
-Effort = Literal["unknown", "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent", "auto"]
+Effort = Literal[
+    "unknown", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "auto"
+]
 
 
 class RunUsage(BaseModel):
