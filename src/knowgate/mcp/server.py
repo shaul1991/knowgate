@@ -17,6 +17,7 @@ from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, 
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.memory_writer import PersonalMemoryWriter, SaveMemoryInput
+from knowgate.status.learned import LEARNED_TOOL, POLICY_KEY, LearnedRuleInput, policy_active
 from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
@@ -202,6 +203,7 @@ class KnowGateMCPAdapter:
         allow_multi_workspace: bool = False,
         server_version: str | None = None,
         usage_tenant: ContextVar[str] | None = None,
+        learned_rules_enabled: bool = False,
     ) -> None:
         self.usage_tenant = usage_tenant
         self.ask_service = ask_service
@@ -318,8 +320,10 @@ class KnowGateMCPAdapter:
                     "additionalProperties": False,
                 },
             })
+        self.learned_rules_enabled = learned_rules_enabled and rules_store is not None and task_hub is not None
+        self._writer_tools = [*self._tools_spec, LEARNED_TOOL] if self.learned_rules_enabled else self._tools_spec
         self.tools_hash = hashlib.sha256(
-            json.dumps(self._tools_spec, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            json.dumps(self._writer_tools, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()[:12]
 
     def handle_jsonrpc(
@@ -331,6 +335,7 @@ class KnowGateMCPAdapter:
         *,
         caller_membership: MembershipSnapshot | None = None,
         caller_allowed_workspaces: list[str] | None = None,
+        allow_learned_rules: bool = False,
     ) -> dict[str, Any] | None:
         if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0":
             return {
@@ -379,8 +384,13 @@ class KnowGateMCPAdapter:
             # MCP 기본 유틸리티: 연결 확인 요청에는 빈 result로 즉시 응답
             return self._ok(req_id, {})
 
+        can_write_rules = (
+            self.learned_rules_enabled and allow_learned_rules and caller_user == self.defaults.user_id
+            and caller_tenant == self.defaults.tenant_id and caller_membership is None
+            and caller_allowed_workspaces is None
+        )
         if method == "tools/list":
-            return self._ok(req_id, {"tools": self._tools_spec})
+            return self._ok(req_id, {"tools": self._writer_tools if can_write_rules else self._tools_spec})
 
         if method == "tools/call":
             if not isinstance(params, dict):
@@ -506,6 +516,10 @@ class KnowGateMCPAdapter:
                         principal,
                         caller_allowed_workspaces=effective_task_allowed_ws,
                     )
+                elif tool_name == "manage_learned_rule":
+                    if not can_write_rules:
+                        raise PermissionError("Learned rule access denied")
+                    result = self._manage_learned_rule(raw_args)
                 elif self.rules_store is not None and tool_name == "get_operating_rules":
                     effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
                     if effective_tenant != self.defaults.tenant_id:
@@ -591,6 +605,22 @@ class KnowGateMCPAdapter:
             "id": req_id,
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
+
+    def _manage_learned_rule(self, args: dict[str, Any]) -> dict[str, Any]:
+        assert self.rules_store is not None and self.task_hub is not None
+        request = LearnedRuleInput.parse(args)
+        tenant = self.defaults.tenant_id
+        if request.action == "check":
+            policy = next((r for r in self.rules_store.list_rules(tenant, enabled_only=True)
+                           if r.rule_key == POLICY_KEY), None)
+            if policy and policy_active(policy):
+                return {"enabled": True, "policy_updated_at": policy.updated_at.isoformat()}
+            return {"enabled": False}
+        principal = Principal(user_id=self.defaults.user_id, tenant_id=tenant,
+                              workspace_id=self.defaults.workspace_id, roles=[])
+        with self.task_hub.personal_claim(principal, request.task_key, request.device, request.agent) as lease:
+            rule = self.rules_store.apply_learned(tenant, principal.user_id, request, lease)
+        return {"action": request.action, "saved": rule is not None, "rule": rule.to_dict() if rule else None}
 
     def _dispatch_task_tool(
         self,
