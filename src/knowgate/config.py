@@ -163,6 +163,10 @@ class Settings(BaseSettings):
     knowgate_status_cf_access_team_domain: str = ""  # 예: example.cloudflareaccess.com
     knowgate_status_cf_access_aud: str = ""          # Cloudflare Access Application AUD 태그
     knowgate_status_allowed_emails: str = ""         # 쉼표 구분 허용 Google 이메일 목록
+    # 선택적 전역 지침 현황. 설정이 잘못된 경우에도 다른 상태 기능은 유지한다.
+    knowgate_ai_rules_enabled: bool = False
+    knowgate_ai_rules_devices: str = ""  # 기기명 → 별도 보고 키의 SHA-256 (JSON)
+    knowgate_ai_rules_publishers: str = ""  # 여러 기기를 대조할 수 있는 보고자 이름 (쉼표 구분)
     knowgate_deployed_commit: str = ""
     knowgate_deployed_commit_file: str = "/app/DEPLOYED_COMMIT"
 

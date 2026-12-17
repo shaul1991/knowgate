@@ -83,6 +83,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "020_orchestration_usage.sql",
         "021_provider_incidents.sql",
         "022_operating_rule_history.sql",
+        "023_ai_rule_observations.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1372,3 +1373,58 @@ def test_rule_history_atomicity_and_writer_isolation(live: LiveEnv) -> None:
                 with repo._connect() as conn:
                     conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
                     conn.execute(query)
+
+
+@pytest.mark.usefixtures("rule_history_schema")
+def test_instruction_observations_rls_order_and_expiry(live: LiveEnv) -> None:
+    from knowgate.status.instructions import InstructionStore, Observation, Snapshot
+
+    with _admin(live.supa_db) as admin:
+        flags = admin.execute("SELECT relrowsecurity, relforcerowsecurity FROM pg_class "
+                              "WHERE oid='public.ai_rule_observations'::regclass").fetchone()
+        assert flags and all(flags.values())
+        for role in API_ROLES:
+            assert not admin.execute("SELECT has_table_privilege(%s, 'public.ai_rule_observations', "
+                                     "'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS access", (role,)).fetchone()["access"]
+
+    devices, publishers = ["desktop", "edge"], {"desktop"}
+    observed = time.time_ns() // 1_000_000
+
+    def report(index, name="edge", state="current", source="0", applied=0):
+        row = Observation(device=name, state=state, pending=1 if state == "pending" else 0, applied=applied)
+        return Snapshot(observed_ms=observed + index, source=source * 12, devices=[row])
+
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4) as repo:
+        store = InstructionStore(repo, "sync-test")
+        other = InstructionStore(repo, "independent")
+        assert store.save("edge", report(0, applied=2)) == 1
+        before = store.read(devices, publishers)["devices"][1]
+        assert before["recent"] and before["last_applied"] == 2
+        assert store.save("edge", report(0, applied=2)) == 0
+        assert store.save("desktop", report(-1, state="pending")) == 0
+        assert store.read(devices, publishers)["devices"][1] == before
+        assert other.read(devices, publishers)["devices"][1] == {"device": "edge", "state": "unknown"}
+        assert other.save("edge", report(1, state="held")) == 1
+        assert store.save("desktop", report(1, "desktop", source="1")) == 1
+        assert store.read(devices, publishers)["devices"][1]["state"] == "unknown"
+        assert store.save("edge", report(2, state="pending", source="1")) == 1
+        pending = store.read(devices, publishers)["devices"][1]
+        assert pending["state"] == "pending" and pending["pending"] == 1 and not pending["recent"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda i: store.save("edge", report(i, state="current" if i == 20 else "offline",
+                                                             source="1")), reversed(range(3, 21))))
+        after = store.read(devices, publishers)["devices"][1]
+        assert after["state"] == "current" and after["applied_at"] == before["applied_at"]
+        assert other.read(devices, publishers)["devices"][1]["state"] == "held"
+
+        with repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'sync-test', true)")
+            assert conn.execute("SELECT DISTINCT tenant_id FROM public.ai_rule_observations").fetchall() == [
+                {"tenant_id": "sync-test"}
+            ]
+            conn.execute("UPDATE public.ai_rule_observations SET received_at=now()-interval '3 hours'")
+        assert all(r["state"] == "stale" for r in store.read(devices, publishers)["devices"])
+        assert other.read(devices, publishers)["devices"][1]["state"] == "held"
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), repo._connect() as conn:
+            conn.execute("SELECT set_config('app.tenant_id', 'sync-test', true)")
+            conn.execute("UPDATE public.ai_rule_observations SET tenant_id='blocked'")

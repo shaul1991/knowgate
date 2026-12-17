@@ -280,6 +280,32 @@
     }
     .rules-heading { margin-bottom: 12px; }
     .rules-heading h2 { margin: 0; }
+    #instruction-notice:not([hidden]) {
+      margin: 0 0 12px; width: 100%; text-align: left; white-space: normal;
+      border-color: #755023; background: #302619; color: #ffda8e; overflow-wrap: anywhere;
+    }
+    #instruction-notice.recent:not([hidden]) {
+      background: #122c29; border-color: #215b45; color: #9cf0c6;
+    }
+    #instructions { margin-bottom: 14px; }
+    #instructions h3 { margin: 0; }
+    #instructions button:focus-visible, #instruction-notice:focus-visible {
+      outline: 3px solid #93c5fd; outline-offset: 3px;
+    }
+    #instruction-list {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 232px), 1fr));
+      list-style: none; padding: 0; margin: 8px 0; gap: 10px 18px;
+    }
+    #instruction-list li { min-width: 0; overflow-wrap: anywhere; }
+    .instruction-device { font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .instruction-device strong { min-width: 0; }
+    #instructions .meta { color: #abbadb; margin: 2px 0 0; }
+    #instruction-info { color: #b5cdfa; font-size: 13px; margin: 0; }
+    #instruction-command {
+      margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    #instruction-command code { color: #c9dcff; user-select: all; overflow-wrap: anywhere; font-size: 13px; }
     .rule-trail { justify-content: flex-start; margin-top: 10px; color: var(--muted); font-size: 12px; }
     .rule-trail time, .history-heading time { font-variant-numeric: tabular-nums; }
     .history-link {
@@ -495,6 +521,9 @@
       <div class="mono" id="runtime-meta"></div>
     </div>
 
+    <div role="status">
+      <button id="instruction-notice" class="action-btn" type="button" hidden></button>
+    </div>
     <div class="tabs-shell">
       <div class="tablist" role="tablist" aria-label="Status sections">
         <button id="tab-overview" class="tab-btn" role="tab" type="button" aria-selected="true" aria-controls="panel-overview" data-tab="overview">
@@ -801,6 +830,23 @@
           <h2>Operating Rules &amp; Automation Policy</h2>
           <button type="button" class="action-btn" id="history-all" aria-haspopup="dialog">전체 변경 이력</button>
         </div>
+        <section class="card" id="instructions" aria-labelledby="instruction-heading" data-instructions="off" hidden>
+          <div class="card-head">
+            <h3 id="instruction-heading" tabindex="-1" class="card-title">기기별 전역 지침</h3>
+            <button type="button" class="action-btn" id="instruction-refresh">상태 새로고침</button>
+          </div>
+          <p id="instruction-info" role="status">마지막 확인 결과를 불러오는 중…</p>
+          <ul id="instruction-list" aria-label="기기별 동기화 상태"></ul>
+          <div id="instruction-command">
+            <div>
+              <code class="mono" id="instruction-cli">~/.local/bin/ai-rules-sync</code>
+              <p class="meta">해당 기기의 터미널에서 실행하면 게시된 지침을 확인하고 변경된 파일만 동기화합니다.</p>
+              <p class="meta" id="instruction-help">적용 전 확인만 하려면 명령 끝에 <span class="mono">--check</span>를 붙이세요.</p>
+            </div>
+            <button type="button" class="action-btn primary" id="instruction-copy">동기화 명령 복사</button>
+          </div>
+          <div class="meta" id="instruction-copy-result" role="status"></div>
+        </section>
         <div class="card">
           <div class="card-head">
             <div class="card-title" id="rule-form-heading">새 운영 규칙 추가</div>
@@ -1865,6 +1911,106 @@
     }
 
     let rulesRequest = 0;
+    function initInstructions() {
+      const section = document.getElementById("instructions");
+      if (section.dataset.instructions !== "on") return;
+      const list = document.getElementById("instruction-list");
+      const info = document.getElementById("instruction-info");
+      const notice = document.getElementById("instruction-notice");
+      const help = document.getElementById("instruction-help");
+      const hint = help.textContent;
+      const clock = new Intl.DateTimeFormat("ko-KR", {
+        timeZone: "Asia/Seoul", month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false
+      });
+      const labels = {
+        current: ["최신", "ok"], pending: ["업데이트", "warn"], held: ["원복 후 정지", "warn"],
+        offline: ["미접속", "off"], error: ["검사 실패", "fail"], stale: ["오래됨", "off"], unknown: ["확인 필요", "off"]
+      };
+      let request = 0;
+      section.hidden = false;
+      function render(devices) {
+        if (!Array.isArray(devices) || !devices.length) throw new Error();
+        const items = document.createDocumentFragment();
+        const pending = [], recent = [];
+        let current = 0;
+        for (const row of devices) {
+          const [label, tone] = labels[row.state] || labels.unknown;
+          const item = historyNode("li", "");
+          const head = historyNode("div", "instruction-device");
+          if (row.state === "current") current++;
+          if (row.state === "pending") pending.push(row.device);
+          if (row.recent && row.state === "current") recent.push(row.device);
+          head.append(historyNode("strong", "", row.device),
+            historyNode("span", "pill " + tone, row.state === "pending" ? row.pending + "개 " + label : label));
+          item.append(head);
+          const checked = row.checked_at ? "확인 " + clock.format(new Date(row.checked_at)) : "보고 전";
+          item.append(historyNode("div", "meta", checked));
+          if (row.applied_at) {
+            item.append(historyNode("div", "meta", "최근 " + row.last_applied + "개 반영 · " + clock.format(new Date(row.applied_at))));
+          }
+          items.append(item);
+        }
+        list.replaceChildren(items);
+        const summary = ["최신 " + current + "/" + devices.length + "대"];
+        if (pending.length) summary.push("업데이트 필요 " + pending.length + "대");
+        if (devices.some(r => r.state === "stale")) summary.push("오래됨은 확인 후 2시간 경과");
+        summary.push("마지막 보고 기준 · KST");
+        info.textContent = summary.join(" · ");
+        help.textContent = devices.some(r => r.state === "held")
+          ? "원복 후 정지된 기기가 있습니다. 동기화 전에 원복 사유를 확인하세요." : hint;
+        const message = pending.length ? "전역 지침 업데이트 필요 · " + pending.join(", ") + "  →  동기화 방법 보기"
+          : recent.length ? "최근 2시간 내 전역 지침 반영 · " + recent.join(", ") + "  →  결과 보기" : "";
+        notice.classList.toggle("recent", !pending.length);
+        if (notice.textContent !== message) notice.textContent = message;
+        notice.hidden = !message;
+      }
+      async function refresh() {
+        const seq = ++request;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10000);
+        section.setAttribute("aria-busy", "true");
+        try {
+          const res = await fetch("/status/api/ai-rules", {
+            cache: "no-store", credentials: "same-origin", signal: controller.signal
+          });
+          if (!res.ok) throw new Error();
+          const data = await res.json();
+          if (seq === request) render(data.devices);
+        } catch (_) {
+          if (seq !== request) return;
+          list.replaceChildren();
+          notice.hidden = true;
+          info.textContent = "기기 상태를 확인할 수 없습니다. 로그인과 연결을 확인한 뒤 다시 시도하세요.";
+          help.textContent = "먼저 각 기기에서 --check로 정지 여부를 확인하세요.";
+        } finally {
+          clearTimeout(timer);
+          if (seq === request) section.removeAttribute("aria-busy");
+        }
+      }
+      notice.addEventListener("click", () => {
+        activateTab("rules", true);
+        document.getElementById("tab-rules").scrollIntoView({block: "nearest", inline: "nearest"});
+        document.getElementById("instruction-heading").focus({preventScroll: true});
+        section.scrollIntoView({block: "center"});
+      });
+      document.getElementById("instruction-copy").addEventListener("click", async () => {
+        const result = document.getElementById("instruction-copy-result");
+        const cmd = document.getElementById("instruction-cli");
+        try {
+          await navigator.clipboard.writeText(cmd.textContent);
+          result.textContent = "복사했습니다. 동기화할 기기의 터미널에 붙여넣고 실행하세요.";
+        } catch (_) {
+          result.textContent = "위 명령을 직접 선택해 복사하세요.";
+        }
+      });
+      for (const id of ["instruction-refresh", "btn-passive", "btn-live", "tab-rules"]) {
+        document.getElementById(id).addEventListener("click", refresh);
+      }
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+      setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+      refresh();
+    }
+
     async function loadRules() {
       const request = ++rulesRequest;
       const fb = document.getElementById("rules-feedback");
@@ -2379,6 +2525,7 @@
     });
 
     initAgentUsage();
+    initInstructions();
     initTabs();
     initRulesUi();
     document.getElementById("btn-passive").addEventListener("click", () => { loadStatus(false); loadRules(); loadUsage(); });

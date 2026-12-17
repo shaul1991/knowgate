@@ -14,6 +14,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
+from knowgate.status.instructions import register_instruction_routes
 from knowgate.status.orchestration import (
     CACHE_MODES,
     DIMENSIONS,
@@ -95,12 +96,18 @@ def register_status_routes(
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail="Access key verification temporarily unavailable") from exc
 
+    instruction_status = register_instruction_routes(
+        app, status_service.cfg, status_service.repo, _authenticate, _SECURITY_HEADERS,
+    )
+
     @app.get("/status", response_class=HTMLResponse)
     async def status_page(request: Request) -> HTMLResponse:
         await run_in_threadpool(_authenticate, request)
         html = await run_in_threadpool(_TEMPLATE_PATH.read_text, encoding="utf-8")
         if hasattr(app.state, "orchestration_store"):
             html = html.replace('data-orchestration="off"', 'data-orchestration="on"')
+        if instruction_status:
+            html = html.replace('data-instructions="off"', 'data-instructions="on"')
         return HTMLResponse(content=html, headers=_SECURITY_HEADERS)
 
     @app.get("/status/api")
