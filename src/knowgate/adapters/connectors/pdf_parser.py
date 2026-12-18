@@ -6,10 +6,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from anyio import BrokenWorkerProcess, CapacityLimiter, fail_after, to_process
+from anyio.lowlevel import RunVar
+
 PdfEngine = Literal["auto", "pdfplumber", "docling"]
 
 DEFAULT_MAX_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 DEFAULT_MAX_PDF_PAGES = 200
+PDF_WORKER_TIMEOUT_SECONDS = 120.0
+
+_pdf_worker_limiter: RunVar[CapacityLimiter] = RunVar("_pdf_worker_limiter")
 
 
 @dataclass(frozen=True)
@@ -134,6 +140,8 @@ def _extract_with_pdfplumber(raw_bytes: bytes, *, max_pages: int) -> PdfExtractR
 
                 if len(parts) > 1:
                     sections.append("\n\n".join(parts))
+                # 쪽별 글자·선 캐시를 비우지 않으면 200쪽에서 메모리를 10배 가까이 쓴다
+                page.close()
     except ValueError:
         raise
     except Exception as exc:
@@ -191,3 +199,26 @@ def extract_pdf_to_markdown(
     if not result.markdown.strip():
         raise ValueError("PDF contains no extractable text or tables")
     return result
+
+
+async def extract_pdf_in_worker(raw_bytes: bytes) -> PdfExtractResult:
+    """별도 프로세스에서 PDF를 변환한다. 서버 요청 처리 중에는 이 함수를 쓴다.
+
+    파서는 CPU를 계속 쓰는 순수 Python 코드라서 스레드로 옮겨도 GIL을 두고 다투며 다른 요청을 늦춘다.
+    메모리와 CPU 사용을 제한하려고 한 번에 한 건만 변환하고 나머지는 기다린다. 제한 시간은 차례가 온
+    뒤부터 잰다. 시간을 넘기면 프로세스를 종료하므로 다음 업로드를 막지 않는다.
+    """
+    try:
+        limiter = _pdf_worker_limiter.get()
+    except LookupError:
+        limiter = CapacityLimiter(1)
+        _pdf_worker_limiter.set(limiter)
+
+    async with limiter:
+        try:
+            with fail_after(PDF_WORKER_TIMEOUT_SECONDS):
+                return await to_process.run_sync(extract_pdf_to_markdown, raw_bytes, cancellable=True)
+        except TimeoutError as exc:
+            raise ValueError(f"PDF parsing exceeded {PDF_WORKER_TIMEOUT_SECONDS:g} seconds") from exc
+        except BrokenWorkerProcess as exc:
+            raise RuntimeError("PDF parsing worker stopped unexpectedly") from exc
