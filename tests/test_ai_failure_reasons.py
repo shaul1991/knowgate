@@ -113,8 +113,8 @@ def test_timeout_has_no_http_status(adapter: KnowGateMCPAdapter) -> None:
 @pytest.mark.parametrize(
     "values",
     [None, [], SECRET, [SECRET], {"error": SECRET}, [1.0], [1.0] * 769, [0.0] * 768, [True] * 768,
-     [1.0] * 767 + [math.nan], [1.0] * 767 + [math.inf], [1.0] * 767 + [10**400]],
-    ids=["null", "empty", "string", "strings", "object", "short", "long", "zero", "bool", "nan", "inf", "overflow"],
+     [1.0] * 767 + [math.nan], [1.0] * 767 + [math.inf], [1.0] * 767 + [10**400], [1e200] * 768, [1e-7] * 768],
+    ids=["null", "empty", "string", "strings", "object", "short", "long", "zero", "bool", "nan", "inf", "overflow", "huge", "tiny"],
 )
 def test_unusable_embedding_is_a_failure_not_missing_data(adapter: KnowGateMCPAdapter, values: Any) -> None:
     def broken(url: str, **kwargs: Any) -> httpx.Response:
