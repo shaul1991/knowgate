@@ -38,7 +38,7 @@ def _capture_gemini(adapter: GeminiEmbeddingAdapter, call: str, text: str) -> di
 
     def handler(req: httpx.Request) -> httpx.Response:
         sent.append(json.loads(req.content))
-        return httpx.Response(200, json={"embedding": {"values": [0.1, 0.2, 0.3]}}, request=req)
+        return httpx.Response(200, json={"embedding": {"values": [0.1] * 768}}, request=req)
 
     real_cls = httpx.Client
     with patch(
@@ -46,7 +46,7 @@ def _capture_gemini(adapter: GeminiEmbeddingAdapter, call: str, text: str) -> di
         side_effect=lambda **kw: real_cls(transport=httpx.MockTransport(handler), **kw),
     ):
         vec = getattr(adapter, call)(text)
-    assert vec == [0.1, 0.2, 0.3]
+    assert vec == [0.1] * 768
     assert len(sent) == 1
     return sent[0]
 

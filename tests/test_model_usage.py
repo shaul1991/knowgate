@@ -19,7 +19,7 @@ def response(data: dict, status: int = 200) -> httpx.Response:
 def test_model_usage_across_adapters() -> None:
     cfg = Settings(
         _env_file=None, gemini_api_key="test", jev_api_key="test", knowgate_embed_provider="gemini",
-        knowgate_chat_provider="gemini", knowgate_rerank_provider="gemini", gemini_chat_model="demo",
+        knowgate_chat_provider="gemini", knowgate_rerank_provider="gemini", gemini_chat_model="demo", gemini_embed_dim=1,
         knowgate_usage_rates={"gemini/demo": (1, 2)},
     )
     store = UsageStore(cfg, None)
@@ -76,7 +76,7 @@ def test_usage_recording_failure_does_not_break_response(caplog: pytest.LogCaptu
     def broken(call: ModelCall) -> None:
         raise RuntimeError("private diagnostic")
 
-    cfg = Settings(_env_file=None, knowgate_embed_provider="gemini", gemini_api_key="test")
+    cfg = Settings(_env_file=None, knowgate_embed_provider="gemini", gemini_api_key="test", gemini_embed_dim=1)
     embed, _, _ = build_ai_ports(cfg, broken)
     with patch.object(httpx.Client, "post", return_value=response({"embedding": {"values": [2.0]}})):
         assert embed.embed_document("private input") == [2.0]

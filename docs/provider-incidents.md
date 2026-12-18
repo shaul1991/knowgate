@@ -29,7 +29,7 @@ AI 호출이 실패하면 MCP 응답에도 같은 분류의 사유를 남긴다.
 | `get_task_context` | 작업 정보는 그대로 주고 `related_knowledge.error`에 사유를 넣는다. `abstained`는 `false`다 |
 | `complete_task` | 작업은 완료하고 `knowledge_error`에 사유를 넣는다 |
 
-`abstained: true`이고 `ai_failures`가 비어 있으면 근거가 부족하다고 판단한 것이다. 공급자가 빈 답이나 쓸 수 없는 벡터를 보낸 경우도 `unknown` 사유의 실패로 본다. AI 호출과 무관할 때 `ask_knowgate`와 `save_memory`는 입력·권한·설정 오류의 설명을 그대로 보여주고, 그 밖의 오류는 `Internal server error`로 나온다. 나머지 두 도구의 지식 조회와 색인에서는 `internal` 사유로 나온다. 질의 분류 실패는 `query_intent_source`의 `fallback:` 값으로 확인한다.
+`abstained: true`이고 `ai_failures`가 비어 있으면 근거가 부족하다고 판단한 것이다. 공급자가 빈 답이나 쓸 수 없는 벡터(차원 불일치, 영벡터, 숫자가 아닌 값)를 보낸 경우도 `unknown` 사유의 실패로 본다. AI 호출과 무관할 때 `ask_knowgate`와 `save_memory`는 입력·권한·설정 오류의 설명을 그대로 보여주고, 그 밖의 오류는 `Internal server error`로 나온다. 나머지 두 도구의 지식 조회와 색인에서는 `internal` 사유로 나온다. 질의 분류 실패는 `query_intent_source`의 `fallback:` 값으로 확인한다.
 
 ## 회귀 시험 기록
 

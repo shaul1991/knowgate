@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import httpx
 
 from knowgate.adapters.ai.failure import require_text
@@ -70,7 +72,8 @@ class GeminiEmbeddingAdapter:
             call.read(data)
             values = data["embedding"]["values"]
             # 잘못된 벡터를 통과시키면 검색에서는 '자료 없음'이 되고, 저장 오류에는 공급자 원문이 실린다.
-            if not isinstance(values, list) or not values or not all(type(v) in (int, float) for v in values):
+            valid = isinstance(values, list) and len(values) == self._dim
+            if not valid or not all(type(v) in (int, float) and math.isfinite(v) for v in values) or not any(values):
                 raise ValueError("Invalid embedding vector")
             return values
 

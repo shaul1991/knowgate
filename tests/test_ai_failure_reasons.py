@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import subprocess
 from collections.abc import Callable
@@ -109,14 +110,25 @@ def test_timeout_has_no_http_status(adapter: KnowGateMCPAdapter) -> None:
     assert err and text.startswith("Error: AI call failed (embed, timeout): ")
 
 
-@pytest.mark.parametrize("values", [None, [], SECRET, [SECRET], {"error": SECRET}])
+@pytest.mark.parametrize(
+    "values",
+    [None, [], SECRET, [SECRET], {"error": SECRET}, [1.0], [1.0] * 769, [0.0] * 768, [True] * 768,
+     [1.0] * 767 + [math.nan], [1.0] * 767 + [math.inf], [1.0] * 767 + [10**400]],
+    ids=["null", "empty", "string", "strings", "object", "short", "long", "zero", "bool", "nan", "inf", "overflow"],
+)
 def test_unusable_embedding_is_a_failure_not_missing_data(adapter: KnowGateMCPAdapter, values: Any) -> None:
     def broken(url: str, **kwargs: Any) -> httpx.Response:
-        return _response(200, {"embedding": {"values": values}})
+        if not url.endswith("embedContent"):
+            return _provider()(url, **kwargs)
+        # httpx의 json=은 NaN을 거부하지만 파이썬 JSON 해석기는 받아들이므로 본문을 직접 만든다.
+        body = json.dumps({"embedding": {"values": values}})
+        return httpx.Response(200, text=body, request=httpx.Request("POST", "https://example.org"))
 
+    before = len(adapter.knowledge_service.list_documents(tenant_id="personal", workspace_id="main"))
     for tool, args in (("ask_knowgate", ASK), ("save_memory", {"title": "새 메모", "content": "본문", "workspace_id": "main"})):
         err, text = _call(adapter, tool, args, broken)
         assert err and text.startswith("Error: AI call failed (embed, unknown): ")
+    assert len(adapter.knowledge_service.list_documents(tenant_id="personal", workspace_id="main")) == before
 
 
 def test_malformed_body_is_classified_and_logged_without_details(adapter: KnowGateMCPAdapter, caplog: pytest.LogCaptureFixture) -> None:
