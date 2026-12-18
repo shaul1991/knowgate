@@ -1035,7 +1035,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         from knowgate.adapters.connectors.pdf_parser import (
             DEFAULT_MAX_PDF_BYTES,
-            extract_pdf_to_markdown,
+            extract_pdf_in_worker,
             is_pdf_payload,
         )
 
@@ -1049,7 +1049,7 @@ def create_app(
 
         if is_pdf_payload(file.filename, raw_bytes):
             try:
-                parsed_pdf = extract_pdf_to_markdown(raw_bytes)
+                parsed_pdf = await extract_pdf_in_worker(raw_bytes)
             except (ValueError, RuntimeError) as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid PDF upload: {exc}") from exc
             content = parsed_pdf.markdown

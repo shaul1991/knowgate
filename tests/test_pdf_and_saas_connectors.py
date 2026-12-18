@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from knowgate.adapters.ai.deterministic import DeterministicEmbeddingAdapter
@@ -160,6 +165,98 @@ def test_pdf_upload_endpoint_and_folder_sync_include_pdf(tmp_path: Path) -> None
     rep_with_pdf = sync_markdown_folder(svc, tmp_path, workspace_id="ws-pdf", include_pdf=True)
     assert rep_with_pdf.created == 1
     assert rep_with_pdf.unchanged == 1
+
+
+def _local_app() -> FastAPI:
+    return create_app(
+        Settings(
+            _env_file=None,
+            knowgate_deployment="local",
+            knowgate_storage_backend="memory",
+            knowgate_embed_provider="deterministic",
+            knowgate_chat_provider="deterministic",
+            knowgate_auth_mode="demo",
+            knowgate_auto_seed=False,
+        )
+    )
+
+
+async def _upload_pdf(client: httpx.AsyncClient, raw_bytes: bytes) -> httpx.Response:
+    return await client.post(
+        "/api/v1/documents/upload",
+        headers={"X-Demo-User": "alice", "X-Demo-Roles": "dev_general"},
+        data={"title": "Synthetic PDF", "tier": "personal", "recommend_classification": "false"},
+        files={"file": ("synthetic.pdf", raw_bytes, "application/pdf")},
+    )
+
+
+# 아래 대역 파서는 작업 프로세스가 이름으로 불러오므로 모듈 최상위에 둔다.
+def _parser_waiting_for_release(raw_bytes: bytes) -> PdfExtractResult:
+    signals = Path(raw_bytes.decode("utf-8").split("\n", 1)[1])
+    (signals / "started").touch()
+    deadline = time.monotonic() + 10
+    while not (signals / "release").exists():
+        if time.monotonic() > deadline:
+            raise ValueError("not released")
+        time.sleep(0.01)
+    return PdfExtractResult(markdown="# synthetic", page_count=1, table_count=0, engine=f"pid-{os.getpid()}")
+
+
+def _parser_that_crashes(raw_bytes: bytes) -> PdfExtractResult:
+    os._exit(1)
+
+
+def _parser_that_hangs(raw_bytes: bytes) -> PdfExtractResult:
+    time.sleep(60)
+    raise AssertionError("unreachable")
+
+
+def test_pdf_upload_parses_in_another_process_while_serving_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pdf_parser_mod, "extract_pdf_to_markdown", _parser_waiting_for_release)
+
+    async def _scenario() -> tuple[httpx.Response, httpx.Response]:
+        transport = httpx.ASGITransport(app=_local_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            upload = asyncio.create_task(_upload_pdf(client, f"%PDF-1.4\n{tmp_path}".encode()))
+            while not (tmp_path / "started").exists() and not upload.done():
+                await asyncio.sleep(0.01)
+            # 변환이 끝나기 전에 응답해야 한다. 이 응답이 온 뒤에만 변환을 끝낸다.
+            health = await client.get("/health")
+            assert not upload.done()
+            (tmp_path / "release").touch()
+            return health, await upload
+
+    health, uploaded = asyncio.run(_scenario())
+    assert health.status_code == 200
+    assert uploaded.status_code == 200, uploaded.text
+    engine = uploaded.json()["pdf_meta"]["engine"]
+    assert engine.startswith("pid-") and engine != f"pid-{os.getpid()}"
+
+
+@pytest.mark.parametrize(
+    ("broken_parser", "message"),
+    [(_parser_that_crashes, "stopped unexpectedly"), (_parser_that_hangs, "exceeded 0.5 seconds")],
+)
+def test_pdf_upload_recovers_after_worker_failure(
+    broken_parser: Callable[[bytes], PdfExtractResult], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def _scenario() -> tuple[httpx.Response, httpx.Response]:
+        transport = httpx.ASGITransport(app=_local_app())
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            with monkeypatch.context() as patched:
+                patched.setattr(pdf_parser_mod, "extract_pdf_to_markdown", broken_parser)
+                if broken_parser is _parser_that_hangs:
+                    patched.setattr(pdf_parser_mod, "PDF_WORKER_TIMEOUT_SECONDS", 0.5)
+                failed = await _upload_pdf(client, b"%PDF-1.4 synthetic")
+            return failed, await _upload_pdf(client, _build_minimal_pdf_with_table())
+
+    failed, recovered = asyncio.run(_scenario())
+    assert failed.status_code == 400
+    assert message in failed.json()["detail"]
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["pdf_meta"]["page_count"] == 1
 
 
 def test_saas_connectors_ssrf_guard_and_incremental_sync_with_mocks() -> None:
