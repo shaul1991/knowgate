@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from knowgate.adapters.ai.failure import classify
+from knowgate.adapters.ai.failure import classify, mark
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ def track(record: Recorder | None, provider: str, model: str, operation: str) ->
     except Exception as exc:
         call.failed = True
         call.reason, call.http_status = classify(exc)
+        mark(exc, operation)
         raise
     finally:
         if record is not None:

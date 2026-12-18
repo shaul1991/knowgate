@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import httpx
 
+from knowgate.adapters.ai.failure import require_text
 from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import ChatRequest, ChatResponse
 
@@ -51,7 +52,7 @@ class OpenAICompatibleChatAdapter:
             resp.raise_for_status()
             data = resp.json()
             call.read(data)
-            text = data["choices"][0]["message"]["content"].strip()
+            text = require_text(data["choices"][0]["message"]["content"])
         in_tok = float(call.input_tokens or 0)
         out_tok = float(call.output_tokens or 0)
         return ChatResponse(

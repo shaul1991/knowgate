@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import tempfile
 
+from knowgate.adapters.ai.failure import require_text
 from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import ChatRequest, ChatResponse
 
@@ -66,10 +67,10 @@ class ClaudeCLIChatAdapter:
         return cmd
 
     def complete(self, request: ChatRequest) -> ChatResponse:
-        if not shutil.which(self.binary):
-            raise RuntimeError(f"Claude CLI binary not found in PATH: {self.binary}")
         cmd = self.build_command(request)
         with track(self.recorder, self.provider, self._model_id, "chat"):
+            if not shutil.which(self.binary):
+                raise RuntimeError(f"Claude CLI binary not found in PATH: {self.binary}")
             with tempfile.TemporaryDirectory(prefix="knowgate_claude_") as isolated_cwd:
                 proc = subprocess.run(
                     cmd,
@@ -83,8 +84,9 @@ class ClaudeCLIChatAdapter:
                 )
             if proc.returncode != 0:
                 raise RuntimeError(f"Claude CLI failed (code={proc.returncode}): {proc.stderr.strip()}")
+            text = require_text(proc.stdout)
         return ChatResponse(
-            text=proc.stdout.strip(),
+            text=text,
             provider=self.provider,
             model_id=self._model_id,
             input_tokens=0.0,
@@ -143,10 +145,10 @@ class AntigravityCLIChatAdapter:
         return cmd
 
     def complete(self, request: ChatRequest) -> ChatResponse:
-        if not shutil.which(self.binary):
-            raise RuntimeError(f"Antigravity CLI binary not found in PATH: {self.binary}")
         cmd = self.build_command(request)
         with track(self.recorder, self.provider, self._model_id, "chat"):
+            if not shutil.which(self.binary):
+                raise RuntimeError(f"Antigravity CLI binary not found in PATH: {self.binary}")
             with tempfile.TemporaryDirectory(prefix="knowgate_agy_") as isolated_cwd:
                 proc = subprocess.run(
                     cmd,
@@ -159,8 +161,9 @@ class AntigravityCLIChatAdapter:
                 )
             if proc.returncode != 0:
                 raise RuntimeError(f"Antigravity CLI failed (code={proc.returncode}): {proc.stderr.strip()}")
+            text = require_text(proc.stdout)
         return ChatResponse(
-            text=proc.stdout.strip(),
+            text=text,
             provider=self.provider,
             model_id=self._model_id,
             input_tokens=0.0,

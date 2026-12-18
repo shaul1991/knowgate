@@ -180,6 +180,7 @@ class AskResponse(BaseModel):
     context_layers_seen: list[str] = Field(default_factory=list)  # LLM 프롬프트 컨텍스트에 실제 투입된 모든 계층(미인용 포함)
     citations: list[Citation] = Field(default_factory=list)
     drift_warnings: list[str] = Field(default_factory=list)
+    ai_failures: list[dict[str, Any]] = Field(default_factory=list)  # 대체 처리로 응답은 했지만 실패한 AI 호출
     latency_ms: dict[str, float] = Field(default_factory=dict)
     cost_usd: float = 0.0
 

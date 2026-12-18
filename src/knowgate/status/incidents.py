@@ -12,12 +12,11 @@ from http.client import HTTPSConnection
 from queue import Full, Queue
 from typing import Any
 
-from knowgate.adapters.ai.failure import REASONS
+from knowgate.adapters.ai.failure import OPERATIONS, REASONS
 from knowgate.adapters.ai.usage import ModelCall
 from knowgate.config import Settings
 
 logger = logging.getLogger(__name__)
-OPERATIONS = {"embed": "임베딩 · 검색과 색인", "chat": "답변 생성", "rerank": "검색 결과 재정렬"}
 # 고정 SaaS 호스트만 지원한다. 사용자 제공 URL로 직접 요청하거나 리디렉션하지 않는다.
 _DSN = re.compile(r"https://([a-f0-9]{32})@(o[0-9]+\.ingest(?:\.(?:us|de))?\.sentry\.io)/([0-9]+)")
 _HOOK = re.compile(r"https://discord\.com(/api/webhooks/[0-9]{15,22}/[A-Za-z0-9_-]{40,160})")
