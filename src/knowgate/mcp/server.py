@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from knowgate.adapters.ai.failure import describe
 from knowgate.auth.membership import MembershipSnapshot, access_roles_for, require_workspace
 from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal, SearchFilters
 from knowgate.services.ask_service import AskService
@@ -34,6 +35,8 @@ from knowgate.tasks.models import (
 if TYPE_CHECKING:
     from knowgate.config import Settings
     from knowgate.tasks.service import TaskHubService
+
+logger = logging.getLogger(__name__)
 
 # 지원하는 MCP 프로토콜 버전(최신순). initialize는 요청 버전이 목록에 있으면 그대로, 없으면 최신 버전으로 응답한다.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -579,20 +582,22 @@ class KnowGateMCPAdapter:
                         "isError": False,
                     },
                 )
-            except (ValueError, PermissionError) as exc:
-                return self._ok(
-                    req_id,
-                    {
-                        "content": [{"type": "text", "text": f"Error: {exc}"}],
-                        "isError": True,
-                    },
-                )
-            except Exception:
+            except Exception as exc:
                 # 내부/외부 프로바이더 예외(URL·API 키·스택 등)는 클라이언트에 절대 노출하지 않음
+                # AI 호출 실패는 분류된 사유와 고정 문구로만 알린다(깨진 응답은 ValueError이므로 먼저 확인).
+                failure = describe(exc)
+                if failure is None and isinstance(exc, (ValueError, PermissionError)):
+                    text = str(exc)
+                else:
+                    logger.warning("MCP tool %s failed: %s", tool_name, type(exc).__name__)
+                    text = "Internal server error"
+                if failure is not None:
+                    http = f", HTTP {failure['http_status']}" if failure["http_status"] else ""
+                    text = f"AI call failed ({failure['operation']}, {failure['reason']}{http}): {failure['message']}"
                 return self._ok(
                     req_id,
                     {
-                        "content": [{"type": "text", "text": "Error: Internal server error"}],
+                        "content": [{"type": "text", "text": f"Error: {text}"}],
                         "isError": True,
                     },
                 )
@@ -920,7 +925,7 @@ def run_stdio() -> None:
             try:
                 identity = issued_auth.resolve_token(issued_token)
             except Exception as exc:  # noqa: BLE001 - DB 순단 등: 이 요청만 거부하고(이전 신원 재사용 없음) 세션은 유지
-                logging.getLogger(__name__).warning("발급 토큰 확인 실패(%s), 요청을 거부한다", type(exc).__name__)
+                logger.warning("발급 토큰 확인 실패(%s), 요청을 거부한다", type(exc).__name__)
                 if isinstance(req, dict) and req.get("id") is not None:
                     unavailable = {
                         "jsonrpc": "2.0",

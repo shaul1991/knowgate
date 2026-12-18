@@ -5,6 +5,7 @@ import re
 import time
 from uuid import UUID
 
+from knowgate.adapters.ai.failure import collect
 from knowgate.domain.models import (
     AbstainReason,
     AskResponse,
@@ -108,6 +109,18 @@ class AskService:
         )
 
     def ask(
+        self,
+        principal: Principal,
+        query: str,
+        *,
+        filters: SearchFilters | None = None,
+    ) -> AskResponse:
+        with collect() as failures:
+            response = self._ask(principal, query, filters=filters)
+        response.ai_failures = failures
+        return response
+
+    def _ask(
         self,
         principal: Principal,
         query: str,

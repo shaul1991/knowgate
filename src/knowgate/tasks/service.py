@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from typing import Any
 
+from knowgate.adapters.ai.failure import describe
 from knowgate.domain.models import (
     DocumentCreateRequest,
     DocumentPatchRequest,
@@ -32,6 +33,15 @@ logger = logging.getLogger(__name__)
 
 _IN_PROGRESS_STATUSES = ("In Progress", "진행 중")
 _DONE_STATUSES = ("Done", "완료")
+
+
+def _knowledge_error(exc: Exception) -> dict[str, Any]:
+    return describe(exc) or {
+        "operation": None,
+        "reason": "internal",
+        "http_status": None,
+        "message": "지식 처리 실패 · 서비스 로그를 확인하세요. 자료가 없다는 뜻이 아닙니다.",
+    }
 
 
 def _escape_jql_str(value: str) -> str:
@@ -216,10 +226,19 @@ class TaskHubService:
                         }
                         for c in rag_res.citations[:5]
                     ],
+                    "ai_failures": rag_res.ai_failures,
+                    "error": None,
                 }
-            except Exception:
-                logger.warning("Task context RAG lookup failed for %s", issue.key)
-                related_knowledge = {"abstained": True, "answer": None, "citations": []}
+            except Exception as exc:
+                logger.warning("Task context RAG lookup failed for %s: %s", issue.key, type(exc).__name__)
+                # 기권(근거 부족 판단)이 아니라 조회 자체가 실패한 것이다.
+                related_knowledge = {
+                    "abstained": False,
+                    "answer": None,
+                    "citations": [],
+                    "ai_failures": [],
+                    "error": _knowledge_error(exc),
+                }
 
         return {
             "task": {
@@ -374,6 +393,7 @@ class TaskHubService:
 
         knowledge_indexed = False
         knowledge_document_id: str | None = None
+        knowledge_error: dict[str, Any] | None = None
         can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
         if self.knowledge_service is not None and self.record_to_knowledge and can_write_worklog:
             try:
@@ -385,8 +405,9 @@ class TaskHubService:
                     created_followups=created_followups,
                 )
                 knowledge_indexed = True
-            except Exception:
-                logger.warning("Failed to auto-index completed worklog for %s", issue.key)
+            except Exception as exc:
+                logger.warning("Failed to auto-index completed worklog for %s: %s", issue.key, type(exc).__name__)
+                knowledge_error = _knowledge_error(exc)
 
         return {
             "completed": True,
@@ -398,6 +419,7 @@ class TaskHubService:
             "hub_state": _format_lease(state),
             "knowledge_indexed": knowledge_indexed,
             "knowledge_document_id": knowledge_document_id,
+            "knowledge_error": knowledge_error,
         }
 
     def _link_followup(self, source_key: str, followup_key: str) -> bool:

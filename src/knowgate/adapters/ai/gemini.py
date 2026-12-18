@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import math
+
 import httpx
 
+from knowgate.adapters.ai.failure import require_text
 from knowgate.adapters.ai.usage import Recorder, track
 from knowgate.domain.models import ChatRequest, ChatResponse
 
@@ -67,7 +70,13 @@ class GeminiEmbeddingAdapter:
             resp.raise_for_status()
             data = resp.json()
             call.read(data)
-            return data["embedding"]["values"]
+            values = data["embedding"]["values"]
+            # 잘못된 벡터를 통과시키면 검색에서는 '자료 없음'이 되고, 저장 오류에는 공급자 원문이 실린다.
+            valid = isinstance(values, list) and len(values) == self._dim and all(type(v) in (int, float) for v in values)
+            # 길이가 이 범위를 벗어나면 pgvector가 유사도를 제대로 계산하지 못한다. 영벡터와 NaN도 여기서 걸린다.
+            if not valid or not 1e-3 < math.hypot(*values) < 1e15:
+                raise ValueError("Invalid embedding vector")
+            return values
 
 
 class GeminiChatAdapter:
@@ -110,7 +119,7 @@ class GeminiChatAdapter:
             resp.raise_for_status()
             data = resp.json()
             call.read(data)
-            text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+            text = require_text(data["candidates"][0]["content"]["parts"][0]["text"])
         in_tok = float(call.input_tokens or 0)
         out_tok = float(call.output_tokens or 0)
         return ChatResponse(
