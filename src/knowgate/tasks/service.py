@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
@@ -121,6 +122,9 @@ def _issue_summary_dict(item: TaskItem, state: TaskState | None) -> dict[str, An
     }
 
 
+_CUSTOM_FIELD_RE = re.compile(r"^customfield_[0-9]+$")
+
+
 class TaskHubService:
     """Unified multi-device task orchestration facade over Jira + KnowGate RAG."""
 
@@ -135,6 +139,8 @@ class TaskHubService:
         worklog_workspace: str = "main",
         default_project: str = "HUB",
         followup_link_type: str = "Relates",
+        area_field_id: str = "",
+        area_field_map: dict[str, str] | None = None,
         allowed_tenant: str | None = None,
         allowed_users: frozenset[str] | None = None,
     ) -> None:
@@ -146,8 +152,32 @@ class TaskHubService:
         self.worklog_workspace = worklog_workspace.strip() or "main"
         self.default_project = default_project.strip().upper() or "HUB"
         self.followup_link_type = followup_link_type.strip()
+        clean_field_id = area_field_id.strip()
+        if clean_field_id and not _CUSTOM_FIELD_RE.fullmatch(clean_field_id):
+            raise ValueError("area_field_id must match customfield_<digits>")
+        self.area_field_id = clean_field_id
+        self.area_field_map = {
+            k.strip().lower(): v.strip()
+            for k, v in (area_field_map or {}).items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+        }
         self.allowed_tenant = allowed_tenant.strip() if isinstance(allowed_tenant, str) and allowed_tenant.strip() else None
         self.allowed_users = frozenset(u.strip() for u in (allowed_users or ()) if u.strip())
+
+    def _resolve_area_extra_fields(self, labels: list[str]) -> dict[str, Any] | None:
+        if not self.area_field_id or not self.area_field_map:
+            return None
+        areas = {
+            lb.split(":", 1)[1].strip().lower()
+            for lb in labels
+            if lb.startswith("area:") and lb.split(":", 1)[1].strip()
+        }
+        if len(areas) != 1:
+            return None
+        mapped = self.area_field_map.get(next(iter(areas)))
+        if not mapped:
+            return None
+        return {self.area_field_id: {"value": mapped}}
 
     def _authorize(self, principal: Principal) -> None:
         if self.allowed_tenant is not None and principal.tenant_id != self.allowed_tenant:
@@ -276,15 +306,19 @@ class TaskHubService:
             if extra not in labels:
                 labels.append(extra)
 
-        created = self.tracker.create_issue(
-            project_key=project,
-            summary=params.title,
-            description=params.description,
-            issue_type=params.issue_type,
-            labels=labels,
-            priority=params.priority,
-            parent_key=params.parent_key,
-        )
+        extra_fields = self._resolve_area_extra_fields(labels)
+        create_kwargs: dict[str, Any] = {
+            "project_key": project,
+            "summary": params.title,
+            "description": params.description,
+            "issue_type": params.issue_type,
+            "labels": labels,
+            "priority": params.priority,
+            "parent_key": params.parent_key,
+        }
+        if extra_fields:
+            create_kwargs["extra_fields"] = extra_fields
+        created = self.tracker.create_issue(**create_kwargs)
         return {
             "created": True,
             "task": _issue_summary_dict(created, None),

@@ -437,3 +437,92 @@ def test_usage_mode_only_on_successful_task_receipts(labels: list[str], mode: st
         if name == "claim_task":
             err, result = _mcp_call(adapter, name, {"task_key": "HUB-1", "device": "m2", "agent": "codex"})
             assert err and "usage_mode" not in str(result)
+
+
+def test_task_hub_opt_in_area_custom_field_mapping_and_conflict_guard() -> None:
+    from knowgate.tasks.models import CompleteTaskInput, CreateTaskInput, FollowupSpec
+
+    captured: list[dict[str, object] | None] = []
+
+    class RecordingTracker(FakeJiraTracker):
+        def create_issue(self, **kwargs):  # type: ignore[override]
+            captured.append(kwargs.pop("extra_fields", None))
+            return super().create_issue(**kwargs)
+
+    tracker = RecordingTracker()
+    svc = TaskHubService(
+        tracker=tracker,
+        state_store=InMemoryTaskStateStore(),
+        default_project="HUB",
+        area_field_id="customfield_10050",
+        area_field_map={
+            "work-meta": "Work",
+            "oss": "Personal",
+            "infra": "Personal",
+        },
+    )
+    principal = Principal(user_id="owner", roles=["owner"], tenant_id="personal")
+
+    # 1) Single area maps directly to Jira single-select option
+    res_work = svc.create_task(principal, CreateTaskInput(title="Work item", area="work-meta"))
+    assert captured[-1] == {"customfield_10050": {"value": "Work"}}
+
+    res_oss = svc.create_task(principal, CreateTaskInput(title="OSS item", area="oss"))
+    assert captured[-1] == {"customfield_10050": {"value": "Personal"}}
+
+    # 2) Conflicting area:* labels omit extra_fields to avoid misclassification
+    svc.create_task(
+        principal,
+        CreateTaskInput(title="Conflicting", area="oss", labels=["area:work-meta"]),
+    )
+    assert captured[-1] is None
+
+    # 3) complete_task follow-up propagates area mapping automatically
+    svc.complete_task(
+        principal,
+        CompleteTaskInput(
+            task_key=res_oss["task"]["key"],
+            summary="Done",
+            followups=[FollowupSpec(title="Followup infra", area="infra")],
+        ),
+    )
+    assert captured[-1] == {"customfield_10050": {"value": "Personal"}}
+    assert res_work["task"]["key"] == "HUB-1"
+
+    # 4) Invalid field ID rejected fail-closed
+    with pytest.raises(ValueError, match="customfield_"):
+        TaskHubService(
+            tracker=tracker,
+            state_store=InMemoryTaskStateStore(),
+            area_field_id="summary",
+            area_field_map={"oss": "Personal"},
+        )
+
+
+def test_jira_client_create_issue_includes_extra_fields_and_blocks_reserved() -> None:
+    from knowgate.tasks.jira_client import JiraClient
+
+    sent: list[dict[str, object]] = []
+
+    class _StubJiraClient(JiraClient):
+        def _request(self, method: str, path: str, *, params=None, json_body=None):  # type: ignore[override]
+            sent.append(json_body or {})
+            return {"key": "HUB-99"}
+
+    client = _StubJiraClient(base_url="https://example.atlassian.net", email="a@example.com", api_token="tok")
+    item = client.create_issue(
+        project_key="HUB",
+        summary="Mapped issue",
+        labels=["area:oss"],
+        extra_fields={"customfield_10050": {"value": "Personal"}},
+    )
+    assert item.key == "HUB-99"
+    assert sent[-1]["fields"]["customfield_10050"] == {"value": "Personal"}
+
+    with pytest.raises(ValueError, match="reserved"):
+        client.create_issue(
+            project_key="HUB",
+            summary="Bad override",
+            extra_fields={"project": {"key": "OTHER"}},
+        )
+

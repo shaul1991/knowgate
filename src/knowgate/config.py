@@ -138,6 +138,9 @@ class Settings(BaseSettings):
     knowgate_jira_default_project: str = "HUB"
     # complete_task가 만든 후속 이슈를 원래 이슈와 잇는 Jira 링크 유형 이름. 비우면 연결하지 않는다.
     knowgate_jira_followup_link_type: str = "Relates"
+    # 선택적 영역(area) → Jira 단일 선택 커스텀 필드 매핑(예: customfield_10050 + '{"work-meta":"Work","oss":"Personal"}')
+    knowgate_jira_area_field_id: str = ""
+    knowgate_jira_area_field_map: str = ""
     knowgate_jira_timeout: float = Field(default=15.0, gt=0, le=60)
     knowgate_task_hub_record_to_knowledge: bool = True
 

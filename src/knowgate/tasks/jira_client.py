@@ -28,6 +28,7 @@ class TaskTrackerPort(Protocol):
         labels: list[str] | None = None,
         priority: str | None = None,
         parent_key: str | None = None,
+        extra_fields: dict[str, Any] | None = None,
     ) -> TaskItem: ...
 
     def add_comment(self, issue_key: str, body_text: str) -> None: ...
@@ -201,6 +202,7 @@ class JiraClient:
         labels: list[str] | None = None,
         priority: str | None = None,
         parent_key: str | None = None,
+        extra_fields: dict[str, Any] | None = None,
     ) -> TaskItem:
         fields: dict[str, Any] = {
             "project": {"key": project_key},
@@ -214,6 +216,12 @@ class JiraClient:
             fields["priority"] = {"name": priority}
         if parent_key:
             fields["parent"] = {"key": parent_key}
+        if extra_fields:
+            reserved = {"project", "summary", "issuetype", "description", "labels", "priority", "parent"}
+            for k, v in extra_fields.items():
+                if k in reserved:
+                    raise ValueError(f"Cannot override reserved Jira field: {k}")
+                fields[k] = v
         created = self._request("POST", "/rest/api/3/issue", json_body={"fields": fields})
         key = str(created.get("key", ""))
         return TaskItem(
