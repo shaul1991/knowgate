@@ -543,4 +543,29 @@ describe("KnowGate StatusConsole", () => {
     await user.click(screen.getByRole("tab", { name: /DB·인덱스/ }));
     expect(document.querySelector("#panel-database [data-view='mobile-cards']")).toBeInTheDocument();
   });
+
+  it("switches between dark, light, and system themes via UI and T shortcut with zero inline styles", async () => {
+    const user = userEvent.setup();
+    render(<StatusConsole orchestrationEnabled={false} instructionsEnabled={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/인증됨: owner@example.com/)).toBeInTheDocument();
+    });
+
+    const themeGroup = screen.getByRole("group", { name: "화면 테마 선택" });
+    await user.click(within(themeGroup).getByRole("button", { name: "라이트" }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(window.localStorage.getItem("knowgate.status.themePreference")).toBe("light");
+
+    await user.click(within(themeGroup).getByRole("button", { name: "다크" }));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(window.localStorage.getItem("knowgate.status.themePreference")).toBe("dark");
+
+    // Keyboard shortcut 'T' cycles dark -> system -> light
+    fireEvent.keyDown(window, { key: "t" });
+    expect(window.localStorage.getItem("knowgate.status.themePreference")).toBe("system");
+    fireEvent.keyDown(window, { key: "T" });
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.querySelectorAll("[style]")).toHaveLength(0);
+  });
 });

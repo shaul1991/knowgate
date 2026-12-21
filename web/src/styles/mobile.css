@@ -16,7 +16,7 @@
   gap: 8px;
   min-height: 56px;
   padding: 8px 12px;
-  background: rgba(9, 13, 26, 0.96);
+  background: var(--glass-topbar);
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -117,7 +117,7 @@
 
 .card-error {
   border-left: 3px solid var(--fail);
-  background: rgba(239, 68, 68, 0.08);
+  background: var(--row-error-bg);
 }
 
 /* Fixed Thumb-Zone Bottom Navigation */
@@ -129,7 +129,7 @@
   z-index: 30;
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  background: rgba(13, 19, 35, 0.98);
+  background: var(--glass-bottomnav);
   backdrop-filter: blur(10px);
   border-top: 1px solid var(--border-strong);
   padding: 4px 4px calc(4px + env(safe-area-inset-bottom, 0px));
@@ -188,7 +188,7 @@
   position: fixed;
   inset: 0;
   z-index: 55;
-  background: rgba(5, 8, 18, 0.72);
+  background: var(--backdrop-scrim);
   display: flex;
   align-items: flex-end;
   justify-content: center;

@@ -1,8 +1,10 @@
 import type { ReactNode } from "react";
 import type { AutoRefreshState, RefreshIntervalSec } from "../hooks/useAutoRefresh";
+import type { ThemeState } from "../hooks/useTheme";
 import type { StatusApiResponse, TabId } from "../types/status";
 import { formatDateTime, formatMs, shortCommit } from "../utils/format";
 import { StatusPill } from "./StatusPill";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 export interface NavItem {
   id: TabId;
@@ -20,6 +22,7 @@ export function DesktopShell({
   loading,
   liveProbing,
   autoRefresh,
+  theme,
   onSelectTab,
   onRefresh,
   onLiveProbe,
@@ -32,6 +35,7 @@ export function DesktopShell({
   loading: boolean;
   liveProbing: boolean;
   autoRefresh: AutoRefreshState;
+  theme: ThemeState;
   onSelectTab: (tab: TabId) => void;
   onRefresh: () => void;
   onLiveProbe: () => void;
@@ -91,6 +95,13 @@ export function DesktopShell({
         </nav>
 
         <div className="sidebar-footer">
+          <div className="sidebar-card">
+            <div className="sidebar-card-title">
+              화면 테마 ({theme.resolved === "light" ? "라이트" : "다크"})
+            </div>
+            <ThemeSwitcher theme={theme} />
+          </div>
+
           <div className="sidebar-card">
             <div className="sidebar-card-title">자동 새로고침</div>
             <div className="sidebar-refresh-row">

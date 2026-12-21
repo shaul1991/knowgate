@@ -8,6 +8,7 @@ import { ShortcutModal } from "./components/ShortcutModal";
 import { TelemetryHud } from "./components/TelemetryHud";
 import { useAutoRefresh } from "./hooks/useAutoRefresh";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
+import { useTheme } from "./hooks/useTheme";
 import { useViewportMode } from "./hooks/useViewportMode";
 import { ActivityTab } from "./tabs/ActivityTab";
 import { ClientsTab } from "./tabs/ClientsTab";
@@ -68,6 +69,7 @@ export function StatusConsole({
   instructionsEnabled: boolean;
 }) {
   const layout = useViewportMode();
+  const theme = useTheme();
   const [activeTab, setActiveTab] = useState<TabId>(readInitialTab);
   const [status, setStatus] = useState<StatusApiResponse | null>(null);
   const [instructions, setInstructions] = useState<InstructionDevice[] | null>(null);
@@ -142,6 +144,7 @@ export function StatusConsole({
     () => ({
       onSelectTab: selectTab,
       onRefresh: handleManualRefresh,
+      onCycleTheme: theme.cycleTheme,
       onToggleHelp: () => setShortcutsOpen((prev) => !prev),
       onEscape: () => {
         if (inspector) {
@@ -151,7 +154,7 @@ export function StatusConsole({
         }
       },
     }),
-    [selectTab, handleManualRefresh, inspector, shortcutsOpen],
+    [selectTab, handleManualRefresh, theme.cycleTheme, inspector, shortcutsOpen],
   );
 
   useKeyboardShortcuts(shortcutActions);
@@ -255,6 +258,7 @@ export function StatusConsole({
           loading={loading}
           liveProbing={liveProbing}
           autoRefresh={autoRefresh}
+          theme={theme}
           onSelectTab={selectTab}
           onRefresh={handleManualRefresh}
           onLiveProbe={handleLiveProbe}
@@ -269,6 +273,7 @@ export function StatusConsole({
           loading={loading}
           liveProbing={liveProbing}
           autoRefresh={autoRefresh}
+          theme={theme}
           onSelectTab={selectTab}
           onRefresh={handleManualRefresh}
           onLiveProbe={handleLiveProbe}
