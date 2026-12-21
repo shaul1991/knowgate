@@ -216,9 +216,12 @@ export function UsageTab({
                               <div className="mono">
                                 {m.provider} / {m.model}
                               </div>
-                              <div className="usage-bar-track" aria-hidden="true">
-                                <div className="usage-bar-fill" data-pct={pct} />
-                              </div>
+                              <progress
+                                className="usage-progress"
+                                max={100}
+                                value={pct}
+                                aria-label={`${m.provider}/${m.model} 토큰 비중 ${pct}%`}
+                              />
                             </td>
                             <td className="td-num mono">
                               {formatCount(m.calls)} ({formatCount(m.failures)})
