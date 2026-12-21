@@ -1374,3 +1374,134 @@ def test_status_skill_catalog_sync_and_view() -> None:
     assert 'id="skill-catalog-list"' in html
     assert "innerHTML" not in html
     assert "onclick=" not in html
+
+
+def test_status_alm_overview_and_task_hub_alm_track() -> None:
+    from knowgate.domain.models import Principal
+    from knowgate.tasks.models import CompleteTaskInput, CreateTaskInput, FollowupSpec, ListTasksInput
+
+    priv, jwk = _make_rsa_keypair("alm-kid")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="example.cloudflareaccess.com",
+            knowgate_status_cf_access_aud="test-aud-123",
+            knowgate_status_allowed_emails="owner@example.com",
+            knowgate_deployed_commit="abc1234",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    cf_hdrs = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(priv, kid="alm-kid", email="owner@example.com")}
+    api_hdrs = {"Authorization": "Bearer tok"}
+
+    # Sync representative skills across ALM stages
+    sync = client.post(
+        "/api/v1/skills/catalog/sync",
+        headers=api_hdrs,
+        json={
+            "source_repo": "example-org/skills",
+            "source_commit": "abcdef1",
+            "skills": [
+                {"skill_name": "alm-lifecycle", "kind": "workflow", "refresh_cadence": "on-incident"},
+                {"skill_name": "product-planner", "kind": "role", "refresh_cadence": "quarterly"},
+                {"skill_name": "backend-engineering", "kind": "role", "refresh_cadence": "quarterly"},
+                {"skill_name": "qa-automation", "kind": "role", "refresh_cadence": "quarterly"},
+                {"skill_name": "devops-engineering", "kind": "role", "refresh_cadence": "biannual"},
+                {"skill_name": "oss-growth-marketer", "kind": "role", "refresh_cadence": "weekly"},
+            ],
+        },
+    )
+    assert sync.status_code == 200
+
+    status_resp = client.get("/status/api", headers=cf_hdrs)
+    assert status_resp.status_code == 200
+    alm = status_resp.json()["alm_overview"]
+    assert len(alm["tracks"]) == 4
+    assert [t["id"] for t in alm["tracks"]] == ["new", "enhance", "maint", "retire"]
+    assert len(alm["stages"]) == 6
+    by_key = {s["key"]: s for s in alm["stages"]}
+    assert "alm-lifecycle" in by_key["governance"]["skills"]
+    assert "product-planner" in by_key["define"]["skills"]
+    assert "backend-engineering" in by_key["build"]["skills"]
+    assert "qa-automation" in by_key["verify"]["skills"]
+    assert "devops-engineering" in by_key["release"]["skills"]
+    assert "oss-growth-marketer" in by_key["operate"]["skills"]
+    assert alm["catalog_skills_total"] == 6
+    assert alm["deployed_commit"] == "abc1234"
+
+    # HTML includes ALM pipeline elements and obeys strict CSP
+    html = client.get("/status", headers=cf_hdrs).text
+    assert 'id="alm-section"' in html
+    assert 'id="alm-tracks"' in html
+    assert 'id="alm-stages"' in html
+    assert "innerHTML" not in html
+    assert "onclick=" not in html
+
+    # Verify TaskHubService alm_track label creation, filtering, and followup propagation
+    class _MemTracker:
+        def __init__(self) -> None:
+            self.issues: dict[str, TaskItem] = {}
+            self.jqls: list[str] = []
+            self.seq = 0
+
+        def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+            self.jqls.append(jql)
+            return list(self.issues.values())[:max_results]
+
+        def get_issue(self, key: str) -> TaskItem:
+            return self.issues[key]
+
+        def create_issue(self, **kwargs: Any) -> TaskItem:
+            self.seq += 1
+            key = f"HUB-{self.seq}"
+            item = TaskItem(
+                key=key,
+                summary=kwargs["summary"],
+                description=kwargs.get("description", ""),
+                labels=list(kwargs.get("labels", [])),
+                status="To Do",
+            )
+            self.issues[key] = item
+            return item
+
+        def transition_issue(self, key: str, target_names: tuple[str, ...]) -> str | None:
+            return target_names[0]
+
+        def add_comment(self, key: str, body: str) -> None:
+            return None
+
+        def link_issues(self, source_key: str, target_key: str, link_type: str) -> None:
+            return None
+
+    tracker = _MemTracker()
+    hub = TaskHubService(tracker=tracker, state_store=InMemoryTaskStateStore())
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal")
+
+    created = hub.create_task(
+        principal,
+        CreateTaskInput(title="New ALM task", area="oss", alm_track="new"),
+    )["task"]
+    assert created["alm_track"] == "new"
+    assert "alm:new" in created["labels"]
+
+    listed = hub.list_tasks(principal, ListTasksInput(alm_track="new"))
+    assert 'labels = "alm:new"' in tracker.jqls[-1]
+    assert listed["tasks"][0]["alm_track"] == "new"
+
+    done = hub.complete_task(
+        principal,
+        CompleteTaskInput(
+            task_key=created["key"],
+            summary="done",
+            followups=[FollowupSpec(title="Retire old endpoint", alm_track="retire")],
+        ),
+    )
+    assert done["followups_created"][0]["alm_track"] == "retire"
+    assert "alm:retire" in done["followups_created"][0]["labels"]

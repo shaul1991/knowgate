@@ -29,7 +29,8 @@ from knowgate.domain.ports import (
 )
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.status.activity import McpActivityStore, sanitize_client_label, sanitize_summary
-from knowgate.status.rules import OperatingRulesStore
+from knowgate.status.rules import OperatingRulesStore, summarize_skill_taxonomy
+from knowgate.status.skill_catalog import SkillCatalogStore
 from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ class StatusService:
         personal_workspaces: list[str],
         activity_store: McpActivityStore | None = None,
         rules_store: OperatingRulesStore | None = None,
+        skill_catalog_store: SkillCatalogStore | None = None,
         tools_hash: str = "",
         server_version: str = "0.1.0",
         live_cache_ttl: float = 5.0,
@@ -103,6 +105,7 @@ class StatusService:
         self.personal_workspaces = list(personal_workspaces)
         self.activity_store = activity_store
         self.rules_store = rules_store
+        self.skill_catalog_store = skill_catalog_store
         self.tools_hash = tools_hash.strip()[:24]
         self.server_version = server_version.strip()[:48] or "0.1.0"
         self.live_cache_ttl = live_cache_ttl
@@ -154,6 +157,13 @@ class StatusService:
         ]
 
         overall = self._rollup_status(db_section["status"], ai_checks, integrations)
+        activity_section = self._collect_activity()
+        rules_summary = (
+            self.rules_store.summary(self.cfg.knowgate_default_tenant)
+            if self.rules_store is not None
+            else {"total": 0, "enabled": 0, "disabled": 0}
+        )
+        deployed_commit = _read_deployed_commit(self.cfg)
         payload: dict[str, Any] = {
             "overall": overall,
             "mode": "live" if live else "passive",
@@ -163,7 +173,7 @@ class StatusService:
             "runtime": {
                 "deployment": self.cfg.knowgate_deployment,
                 "storage_backend": self.cfg.knowgate_storage_backend,
-                "deployed_commit": _read_deployed_commit(self.cfg),
+                "deployed_commit": deployed_commit,
                 "server_version": self.server_version,
                 "tools_hash": self.tools_hash,
                 "tenant_id": self.cfg.knowgate_default_tenant,
@@ -182,17 +192,124 @@ class StatusService:
                 "tool_count": len(self.mcp_tools),
                 "tools": self.mcp_tools,
             },
-            "activity": self._collect_activity(),
-            "rules_summary": (
-                self.rules_store.summary(self.cfg.knowgate_default_tenant)
-                if self.rules_store is not None
-                else {"total": 0, "enabled": 0, "disabled": 0}
+            "activity": activity_section,
+            "rules_summary": rules_summary,
+            "alm_overview": self._build_alm_overview(
+                activity=activity_section,
+                rules_summary=rules_summary,
+                deployed_commit=deployed_commit,
             ),
         }
         if live and self.live_cache_ttl > 0:
             with self._lock:
                 self._live_cache = (time.monotonic(), payload)
         return payload
+
+    def _build_alm_overview(
+        self,
+        *,
+        activity: dict[str, Any],
+        rules_summary: dict[str, Any],
+        deployed_commit: str,
+    ) -> dict[str, Any]:
+        tenant_id = self.cfg.knowgate_default_tenant
+        catalog_skills: list[str] = []
+        if self.skill_catalog_store is not None:
+            try:
+                catalog_skills = [e.skill_name for e in self.skill_catalog_store.list_catalog(tenant_id)]
+            except Exception:  # noqa: BLE001
+                catalog_skills = []
+
+        learned_enabled = 0
+        if self.rules_store is not None:
+            try:
+                tax = summarize_skill_taxonomy(self.rules_store.list_rules(tenant_id, enabled_only=False))
+                learned_enabled = int(tax.get("learned_enabled", 0))
+            except Exception:  # noqa: BLE001
+                learned_enabled = 0
+
+        sessions = activity.get("task_sessions") or []
+        active_leases = sum(1 for s in sessions if s.get("active_lease"))
+
+        stage_keywords: dict[str, tuple[str, ...]] = {
+            "governance": ("alm-lifecycle", "agent-team", "research-standards"),
+            "define": ("product-planner", "uiux-design"),
+            "build": ("backend-engineering", "frontend-engineering", "modern-cryptography"),
+            "verify": ("qa-automation", "ego-browser"),
+            "release": ("devops-engineering",),
+            "operate": ("growth-marketer",),
+        }
+
+        def _match_skills(key: str) -> list[str]:
+            kws = stage_keywords[key]
+            return [name for name in catalog_skills if any(kw in name for kw in kws)]
+
+        enabled_rules = int(rules_summary.get("enabled", 0))
+        total_rules = int(rules_summary.get("total", 0))
+        stages = [
+            {
+                "stage": "0",
+                "key": "governance",
+                "label": "0. Align & Guard",
+                "role_hint": "거버넌스 · 선조회 · 트랙 선택",
+                "skills": _match_skills("governance"),
+                "metric": f"활성 규칙 {enabled_rules}/{total_rules} · 선점 {active_leases}",
+            },
+            {
+                "stage": "1",
+                "key": "define",
+                "label": "1. Define & Contract",
+                "role_hint": "4대 리스크 · Pre-Mortem · 계약",
+                "skills": _match_skills("define"),
+                "metric": "Track A·B·D 적용 (maint 생략)",
+            },
+            {
+                "stage": "2",
+                "key": "build",
+                "label": "2. Build & Loop",
+                "role_hint": "수직 슬라이스 · 재현 루프",
+                "skills": _match_skills("build"),
+                "metric": "격리 worktree · Seam 테스트",
+            },
+            {
+                "stage": "3",
+                "key": "verify",
+                "label": "3. Verify & Gate",
+                "role_hint": "증거 5단계 게이트 · 로직/시각 분리",
+                "skills": _match_skills("verify"),
+                "metric": "CI · Eval · 브라우저 실측",
+            },
+            {
+                "stage": "4",
+                "key": "release",
+                "label": "4. Release & Rollback",
+                "role_hint": "백업 복원성 · 무중단 · 동기화",
+                "skills": _match_skills("release"),
+                "metric": f"배포 {deployed_commit[:7] if deployed_commit != 'unknown' else 'n/a'}",
+            },
+            {
+                "stage": "5",
+                "key": "operate",
+                "label": "5. Operate · Grow · Learn · Retire",
+                "role_hint": "관측 · 그로스 · 학습 역류 · 폐기",
+                "skills": _match_skills("operate"),
+                "metric": f"AI 학습 규칙 {learned_enabled}개",
+            },
+        ]
+        tracks = [
+            {"id": "new", "label": "alm:new", "name": "신규 개발", "path": "0→1→2→3→4→5"},
+            {"id": "enhance", "label": "alm:enhance", "name": "기능 개선", "path": "0→1(경량)→2→3(부분)→4→5"},
+            {"id": "maint", "label": "alm:maint", "name": "유지보수·버그", "path": "0→2→3(회귀)→4→5"},
+            {"id": "retire", "label": "alm:retire", "name": "최적화·폐기", "path": "0→1(영향)→2→3(차단)→4→5(정리)"},
+        ]
+        return {
+            "tracks": tracks,
+            "stages": stages,
+            "active_leases": active_leases,
+            "learned_rules": learned_enabled,
+            "catalog_skills_total": len(catalog_skills),
+            "deployed_commit": deployed_commit,
+        }
 
     @staticmethod
     def _rollup_status(

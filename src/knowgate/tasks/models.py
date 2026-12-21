@@ -11,6 +11,7 @@ PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
 TAG_RE = re.compile(r"^[a-z0-9][a-z0-9:._/-]{0,63}$")
 
 AreaType = Literal["startup", "oss", "research", "infra", "personal", "work-meta"]
+AlmTrackType = Literal["new", "enhance", "maint", "retire"]
 PriorityType = Literal["Highest", "High", "Medium", "Low", "Lowest"]
 IssueTypeName = Literal["Task", "Epic", "Story", "Bug"]
 
@@ -84,6 +85,7 @@ class ListTasksInput(BaseModel):
 
     project_key: str | None = Field(default=None, description="Jira project key (defaults to HUB)")
     area: AreaType | None = Field(default=None, description="Filter by area:* label")
+    alm_track: AlmTrackType | None = Field(default=None, description="Filter by alm:* track label (new|enhance|maint|retire)")
     status: str | None = Field(default=None, max_length=64, description="Optional exact Jira status name")
     capabilities: list[str] = Field(
         default_factory=list,
@@ -126,6 +128,7 @@ class CreateTaskInput(BaseModel):
     description: str = Field(default="", max_length=12000)
     project_key: str | None = Field(default=None, description="Jira project key (defaults to HUB)")
     area: AreaType = Field(default="personal", description="Work area label (area:<area>)")
+    alm_track: AlmTrackType | None = Field(default=None, description="Optional AI-Native ALM track label (alm:new|enhance|maint|retire)")
     requires: list[str] = Field(
         default_factory=lambda: ["any"],
         description="Device capability tags (req:<tag>), e.g. ['any'] or ['macos', 'ego-browser']",
@@ -191,6 +194,7 @@ class FollowupSpec(BaseModel):
     title: str = Field(..., min_length=1, max_length=255)
     description: str = Field(default="", max_length=4000)
     area: AreaType | None = None
+    alm_track: AlmTrackType | None = None
     requires: list[str] = Field(default_factory=lambda: ["any"])
     priority: PriorityType | None = None
 

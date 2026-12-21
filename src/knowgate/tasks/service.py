@@ -55,6 +55,15 @@ def _extract_area(labels: list[str]) -> str | None:
     return None
 
 
+def _extract_alm_track(labels: list[str]) -> str | None:
+    for lb in labels:
+        if lb.startswith("alm:"):
+            val = lb.split(":", 1)[1].strip().lower()
+            if val in ("new", "enhance", "maint", "retire"):
+                return val
+    return None
+
+
 def _usage_mode(labels: list[str]) -> str:
     # 여러 영역이 섞였거나 영역을 확정할 수 없으면 최소 항목만 허용한다.
     areas = {label for label in labels if label.startswith("area:")}
@@ -103,6 +112,7 @@ def _issue_summary_dict(item: TaskItem, state: TaskState | None) -> dict[str, An
         "priority": item.priority,
         "issue_type": item.issue_type,
         "area": _extract_area(item.labels),
+        "alm_track": _extract_alm_track(item.labels),
         "requires": _extract_requires(item.labels),
         "labels": item.labels,
         "parent_key": item.parent_key,
@@ -178,6 +188,8 @@ class TaskHubService:
         clauses = [f'project = "{_escape_jql_str(project)}"']
         if params.area:
             clauses.append(f'labels = "area:{_escape_jql_str(params.area)}"')
+        if params.alm_track:
+            clauses.append(f'labels = "alm:{_escape_jql_str(params.alm_track)}"')
         if params.status:
             clauses.append(f'status = "{_escape_jql_str(params.status)}"')
         elif not params.include_done:
@@ -254,6 +266,8 @@ class TaskHubService:
         self._authorize(principal)
         project = params.project_key or self.default_project
         labels: list[str] = [f"area:{params.area}"]
+        if params.alm_track:
+            labels.append(f"alm:{params.alm_track}")
         for req in params.requires or ["any"]:
             tag = req if req.startswith("req:") else f"req:{req}"
             if tag not in labels:
@@ -376,6 +390,7 @@ class TaskHubService:
                     description=fu_desc,
                     project_key=parent_project,
                     area=fu_area,  # type: ignore[arg-type]
+                    alm_track=fu.alm_track,
                     requires=fu.requires,
                     priority=fu.priority,
                     parent_key=issue.parent_key,
