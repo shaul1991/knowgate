@@ -1,9 +1,11 @@
 import { type ReactNode, useState } from "react";
 import type { AutoRefreshState, RefreshIntervalSec } from "../hooks/useAutoRefresh";
+import type { ThemeState } from "../hooks/useTheme";
 import type { StatusApiResponse, TabId } from "../types/status";
 import { formatDateTime, shortCommit } from "../utils/format";
 import type { NavItem } from "./DesktopShell";
 import { StatusPill } from "./StatusPill";
+import { ThemeSwitcher } from "./ThemeSwitcher";
 
 const PRIMARY_MOBILE_TABS: TabId[] = ["overview", "clients", "activity", "usage"];
 
@@ -14,6 +16,7 @@ export function MobileShell({
   loading,
   liveProbing,
   autoRefresh,
+  theme,
   onSelectTab,
   onRefresh,
   onLiveProbe,
@@ -25,6 +28,7 @@ export function MobileShell({
   loading: boolean;
   liveProbing: boolean;
   autoRefresh: AutoRefreshState;
+  theme: ThemeState;
   onSelectTab: (tab: TabId) => void;
   onRefresh: () => void;
   onLiveProbe: () => void;
@@ -159,6 +163,13 @@ export function MobileShell({
               </button>
             </div>
             <div className="sheet-body">
+              <div className="sheet-section">
+                <div className="sidebar-card-title">
+                  화면 테마 ({theme.resolved === "light" ? "라이트" : "다크"})
+                </div>
+                <ThemeSwitcher theme={theme} />
+              </div>
+
               <div className="sheet-section">
                 <div className="sidebar-card-title">추가 탭</div>
                 <div className="sheet-tab-grid">

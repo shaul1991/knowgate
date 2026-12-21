@@ -12,6 +12,7 @@ function isTypingTarget(target: EventTarget | null): boolean {
 export function useKeyboardShortcuts(actions: {
   onSelectTab: (tab: TabId) => void;
   onRefresh: () => void;
+  onCycleTheme: () => void;
   onToggleHelp: () => void;
   onEscape: () => void;
 }) {
@@ -38,6 +39,12 @@ export function useKeyboardShortcuts(actions: {
       if (event.key === "r" || event.key === "R") {
         event.preventDefault();
         actions.onRefresh();
+        return;
+      }
+
+      if (event.key === "t" || event.key === "T") {
+        event.preventDefault();
+        actions.onCycleTheme();
         return;
       }
 

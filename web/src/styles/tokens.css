@@ -1,12 +1,20 @@
-:root {
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
   --bg-canvas: #090d1a;
   --bg-surface: #101729;
   --bg-elevated: #151f36;
   --bg-subtle: #0d1323;
   --bg-hover: #1a2642;
 
+  --glass-topbar: rgba(9, 13, 26, 0.94);
+  --glass-bottomnav: rgba(13, 19, 35, 0.98);
+  --backdrop-scrim: rgba(5, 8, 18, 0.72);
+
   --border-subtle: #1e2b45;
   --border-strong: #2c3f63;
+  --border-hover: #3d5584;
   --border-focus: #60a5fa;
 
   --ink-primary: #edf2ff;
@@ -15,6 +23,7 @@
 
   --accent-primary: #3b82f6;
   --accent-primary-hover: #2563eb;
+  --accent-on-primary: #ffffff;
   --accent-soft: rgba(59, 130, 246, 0.16);
   --accent-ink: #93c5fd;
 
@@ -30,8 +39,13 @@
 
   --fail: #ef4444;
   --fail-soft: rgba(239, 68, 68, 0.15);
+  --fail-hover: rgba(239, 68, 68, 0.25);
   --fail-border: rgba(239, 68, 68, 0.48);
   --fail-ink: #fca5a5;
+
+  --row-error-bg: rgba(239, 68, 68, 0.08);
+  --row-error-hover: rgba(239, 68, 68, 0.14);
+  --row-selected-bg: rgba(59, 130, 246, 0.16);
 
   --info: #38bdf8;
   --info-soft: rgba(56, 189, 248, 0.14);
@@ -56,4 +70,62 @@
 
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", Roboto, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg-canvas: #f4f6fb;
+  --bg-surface: #ffffff;
+  --bg-elevated: #eef3fb;
+  --bg-subtle: #e9eff8;
+  --bg-hover: #e2eaf7;
+
+  --glass-topbar: rgba(244, 246, 251, 0.94);
+  --glass-bottomnav: rgba(255, 255, 255, 0.97);
+  --backdrop-scrim: rgba(15, 23, 42, 0.42);
+
+  --border-subtle: #d5dfef;
+  --border-strong: #b4c4de;
+  --border-hover: #8ea5cc;
+  --border-focus: #2563eb;
+
+  --ink-primary: #0f172a;
+  --ink-secondary: #334155;
+  --ink-muted: #52627a;
+
+  --accent-primary: #2563eb;
+  --accent-primary-hover: #1d4ed8;
+  --accent-on-primary: #ffffff;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --accent-ink: #1d4ed8;
+
+  --ok: #16a34a;
+  --ok-soft: rgba(22, 163, 74, 0.12);
+  --ok-border: rgba(22, 163, 74, 0.38);
+  --ok-ink: #15803d;
+
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --warn-border: rgba(217, 119, 6, 0.42);
+  --warn-ink: #b45309;
+
+  --fail: #dc2626;
+  --fail-soft: rgba(220, 38, 38, 0.1);
+  --fail-hover: rgba(220, 38, 38, 0.18);
+  --fail-border: rgba(220, 38, 38, 0.38);
+  --fail-ink: #b91c1c;
+
+  --row-error-bg: rgba(220, 38, 38, 0.06);
+  --row-error-hover: rgba(220, 38, 38, 0.12);
+  --row-selected-bg: rgba(37, 99, 235, 0.12);
+
+  --info: #0284c7;
+  --info-soft: rgba(2, 132, 199, 0.12);
+  --info-border: rgba(2, 132, 199, 0.36);
+  --info-ink: #0369a1;
+
+  --off-soft: rgba(71, 85, 105, 0.1);
+  --off-border: rgba(71, 85, 105, 0.28);
+  --off-ink: #334155;
 }
