@@ -170,3 +170,29 @@ def test_live_postgres_forced_rls_and_jsonb_scope() -> None:
             json={"allowed_roles": ["ops_oncall", "sec_admin"]},
             headers=admin_headers,
         )
+
+    # 6. Real PostgreSQL skill_catalog Forced RLS & dict_row round-trip
+    from knowgate.status.skill_catalog import PostgresSkillCatalogStore
+
+    cat_store = PostgresSkillCatalogStore(app.state.repo)
+    try:
+        synced = cat_store.replace_catalog(
+            "default",
+            [
+                {
+                    "skill_name": "pg-role-skill",
+                    "kind": "role",
+                    "refresh_cadence": "weekly",
+                    "description": "PG16 Forced RLS verification skill",
+                    "source_path": ".agents/skills/pg-role-skill/SKILL.md",
+                }
+            ],
+            source_repo="example-org/skills",
+            source_commit="1234567",
+            prune=True,
+        )
+        assert synced["upserted"] == 1 and synced["total"] == 1
+        assert [s.skill_name for s in cat_store.list_catalog("default", kind="role")] == ["pg-role-skill"]
+        assert cat_store.list_catalog("other-tenant", kind="all") == []
+    finally:
+        cat_store.replace_catalog("default", [], prune=True)
