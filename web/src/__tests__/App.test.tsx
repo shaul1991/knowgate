@@ -499,4 +499,48 @@ describe("KnowGate StatusConsole", () => {
     expect(bars[1]).toHaveAttribute("value", "20");
     expect(document.querySelectorAll("[style]")).toHaveLength(0);
   });
+
+  it("renders dedicated Mobile On-Call layout with bottom nav, card feed, and bottom-sheet inspector", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("1023px"),
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    );
+
+    render(<StatusConsole orchestrationEnabled={true} instructionsEnabled={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/commit 6ff336a/)).toBeInTheDocument();
+    });
+
+    // Dedicated mobile shell with bottom nav
+    expect(document.querySelector('[data-layout="mobile"]')).toBeInTheDocument();
+    expect(document.querySelector(".mobile-bottom-nav")).toBeInTheDocument();
+    expect(document.querySelector(".desktop-sidebar")).not.toBeInTheDocument();
+
+    // Tap HUD error tile -> jumps to Activity mobile card feed (NO <table>)
+    await user.click(screen.getByRole("button", { name: /최근 MCP 오류/ }));
+    expect(document.querySelector('[data-view="mobile-cards"]')).toBeInTheDocument();
+    expect(document.querySelector("#panel-activity table")).not.toBeInTheDocument();
+
+    // Tap failed mobile card -> opens Bottom Sheet Inspector
+    await user.click(screen.getByRole("button", { name: /save_memory/ }));
+    const sheet = document.getElementById("activity-inspector");
+    expect(sheet).toHaveAttribute("data-presentation", "bottom-sheet");
+
+    // Close inspector and open More sheet -> jump to DB tab
+    fireEvent.keyDown(window, { key: "Escape" });
+    await user.click(screen.getByRole("button", { name: /더보기/ }));
+    await user.click(screen.getByRole("tab", { name: /DB·인덱스/ }));
+    expect(document.querySelector("#panel-database [data-view='mobile-cards']")).toBeInTheDocument();
+  });
 });

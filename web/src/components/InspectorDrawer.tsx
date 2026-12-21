@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
+import type { ViewportMode } from "../hooks/useViewportMode";
 import type { InspectorSubject } from "../types/status";
 import { formatDateTime, formatMs } from "../utils/format";
 import { StatusPill } from "./StatusPill";
 
 export function InspectorDrawer({
   subject,
+  layout,
   onClose,
 }: {
   subject: InspectorSubject | null;
+  layout: ViewportMode;
   onClose: () => void;
 }) {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -23,6 +26,7 @@ export function InspectorDrawer({
   if (!subject) return null;
 
   const rawJson = JSON.stringify(subject.item, null, 2);
+  const isMobile = layout === "mobile";
 
   const handleCopy = async () => {
     try {
@@ -36,7 +40,7 @@ export function InspectorDrawer({
 
   return (
     <div
-      className="drawer-backdrop"
+      className={isMobile ? "sheet-backdrop" : "drawer-backdrop"}
       role="dialog"
       aria-modal="true"
       aria-labelledby="inspector-title"
@@ -44,13 +48,18 @@ export function InspectorDrawer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="drawer-panel" id="activity-inspector">
+      <aside
+        className={isMobile ? "bottom-sheet inspector-sheet" : "drawer-panel"}
+        id="activity-inspector"
+        data-presentation={isMobile ? "bottom-sheet" : "side-drawer"}
+      >
+        {isMobile && <div className="sheet-handle" aria-hidden="true" />}
         <div className="drawer-header">
           <div>
             <h3 id="inspector-title">
               {subject.kind === "mcp" ? "MCP 호출 상세 인스펙터" : "RAG 질의 상세 인스펙터"}
             </h3>
-            <div className="section-meta">Esc 키로 닫기</div>
+            <div className="section-meta">{isMobile ? "바깥 탭으로 닫기" : "Esc 키로 닫기"}</div>
           </div>
           <div className="row-actions">
             <button type="button" className="btn btn-sm" onClick={handleCopy}>
@@ -131,9 +140,7 @@ export function InspectorDrawer({
           )}
 
           <div>
-            <div className="kv-key mb-xs">
-              원본 JSON 페이로드
-            </div>
+            <div className="kv-key mb-xs">원본 JSON 페이로드</div>
             <pre className="code-block">{rawJson}</pre>
           </div>
         </div>

@@ -1,12 +1,14 @@
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { fetchInstructions, fetchStatus } from "./api/client";
-import { HeaderBar } from "./components/HeaderBar";
+import { DesktopShell, type NavItem } from "./components/DesktopShell";
 import { InspectorDrawer } from "./components/InspectorDrawer";
 import { InstructionNotice } from "./components/InstructionNotice";
+import { MobileShell } from "./components/MobileShell";
 import { ShortcutModal } from "./components/ShortcutModal";
 import { TelemetryHud } from "./components/TelemetryHud";
 import { useAutoRefresh } from "./hooks/useAutoRefresh";
 import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
+import { useViewportMode } from "./hooks/useViewportMode";
 import { ActivityTab } from "./tabs/ActivityTab";
 import { ClientsTab } from "./tabs/ClientsTab";
 import { DatabaseTab } from "./tabs/DatabaseTab";
@@ -65,6 +67,7 @@ export function StatusConsole({
   orchestrationEnabled: boolean;
   instructionsEnabled: boolean;
 }) {
+  const layout = useViewportMode();
   const [activeTab, setActiveTab] = useState<TabId>(readInitialTab);
   const [status, setStatus] = useState<StatusApiResponse | null>(null);
   const [instructions, setInstructions] = useState<InstructionDevice[] | null>(null);
@@ -171,142 +174,114 @@ export function StatusConsole({
   const workspacesCount = status?.database.workspaces.length ?? 0;
   const rulesEnabledCount = status?.rules_summary.enabled ?? 0;
 
+  const navItems: NavItem[] = useMemo(
+    () => [
+      { id: "overview", label: "개요", shortLabel: "개요", shortcut: "1" },
+      { id: "clients", label: "기기·세션", shortLabel: "기기", shortcut: "2", badge: clientsCount },
+      {
+        id: "activity",
+        label: "호출 내역",
+        shortLabel: "호출",
+        shortcut: "3",
+        badge: recentErrorsCount > 0 ? `${recentErrorsCount}!` : recentEventsCount,
+        alert: recentErrorsCount > 0,
+      },
+      { id: "usage", label: "사용량", shortLabel: "사용량", shortcut: "4" },
+      { id: "database", label: "DB·인덱스", shortLabel: "DB", shortcut: "5", badge: workspacesCount },
+      { id: "rules", label: "운영 규칙", shortLabel: "규칙", shortcut: "6", badge: rulesEnabledCount },
+    ],
+    [clientsCount, recentErrorsCount, recentEventsCount, workspacesCount, rulesEnabledCount],
+  );
+
+  const workspaceBody = (
+    <>
+      {error && (
+        <div id="error-box" className="alert-banner" role="alert">
+          <span>상태 조회 오류: {error}</span>
+          <button type="button" className="btn btn-sm" onClick={handleManualRefresh}>
+            다시 시도
+          </button>
+        </div>
+      )}
+
+      <InstructionNotice devices={instructions} />
+
+      <TelemetryHud status={status} layout={layout} onJump={handleHudJump} />
+
+      <main>
+        {!status && loading ? (
+          <div className="empty-state mt-sm">KnowGate 상태를 불러오는 중입니다...</div>
+        ) : (
+          <>
+            {activeTab === "overview" && status && <OverviewTab status={status} />}
+            {activeTab === "clients" && status && <ClientsTab status={status} layout={layout} />}
+            {activeTab === "activity" && status && (
+              <ActivityTab
+                status={status}
+                layout={layout}
+                errorsOnly={activityErrorsOnly}
+                onChangeErrorsOnly={setActivityErrorsOnly}
+                selected={inspector}
+                onInspect={setInspector}
+              />
+            )}
+            {activeTab === "usage" && (
+              <UsageTab
+                orchestrationEnabled={orchestrationEnabled}
+                layout={layout}
+                refreshSeq={refreshSeq}
+              />
+            )}
+            {activeTab === "database" && status && <DatabaseTab status={status} layout={layout} />}
+            {activeTab === "rules" && (
+              <RulesTab
+                refreshSeq={refreshSeq}
+                onRulesMutated={() => void loadStatus(false)}
+              />
+            )}
+          </>
+        )}
+      </main>
+    </>
+  );
+
   return (
     <ConsoleErrorBoundary>
-      <div className="console-shell">
-        <HeaderBar
+      {layout === "mobile" ? (
+        <MobileShell
           status={status}
+          activeTab={activeTab}
+          navItems={navItems}
           loading={loading}
           liveProbing={liveProbing}
           autoRefresh={autoRefresh}
+          onSelectTab={selectTab}
+          onRefresh={handleManualRefresh}
+          onLiveProbe={handleLiveProbe}
+        >
+          {workspaceBody}
+        </MobileShell>
+      ) : (
+        <DesktopShell
+          status={status}
+          activeTab={activeTab}
+          navItems={navItems}
+          loading={loading}
+          liveProbing={liveProbing}
+          autoRefresh={autoRefresh}
+          onSelectTab={selectTab}
           onRefresh={handleManualRefresh}
           onLiveProbe={handleLiveProbe}
           onOpenShortcuts={() => setShortcutsOpen(true)}
-        />
+        >
+          {workspaceBody}
+        </DesktopShell>
+      )}
 
-        {error && (
-          <div id="error-box" className="alert-banner" role="alert">
-            <span>상태 조회 오류: {error}</span>
-            <button type="button" className="btn btn-sm" onClick={handleManualRefresh}>
-              다시 시도
-            </button>
-          </div>
-        )}
-
-        <InstructionNotice devices={instructions} />
-
-        <TelemetryHud status={status} onJump={handleHudJump} />
-
-        <div className="tabs-shell">
-          <div className="tablist" role="tablist" aria-label="Status sections">
-            <button
-              id="tab-overview"
-              className="tab-btn"
-              role="tab"
-              type="button"
-              aria-selected={activeTab === "overview"}
-              aria-controls="panel-overview"
-              onClick={() => selectTab("overview")}
-            >
-              개요
-            </button>
-            <button
-              id="tab-clients"
-              className="tab-btn"
-              role="tab"
-              type="button"
-              aria-selected={activeTab === "clients"}
-              aria-controls="panel-clients"
-              onClick={() => selectTab("clients")}
-            >
-              기기·세션 <span className="tab-badge">{clientsCount}</span>
-            </button>
-            <button
-              id="tab-activity"
-              className="tab-btn"
-              role="tab"
-              type="button"
-              aria-selected={activeTab === "activity"}
-              aria-controls="panel-activity"
-              onClick={() => selectTab("activity")}
-            >
-              호출 내역{" "}
-              <span className={`tab-badge${recentErrorsCount > 0 ? " alert" : ""}`}>
-                {recentErrorsCount > 0 ? `${recentErrorsCount}!` : recentEventsCount}
-              </span>
-            </button>
-            <button
-              id="tab-usage"
-              className="tab-btn"
-              role="tab"
-              type="button"
-              aria-selected={activeTab === "usage"}
-              aria-controls="panel-usage"
-              onClick={() => selectTab("usage")}
-            >
-              사용량
-            </button>
-            <button
-              id="tab-database"
-              className="tab-btn"
-              role="tab"
-              type="button"
-              aria-selected={activeTab === "database"}
-              aria-controls="panel-database"
-              onClick={() => selectTab("database")}
-            >
-              DB·인덱스 <span className="tab-badge">{workspacesCount}</span>
-            </button>
-            <button
-              id="tab-rules"
-              className="tab-btn"
-              role="tab"
-              type="button"
-              aria-selected={activeTab === "rules"}
-              aria-controls="panel-rules"
-              onClick={() => selectTab("rules")}
-            >
-              운영 규칙 <span className="tab-badge">{rulesEnabledCount}</span>
-            </button>
-          </div>
-        </div>
-
-        <main>
-          {!status && loading ? (
-            <div className="empty-state mt-sm">KnowGate 상태를 불러오는 중입니다...</div>
-          ) : (
-            <>
-              {activeTab === "overview" && status && <OverviewTab status={status} />}
-              {activeTab === "clients" && status && <ClientsTab status={status} />}
-              {activeTab === "activity" && status && (
-                <ActivityTab
-                  status={status}
-                  errorsOnly={activityErrorsOnly}
-                  onChangeErrorsOnly={setActivityErrorsOnly}
-                  selected={inspector}
-                  onInspect={setInspector}
-                />
-              )}
-              {activeTab === "usage" && (
-                <UsageTab
-                  orchestrationEnabled={orchestrationEnabled}
-                  refreshSeq={refreshSeq}
-                />
-              )}
-              {activeTab === "database" && status && <DatabaseTab status={status} />}
-              {activeTab === "rules" && (
-                <RulesTab
-                  refreshSeq={refreshSeq}
-                  onRulesMutated={() => void loadStatus(false)}
-                />
-              )}
-            </>
-          )}
-        </main>
-
-        <InspectorDrawer subject={inspector} onClose={() => setInspector(null)} />
+      <InspectorDrawer subject={inspector} layout={layout} onClose={() => setInspector(null)} />
+      {layout === "desktop" && (
         <ShortcutModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      </div>
+      )}
     </ConsoleErrorBoundary>
   );
 }

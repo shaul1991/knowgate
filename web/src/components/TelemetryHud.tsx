@@ -1,11 +1,14 @@
+import type { ViewportMode } from "../hooks/useViewportMode";
 import type { StatusApiResponse, TabId } from "../types/status";
 import { formatCount, formatMs } from "../utils/format";
 
 export function TelemetryHud({
   status,
+  layout,
   onJump,
 }: {
   status: StatusApiResponse | null;
+  layout: ViewportMode;
   onJump: (tab: TabId, opts?: { errorsOnly?: boolean }) => void;
 }) {
   const incidentItems = status?.incidents?.items ?? [];
@@ -35,6 +38,78 @@ export function TelemetryHud({
   const totalChunks = (status?.database?.workspaces ?? []).reduce((sum, w) => sum + w.active_chunks, 0);
   const rulesEnabled = status?.rules_summary?.enabled ?? 0;
   const rulesTotal = status?.rules_summary?.total ?? 0;
+
+  if (layout === "mobile") {
+    return (
+      <section className="mobile-hud-grid" aria-label="실시간 관제 핵심 지표" id="telemetry-hud">
+        <button
+          type="button"
+          className={`hud-tile hud-tile-compact tone-${recentErrors > 0 ? "fail" : "ok"}`}
+          onClick={() => onJump("activity", { errorsOnly: recentErrors > 0 })}
+        >
+          <span className="hud-label">
+            <span>최근 MCP 오류</span>
+            <span>{recentErrors > 0 ? "확인 →" : "내역 →"}</span>
+          </span>
+          <span className="hud-value">
+            {status ? `${recentErrors} / ${recentEvents.length}` : "—"}
+          </span>
+          <span className="hud-meta">RAG 보류 {recentAbstained}건</span>
+        </button>
+
+        <button
+          type="button"
+          className={`hud-tile hud-tile-compact tone-${
+            traces && traces.avg_total_ms && traces.avg_total_ms > 8000 ? "warn" : "info"
+          }`}
+          onClick={() => onJump("activity")}
+        >
+          <span className="hud-label">
+            <span>24h RAG</span>
+            <span>{formatMs(traces?.avg_total_ms)}</span>
+          </span>
+          <span className="hud-value">{traces ? formatCount(traces.total) : "—"}</span>
+          <span className="hud-meta">
+            응답 {traces?.answered ?? 0} · 보류 {traces?.abstained ?? 0}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`hud-tile hud-tile-compact tone-${
+            outdatedClients > 0 || staleSchemas > 0 ? "warn" : "ok"
+          }`}
+          onClick={() => onJump("clients")}
+        >
+          <span className="hud-label">
+            <span>기기 · 선점</span>
+            <span>세션 →</span>
+          </span>
+          <span className="hud-value">
+            {status ? `${clients.length}대 · ${activeLeases}` : "—"}
+          </span>
+          <span className="hud-meta">
+            구버전 {outdatedClients} · 구스키마 {staleSchemas}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className="hud-tile hud-tile-compact tone-info"
+          onClick={() => onJump("rules")}
+        >
+          <span className="hud-label">
+            <span>문서 · 규칙</span>
+            <span>규칙 →</span>
+          </span>
+          <span className="hud-value">{status ? formatCount(totalDocs) : "—"}</span>
+          <span className="hud-meta">
+            규칙 {rulesEnabled}/{rulesTotal} · 청크 {formatCount(totalChunks)}
+          </span>
+        </button>
+      </section>
+    );
+  }
 
   return (
     <section className="hud-grid" aria-label="실시간 관제 핵심 지표" id="telemetry-hud">

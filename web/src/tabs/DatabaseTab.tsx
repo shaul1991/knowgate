@@ -1,11 +1,19 @@
+import type { ViewportMode } from "../hooks/useViewportMode";
 import type { StatusApiResponse } from "../types/status";
 import { formatCount, formatDateTime, formatMs } from "../utils/format";
 import { StatusPill } from "../components/StatusPill";
 
-export function DatabaseTab({ status }: { status: StatusApiResponse }) {
+export function DatabaseTab({
+  status,
+  layout,
+}: {
+  status: StatusApiResponse;
+  layout: ViewportMode;
+}) {
   const db = status.database;
   const extensions = Object.entries(db.extensions ?? {});
   const indexes = db.indexes ?? [];
+  const isMobile = layout === "mobile";
 
   return (
     <div id="panel-database" role="tabpanel" aria-labelledby="tab-database" className="tab-panel">
@@ -73,6 +81,24 @@ export function DatabaseTab({ status }: { status: StatusApiResponse }) {
 
         {db.workspaces.length === 0 ? (
           <div className="empty-state">색인된 워크스페이스가 없습니다.</div>
+        ) : isMobile ? (
+          <div className="mobile-card-feed" data-view="mobile-cards">
+            {db.workspaces.map((ws) => (
+              <article key={ws.workspace_id} className="surface-card">
+                <div className="card-head">
+                  <h3 className="card-title mono">{ws.workspace_id}</h3>
+                  <span className="mono">{formatCount(ws.active_docs)}문서</span>
+                </div>
+                <div className="card-meta-row mono">
+                  <span>청크 {formatCount(ws.active_chunks)}</span>
+                  <span>태그 {formatCount(ws.tagged_docs)}</span>
+                  <span>날짜 {formatCount(ws.dated_docs)}</span>
+                  <span>아카이브 {formatCount(ws.archived_docs)}</span>
+                </div>
+                <div className="card-sub mono">갱신: {formatDateTime(ws.last_updated_at)}</div>
+              </article>
+            ))}
+          </div>
         ) : (
           <div className="table-scroll">
             <table>
