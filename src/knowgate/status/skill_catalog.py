@@ -363,17 +363,17 @@ class PostgresSkillCatalogStore:
             rows = cur.fetchall()
         entries = [
             SkillCatalogEntry(
-                tenant_id=r[0],
-                skill_name=r[1],
-                kind=r[2],
-                refresh_cadence=r[3],
-                description=r[4],
-                source_repo=r[5],
-                source_path=r[6],
-                source_commit=r[7],
-                external=bool(r[8]),
-                updated_at=r[9],
-                synced_at=r[10],
+                tenant_id=r["tenant_id"],
+                skill_name=r["skill_name"],
+                kind=r["kind"],
+                refresh_cadence=r["refresh_cadence"],
+                description=r["description"],
+                source_repo=r["source_repo"],
+                source_path=r["source_path"],
+                source_commit=r["source_commit"],
+                external=bool(r["external"]),
+                updated_at=r["updated_at"],
+                synced_at=r["synced_at"],
             )
             for r in rows
         ]
