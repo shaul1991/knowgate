@@ -23,7 +23,13 @@ from knowgate.status.orchestration import (
     UsageLimit,
 )
 from knowgate.status.learned import RuleConflict
-from knowgate.status.rules import OperatingRulesStore, normalize_rule_tags
+from knowgate.status.rules import (
+    OperatingRulesStore,
+    matches_skill_kind,
+    normalize_rule_tags,
+    summarize_skill_taxonomy,
+    validate_skill_kind_filter,
+)
 from knowgate.status.service import StatusService
 from knowgate.status.usage import WINDOWS, UsageStore
 
@@ -296,6 +302,11 @@ def register_status_routes(
             )
             raw_tags = (request.query_params.get("tags") or "").strip()
             raw_target = (request.query_params.get("target") or "").strip() or None
+            raw_skill_kind = request.query_params.get("skill_kind")
+            try:
+                skill_kind = validate_skill_kind_filter(raw_skill_kind)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             include_global = (request.query_params.get("include_global") or "true").strip().lower() not in (
                 "0",
                 "false",
@@ -304,6 +315,7 @@ def register_status_routes(
             all_items = await run_in_threadpool(rules_store.list_rules, tenant_id, enabled_only=False)
             available_tags = sorted({t for r in all_items for t in r.tags})
             summary = await run_in_threadpool(rules_store.summary, tenant_id)
+            skill_taxonomy = summarize_skill_taxonomy(all_items)
             if raw_tags:
                 try:
                     matched = await run_in_threadpool(
@@ -316,20 +328,28 @@ def register_status_routes(
                     applied_tags = normalize_rule_tags(raw_tags)
                 except ValueError as exc:
                     raise HTTPException(status_code=400, detail=str(exc)) from exc
+                if skill_kind != "all":
+                    matched = [r for r in matched if matches_skill_kind(r, skill_kind)]
                 return JSONResponse(
                     content={
                         "rules": matched,
                         "summary": summary,
+                        "skill_taxonomy": skill_taxonomy,
                         "available_tags": available_tags,
                         "applied_tags": applied_tags,
                     },
                     headers=_SECURITY_HEADERS,
                 )
-            items = [r for r in all_items if (not enabled_only or r.enabled)]
+            items = [
+                r
+                for r in all_items
+                if (not enabled_only or r.enabled) and matches_skill_kind(r, skill_kind)
+            ]
             return JSONResponse(
                 content={
                     "rules": [r.to_dict() for r in items],
                     "summary": summary,
+                    "skill_taxonomy": skill_taxonomy,
                     "available_tags": available_tags,
                     "applied_tags": [],
                 },

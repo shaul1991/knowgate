@@ -419,6 +419,45 @@
     }
     .enforce-badge.runtime { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
     .enforce-badge.ai_mcp { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.38); }
+    .skill-tax-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+      margin: 12px 0 8px;
+    }
+    .skill-tax-card {
+      text-align: left;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .skill-tax-card:hover { border-color: #4b6cb7; background: var(--panel-2); }
+    .skill-tax-card.active { border-color: #60a5fa; background: #172544; }
+    .skill-tax-card:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+    .skill-tax-head { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .skill-tax-label { font-size: 12.5px; font-weight: 700; }
+    .skill-tax-tag { font-size: 11px; color: var(--muted); }
+    .skill-tax-count { font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
+    .skill-tax-cadence { font-size: 11px; color: var(--muted); line-height: 1.35; }
+    .skill-kind-badge {
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.01em;
+    }
+    .skill-kind-badge.role { background: rgba(6, 182, 212, 0.18); color: #67e8f9; border: 1px solid rgba(6, 182, 212, 0.42); }
+    .skill-kind-badge.tool { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.42); }
+    .skill-kind-badge.workflow { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.42); }
+    .skill-kind-badge.meta { background: rgba(99, 102, 241, 0.2); color: #c7d2fe; border: 1px solid rgba(99, 102, 241, 0.42); }
+    .skill-kind-badge.learned { background: rgba(236, 72, 153, 0.18); color: #f9a8d4; border: 1px solid rgba(236, 72, 153, 0.42); }
     .sim-bar {
       display: flex;
       gap: 8px;
@@ -872,6 +911,13 @@
               <option value="local">local (로컬 기기)</option>
             </select>
             <input type="number" id="rule-priority" value="100" min="1" max="999" placeholder="우선순위 (1~999)" />
+            <select id="rule-skill-kind" aria-label="Skill Kind">
+              <option value="">일반 운영 규칙 (스킬 미지정)</option>
+              <option value="role">역할 스킬 · skill-role (주/월/분기 자기개발)</option>
+              <option value="tool">도구·SDK 스킬 · skill-tool (버전 변경 시)</option>
+              <option value="workflow">업무 절차 스킬 · skill-workflow (회고·이슈 시)</option>
+              <option value="meta">메타·기준 스킬 · skill-meta (수동 관리)</option>
+            </select>
             <input type="text" id="rule-tags" placeholder="태그 (쉼표 구분, 예: python, postgres, docker — 비우면 공통·항상 적용)" maxlength="240" />
             <select id="rule-match-mode" aria-label="Tag Match Mode">
               <option value="any">태그 매칭: ANY (하나라도 일치)</option>
@@ -892,6 +938,18 @@
           <button type="button" id="rule-sim-clear" class="action-btn">전체 보기</button>
           <div id="rule-available-tags" class="tag-chips-row" style="flex-basis: 100%; margin-top: 2px;"></div>
           <div id="rule-sim-summary" class="mono meta" style="flex-basis: 100%; margin-top: 0;"></div>
+        </div>
+
+        <div id="skill-taxonomy-cards" class="skill-tax-grid" role="group" aria-label="스킬 분류별 현황"></div>
+
+        <div class="filter-bar" id="rules-skill-filter-bar" role="group" aria-label="Skill kind filter">
+          <button type="button" class="filter-btn" data-skill-kind="all" aria-pressed="true">스킬 전체</button>
+          <button type="button" class="filter-btn" data-skill-kind="role" aria-pressed="false">역할</button>
+          <button type="button" class="filter-btn" data-skill-kind="tool" aria-pressed="false">도구·SDK</button>
+          <button type="button" class="filter-btn" data-skill-kind="workflow" aria-pressed="false">업무 절차</button>
+          <button type="button" class="filter-btn" data-skill-kind="meta" aria-pressed="false">메타·기준</button>
+          <button type="button" class="filter-btn" data-skill-kind="learned" aria-pressed="false">AI 학습</button>
+          <button type="button" class="filter-btn" data-skill-kind="general" aria-pressed="false">일반 규칙</button>
         </div>
 
         <div class="filter-bar" id="rules-filter-bar" role="group" aria-label="Rule category filter">
@@ -1376,10 +1434,164 @@
 
     let currentRules = [];
     let availableRuleTags = [];
+    let currentSkillTaxonomy = null;
     let activeRuleCat = "all";
+    let activeSkillKind = "all";
     let simTagsQuery = "";
     let simAppliedTags = [];
     let editVersion = null;
+
+    const SKILL_KIND_META = {
+      role: { tag: "skill-role", label: "역할 스킬", shortLabel: "역할 스킬", cadence: "주기적 자기개발 · 주/월/분기" },
+      tool: { tag: "skill-tool", label: "도구·SDK 스킬", shortLabel: "도구·SDK", cadence: "버전·공식 문서 변경 시" },
+      workflow: { tag: "skill-workflow", label: "업무 절차 스킬", shortLabel: "업무 절차", cadence: "회고·이슈 발생 시" },
+      meta: { tag: "skill-meta", label: "메타·기준 스킬", shortLabel: "메타·기준", cadence: "수동 관리" },
+      general: { tag: "", label: "일반 운영 규칙", shortLabel: "일반 규칙", cadence: "필요 시" },
+    };
+    const SKILL_KIND_TAG_SET = new Set(["skill-role", "skill-tool", "skill-workflow", "skill-meta"]);
+
+    function detectRuleSkillKind(rule) {
+      if (rule && typeof rule.skill_kind === "string" && SKILL_KIND_META[rule.skill_kind]) {
+        return rule.skill_kind;
+      }
+      const tags = Array.isArray(rule && rule.tags) ? rule.tags : [];
+      for (const kind of ["role", "tool", "workflow", "meta"]) {
+        if (tags.includes(SKILL_KIND_META[kind].tag)) return kind;
+      }
+      return "general";
+    }
+
+    function isLearnedRule(rule) {
+      if (!rule) return false;
+      if (typeof rule.is_learned === "boolean") return rule.is_learned;
+      const key = String(rule.rule_key || "").toLowerCase();
+      const tags = Array.isArray(rule.tags) ? rule.tags : [];
+      return key.startsWith("learned-") || tags.includes("learned");
+    }
+
+    function matchesSkillKind(rule, kind) {
+      if (kind === "all") return true;
+      if (kind === "learned") return isLearnedRule(rule);
+      return detectRuleSkillKind(rule) === kind;
+    }
+
+    function parseTagInputList(raw) {
+      return String(raw || "")
+        .split(",")
+        .map((s) => s.trim().replace(/^#+/, "").toLowerCase())
+        .filter(Boolean);
+    }
+
+    function syncSkillKindDropdownFromTags() {
+      const sel = document.getElementById("rule-skill-kind");
+      const tags = parseTagInputList(document.getElementById("rule-tags").value);
+      let found = "";
+      for (const kind of ["role", "tool", "workflow", "meta"]) {
+        if (tags.includes(SKILL_KIND_META[kind].tag)) {
+          found = kind;
+          break;
+        }
+      }
+      sel.value = found;
+    }
+
+    function applySkillKindToTagInput(kind) {
+      const inp = document.getElementById("rule-tags");
+      const rest = parseTagInputList(inp.value).filter((t) => !SKILL_KIND_TAG_SET.has(t));
+      const tag = kind && SKILL_KIND_META[kind] ? SKILL_KIND_META[kind].tag : "";
+      const next = tag ? [tag, ...rest] : rest;
+      inp.value = next.join(", ");
+    }
+
+    function setActiveSkillKind(kind) {
+      activeSkillKind = kind || "all";
+      const btns = document.querySelectorAll("#rules-skill-filter-bar .filter-btn");
+      for (const b of btns) {
+        b.setAttribute("aria-pressed", (b.dataset.skillKind || "all") === activeSkillKind ? "true" : "false");
+      }
+      renderSkillTaxonomy();
+      renderRules();
+    }
+
+    function renderSkillTaxonomy() {
+      const box = document.getElementById("skill-taxonomy-cards");
+      if (!box) return;
+      box.textContent = "";
+      const kinds = currentSkillTaxonomy && Array.isArray(currentSkillTaxonomy.kinds)
+        ? currentSkillTaxonomy.kinds
+        : ["role", "tool", "workflow", "meta", "general"].map((kind) => {
+            const matched = currentRules.filter((r) => detectRuleSkillKind(r) === kind);
+            return {
+              kind,
+              tag: SKILL_KIND_META[kind].tag,
+              label: SKILL_KIND_META[kind].label,
+              cadence: SKILL_KIND_META[kind].cadence,
+              total: matched.length,
+              enabled: matched.filter((r) => r.enabled).length,
+              learned: matched.filter((r) => isLearnedRule(r)).length,
+            };
+          });
+      const learnedTotal = currentSkillTaxonomy && typeof currentSkillTaxonomy.learned_total === "number"
+        ? currentSkillTaxonomy.learned_total
+        : currentRules.filter((r) => isLearnedRule(r)).length;
+      const learnedEnabled = currentSkillTaxonomy && typeof currentSkillTaxonomy.learned_enabled === "number"
+        ? currentSkillTaxonomy.learned_enabled
+        : currentRules.filter((r) => isLearnedRule(r) && r.enabled).length;
+
+      const cards = [
+        ...kinds.slice(0, 4),
+        {
+          kind: "learned",
+          tag: "learned-*",
+          label: "AI 학습 규칙",
+          cadence: "성과·회고 기반 자동 진화",
+          total: learnedTotal,
+          enabled: learnedEnabled,
+          learned: learnedTotal,
+        },
+        ...kinds.slice(4),
+      ];
+
+      for (const item of cards) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        const isActive = activeSkillKind === item.kind;
+        btn.className = "skill-tax-card" + (isActive ? " active" : "");
+        btn.dataset.skillKind = item.kind;
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+
+        const head = document.createElement("div");
+        head.className = "skill-tax-head";
+        const label = document.createElement("span");
+        label.className = "skill-tax-label";
+        label.textContent = item.label;
+        head.appendChild(label);
+
+        if (item.tag) {
+          const tag = document.createElement("span");
+          tag.className = "mono skill-tax-tag";
+          tag.textContent = item.tag === "learned-*" ? item.tag : "#" + item.tag;
+          head.appendChild(tag);
+        }
+        btn.appendChild(head);
+
+        const count = document.createElement("div");
+        count.className = "skill-tax-count";
+        count.textContent = "활성 " + item.enabled + " / 전체 " + item.total +
+          (item.kind !== "learned" && item.learned > 0 ? " (학습 " + item.learned + ")" : "");
+        btn.appendChild(count);
+
+        const cadence = document.createElement("div");
+        cadence.className = "skill-tax-cadence";
+        cadence.textContent = item.cadence;
+        btn.appendChild(cadence);
+
+        btn.addEventListener("click", () => {
+          setActiveSkillKind(activeSkillKind === item.kind ? "all" : item.kind);
+        });
+        box.appendChild(btn);
+      }
+    }
 
     function resetRuleForm() {
       editVersion = null;
@@ -1389,6 +1601,7 @@
       document.getElementById("rule-category").value = "workflow";
       document.getElementById("rule-target").value = "all";
       document.getElementById("rule-priority").value = "100";
+      document.getElementById("rule-skill-kind").value = "";
       document.getElementById("rule-tags").value = "";
       document.getElementById("rule-match-mode").value = "any";
       document.getElementById("rule-form-heading").textContent = "새 운영 규칙 추가";
@@ -1754,9 +1967,11 @@
     function renderRules() {
       const listEl = document.getElementById("rules-list");
       listEl.textContent = "";
-      const filtered = activeRuleCat === "all"
-        ? currentRules
-        : currentRules.filter((r) => r.category === activeRuleCat);
+      const filtered = currentRules.filter((r) => {
+        if (activeRuleCat !== "all" && r.category !== activeRuleCat) return false;
+        if (!matchesSkillKind(r, activeSkillKind)) return false;
+        return true;
+      });
       const enabledCount = currentRules.filter((r) => r.enabled).length;
       const globalCnt = currentRules.filter((r) => !r.tags || !r.tags.length).length;
       const taggedCnt = currentRules.length - globalCnt;
@@ -1804,6 +2019,20 @@
         enfBadge.className = "enforce-badge " + (isRt ? "runtime" : "ai_mcp");
         enfBadge.textContent = isRt ? "런타임 자동연동" : "AI 지침 연동";
         titleRow.appendChild(enfBadge);
+
+        const skillKind = detectRuleSkillKind(rule);
+        if (skillKind !== "general" && SKILL_KIND_META[skillKind]) {
+          const skBadge = document.createElement("span");
+          skBadge.className = "skill-kind-badge " + skillKind;
+          skBadge.textContent = SKILL_KIND_META[skillKind].shortLabel;
+          titleRow.appendChild(skBadge);
+        }
+        if (isLearnedRule(rule)) {
+          const lrBadge = document.createElement("span");
+          lrBadge.className = "skill-kind-badge learned";
+          lrBadge.textContent = "AI 학습";
+          titleRow.appendChild(lrBadge);
+        }
 
         const titleSpan = document.createElement("span");
         titleSpan.className = "rule-title";
@@ -1887,6 +2116,8 @@
           document.getElementById("rule-target").value = rule.target || "all";
           document.getElementById("rule-priority").value = String(rule.priority || 100);
           document.getElementById("rule-tags").value = rTags.join(", ");
+          const detectedKind = detectRuleSkillKind(rule);
+          document.getElementById("rule-skill-kind").value = detectedKind === "general" ? "" : detectedKind;
           document.getElementById("rule-match-mode").value = rule.match_mode || "any";
           document.getElementById("rule-form-heading").textContent = "운영 규칙 수정";
           document.getElementById("rule-submit-btn").textContent = "변경 저장";
@@ -2024,10 +2255,12 @@
         if (request !== rulesRequest) return;
         currentRules = data.rules || [];
         availableRuleTags = data.available_tags || [];
+        currentSkillTaxonomy = data.skill_taxonomy || null;
         simAppliedTags = data.applied_tags || [];
         if (data.summary && simTagsQuery) {
           document.getElementById("badge-rules").textContent = String(data.summary.enabled || 0);
         }
+        renderSkillTaxonomy();
         renderRules();
       } catch (err) {
         if (request !== rulesRequest) return;
@@ -2135,6 +2368,22 @@
           fb.textContent = "추가 실패: " + (err && err.message ? err.message : String(err));
         }
       });
+
+      const skillKindSelect = document.getElementById("rule-skill-kind");
+      const tagsInput = document.getElementById("rule-tags");
+      skillKindSelect.addEventListener("change", () => {
+        applySkillKindToTagInput(skillKindSelect.value);
+      });
+      tagsInput.addEventListener("input", () => {
+        syncSkillKindDropdownFromTags();
+      });
+
+      const skillFilterBtns = document.querySelectorAll("#rules-skill-filter-bar .filter-btn");
+      for (const btn of skillFilterBtns) {
+        btn.addEventListener("click", () => {
+          setActiveSkillKind(btn.dataset.skillKind || "all");
+        });
+      }
 
       const filterBtns = document.querySelectorAll("#rules-filter-bar .filter-btn");
       for (const btn of filterBtns) {

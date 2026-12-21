@@ -17,6 +17,17 @@ from knowgate.status.learned import POLICY_KEY, LearnedRuleInput, RuleConflict, 
 VALID_RULE_CATEGORIES = frozenset({"workflow", "sync", "quality", "security", "mcp", "ops"})
 VALID_RULE_TARGETS = frozenset({"all", "mcp", "sync", "ci", "status", "local"})
 VALID_MATCH_MODES = frozenset({"any", "all"})
+SKILL_KIND_SPECS: tuple[dict[str, str], ...] = (
+    {"kind": "role", "tag": "skill-role", "label": "역할 스킬", "cadence": "주기적 자기개발 · 주/월/분기"},
+    {"kind": "tool", "tag": "skill-tool", "label": "도구·SDK 스킬", "cadence": "버전·공식 문서 변경 시"},
+    {"kind": "workflow", "tag": "skill-workflow", "label": "업무 절차 스킬", "cadence": "회고·이슈 발생 시"},
+    {"kind": "meta", "tag": "skill-meta", "label": "메타·기준 스킬", "cadence": "수동 관리"},
+    {"kind": "general", "tag": "", "label": "일반 운영 규칙", "cadence": "필요 시"},
+)
+SKILL_KIND_TAG_TO_KIND: dict[str, str] = {
+    spec["tag"]: spec["kind"] for spec in SKILL_KIND_SPECS if spec["tag"]
+}
+VALID_SKILL_KIND_FILTERS = frozenset({"all", "role", "tool", "workflow", "meta", "learned", "general"})
 MAX_RULE_TAGS = 16
 _RULE_KEY_RE = re.compile(r"[^a-z0-9_-]+")
 _RULE_TAG_RE = re.compile(r"[^a-z0-9가-힣._+-]+")
@@ -60,6 +71,84 @@ def validate_match_mode(raw: str | None) -> str:
     if val not in VALID_MATCH_MODES:
         raise ValueError(f"Invalid match_mode '{val}'. Allowed: any, all")
     return val
+
+
+def validate_skill_kind_filter(raw: str | None) -> str:
+    val = (raw or "all").strip().lower()
+    if val not in VALID_SKILL_KIND_FILTERS:
+        raise ValueError(
+            f"Invalid skill_kind '{val}'. Allowed: {', '.join(sorted(VALID_SKILL_KIND_FILTERS))}"
+        )
+    return val
+
+
+def _extract_rule_classification_fields(rule: OperatingRule | dict[str, Any]) -> tuple[list[str], str, bool]:
+    if isinstance(rule, OperatingRule):
+        return list(rule.tags), rule.rule_key, rule.enabled
+    raw_tags = rule.get("tags") or []
+    tags = [str(t).strip().lower() for t in raw_tags if str(t).strip()]
+    return tags, str(rule.get("rule_key") or "").strip().lower(), bool(rule.get("enabled", False))
+
+
+def classify_rule_skill_kind(rule: OperatingRule | dict[str, Any]) -> str:
+    tags, _, _ = _extract_rule_classification_fields(rule)
+    tag_set = set(tags)
+    for spec in SKILL_KIND_SPECS:
+        tag = spec["tag"]
+        if tag and tag in tag_set:
+            return spec["kind"]
+    return "general"
+
+
+def is_learned_rule(rule: OperatingRule | dict[str, Any]) -> bool:
+    tags, rule_key, _ = _extract_rule_classification_fields(rule)
+    return rule_key.startswith("learned-") or "learned" in tags
+
+
+def matches_skill_kind(rule: OperatingRule | dict[str, Any], skill_kind: str) -> bool:
+    kind = validate_skill_kind_filter(skill_kind)
+    if kind == "all":
+        return True
+    if kind == "learned":
+        return is_learned_rule(rule)
+    return classify_rule_skill_kind(rule) == kind
+
+
+def summarize_skill_taxonomy(rules: list[OperatingRule] | list[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[str, dict[str, int]] = {
+        spec["kind"]: {"total": 0, "enabled": 0, "learned": 0} for spec in SKILL_KIND_SPECS
+    }
+    learned_total = 0
+    learned_enabled = 0
+    for rule in rules:
+        _, _, enabled = _extract_rule_classification_fields(rule)
+        kind = classify_rule_skill_kind(rule)
+        learned = is_learned_rule(rule)
+        bucket = counts[kind]
+        bucket["total"] += 1
+        if enabled:
+            bucket["enabled"] += 1
+        if learned:
+            bucket["learned"] += 1
+            learned_total += 1
+            if enabled:
+                learned_enabled += 1
+    return {
+        "kinds": [
+            {
+                "kind": spec["kind"],
+                "tag": spec["tag"],
+                "label": spec["label"],
+                "cadence": spec["cadence"],
+                "total": counts[spec["kind"]]["total"],
+                "enabled": counts[spec["kind"]]["enabled"],
+                "learned": counts[spec["kind"]]["learned"],
+            }
+            for spec in SKILL_KIND_SPECS
+        ],
+        "learned_total": learned_total,
+        "learned_enabled": learned_enabled,
+    }
 
 
 def normalize_rule_tags(raw: list[str] | str | None) -> list[str]:
@@ -149,6 +238,14 @@ class OperatingRule:
     def scope_type(self) -> str:
         return "global" if not self.tags else "tagged"
 
+    @property
+    def skill_kind(self) -> str:
+        return classify_rule_skill_kind(self)
+
+    @property
+    def is_learned(self) -> bool:
+        return is_learned_rule(self)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "id": str(self.id),
@@ -166,8 +263,14 @@ class OperatingRule:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        return {**self.snapshot(), "tenant_id": self.tenant_id, "scope_type": self.scope_type,
-                "enforcement": self.enforcement}
+        return {
+            **self.snapshot(),
+            "tenant_id": self.tenant_id,
+            "scope_type": self.scope_type,
+            "enforcement": self.enforcement,
+            "skill_kind": self.skill_kind,
+            "is_learned": self.is_learned,
+        }
 
 
 def _check_version(current: datetime, expected: datetime | None) -> None:
