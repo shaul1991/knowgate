@@ -1,3 +1,11 @@
+FROM node:22-alpine AS web-builder
+
+WORKDIR /build/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY web ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 # 실행 중에는 바이트코드를 쓰지 않는다(아래에서 빌드 때 미리 컴파일). 읽기 전용 루트 파일시스템에서도 동작한다.
@@ -7,6 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
+COPY --from=web-builder /build/src/knowgate/status/dist ./src/knowgate/status/dist
 COPY seed ./seed
 COPY eval_suites/answer_targeting/01_wrong_target.jsonl eval_suites/answer_targeting/gate.json ./eval_suites/answer_targeting/
 

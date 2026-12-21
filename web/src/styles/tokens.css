@@ -1,0 +1,59 @@
+:root {
+  --bg-canvas: #090d1a;
+  --bg-surface: #101729;
+  --bg-elevated: #151f36;
+  --bg-subtle: #0d1323;
+  --bg-hover: #1a2642;
+
+  --border-subtle: #1e2b45;
+  --border-strong: #2c3f63;
+  --border-focus: #60a5fa;
+
+  --ink-primary: #edf2ff;
+  --ink-secondary: #9eb0d0;
+  --ink-muted: #788cb0;
+
+  --accent-primary: #3b82f6;
+  --accent-primary-hover: #2563eb;
+  --accent-soft: rgba(59, 130, 246, 0.16);
+  --accent-ink: #93c5fd;
+
+  --ok: #22c55e;
+  --ok-soft: rgba(34, 197, 94, 0.14);
+  --ok-border: rgba(34, 197, 94, 0.42);
+  --ok-ink: #86efac;
+
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.14);
+  --warn-border: rgba(245, 158, 11, 0.45);
+  --warn-ink: #fcd34d;
+
+  --fail: #ef4444;
+  --fail-soft: rgba(239, 68, 68, 0.15);
+  --fail-border: rgba(239, 68, 68, 0.48);
+  --fail-ink: #fca5a5;
+
+  --info: #38bdf8;
+  --info-soft: rgba(56, 189, 248, 0.14);
+  --info-border: rgba(56, 189, 248, 0.42);
+  --info-ink: #7dd3fc;
+
+  --off-soft: rgba(148, 163, 184, 0.12);
+  --off-border: rgba(148, 163, 184, 0.3);
+  --off-ink: #cbd5e1;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Noto Sans KR", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
