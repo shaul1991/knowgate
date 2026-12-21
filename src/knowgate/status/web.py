@@ -31,6 +31,7 @@ from knowgate.status.rules import (
     validate_skill_kind_filter,
 )
 from knowgate.status.service import StatusService
+from knowgate.status.skill_catalog import SkillCatalogStore, validate_catalog_filter_kind
 from knowgate.status.usage import WINDOWS, UsageStore
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
@@ -85,6 +86,7 @@ def register_status_routes(
     verifier: CloudflareAccessVerifier,
     usage_store: UsageStore,
     rules_store: OperatingRulesStore | None = None,
+    skill_catalog_store: SkillCatalogStore | None = None,
 ) -> None:
     """옵트인 /status HTML 대시보드, /status/api 및 /status/api/rules CRUD 엔드포인트를 등록한다."""
 
@@ -448,3 +450,22 @@ def register_status_routes(
             if not deleted:
                 raise HTTPException(status_code=404, detail="Rule not found")
             return JSONResponse(content={"deleted": True, "id": str(rid)}, headers=_SECURITY_HEADERS)
+
+    if skill_catalog_store is not None:
+
+        @app.get("/status/api/skills")
+        async def list_status_skills(request: Request) -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            try:
+                kind = validate_catalog_filter_kind(request.query_params.get("kind"))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            items = await run_in_threadpool(skill_catalog_store.list_catalog, tenant_id, kind=kind)
+            summary = await run_in_threadpool(skill_catalog_store.summary, tenant_id)
+            return JSONResponse(
+                content={
+                    "skills": [item.to_dict() for item in items],
+                    "summary": summary,
+                },
+                headers=_SECURITY_HEADERS,
+            )
