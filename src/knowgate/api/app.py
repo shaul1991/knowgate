@@ -334,6 +334,18 @@ def create_app(
             if isinstance(repo, PostgresKnowledgeRepository)
             else InMemoryTaskStateStore()
         )
+        area_field_map: dict[str, str] = {}
+        raw_area_map = cfg.knowgate_jira_area_field_map.strip()
+        if raw_area_map:
+            try:
+                parsed_area_map = json.loads(raw_area_map)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("KNOWGATE_JIRA_AREA_FIELD_MAP must be a valid JSON object") from exc
+            if not isinstance(parsed_area_map, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in parsed_area_map.items()
+            ):
+                raise RuntimeError("KNOWGATE_JIRA_AREA_FIELD_MAP must map area strings to option value strings")
+            area_field_map = parsed_area_map
         task_hub_svc = TaskHubService(
             tracker=jira_client,
             state_store=task_state_store,
@@ -343,6 +355,8 @@ def create_app(
             worklog_workspace=default_workspace,
             default_project=cfg.knowgate_jira_default_project,
             followup_link_type=cfg.knowgate_jira_followup_link_type,
+            area_field_id=cfg.knowgate_jira_area_field_id,
+            area_field_map=area_field_map,
             allowed_tenant=default_tenant,
         )
 
