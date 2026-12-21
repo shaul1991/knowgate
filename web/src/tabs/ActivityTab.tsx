@@ -1,16 +1,19 @@
 import { useMemo, useState } from "react";
+import type { ViewportMode } from "../hooks/useViewportMode";
 import type { InspectorSubject, StatusApiResponse } from "../types/status";
-import { formatDateTime, formatMs } from "../utils/format";
+import { formatDateTime, formatMs, formatRelativeAge } from "../utils/format";
 import { StatusPill } from "../components/StatusPill";
 
 export function ActivityTab({
   status,
+  layout,
   errorsOnly,
   onChangeErrorsOnly,
   selected,
   onInspect,
 }: {
   status: StatusApiResponse;
+  layout: ViewportMode;
   errorsOnly: boolean;
   onChangeErrorsOnly: (next: boolean) => void;
   selected: InspectorSubject | null;
@@ -22,6 +25,7 @@ export function ActivityTab({
 
   const events = status.activity.recent_events;
   const queries = status.activity.recent_queries;
+  const isMobile = layout === "mobile";
 
   const toolOptions = useMemo(
     () =>
@@ -173,7 +177,8 @@ export function ActivityTab({
         <div className="section-header">
           <h2>Recent MCP Activity (Last 20)</h2>
           <span className="section-meta">
-            표시 {filteredEvents.length} / {events.length}건 · 행을 클릭해 상세 인스펙터 열기
+            표시 {filteredEvents.length} / {events.length}건 ·{" "}
+            {isMobile ? "카드 탭 시 상세 시트" : "행 클릭 시 상세 인스펙터"}
           </span>
         </div>
 
@@ -182,6 +187,31 @@ export function ActivityTab({
             {events.length === 0
               ? "기록된 MCP 호출 내역이 없습니다."
               : "현재 필터 조건에 일치하는 MCP 호출이 없습니다."}
+          </div>
+        ) : isMobile ? (
+          <div className="mobile-card-feed" data-view="mobile-cards">
+            {filteredEvents.map((ev, idx) => {
+              const isError = ev.status !== "ok";
+              return (
+                <button
+                  key={`${ev.created_at}-${ev.client_id}-${idx}`}
+                  type="button"
+                  className={`mobile-feed-card${isError ? " card-error" : ""}`}
+                  onClick={() => onInspect({ kind: "mcp", item: ev })}
+                >
+                  <div className="card-head">
+                    <span className="card-title mono">{ev.tool_name || ev.mcp_method}</span>
+                    <StatusPill status={ev.status} />
+                  </div>
+                  <div className="card-meta-row mono">
+                    <span>{ev.client_id}</span>
+                    <span>{formatMs(ev.latency_ms)}</span>
+                    <span>{formatRelativeAge(ev.created_at)}</span>
+                  </div>
+                  {ev.summary && <div className="card-sub">{ev.summary}</div>}
+                </button>
+              );
+            })}
           </div>
         ) : (
           <div className="table-scroll">
@@ -241,7 +271,8 @@ export function ActivityTab({
         <div className="section-header">
           <h2>Recent RAG Queries (Last 10)</h2>
           <span className="section-meta">
-            표시 {filteredQueries.length} / {queries.length}건 · 행을 클릭해 상세 인스펙터 열기
+            표시 {filteredQueries.length} / {queries.length}건 ·{" "}
+            {isMobile ? "카드 탭 시 상세 시트" : "행 클릭 시 상세 인스펙터"}
           </span>
         </div>
 
@@ -250,6 +281,31 @@ export function ActivityTab({
             {queries.length === 0
               ? "기록된 RAG 질의가 없습니다."
               : "현재 필터 조건에 일치하는 RAG 질의가 없습니다."}
+          </div>
+        ) : isMobile ? (
+          <div className="mobile-card-feed" data-view="mobile-cards">
+            {filteredQueries.map((q, idx) => (
+              <button
+                key={`${q.created_at ?? "q"}-${idx}`}
+                type="button"
+                className={`mobile-feed-card${q.abstained ? " card-error" : ""}`}
+                onClick={() => onInspect({ kind: "rag", item: q })}
+              >
+                <div className="card-head">
+                  <span className="card-title mono">{q.workspace_id || "default"}</span>
+                  <StatusPill
+                    status={q.abstained ? "warn" : "ok"}
+                    label={q.abstained ? "보류" : "응답"}
+                  />
+                </div>
+                <div className="card-sub">{q.query_preview || "—"}</div>
+                <div className="card-meta-row mono">
+                  <span>{formatMs(q.total_ms)}</span>
+                  <span>{formatRelativeAge(q.created_at)}</span>
+                  {q.abstain_reason && <span>사유: {q.abstain_reason}</span>}
+                </div>
+              </button>
+            ))}
           </div>
         ) : (
           <div className="table-scroll">

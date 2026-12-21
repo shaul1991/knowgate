@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { fetchOrchestration, fetchUsage } from "../api/client";
+import type { ViewportMode } from "../hooks/useViewportMode";
 import type {
   CacheMode,
   OrchestrationApiResponse,
@@ -40,9 +41,11 @@ const GROUP_LABELS: Array<[string, string]> = [
 
 export function UsageTab({
   orchestrationEnabled,
+  layout,
   refreshSeq,
 }: {
   orchestrationEnabled: boolean;
+  layout: ViewportMode;
   refreshSeq: number;
 }) {
   const [view, setView] = useState<"server" | "agents">("server");
@@ -58,6 +61,8 @@ export function UsageTab({
   const [agentUsage, setAgentUsage] = useState<OrchestrationApiResponse | null>(null);
   const [agentLoading, setAgentLoading] = useState(false);
   const [agentError, setAgentError] = useState<string | null>(null);
+
+  const isMobile = layout === "mobile";
 
   useEffect(() => {
     const ac = new AbortController();
@@ -190,6 +195,40 @@ export function UsageTab({
 
               {serverUsage.models.length === 0 ? (
                 <div className="empty-state">선택한 기간에 기록된 모델 호출이 없습니다.</div>
+              ) : isMobile ? (
+                <div className="mobile-card-feed" data-view="mobile-cards">
+                  {serverUsage.models.map((m) => {
+                    const pct = Math.min(
+                      100,
+                      Math.round(((m.total_tokens ?? 0) / maxModelTokens) * 100),
+                    );
+                    return (
+                      <article key={`${m.provider}/${m.model}`} className="surface-card">
+                        <div className="card-head">
+                          <h3 className="card-title mono">
+                            {m.provider} / {m.model}
+                          </h3>
+                          <span className="mono">{formatUsd(m.cost_usd)}</span>
+                        </div>
+                        <progress
+                          className="usage-progress"
+                          max={100}
+                          value={pct}
+                          aria-label={`${m.provider}/${m.model} 토큰 비중 ${pct}%`}
+                        />
+                        <div className="card-meta-row mono">
+                          <span>총 {formatTokens(m.total_tokens)}</span>
+                          <span>
+                            호출 {formatCount(m.calls)} (실패 {formatCount(m.failures)})
+                          </span>
+                          <span>
+                            측정 {m.measured_calls}/{m.calls} · 산정 {m.priced_calls}/{m.calls}
+                          </span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
               ) : (
                 <div className="table-scroll">
                   <table>
@@ -295,7 +334,7 @@ export function UsageTab({
               id="agent-task-input"
               type="search"
               className="input"
-              placeholder="작업 키 (예: HUB-376)"
+              placeholder="작업 키 (예: HUB-380)"
               value={agentTask}
               onChange={(e) => {
                 setAgentTask(e.target.value.toUpperCase());
@@ -365,6 +404,32 @@ export function UsageTab({
 
               {agentUsage.groups.length === 0 ? (
                 <div className="empty-state">선택한 조건에 해당하는 에이전트 실행 기록이 없습니다.</div>
+              ) : isMobile ? (
+                <div className="mobile-card-feed mb-sm" data-view="mobile-cards">
+                  {agentUsage.groups.map((g) => (
+                    <article key={g.label} className="surface-card">
+                      <div className="card-head">
+                        <h3 className="card-title mono">{g.label}</h3>
+                        <span className="mono">
+                          {formatUsd(g.selected?.cost_usd ?? g.cost_usd)}
+                        </span>
+                      </div>
+                      <div className="card-meta-row mono">
+                        <span>
+                          토큰 {formatTokens(g.selected?.total_tokens ?? g.total_tokens)} (
+                          {g.selected?.measured ?? g.measured_runs ?? 0}/{g.runs})
+                        </span>
+                        <span>캐시 {formatPercent(g.cache_hit_rate)}</span>
+                      </div>
+                      <div className="card-meta-row mono">
+                        <span>
+                          실행 {formatCount(g.runs)} (실패 {g.failures} / 재시도 {g.retries})
+                        </span>
+                        <span>{formatMs(g.duration_ms)}</span>
+                      </div>
+                    </article>
+                  ))}
+                </div>
               ) : (
                 <div className="table-scroll mb-sm">
                   <table>
@@ -425,44 +490,69 @@ export function UsageTab({
                       </button>
                     </div>
                   </div>
-                  <div className="table-scroll">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>종료 시각</th>
-                          <th>작업 / 단계</th>
-                          <th>엔진 / 역할 / 모델</th>
-                          <th>상태</th>
-                          <th className="td-num">선택 토큰</th>
-                          <th className="td-num">환산액</th>
-                          <th className="td-num">소요</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {agentUsage.events.map((ev) => (
-                          <tr key={ev.event_id}>
-                            <td className="mono">{formatDateTime(ev.ended_at)}</td>
-                            <td className="mono">
+                  {isMobile ? (
+                    <div className="mobile-card-feed" data-view="mobile-cards">
+                      {agentUsage.events.map((ev) => (
+                        <article key={ev.event_id} className="surface-card">
+                          <div className="card-head">
+                            <span className="card-title mono">
                               {ev.task_key} · {ev.step_id}#{ev.attempt}
-                            </td>
-                            <td className="mono">
-                              {ev.source} / {ev.role} / {ev.model}
-                            </td>
-                            <td>
-                              <StatusPill status={ev.status} />
-                            </td>
-                            <td className="td-num mono">
+                            </span>
+                            <StatusPill status={ev.status} />
+                          </div>
+                          <div className="card-sub mono">
+                            {ev.source} / {ev.role} / {ev.model}
+                          </div>
+                          <div className="card-meta-row mono">
+                            <span>
                               {formatTokens(ev.selected?.total_tokens ?? ev.total_tokens)}
-                            </td>
-                            <td className="td-num mono">
-                              {formatUsd(ev.selected?.cost_usd ?? ev.cost_usd)}
-                            </td>
-                            <td className="td-num mono">{formatMs(ev.duration_ms)}</td>
+                            </span>
+                            <span>{formatUsd(ev.selected?.cost_usd ?? ev.cost_usd)}</span>
+                            <span>{formatMs(ev.duration_ms)}</span>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="table-scroll">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>종료 시각</th>
+                            <th>작업 / 단계</th>
+                            <th>엔진 / 역할 / 모델</th>
+                            <th>상태</th>
+                            <th className="td-num">선택 토큰</th>
+                            <th className="td-num">환산액</th>
+                            <th className="td-num">소요</th>
                           </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                        </thead>
+                        <tbody>
+                          {agentUsage.events.map((ev) => (
+                            <tr key={ev.event_id}>
+                              <td className="mono">{formatDateTime(ev.ended_at)}</td>
+                              <td className="mono">
+                                {ev.task_key} · {ev.step_id}#{ev.attempt}
+                              </td>
+                              <td className="mono">
+                                {ev.source} / {ev.role} / {ev.model}
+                              </td>
+                              <td>
+                                <StatusPill status={ev.status} />
+                              </td>
+                              <td className="td-num mono">
+                                {formatTokens(ev.selected?.total_tokens ?? ev.total_tokens)}
+                              </td>
+                              <td className="td-num mono">
+                                {formatUsd(ev.selected?.cost_usd ?? ev.cost_usd)}
+                              </td>
+                              <td className="td-num mono">{formatMs(ev.duration_ms)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </>
               )}
             </>

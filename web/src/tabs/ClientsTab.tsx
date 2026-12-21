@@ -1,9 +1,17 @@
+import type { ViewportMode } from "../hooks/useViewportMode";
 import type { StatusApiResponse } from "../types/status";
 import { formatCount, formatDateTime, formatRelativeAge, shortCommit } from "../utils/format";
 import { StatusPill } from "../components/StatusPill";
 
-export function ClientsTab({ status }: { status: StatusApiResponse }) {
+export function ClientsTab({
+  status,
+  layout,
+}: {
+  status: StatusApiResponse;
+  layout: ViewportMode;
+}) {
   const { clients_7d, version_summary, task_sessions } = status.activity;
+  const isMobile = layout === "mobile";
 
   return (
     <div id="panel-clients" role="tabpanel" aria-labelledby="tab-clients" className="tab-panel">
@@ -51,6 +59,34 @@ export function ClientsTab({ status }: { status: StatusApiResponse }) {
 
         {clients_7d.length === 0 ? (
           <div className="empty-state">최근 7일간 기록된 MCP 클라이언트가 없습니다.</div>
+        ) : isMobile ? (
+          <div className="mobile-card-feed" data-view="mobile-cards">
+            {clients_7d.map((c) => (
+              <article
+                key={c.client_id}
+                className={`surface-card${c.errors_24h > 0 ? " card-error" : ""}`}
+              >
+                <div className="card-head">
+                  <h3 className="card-title mono">{c.client_id}</h3>
+                  <StatusPill status={c.schema_status ?? "legacy"} />
+                </div>
+                <div className="card-meta-row mono">
+                  <span>
+                    {c.client_name || "—"} {c.client_version || ""}
+                  </span>
+                  <StatusPill status={c.version_status ?? "unknown"} />
+                </div>
+                <div className="card-meta-row mono">
+                  <span>
+                    24h {formatCount(c.calls_24h)} (오류 {formatCount(c.errors_24h)})
+                  </span>
+                  <span>7d {formatCount(c.calls_7d)}</span>
+                  <span>{formatRelativeAge(c.last_seen_at)}</span>
+                </div>
+                <div className="card-sub mono">최근: {c.last_tool || c.last_method || "—"}</div>
+              </article>
+            ))}
+          </div>
         ) : (
           <div className="table-scroll">
             <table>
@@ -111,6 +147,25 @@ export function ClientsTab({ status }: { status: StatusApiResponse }) {
 
         {task_sessions.length === 0 ? (
           <div className="empty-state">기록된 Task Hub 세션이 없습니다.</div>
+        ) : isMobile ? (
+          <div className="mobile-card-feed" data-view="mobile-cards">
+            {task_sessions.map((s) => (
+              <article key={s.task_key} className="surface-card">
+                <div className="card-head">
+                  <h3 className="card-title mono">{s.task_key}</h3>
+                  <StatusPill
+                    status={s.active_lease ? "active" : "off"}
+                    label={s.active_lease ? "선점 중" : "해제됨"}
+                  />
+                </div>
+                <div className="card-meta-row mono">
+                  <span>{[s.device, s.agent].filter(Boolean).join(" / ") || "—"}</span>
+                  <span>갱신 {formatRelativeAge(s.updated_at)}</span>
+                </div>
+                {s.summary_preview && <div className="card-sub">{s.summary_preview}</div>}
+              </article>
+            ))}
+          </div>
         ) : (
           <div className="table-scroll">
             <table>
