@@ -1133,3 +1133,114 @@ def test_recorded_incidents_degrade_passive_status_until_recovery() -> None:
     data = client.get("/status/api", headers=headers).json()
     assert data["overall"] == "ok"
     assert data["incidents"]["items"][0]["recovered_at"]
+
+
+def test_status_rules_skill_taxonomy_summary_filter_and_csp() -> None:
+    priv, jwk = _make_rsa_keypair("skill-tax-kid")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="example.cloudflareaccess.com",
+            knowgate_status_cf_access_aud="test-aud-123",
+            knowgate_status_allowed_emails="owner@example.com",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    hdrs = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(priv, kid="skill-tax-kid", email="owner@example.com")}
+
+    r_role = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={"title": "Growth Marketer 주간 회고", "tags": ["skill-role", "growth-marketing"], "category": "workflow"},
+    ).json()["rule"]
+    r_role_learned = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={
+            "title": "스레드 첫 줄 수치 오프닝 학습",
+            "rule_key": "learned-threads-hook",
+            "tags": ["skill-role", "threads"],
+            "category": "quality",
+        },
+    ).json()["rule"]
+    r_tool = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={"title": "브라우저 자동화 CLI 점검", "tags": ["skill-tool", "browser"], "category": "mcp"},
+    ).json()["rule"]
+    r_wf = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={"title": "릴리스 체크리스트 절차", "tags": ["skill-workflow"], "category": "ops", "enabled": False},
+    ).json()["rule"]
+    r_meta = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={"title": "리서치 출처 표기 기준", "tags": ["skill-meta"], "category": "quality"},
+    ).json()["rule"]
+    r_general = client.post(
+        "/status/api/rules",
+        headers=hdrs,
+        json={"title": "공통 보안 규칙", "category": "security"},
+    ).json()["rule"]
+
+    assert r_role["skill_kind"] == "role" and r_role["is_learned"] is False
+    assert r_role_learned["skill_kind"] == "role" and r_role_learned["is_learned"] is True
+    assert r_tool["skill_kind"] == "tool"
+    assert r_wf["skill_kind"] == "workflow"
+    assert r_meta["skill_kind"] == "meta"
+    assert r_general["skill_kind"] == "general"
+
+    full = client.get("/status/api/rules", headers=hdrs)
+    assert full.status_code == 200
+    body = full.json()
+    tax = body["skill_taxonomy"]
+    by_kind = {item["kind"]: item for item in tax["kinds"]}
+    assert by_kind["role"]["total"] == 2
+    assert by_kind["role"]["enabled"] == 2
+    assert by_kind["role"]["learned"] == 1
+    assert by_kind["tool"]["total"] == 1
+    assert by_kind["workflow"]["total"] == 1
+    assert by_kind["workflow"]["enabled"] == 0
+    assert by_kind["meta"]["total"] == 1
+    assert by_kind["general"]["total"] >= 1
+    assert tax["learned_total"] == 1
+    assert tax["learned_enabled"] == 1
+
+    # Query param filtering by skill_kind
+    only_role = client.get("/status/api/rules?skill_kind=role", headers=hdrs).json()["rules"]
+    assert {r["id"] for r in only_role} == {r_role["id"], r_role_learned["id"]}
+    only_tool = client.get("/status/api/rules?skill_kind=tool", headers=hdrs).json()["rules"]
+    assert [r["id"] for r in only_tool] == [r_tool["id"]]
+    only_wf = client.get("/status/api/rules?skill_kind=workflow", headers=hdrs).json()["rules"]
+    assert [r["id"] for r in only_wf] == [r_wf["id"]]
+    only_meta = client.get("/status/api/rules?skill_kind=meta", headers=hdrs).json()["rules"]
+    assert [r["id"] for r in only_meta] == [r_meta["id"]]
+    only_learned = client.get("/status/api/rules?skill_kind=learned", headers=hdrs).json()["rules"]
+    assert [r["id"] for r in only_learned] == [r_role_learned["id"]]
+    only_general = client.get("/status/api/rules?skill_kind=general", headers=hdrs).json()["rules"]
+    assert r_general["id"] in {r["id"] for r in only_general}
+    assert r_role["id"] not in {r["id"] for r in only_general}
+
+    # Combined tags simulation + skill_kind filter
+    sim_role = client.get("/status/api/rules?tags=skill-role&skill_kind=learned", headers=hdrs).json()["rules"]
+    assert [r["id"] for r in sim_role] == [r_role_learned["id"]]
+
+    # Invalid skill_kind returns HTTP 400
+    bad = client.get("/status/api/rules?skill_kind=bogus", headers=hdrs)
+    assert bad.status_code == 400
+
+    # HTML includes new taxonomy controls and obeys strict CSP hygiene
+    html = client.get("/status", headers=hdrs).text
+    assert 'id="skill-taxonomy-cards"' in html
+    assert 'id="rules-skill-filter-bar"' in html
+    assert 'id="rule-skill-kind"' in html
+    assert "innerHTML" not in html
+    assert "onclick=" not in html
