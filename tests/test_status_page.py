@@ -208,11 +208,21 @@ def test_cf_access_jwt_verification_and_key_rotation() -> None:
     html_resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": valid1})
     assert html_resp.status_code == 200
     assert "KnowGate Personal Status" in html_resp.text
-    for tab_id in ('id="tab-overview"', 'id="tab-clients"', 'id="tab-activity"', 'id="tab-database"'):
-        assert tab_id in html_resp.text
-    assert 'role="tablist"' in html_resp.text
     assert html_resp.headers["cache-control"] == "no-store, max-age=0"
     assert html_resp.headers["x-frame-options"] == "DENY"
+    if 'data-console="react"' in html_resp.text:
+        assert "script-src 'self'" in html_resp.headers["content-security-policy"]
+        assert "unsafe-inline" not in html_resp.headers["content-security-policy"]
+    else:
+        for tab_id in ('id="tab-overview"', 'id="tab-clients"', 'id="tab-activity"', 'id="tab-database"'):
+            assert tab_id in html_resp.text
+        assert 'role="tablist"' in html_resp.text
+
+    legacy_resp = client.get("/status/legacy", headers={"Cf-Access-Jwt-Assertion": valid1})
+    assert legacy_resp.status_code == 200
+    for tab_id in ('id="tab-overview"', 'id="tab-clients"', 'id="tab-activity"', 'id="tab-database"'):
+        assert tab_id in legacy_resp.text
+    assert 'role="tablist"' in legacy_resp.text
 
     api_resp = client.get("/status/api", headers={"Cf-Access-Jwt-Assertion": valid1})
     assert api_resp.status_code == 200
@@ -711,7 +721,7 @@ def test_mcp_client_version_and_schema_sync_status() -> None:
     assert vs["stale_schema_clients"] == 1
     assert vs["latest_by_agent"]["claude-code"] == "2.1.347"
 
-    html_resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": cf_tok})
+    html_resp = client.get("/status/legacy", headers={"Cf-Access-Jwt-Assertion": cf_tok})
     assert html_resp.status_code == 200
     assert "clients-version-summary" in html_resp.text
     assert "Schema Sync" in html_resp.text
@@ -1237,8 +1247,8 @@ def test_status_rules_skill_taxonomy_summary_filter_and_csp() -> None:
     bad = client.get("/status/api/rules?skill_kind=bogus", headers=hdrs)
     assert bad.status_code == 400
 
-    # HTML includes new taxonomy controls and obeys strict CSP hygiene
-    html = client.get("/status", headers=hdrs).text
+    # Legacy HTML includes new taxonomy controls and obeys strict CSP hygiene
+    html = client.get("/status/legacy", headers=hdrs).text
     assert 'id="skill-taxonomy-cards"' in html
     assert 'id="rules-skill-filter-bar"' in html
     assert 'id="rule-skill-kind"' in html
@@ -1368,8 +1378,8 @@ def test_status_skill_catalog_sync_and_view() -> None:
     assert prune_resp.json()["pruned"] == 2
     assert prune_resp.json()["total"] == 1
 
-    # HTML includes catalog elements and obeys strict CSP
-    html = client.get("/status", headers=cf_hdrs).text
+    # Legacy HTML includes catalog elements and obeys strict CSP
+    html = client.get("/status/legacy", headers=cf_hdrs).text
     assert 'id="skill-catalog-section"' in html
     assert 'id="skill-catalog-list"' in html
     assert "innerHTML" not in html
@@ -1436,8 +1446,8 @@ def test_status_alm_overview_and_task_hub_alm_track() -> None:
     assert alm["catalog_skills_total"] == 6
     assert alm["deployed_commit"] == "abc1234"
 
-    # HTML includes ALM pipeline elements and obeys strict CSP
-    html = client.get("/status", headers=cf_hdrs).text
+    # Legacy HTML includes ALM pipeline elements and obeys strict CSP
+    html = client.get("/status/legacy", headers=cf_hdrs).text
     assert 'id="alm-section"' in html
     assert 'id="alm-tracks"' in html
     assert 'id="alm-stages"' in html
@@ -1505,3 +1515,86 @@ def test_status_alm_overview_and_task_hub_alm_track() -> None:
     )
     assert done["followups_created"][0]["alm_track"] == "retire"
     assert "alm:retire" in done["followups_created"][0]["labels"]
+
+
+def test_status_react_console_strict_csp_and_authenticated_assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    import knowgate.status.web as status_web
+
+    # Create a deterministic built SPA bundle in tmp_path so the test works both with and without pre-built dist
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (assets_dir / "index-abc123.js").write_text("console.log('knowgate-status');", encoding="utf-8")
+    (assets_dir / "style-abc123.css").write_text("body{color:#fff}", encoding="utf-8")
+    (dist_dir / "index.html").write_text(
+        '<!doctype html><html><head><title>KnowGate Personal Status</title>'
+        '<script type="module" src="/status/assets/index-abc123.js"></script>'
+        '<link rel="stylesheet" href="/status/assets/style-abc123.css"></head>'
+        '<body><div id="root" data-console="react" data-orchestration="off" data-instructions="off"></div></body></html>',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(status_web, "_DIST_DIR", dist_dir)
+    monkeypatch.setattr(status_web, "_DIST_INDEX_PATH", dist_dir / "index.html")
+    monkeypatch.setattr(status_web, "_DIST_ASSETS_DIR", assets_dir)
+
+    priv, jwk = _make_rsa_keypair("spa-kid")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="example.cloudflareaccess.com",
+            knowgate_status_cf_access_aud="test-aud-123",
+            knowgate_status_allowed_emails="owner@example.com",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    owner_tok = _sign_cf_jwt(priv, kid="spa-kid", email="owner@example.com")
+    other_tok = _sign_cf_jwt(priv, kid="spa-kid", email="other@example.com")
+
+    # 1) /status returns React SPA with strict CSP (no unsafe-inline)
+    resp = client.get("/status", headers={"Cf-Access-Jwt-Assertion": owner_tok})
+    assert resp.status_code == 200
+    assert 'data-console="react"' in resp.text
+    csp = resp.headers["content-security-policy"]
+    assert "script-src 'self'" in csp
+    assert "style-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+
+    m_js = re.search(r"/status/assets/([^\"']+\.js)", resp.text)
+    m_css = re.search(r"/status/assets/([^\"']+\.css)", resp.text)
+    assert m_js and m_css
+    js_path = f"/status/assets/{m_js.group(1)}"
+    css_path = f"/status/assets/{m_css.group(1)}"
+
+    # 2) Assets are strictly fail-closed (401 unauthenticated, 403 unauthorized, 200 cookie)
+    assert client.get(js_path).status_code == 401
+    assert client.get(js_path, headers={"Cf-Access-Jwt-Assertion": other_tok}).status_code == 403
+
+    cookie_client = TestClient(app)
+    cookie_client.cookies.set("CF_Authorization", owner_tok)
+    js_resp = cookie_client.get(js_path)
+    assert js_resp.status_code == 200
+    assert "javascript" in js_resp.headers["content-type"]
+    assert js_resp.headers["x-content-type-options"] == "nosniff"
+
+    css_resp = cookie_client.get(css_path)
+    assert css_resp.status_code == 200
+    assert "text/css" in css_resp.headers["content-type"]
+
+    # 3) Traversal and unknown assets return 404
+    assert cookie_client.get("/status/assets/missing.js").status_code == 404
+    assert cookie_client.get("/status/assets/%2e%2e/index.html").status_code == 404
+
+    # 4) /status/legacy requires authentication and serves legacy HTML
+    assert client.get("/status/legacy").status_code == 401
+    legacy = cookie_client.get("/status/legacy")
+    assert legacy.status_code == 200
+    assert 'id="tab-overview"' in legacy.text
+

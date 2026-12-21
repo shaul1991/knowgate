@@ -100,9 +100,11 @@ def test_writers_cannot_read_or_give_instructions(access, monkeypatch):
     assert response.headers["cache-control"].startswith("no-store")
     page = client.get("/status", headers=viewer)
     assert 'data-instructions="on"' in page.text
-    assert "ai-rules-sync" in page.text
+    legacy_page = client.get("/status/legacy", headers=viewer)
+    assert 'data-instructions="on"' in legacy_page.text
+    assert "ai-rules-sync" in legacy_page.text
     for secret in (*KEYS.values(), *DEVICES.values()):
-        assert secret not in page.text + response.text + client.get("/openapi.json").text
+        assert secret not in page.text + legacy_page.text + response.text + client.get("/openapi.json").text
 
 
 def test_report_bounds_and_safe_errors(access, monkeypatch):

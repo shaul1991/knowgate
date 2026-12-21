@@ -2,6 +2,9 @@
 .git
 .github
 .venv
+web/node_modules
+web/dist
+src/knowgate/status/dist
 .pytest_cache
 .mypy_cache
 .ruff_cache

@@ -9,7 +9,7 @@ from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
@@ -35,6 +35,9 @@ from knowgate.status.skill_catalog import SkillCatalogStore, validate_catalog_fi
 from knowgate.status.usage import WINDOWS, UsageStore
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
+_DIST_DIR = Path(__file__).resolve().parent / "dist"
+_DIST_INDEX_PATH = _DIST_DIR / "index.html"
+_DIST_ASSETS_DIR = _DIST_DIR / "assets"
 
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store, max-age=0",
@@ -45,6 +48,35 @@ _SECURITY_HEADERS = {
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
         "connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
     ),
+}
+
+_SPA_SECURITY_HEADERS = {
+    "Cache-Control": "no-store, max-age=0",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'self'; script-src 'self'; "
+        "connect-src 'self'; img-src 'self' data:; font-src 'self'; "
+        "base-uri 'none'; frame-ancestors 'none'"
+    ),
+}
+
+_ASSET_SECURITY_HEADERS = {
+    "Cache-Control": "private, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
+_ASSET_MEDIA_TYPES = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
 }
 
 
@@ -108,15 +140,41 @@ def register_status_routes(
         app, status_service.cfg, status_service.repo, _authenticate, _SECURITY_HEADERS,
     )
 
-    @app.get("/status", response_class=HTMLResponse)
-    async def status_page(request: Request) -> HTMLResponse:
-        await run_in_threadpool(_authenticate, request)
-        html = await run_in_threadpool(_TEMPLATE_PATH.read_text, encoding="utf-8")
+    def _render_html(template_path: Path, headers: dict[str, str]) -> HTMLResponse:
+        html = template_path.read_text(encoding="utf-8")
         if hasattr(app.state, "orchestration_store"):
             html = html.replace('data-orchestration="off"', 'data-orchestration="on"')
         if instruction_status:
             html = html.replace('data-instructions="off"', 'data-instructions="on"')
-        return HTMLResponse(content=html, headers=_SECURITY_HEADERS)
+        return HTMLResponse(content=html, headers=headers)
+
+    @app.get("/status", response_class=HTMLResponse)
+    async def status_page(request: Request) -> HTMLResponse:
+        await run_in_threadpool(_authenticate, request)
+        if _DIST_INDEX_PATH.is_file():
+            return await run_in_threadpool(_render_html, _DIST_INDEX_PATH, _SPA_SECURITY_HEADERS)
+        return await run_in_threadpool(_render_html, _TEMPLATE_PATH, _SECURITY_HEADERS)
+
+    @app.get("/status/legacy", response_class=HTMLResponse)
+    async def status_legacy_page(request: Request) -> HTMLResponse:
+        await run_in_threadpool(_authenticate, request)
+        return await run_in_threadpool(_render_html, _TEMPLATE_PATH, _SECURITY_HEADERS)
+
+    @app.get("/status/assets/{asset_path:path}")
+    async def status_asset(request: Request, asset_path: str) -> FileResponse:
+        await run_in_threadpool(_authenticate, request)
+        if not asset_path or asset_path.startswith("/") or ".." in asset_path.split("/"):
+            raise HTTPException(status_code=404, detail="Asset not found")
+        assets_root = _DIST_ASSETS_DIR.resolve()
+        if not assets_root.is_dir():
+            raise HTTPException(status_code=404, detail="Asset not found")
+        candidate = (assets_root / asset_path).resolve()
+        if not candidate.is_relative_to(assets_root) or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Asset not found")
+        media_type = _ASSET_MEDIA_TYPES.get(candidate.suffix.lower())
+        if media_type is None:
+            raise HTTPException(status_code=404, detail="Asset not found")
+        return FileResponse(path=candidate, media_type=media_type, headers=_ASSET_SECURITY_HEADERS)
 
     @app.get("/status/api")
     async def status_api(request: Request) -> JSONResponse:

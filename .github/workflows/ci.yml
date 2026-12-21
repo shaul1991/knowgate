@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   test:
-    name: Unit & Live PG16 (pgvector) Tests
+    name: Web Console, Unit & Live PG16 (pgvector) Tests
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -31,6 +31,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install, test, and build Status Web Console
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run build
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
