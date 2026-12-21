@@ -1244,3 +1244,133 @@ def test_status_rules_skill_taxonomy_summary_filter_and_csp() -> None:
     assert 'id="rule-skill-kind"' in html
     assert "innerHTML" not in html
     assert "onclick=" not in html
+
+
+def test_status_skill_catalog_sync_and_view() -> None:
+    priv, jwk = _make_rsa_keypair("skill-cat-kid")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+    app = create_app(
+        _base_settings(
+            knowgate_status_page_enabled=True,
+            knowgate_status_cf_access_team_domain="example.cloudflareaccess.com",
+            knowgate_status_cf_access_aud="test-aud-123",
+            knowgate_status_allowed_emails="owner@example.com",
+        ),
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    cf_hdrs = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(priv, kid="skill-cat-kid", email="owner@example.com")}
+    api_hdrs = {"Authorization": "Bearer tok"}
+
+    # Auth required on both sync write and status read
+    assert client.post("/api/v1/skills/catalog/sync", json={"skills": []}).status_code == 401
+    assert client.get("/status/api/skills").status_code == 401
+
+    # Reject unsafe absolute paths or invalid kind
+    bad_path = client.post(
+        "/api/v1/skills/catalog/sync",
+        headers=api_hdrs,
+        json={
+            "skills": [
+                {
+                    "skill_name": "bad-skill",
+                    "kind": "role",
+                    "source_path": "/etc/passwd",
+                }
+            ]
+        },
+    )
+    assert bad_path.status_code == 400
+
+    bad_kind = client.post(
+        "/api/v1/skills/catalog/sync",
+        headers=api_hdrs,
+        json={"skills": [{"skill_name": "bad-kind", "kind": "unknown"}]},
+    )
+    assert bad_kind.status_code == 400
+
+    # Sync valid catalog batch
+    sync_resp = client.post(
+        "/api/v1/skills/catalog/sync",
+        headers=api_hdrs,
+        json={
+            "source_repo": "example-org/agent-skills",
+            "source_commit": "abcdef123456",
+            "prune": True,
+            "skills": [
+                {
+                    "skill_name": "oss-growth-marketer",
+                    "kind": "role",
+                    "refresh_cadence": "weekly",
+                    "description": "Growth marketer persona and self-improvement loop.",
+                    "source_path": ".agents/skills/oss-growth-marketer/SKILL.md",
+                },
+                {
+                    "skill_name": "ego-browser",
+                    "kind": "tool",
+                    "refresh_cadence": "on-release",
+                    "description": "Browser automation CLI.",
+                    "external": True,
+                },
+                {
+                    "skill_name": "research-standards",
+                    "kind": "meta",
+                    "refresh_cadence": "manual",
+                    "description": "Research citation and verification standard.",
+                    "source_path": ".agents/skills/research-standards/SKILL.md",
+                },
+            ],
+        },
+    )
+    assert sync_resp.status_code == 200
+    body = sync_resp.json()
+    assert body["upserted"] == 3
+    assert body["pruned"] == 0
+    assert body["summary"]["by_kind"] == {"role": 1, "tool": 1, "workflow": 0, "meta": 1}
+
+    # Read full catalog and filtered catalog via /status/api/skills
+    all_res = client.get("/status/api/skills", headers=cf_hdrs)
+    assert all_res.status_code == 200
+    assert len(all_res.json()["skills"]) == 3
+    assert all_res.json()["summary"]["source_commit"] == "abcdef123456"
+
+    role_res = client.get("/status/api/skills?kind=role", headers=cf_hdrs)
+    assert role_res.status_code == 200
+    assert [s["skill_name"] for s in role_res.json()["skills"]] == ["oss-growth-marketer"]
+
+    assert client.get("/status/api/skills?kind=invalid", headers=cf_hdrs).status_code == 400
+
+    # Prune removes omitted skills on next sync
+    prune_resp = client.post(
+        "/api/v1/skills/catalog/sync",
+        headers=api_hdrs,
+        json={
+            "source_repo": "example-org/agent-skills",
+            "source_commit": "fedcba654321",
+            "prune": True,
+            "skills": [
+                {
+                    "skill_name": "oss-growth-marketer",
+                    "kind": "role",
+                    "refresh_cadence": "weekly",
+                    "description": "Updated description.",
+                    "source_path": ".agents/skills/oss-growth-marketer/SKILL.md",
+                }
+            ],
+        },
+    )
+    assert prune_resp.status_code == 200
+    assert prune_resp.json()["pruned"] == 2
+    assert prune_resp.json()["total"] == 1
+
+    # HTML includes catalog elements and obeys strict CSP
+    html = client.get("/status", headers=cf_hdrs).text
+    assert 'id="skill-catalog-section"' in html
+    assert 'id="skill-catalog-list"' in html
+    assert "innerHTML" not in html
+    assert "onclick=" not in html

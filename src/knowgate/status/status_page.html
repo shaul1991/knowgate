@@ -458,6 +458,41 @@
     .skill-kind-badge.workflow { background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.42); }
     .skill-kind-badge.meta { background: rgba(99, 102, 241, 0.2); color: #c7d2fe; border: 1px solid rgba(99, 102, 241, 0.42); }
     .skill-kind-badge.learned { background: rgba(236, 72, 153, 0.18); color: #f9a8d4; border: 1px solid rgba(236, 72, 153, 0.42); }
+    #skill-catalog-section { margin: 10px 0 12px; }
+    .skill-catalog-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .skill-catalog-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .skill-catalog-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .skill-catalog-name { font-weight: 700; font-size: 13px; overflow-wrap: anywhere; }
+    .skill-cadence-pill {
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      background: rgba(148, 163, 184, 0.14);
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      color: #cbd5e1;
+    }
+    .skill-catalog-desc { font-size: 12px; color: var(--muted); line-height: 1.45; word-break: break-word; }
+    .skill-catalog-path { font-size: 11px; color: #94a3b8; overflow-wrap: anywhere; }
     .sim-bar {
       display: flex;
       gap: 8px;
@@ -952,6 +987,17 @@
           <button type="button" class="filter-btn" data-skill-kind="general" aria-pressed="false">일반 규칙</button>
         </div>
 
+        <section class="card" id="skill-catalog-section" aria-labelledby="skill-catalog-heading" hidden>
+          <div class="card-head">
+            <h3 id="skill-catalog-heading" class="card-title" style="margin: 0;">설치된 Git 스킬 카탈로그 (Layer 1 · Git 원본)</h3>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <span class="mono meta" id="skill-catalog-meta" style="margin-top: 0;"></span>
+              <button type="button" class="mini-btn" id="skill-catalog-toggle" aria-expanded="true">접기</button>
+            </div>
+          </div>
+          <div id="skill-catalog-list" class="skill-catalog-grid"></div>
+        </section>
+
         <div class="filter-bar" id="rules-filter-bar" role="group" aria-label="Rule category filter">
           <button type="button" class="filter-btn" data-cat="all" aria-pressed="true">전체</button>
           <button type="button" class="filter-btn" data-cat="workflow" aria-pressed="false">workflow</button>
@@ -1435,11 +1481,24 @@
     let currentRules = [];
     let availableRuleTags = [];
     let currentSkillTaxonomy = null;
+    let currentSkillCatalog = [];
+    let currentSkillCatalogSummary = null;
+    let skillCatalogCollapsed = false;
     let activeRuleCat = "all";
     let activeSkillKind = "all";
     let simTagsQuery = "";
     let simAppliedTags = [];
     let editVersion = null;
+
+    const CADENCE_LABELS = {
+      weekly: "주간",
+      monthly: "월간",
+      quarterly: "분기",
+      biannual: "반기",
+      "on-release": "릴리스 시",
+      "on-incident": "이슈·회고 시",
+      manual: "수동",
+    };
 
     const SKILL_KIND_META = {
       role: { tag: "skill-role", label: "역할 스킬", shortLabel: "역할 스킬", cadence: "주기적 자기개발 · 주/월/분기" },
@@ -1510,7 +1569,107 @@
         b.setAttribute("aria-pressed", (b.dataset.skillKind || "all") === activeSkillKind ? "true" : "false");
       }
       renderSkillTaxonomy();
+      renderSkillCatalog();
       renderRules();
+    }
+
+    function renderSkillCatalog() {
+      const section = document.getElementById("skill-catalog-section");
+      const list = document.getElementById("skill-catalog-list");
+      const meta = document.getElementById("skill-catalog-meta");
+      const toggle = document.getElementById("skill-catalog-toggle");
+      if (!section || !list) return;
+      if (!currentSkillCatalog.length) {
+        section.hidden = true;
+        return;
+      }
+      section.hidden = false;
+      const sum = currentSkillCatalogSummary || {};
+      const parts = ["총 " + currentSkillCatalog.length + "개"];
+      if (sum.source_repo) {
+        parts.push(sum.source_repo + (sum.source_commit ? "@" + sum.source_commit.slice(0, 7) : ""));
+      }
+      if (sum.last_synced_at) {
+        parts.push("동기화 " + ruleClock.format(new Date(sum.last_synced_at)) + " KST");
+      }
+      meta.textContent = parts.join(" · ");
+
+      list.hidden = skillCatalogCollapsed;
+      toggle.textContent = skillCatalogCollapsed ? "펼치기" : "접기";
+      toggle.setAttribute("aria-expanded", skillCatalogCollapsed ? "false" : "true");
+
+      list.textContent = "";
+      if (activeSkillKind === "learned" || activeSkillKind === "general") {
+        const note = document.createElement("div");
+        note.className = "meta";
+        note.style.marginTop = "0";
+        note.textContent = "선택한 필터(" + (activeSkillKind === "learned" ? "AI 학습" : "일반 규칙") +
+          ")는 아래 Layer 2 운영 규칙 전용 분류입니다. Git 스킬 전체를 보려면 ‘스킬 전체’ 또는 역할/도구/업무 절차/메타를 선택하세요.";
+        list.appendChild(note);
+        return;
+      }
+
+      const items = activeSkillKind === "all"
+        ? currentSkillCatalog
+        : currentSkillCatalog.filter((s) => s.kind === activeSkillKind);
+
+      if (!items.length) {
+        const empty = document.createElement("div");
+        empty.className = "meta";
+        empty.style.marginTop = "0";
+        empty.textContent = "해당 분류에 동기화된 Git 스킬이 없습니다.";
+        list.appendChild(empty);
+        return;
+      }
+
+      for (const sk of items) {
+        const card = document.createElement("div");
+        card.className = "skill-catalog-item";
+
+        const head = document.createElement("div");
+        head.className = "skill-catalog-head";
+
+        const name = document.createElement("span");
+        name.className = "mono skill-catalog-name";
+        name.textContent = sk.skill_name;
+        head.appendChild(name);
+
+        if (SKILL_KIND_META[sk.kind]) {
+          const badge = document.createElement("span");
+          badge.className = "skill-kind-badge " + sk.kind;
+          badge.textContent = SKILL_KIND_META[sk.kind].shortLabel;
+          head.appendChild(badge);
+        }
+
+        const cad = document.createElement("span");
+        cad.className = "skill-cadence-pill";
+        cad.textContent = CADENCE_LABELS[sk.refresh_cadence] || sk.refresh_cadence;
+        head.appendChild(cad);
+
+        if (sk.external) {
+          const ext = document.createElement("span");
+          ext.className = "skill-cadence-pill";
+          ext.textContent = "외부 CLI";
+          head.appendChild(ext);
+        }
+        card.appendChild(head);
+
+        if (sk.description) {
+          const desc = document.createElement("div");
+          desc.className = "skill-catalog-desc";
+          desc.textContent = sk.description;
+          card.appendChild(desc);
+        }
+
+        if (sk.source_path) {
+          const path = document.createElement("div");
+          path.className = "mono skill-catalog-path";
+          path.textContent = sk.source_path;
+          card.appendChild(path);
+        }
+
+        list.appendChild(card);
+      }
     }
 
     function renderSkillTaxonomy() {
@@ -1577,8 +1736,17 @@
 
         const count = document.createElement("div");
         count.className = "skill-tax-count";
-        count.textContent = "활성 " + item.enabled + " / 전체 " + item.total +
-          (item.kind !== "learned" && item.learned > 0 ? " (학습 " + item.learned + ")" : "");
+        const catByKind = currentSkillCatalogSummary && currentSkillCatalogSummary.by_kind
+          ? currentSkillCatalogSummary.by_kind
+          : null;
+        const hasCatalog = catByKind && typeof catByKind[item.kind] === "number" && (currentSkillCatalogSummary.total || 0) > 0;
+        if (hasCatalog) {
+          count.textContent = "Git 스킬 " + catByKind[item.kind] + "개 · 규칙 " + item.enabled + "/" + item.total +
+            (item.learned > 0 ? " (학습 " + item.learned + ")" : "");
+        } else {
+          count.textContent = "활성 " + item.enabled + " / 전체 " + item.total +
+            (item.kind !== "learned" && item.learned > 0 ? " (학습 " + item.learned + ")" : "");
+        }
         btn.appendChild(count);
 
         const cadence = document.createElement("div");
@@ -2249,18 +2417,33 @@
         const url = simTagsQuery
           ? "/status/api/rules?tags=" + encodeURIComponent(simTagsQuery)
           : "/status/api/rules";
-        const res = await fetch(url, { credentials: "same-origin" });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const data = await res.json();
+        const [rulesRes, skillsRes] = await Promise.all([
+          fetch(url, { credentials: "same-origin" }),
+          fetch("/status/api/skills", { credentials: "same-origin" }).catch(() => null),
+        ]);
+        if (!rulesRes.ok) throw new Error("HTTP " + rulesRes.status);
+        const data = await rulesRes.json();
         if (request !== rulesRequest) return;
         currentRules = data.rules || [];
         availableRuleTags = data.available_tags || [];
         currentSkillTaxonomy = data.skill_taxonomy || null;
         simAppliedTags = data.applied_tags || [];
+        if (skillsRes && skillsRes.ok) {
+          try {
+            const skData = await skillsRes.json();
+            if (request === rulesRequest) {
+              currentSkillCatalog = skData.skills || [];
+              currentSkillCatalogSummary = skData.summary || null;
+            }
+          } catch (_) {
+            // Optional catalog panel; ignore parse failure
+          }
+        }
         if (data.summary && simTagsQuery) {
           document.getElementById("badge-rules").textContent = String(data.summary.enabled || 0);
         }
         renderSkillTaxonomy();
+        renderSkillCatalog();
         renderRules();
       } catch (err) {
         if (request !== rulesRequest) return;
@@ -2377,6 +2560,14 @@
       tagsInput.addEventListener("input", () => {
         syncSkillKindDropdownFromTags();
       });
+
+      const skillCatalogToggle = document.getElementById("skill-catalog-toggle");
+      if (skillCatalogToggle) {
+        skillCatalogToggle.addEventListener("click", () => {
+          skillCatalogCollapsed = !skillCatalogCollapsed;
+          renderSkillCatalog();
+        });
+      }
 
       const skillFilterBtns = document.querySelectorAll("#rules-skill-filter-bar .filter-btn");
       for (const btn of skillFilterBtns) {

@@ -61,9 +61,11 @@ from knowgate.status import (
     CloudflareAccessVerifier,
     InMemoryMcpActivityStore,
     InMemoryOperatingRulesStore,
+    InMemorySkillCatalogStore,
     McpActivityEvent,
     PostgresMcpActivityStore,
     PostgresOperatingRulesStore,
+    PostgresSkillCatalogStore,
     StatusService,
     register_status_routes,
 )
@@ -95,6 +97,25 @@ class AskRequest(BaseModel):
     tag_match: Literal["any", "all"] = "any"
     date_from: date | None = None
     date_to: date | None = None
+
+
+class SkillCatalogItemBody(BaseModel):
+    skill_name: str
+    kind: str
+    refresh_cadence: str = "manual"
+    description: str = ""
+    source_repo: str = ""
+    source_path: str = ""
+    source_commit: str = ""
+    external: bool = False
+    updated_at: str | None = None
+
+
+class SkillCatalogSyncRequest(BaseModel):
+    source_repo: str = ""
+    source_commit: str = ""
+    prune: bool = True
+    skills: list[SkillCatalogItemBody]
 
 
 class VerifyRequest(BaseModel):
@@ -216,6 +237,11 @@ def create_app(
         PostgresOperatingRulesStore(repo)
         if isinstance(repo, PostgresKnowledgeRepository)
         else InMemoryOperatingRulesStore()
+    )
+    skill_catalog_store = (
+        PostgresSkillCatalogStore(repo)
+        if isinstance(repo, PostgresKnowledgeRepository)
+        else InMemorySkillCatalogStore()
     )
 
     usage_store = UsageStore(cfg, repo)
@@ -519,6 +545,7 @@ def create_app(
     app.state.usage_store = usage_store
     app.state.activity_store = activity_store
     app.state.rules_store = rules_store
+    app.state.skill_catalog_store = skill_catalog_store
     # initialize 때 전달된 clientInfo(name/version)를 후속 tools/call·tools/list 로그에 이어주기 위한 경량 TTL 캐시
     mcp_client_info_lock = threading.Lock()
     mcp_client_info_cache: dict[tuple[str, str, str, str], tuple[float, str, str]] = {}
@@ -571,6 +598,7 @@ def create_app(
                 verifier=effective_status_verifier,
                 usage_store=usage_store,
                 rules_store=rules_store,
+                skill_catalog_store=skill_catalog_store,
             )
             app.state.status_service = status_svc
     if evaluation_store is not None and auth_service is not None:
@@ -1229,6 +1257,31 @@ def create_app(
             "affected_document_ids": [str(d.id) for d in affected],
             "drift_status": "stale_suspected" if affected else "no_match",
         }
+
+    @app.post("/api/v1/skills/catalog/sync")
+    def sync_skill_catalog(
+        req: SkillCatalogSyncRequest,
+        authorization: str | None = Header(default=None),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
+    ) -> dict[str, Any]:
+        _, roles, tenant_id, _ = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        raw_token = authorization.removeprefix("Bearer ").strip() if authorization else ""
+        is_rule_writer = bool(raw_token and raw_token in rule_writers)
+        is_personal_owner = cfg.knowgate_jev_profile == "personal" and "owner" in roles
+        if "sec_admin" not in roles and not is_rule_writer and not is_personal_owner:
+            raise HTTPException(status_code=403, detail="Admin role (sec_admin) required")
+        try:
+            return skill_catalog_store.replace_catalog(
+                tenant_id=tenant_id,
+                skills=[item.model_dump() for item in req.skills],
+                source_repo=req.source_repo,
+                source_commit=req.source_commit,
+                prune=req.prune,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/documents/{doc_id}/verify", response_model=DocumentRecord)
     def verify_document(
