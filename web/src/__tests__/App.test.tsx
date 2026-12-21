@@ -215,6 +215,20 @@ const MOCK_USAGE: UsageApiResponse = {
       cost_usd: 0.0042,
       operations: {},
     },
+    {
+      provider: "gemini",
+      model: "gemini-embedding-001",
+      rate_configured: true,
+      calls: 2,
+      failures: 0,
+      measured_calls: 2,
+      priced_calls: 2,
+      input_tokens: 300,
+      output_tokens: 0,
+      total_tokens: 300,
+      cost_usd: 0.0001,
+      operations: {},
+    },
   ],
 };
 
@@ -464,5 +478,25 @@ describe("KnowGate StatusConsole", () => {
     fireEvent(document, new Event("visibilitychange"));
     await user.selectOptions(select, "0");
     expect(screen.getByText("수동")).toBeInTheDocument();
+  });
+
+  it("renders proportional native progress bars without inline styles in Usage tab", async () => {
+    const user = userEvent.setup();
+    render(<StatusConsole orchestrationEnabled={true} instructionsEnabled={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/인증됨: owner@example.com/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /사용량/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/gemini-2.5-flash/)).toBeInTheDocument();
+    });
+
+    const bars = screen.getAllByRole("progressbar");
+    expect(bars).toHaveLength(2);
+    expect(bars[0]).toHaveAttribute("value", "100");
+    expect(bars[1]).toHaveAttribute("value", "20");
+    expect(document.querySelectorAll("[style]")).toHaveLength(0);
   });
 });
