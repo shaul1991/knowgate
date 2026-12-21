@@ -493,6 +493,44 @@
     }
     .skill-catalog-desc { font-size: 12px; color: var(--muted); line-height: 1.45; word-break: break-word; }
     .skill-catalog-path { font-size: 11px; color: #94a3b8; overflow-wrap: anywhere; }
+    .alm-tracks-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .alm-track-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text);
+    }
+    .alm-track-chip strong { color: #93c5fd; font-size: 11.5px; }
+    .alm-track-chip .alm-path { color: var(--muted); font-size: 11px; }
+    .alm-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+    }
+    .alm-stage-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+    .alm-stage-title { font-weight: 700; font-size: 13px; color: var(--text); }
+    .alm-stage-hint { font-size: 11.5px; color: var(--muted); }
+    .alm-stage-metric { font-size: 12px; color: #93c5fd; font-weight: 600; }
+    .alm-stage-skills { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
     .sim-bar {
       display: flex;
       gap: 8px;
@@ -635,6 +673,15 @@
       <section>
         <h2>AI Pipeline Components</h2>
         <div class="grid" id="ai-grid"></div>
+      </section>
+
+      <section id="alm-section" hidden>
+        <div class="rules-heading">
+          <h2>AI-Native ALM Pipeline</h2>
+          <button type="button" class="action-btn" id="alm-open-rules">스킬·규칙 관리로 이동</button>
+        </div>
+        <div id="alm-tracks" class="alm-tracks-row" aria-label="AI-Native ALM 4트랙"></div>
+        <div id="alm-stages" class="alm-grid" aria-label="AI-Native ALM 6단계"></div>
       </section>
 
       <section>
@@ -1228,6 +1275,7 @@
         renderIncidents(data.incidents);
         renderCards("ai-grid", data.ai_components || []);
         renderCards("int-grid", data.integrations || []);
+        renderAlmOverview(data.alm_overview || null);
 
         const mcp = data.mcp || {};
         document.getElementById("mcp-count").textContent = String(mcp.tool_count || 0);
@@ -2494,7 +2542,84 @@
       }
     }
 
+    function renderAlmOverview(alm) {
+      const section = document.getElementById("alm-section");
+      const tracksEl = document.getElementById("alm-tracks");
+      const stagesEl = document.getElementById("alm-stages");
+      if (!section || !tracksEl || !stagesEl) return;
+      if (!alm || !Array.isArray(alm.stages) || !alm.stages.length) {
+        section.hidden = true;
+        return;
+      }
+      section.hidden = false;
+      tracksEl.textContent = "";
+      for (const tr of (alm.tracks || [])) {
+        const chip = document.createElement("span");
+        chip.className = "alm-track-chip";
+        const lbl = document.createElement("strong");
+        lbl.className = "mono";
+        lbl.textContent = tr.label;
+        const name = document.createElement("span");
+        name.textContent = tr.name;
+        const path = document.createElement("span");
+        path.className = "mono alm-path";
+        path.textContent = tr.path;
+        chip.append(lbl, name, path);
+        tracksEl.appendChild(chip);
+      }
+
+      stagesEl.textContent = "";
+      for (const st of alm.stages) {
+        const card = document.createElement("div");
+        card.className = "alm-stage-card";
+        card.dataset.almStage = st.key || "";
+
+        const title = document.createElement("div");
+        title.className = "alm-stage-title";
+        title.textContent = st.label || "";
+        card.appendChild(title);
+
+        if (st.role_hint) {
+          const hint = document.createElement("div");
+          hint.className = "alm-stage-hint";
+          hint.textContent = st.role_hint;
+          card.appendChild(hint);
+        }
+
+        if (st.metric) {
+          const metric = document.createElement("div");
+          metric.className = "mono alm-stage-metric";
+          metric.textContent = st.metric;
+          card.appendChild(metric);
+        }
+
+        const skillsRow = document.createElement("div");
+        skillsRow.className = "alm-stage-skills";
+        const skills = Array.isArray(st.skills) ? st.skills : [];
+        if (skills.length) {
+          for (const sk of skills) {
+            const pill = document.createElement("span");
+            pill.className = "skill-cadence-pill mono";
+            pill.textContent = sk;
+            skillsRow.appendChild(pill);
+          }
+        } else {
+          const empty = document.createElement("span");
+          empty.className = "meta";
+          empty.style.marginTop = "0";
+          empty.textContent = "동기화된 스킬 대기";
+          skillsRow.appendChild(empty);
+        }
+        card.appendChild(skillsRow);
+        stagesEl.appendChild(card);
+      }
+    }
+
     function initRulesUi() {
+      const almBtn = document.getElementById("alm-open-rules");
+      if (almBtn) {
+        almBtn.addEventListener("click", () => activateTab("rules", true));
+      }
       document.getElementById("history-all").addEventListener("click", () => openRuleHistory(null));
       document.getElementById("history-close").addEventListener("click", () => historyDialog.close());
       historyDialog.addEventListener("close", () => {

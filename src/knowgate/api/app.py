@@ -589,6 +589,7 @@ def create_app(
                 personal_workspaces=personal_workspaces,
                 activity_store=activity_store,
                 rules_store=rules_store,
+                skill_catalog_store=skill_catalog_store,
                 tools_hash=mcp_adapter.tools_hash,
                 server_version=mcp_adapter.server_version,
             )
