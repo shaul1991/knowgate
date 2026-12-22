@@ -25,6 +25,14 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.auth.mcp_oauth import (
+    McpOAuthService,
+    VerifiedMcpOAuthToken,
+    _parse_scopes,
+    parse_oauth_clients,
+    register_mcp_oauth_routes,
+    required_scope_for_mcp_payload,
+)
 from knowgate.auth.membership import MembershipSnapshot, require_workspace
 from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains
 from knowgate.auth.service import EmailAuthService
@@ -208,6 +216,7 @@ def create_app(
     email_auth: EmailAuthService | None = None,
     task_hub: TaskHubService | None = None,
     status_verifier: CloudflareAccessVerifier | None = None,
+    mcp_oauth: McpOAuthService | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -547,6 +556,52 @@ def create_app(
                 oidc_provider_name=oidc_service.provider_name if oidc_service is not None else None,
             )
     app.state.auth_service = auth_service
+
+    # Opt-in Fail-Closed MCP OAuth 2.1 (RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707):
+    # 미설정·demo 모드·설정 오류 시 /.well-known/oauth-* 및 /oauth/* 라우트를 등록하지 않는다(404 fail-closed).
+    mcp_oauth_service: McpOAuthService | None = None
+    if mcp_oauth is not None and serve_http:
+        mcp_oauth_service = mcp_oauth
+        register_mcp_oauth_routes(app, mcp_oauth_service)
+    elif cfg.knowgate_mcp_oauth_enabled and serve_http:
+        if auth_mode != "token":
+            logger.warning(
+                "MCP OAuth 2.1은 KNOWGATE_AUTH_MODE=token에서만 활성화할 수 있어 OAuth 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+        else:
+            try:
+                oauth_scopes = _parse_scopes(cfg.knowgate_mcp_oauth_scopes)
+                oauth_clients = parse_oauth_clients(
+                    single_client_id=cfg.knowgate_mcp_oauth_client_id,
+                    single_client_secret=cfg.knowgate_mcp_oauth_client_secret.get_secret_value(),
+                    single_redirect_uris=cfg.knowgate_mcp_oauth_allowed_redirect_uris,
+                    clients_json=cfg.knowgate_mcp_oauth_clients_json,
+                    supported_scopes=oauth_scopes,
+                    is_server=(cfg.knowgate_deployment == "server"),
+                )
+                mcp_oauth_service = McpOAuthService(
+                    issuer=cfg.knowgate_mcp_oauth_issuer.strip() or cfg.knowgate_public_base_url,
+                    signing_secret=cfg.knowgate_mcp_oauth_signing_secret.get_secret_value(),
+                    clients=oauth_clients,
+                    scopes=oauth_scopes,
+                    code_ttl_seconds=cfg.knowgate_mcp_oauth_code_ttl_seconds,
+                    access_token_ttl_seconds=cfg.knowgate_mcp_oauth_access_token_ttl_seconds,
+                    refresh_token_ttl_seconds=cfg.knowgate_mcp_oauth_refresh_token_ttl_seconds,
+                    is_server=(cfg.knowgate_deployment == "server"),
+                    auth_service=auth_service,
+                    token_registry=token_registry,
+                    default_tenant=default_tenant,
+                    oidc_provider_name=oidc_service.provider_name if oidc_service is not None else None,
+                )
+                register_mcp_oauth_routes(app, mcp_oauth_service)
+            except ValueError as exc:
+                logger.warning(
+                    "MCP OAuth 2.1이 활성화되었으나 설정이 미비/유효하지 않아 OAuth 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    exc,
+                )
+                mcp_oauth_service = None
+    app.state.mcp_oauth_service = mcp_oauth_service
+
     if cfg.knowgate_deployment != "server" and str(cfg.knowgate_auth_mode).strip().lower() == "demo" and serve_http:
         from knowgate.demo import register_demo_routes
 
@@ -735,8 +790,28 @@ def create_app(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict | Response:
-        user_id, roles, tenant_id, membership = _resolve_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
-        allowed_ws = _token_allowed_workspaces(authorization)
+        user_id, roles, tenant_id, membership, oauth_token = _resolve_mcp_identity(
+            authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        )
+        if oauth_token is not None:
+            req_scope = required_scope_for_mcp_payload(payload)
+            if req_scope is not None and req_scope not in oauth_token.scopes:
+                assert mcp_oauth_service is not None
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Insufficient OAuth scope: {req_scope} required",
+                    headers={
+                        "WWW-Authenticate": mcp_oauth_service.www_authenticate_header(
+                            error="insufficient_scope",
+                            scope=req_scope,
+                        )
+                    },
+                )
+            allowed_ws = list(oauth_token.allowed_workspaces) if oauth_token.allowed_workspaces is not None else None
+            allow_learned = False
+        else:
+            allowed_ws = _token_allowed_workspaces(authorization)
+            allow_learned = bool(authorization and authorization.removeprefix("Bearer ").strip() in rule_writers)
         t0 = time.perf_counter()
         resp = mcp_adapter.handle_jsonrpc(
             payload,
@@ -745,12 +820,14 @@ def create_app(
             caller_tenant=tenant_id,
             caller_membership=membership,
             caller_allowed_workspaces=allowed_ws,
-            allow_learned_rules=bool(authorization and authorization.removeprefix("Bearer ").strip() in rule_writers),
+            allow_learned_rules=allow_learned,
         )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         method, tool_name, ws_id, c_name, c_ver, summary = parse_mcp_payload_metadata(payload)
         if method in ("initialize", "tools/call", "tools/list"):
             c_label = sanitize_client_label(request.headers.get("x-knowgate-client"))
+            if not c_label and oauth_token is not None:
+                c_label = sanitize_client_label(f"oauth:{oauth_token.client_id}")
             c_ip = extract_client_ip(
                 request.headers,
                 request.client.host if request.client else None,
@@ -826,31 +903,54 @@ def create_app(
         x_demo_user: str,
         x_demo_roles: str,
         x_demo_tenant: str,
-    ) -> tuple[str, list[str], str, MembershipSnapshot | None]:
+        *,
+        is_mcp: bool = False,
+    ) -> tuple[str, list[str], str, MembershipSnapshot | None, VerifiedMcpOAuthToken | None]:
         """단일 인증 경계(Fail-Closed): 명시적 demo 모드가 아닌 모든 경우 X-Demo-* 무시하고 서버 토큰 바인딩 신원만 신뢰.
 
         Bearer 토큰은 정적 토큰(KNOWGATE_API_TOKENS)을 먼저 보고, 없으면(이메일 인증이 켜졌을 때만) 발급 토큰 저장소에서
-        (이메일, 역할, tenant)를 확인한다. 회수·만료된 발급 토큰은 401이다.
+        (이메일, 역할, tenant)를 확인한다. /mcp에서 MCP OAuth 2.1이 활성화된 경우 audience-bound OAuth access_token도
+        함께 검증한다. 회수·만료된 토큰은 401이다.
         """
         if auth_mode != "demo":
+            www_required = (
+                mcp_oauth_service.www_authenticate_header()
+                if (is_mcp and mcp_oauth_service is not None)
+                else _WWW_AUTH_REQUIRED
+            )
+            www_invalid = (
+                mcp_oauth_service.www_authenticate_header(error="invalid_token")
+                if (is_mcp and mcp_oauth_service is not None)
+                else _WWW_AUTH_INVALID
+            )
             if not authorization or not authorization.startswith("Bearer "):
                 raise HTTPException(
                     status_code=401,
                     detail="Valid Bearer token required",
-                    headers={"WWW-Authenticate": _WWW_AUTH_REQUIRED},
+                    headers={"WWW-Authenticate": www_required},
                 )
             raw_tok = authorization[len("Bearer "):].strip()
             bound = token_registry.get(raw_tok) if raw_tok else None
             if not isinstance(bound, dict) or not bound.get("user_id"):
                 # 정적 토큰에 없으면 이메일 인증으로 발급한 개인 토큰을 확인한다(회수·만료면 None)
                 identity = auth_service.resolve_token(raw_tok) if auth_service is not None and raw_tok else None
-                if identity is None:
-                    raise HTTPException(
-                        status_code=401,
-                        detail="Invalid Bearer token",
-                        headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
-                    )
-                return identity.user_id, list(identity.roles), identity.tenant_id, identity.membership
+                if identity is not None:
+                    return identity.user_id, list(identity.roles), identity.tenant_id, identity.membership, None
+                if is_mcp and mcp_oauth_service is not None and raw_tok:
+                    oauth_tok = mcp_oauth_service.verify_access_token(raw_tok)
+                    if oauth_tok is not None:
+                        return (
+                            oauth_tok.user_id,
+                            list(oauth_tok.roles),
+                            oauth_tok.tenant_id,
+                            oauth_tok.membership,
+                            oauth_tok,
+                        )
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid Bearer token",
+                    headers={"WWW-Authenticate": www_invalid},
+                )
             user_id = str(bound["user_id"])
             tenant_id = str(bound.get("tenant_id") or default_tenant)
             email = normalize_email(user_id)
@@ -859,18 +959,29 @@ def create_app(
                     raise HTTPException(
                         status_code=401,
                         detail="Invalid Bearer token",
-                        headers={"WWW-Authenticate": _WWW_AUTH_INVALID},
+                        headers={"WWW-Authenticate": www_invalid},
                     )
-            return user_id, [str(r) for r in bound.get("roles", [])], tenant_id, None
-        return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant, None
+            return user_id, [str(r) for r in bound.get("roles", [])], tenant_id, None, None
+        return x_demo_user, _parse_roles(x_demo_roles), x_demo_tenant, None, None
+
+    def _resolve_mcp_identity(
+        authorization: str | None, x_demo_user: str, x_demo_roles: str, x_demo_tenant: str,
+    ) -> tuple[str, list[str], str, MembershipSnapshot | None, VerifiedMcpOAuthToken | None]:
+        identity = _authenticate_identity(
+            authorization, x_demo_user, x_demo_roles, x_demo_tenant, is_mcp=True
+        )
+        usage_store.tenant.set(identity[2])
+        return identity
 
     def _resolve_identity(
         authorization: str | None, x_demo_user: str, x_demo_roles: str, x_demo_tenant: str,
     ) -> tuple[str, list[str], str, MembershipSnapshot | None]:
-        identity = _authenticate_identity(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        user_id, roles, tenant_id, membership, _ = _authenticate_identity(
+            authorization, x_demo_user, x_demo_roles, x_demo_tenant, is_mcp=False
+        )
         # FastAPI 요청 컨텍스트 안에서 인증 후 결정한 테넌트만 사용한다.
-        usage_store.tenant.set(identity[2])
-        return identity
+        usage_store.tenant.set(tenant_id)
+        return user_id, roles, tenant_id, membership
 
     def _workspace_roles(
         roles: list[str], membership: MembershipSnapshot | None, workspace_id: str,
@@ -892,8 +1003,9 @@ def create_app(
         if auth_mode != "demo":
             path = _route_path(request.scope).rstrip("/")
             if path == "/mcp" or path.startswith("/api/v1/"):
+                resolver = _resolve_mcp_identity if path == "/mcp" else _resolve_identity
                 try:
-                    await run_in_threadpool(_resolve_identity, request.headers.get("authorization"), "", "", "")
+                    await run_in_threadpool(resolver, request.headers.get("authorization"), "", "", "")
                 except HTTPException as auth_exc:
                     return JSONResponse(
                         status_code=auth_exc.status_code,

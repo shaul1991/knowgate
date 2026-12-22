@@ -355,6 +355,26 @@ codex mcp add knowgate --url https://<domain>/mcp --bearer-token-env-var KNOWGAT
 agy mcp add --type http --header "Authorization: Bearer $KNOWGATE_TOKEN" knowgate https://<domain>/mcp
 ```
 
+#### Opt-In Remote MCP OAuth 2.1 (Gemini · Claude · ChatGPT)
+
+For remote web/mobile AI clients that connect via **MCP Authorization (OAuth 2.1 + RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707)**, enable MCP OAuth alongside existing static Bearer tokens (disabled by default — all OAuth endpoints return HTTP `404` fail-closed when unconfigured):
+
+```bash
+KNOWGATE_AUTH_MODE=token
+KNOWGATE_MCP_OAUTH_ENABLED=true
+KNOWGATE_MCP_OAUTH_ISSUER=https://knowgate.example.com
+KNOWGATE_MCP_OAUTH_SIGNING_SECRET=<32+ char random secret>
+KNOWGATE_MCP_OAUTH_CLIENT_ID=knowgate-remote-mcp
+KNOWGATE_MCP_OAUTH_CLIENT_SECRET=<16+ char random secret>
+KNOWGATE_MCP_OAUTH_ALLOWED_REDIRECT_URIS=https://client.example.com/oauth/callback
+# Optional: register multiple clients via KNOWGATE_MCP_OAUTH_CLIENTS_JSON
+KNOWGATE_MCP_OAUTH_SCOPES="mcp:read mcp:write"
+```
+
+- **Discovery**: `/.well-known/oauth-protected-resource` (and `/mcp` sub-path), `/.well-known/oauth-authorization-server`, and `401 WWW-Authenticate` `resource_metadata` on `/mcp`.
+- **Approval**: On `/oauth/authorize`, owners can approve via an existing KnowGate OIDC/email browser session (`__Host-knowgate-session`) or their existing KnowGate Bearer token (with HMAC-signed CSRF cookie protection).
+- **Scopes & Compatibility**: Static `KNOWGATE_API_TOKENS` and issued `kg_...` tokens keep working unchanged; OAuth access tokens enforce `aud=https://knowgate.example.com/mcp` and `mcp:read` / `mcp:write` scopes.
+
 ### 7. Opt-in Slack & Microsoft Teams Chatbot Adapters
 
 Both adapters are **disabled by default (HTTP 404 fail-closed)** and enforce a 256 KB webhook body cap plus mixed-context (`context_layers_seen`) side-channel isolation:
@@ -388,7 +408,8 @@ KNOWGATE_TEAMS_USER_ROLES_JSON='{"<aad-object-id>":{"user_id":"ops_hana","roles"
 | `POST /api/v1/documents/{id}/verify` | Mark document synced with verified commit SHA | `sec_admin` |
 | `GET /api/v1/traces/{id}` · `POST .../feedback` | Retrieve audit trace & submit up/down feedback | Owner or `sec_admin` |
 | `GET /api/v1/evals/latest` · `/run` | 80-case Baseline vs KnowGate benchmark report | Authenticated / `sec_admin` |
-| `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token (+ `Origin` check) |
+| `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token or OAuth 2.1 (+ `Origin` check) |
+| `GET /.well-known/oauth-*` · `/oauth/authorize` · `/oauth/token` | MCP OAuth 2.1 (RFC 9728/8414/8707 + PKCE S256) | Opt-in (else 404) |
 | `GET /demo` | Local 3-screen interactive demo console (strict CSP) | `local` + `demo` only (else 404) |
 | `GET /status` · `/status/api` | Live component health dashboard | Opt-in + Cloudflare Access JWT (else 404) |
 | `POST /integrations/slack/*` | Slack slash command & Events API webhooks | Opt-in + HMAC-SHA256 + replay window (else 404) |

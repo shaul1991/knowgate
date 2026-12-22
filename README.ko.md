@@ -528,6 +528,26 @@ printf 'Authorization: Bearer %s\n' "$KNOWGATE_TOKEN" | curl -sS -X POST https:/
 - 403: 브라우저 기반 클라이언트처럼 `Origin` 헤더를 보내는 경우 서버의 `KNOWGATE_MCP_ALLOWED_ORIGINS`에 등록되어 있어야 합니다. CLI 클라이언트는 해당 없음.
 - 워크스페이스가 여러 개인 서버에서는 질문할 때 `workspace_id`를 지정해야 원하는 범위에서 검색합니다.
 
+### 옵트인 MCP OAuth 2.1 (Gemini · Claude · ChatGPT 원격 웹 클라이언트)
+
+웹/모바일 AI 클라이언트처럼 **MCP Authorization(OAuth 2.1 + RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707)** 으로 연결해야 할 때는 `KNOWGATE_MCP_OAUTH_ENABLED=true`를 켭니다(기본 꺼짐: 미설정·설정 오류 시 모든 OAuth 경로는 HTTP `404` Fail-Closed).
+
+```bash
+KNOWGATE_AUTH_MODE=token
+KNOWGATE_MCP_OAUTH_ENABLED=true
+KNOWGATE_MCP_OAUTH_ISSUER=https://knowgate.example.com
+KNOWGATE_MCP_OAUTH_SIGNING_SECRET=<32자-이상-난수>
+KNOWGATE_MCP_OAUTH_CLIENT_ID=knowgate-remote-mcp
+KNOWGATE_MCP_OAUTH_CLIENT_SECRET=<16자-이상-난수>
+KNOWGATE_MCP_OAUTH_ALLOWED_REDIRECT_URIS=https://client.example.com/oauth/callback
+# 다중 클라이언트는 KNOWGATE_MCP_OAUTH_CLIENTS_JSON 으로 추가 등록
+KNOWGATE_MCP_OAUTH_SCOPES="mcp:read mcp:write"
+```
+
+- **메타데이터 탐색**: `GET /.well-known/oauth-protected-resource`(및 `/mcp` 하위 경로), `GET /.well-known/oauth-authorization-server`, `/mcp` 미인증 `401 WWW-Authenticate` `resource_metadata` 헤더를 제공합니다.
+- **동의 및 소유자 인증**: `/oauth/authorize` 동의 화면에서 기존 KnowGate OIDC/이메일 로그인 세션(`__Host-knowgate-session`) 또는 기존 KnowGate API 토큰으로 승인할 수 있습니다(HMAC 서명 HttpOnly CSRF 쿠키 보호).
+- **하위 호환 및 스코프**: 기존 정적 Bearer 토큰과 발급 `kg_...` 토큰은 그대로 동작하며, OAuth 액세스 토큰은 `aud=https://knowgate.example.com/mcp`와 `mcp:read`/`mcp:write` 스코프를 검증합니다.
+
 ### MCP 오답 신고 (`report_knowgate_wrong_answer`)
 
 `ask_knowgate` 응답의 `trace_id`로 `report_knowgate_wrong_answer`를 호출합니다. HTTP와 `python -m knowgate.mcp.server` stdio에서 같은 도구를 제공합니다. token 모드 stdio는 `KNOWGATE_STDIO_TOKEN`에 유효한 개인 토큰을 설정해야 합니다.
@@ -772,7 +792,8 @@ knowgate-usage ~/.config/knowgate/tasks.json --send
 | `POST /api/v1/documents/{id}/verify` | 담당자 코드 동기화 검증 완료 (`synced`) | `sec_admin` |
 | `GET /api/v1/traces/{id}` · `POST .../feedback` | 질의 감사 트레이스 조회 및 👍/👎 피드백 환류 | 본인 또는 `sec_admin` |
 | `GET /api/v1/evals/latest` · `GET /api/v1/evals/run` | 80문항 Baseline vs KnowGate 벤치마크 결과 | 인증 사용자 / `sec_admin` |
-| `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token (`Origin` 검증) |
+| `POST /mcp` | MCP Streamable HTTP (JSON-RPC 2.0) | Bearer Token 또는 OAuth 2.1 (`Origin` 검증) |
+| `GET /.well-known/oauth-*` · `/oauth/authorize` · `/oauth/token` | MCP OAuth 2.1 (RFC 9728/8414/8707 + PKCE S256) | 옵트인 (기본 404) |
 | `GET /demo` | 로컬 시연용 3화면 콘솔 (엄격 CSP) | `local` + `demo` 모드 전용 (그 외 404) |
 | `GET /status` · `GET /status/api` | 운영 컴포넌트 라이브 점검 대시보드 | 옵트인 + Cloudflare Access JWT 이중 검증 (기본 404) |
 | `POST /api/v1/orchestration` | 상세 실행 최대 100건 또는 최소 측정값 1건 저장 (128 KiB) | 기기 전용 Bearer 키 |
