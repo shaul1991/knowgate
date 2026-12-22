@@ -27,6 +27,14 @@ from bw_broker.broker import (  # noqa: E402
 )
 from bw_broker.cache import ApprovalPermissionCache  # noqa: E402
 from bw_broker.cli import main as broker_main  # noqa: E402
+from bw_broker.keychain import (  # noqa: E402
+    KEYCHAIN_ACCOUNT,
+    KEYCHAIN_SERVICE,
+    KeychainError,
+    delete_keychain_session,
+    get_keychain_session,
+    set_keychain_session,
+)
 from bw_broker.policy import (  # noqa: E402
     BrokerPolicy,
     ItemRule,
@@ -535,6 +543,7 @@ def test_fill_browser_rejects_http_downgrade_and_strips_env(
 
 
 def test_vault_uses_equals_search_flag_against_option_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("BW_SESSION", "env-test-session")
     calls: list[list[str]] = []
 
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
@@ -843,3 +852,270 @@ def test_relay_client_sends_explicit_user_agent(monkeypatch: pytest.MonkeyPatch)
         assert user_agent is not None
         assert user_agent.startswith("bw-broker/")
         assert "Python-urllib" not in user_agent
+
+
+def test_keychain_set_passes_secret_via_stdin_never_argv_and_validates_control_chars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    secret_session = "BwSession+Token/With=Chars123=="
+    seen: list[dict[str, Any]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append({"cmd": list(cmd), "input": kwargs.get("input")})
+        if cmd[1] == "-i":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1] == "find-generic-password":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{secret_session}\n", stderr="")
+        if cmd[1] == "delete-generic-password":
+            return subprocess.CompletedProcess(cmd, 44, stdout="", stderr="The specified item could not be found.")
+        raise AssertionError(f"Unexpected security command: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    set_keychain_session(secret_session)
+    assert seen[0]["cmd"] == ["/usr/bin/security", "-i"]
+    assert secret_session not in " ".join(seen[0]["cmd"])
+    assert seen[0]["input"] == (
+        f'add-generic-password -U -s "{KEYCHAIN_SERVICE}" -a "{KEYCHAIN_ACCOUNT}" -w "{secret_session}"\n'
+    )
+
+    assert get_keychain_session() == secret_session
+    assert seen[1]["cmd"] == [
+        "/usr/bin/security",
+        "find-generic-password",
+        "-s",
+        KEYCHAIN_SERVICE,
+        "-a",
+        KEYCHAIN_ACCOUNT,
+        "-w",
+    ]
+
+    # Idempotent delete returns False cleanly when entry is absent (exit 44)
+    assert delete_keychain_session() is False
+
+    # Reject newlines and control characters before invoking security
+    for bad_token in ("", "line1\nline2", "has\rcr", "has\x00nul", "has\ttab"):
+        with pytest.raises(KeychainError):
+            set_keychain_session(bad_token)
+
+    # Non-darwin returns None on get, False on delete, raises on set
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert get_keychain_session() is None
+    assert delete_keychain_session() is False
+    with pytest.raises(KeychainError, match="macOS"):
+        set_keychain_session(secret_session)
+
+
+def test_vault_session_precedence_env_over_keychain_and_never_mutates_os_environ(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kc_secret = "keychain-session-secret-xyz"
+    env_secret = "env-session-secret-abc"
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(dict(kwargs.get("env") or {}))
+        return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"unlocked","serverUrl":""}', stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1. Env takes precedence over Keychain
+    monkeypatch.setenv("BW_SESSION", env_secret)
+    vault_env = BitwardenVault(bw_bin="/usr/local/bin/bw", keychain_get=lambda: kc_secret)
+    st_env = vault_env.status()
+    assert st_env["status"] == "unlocked"
+    assert st_env["session_source"] == "env"
+    assert env_secret not in json.dumps(st_env)
+    assert kc_secret not in json.dumps(st_env)
+    assert seen_envs[-1]["BW_SESSION"] == env_secret
+
+    # 2. Falls back to macOS Keychain when env BW_SESSION is unset; never mutates os.environ
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    vault_kc = BitwardenVault(bw_bin="/usr/local/bin/bw", keychain_get=lambda: kc_secret)
+    st_kc = vault_kc.status()
+    assert st_kc["status"] == "unlocked"
+    assert st_kc["session_source"] == "macos_keychain"
+    assert kc_secret not in json.dumps(st_kc)
+    assert seen_envs[-1]["BW_SESSION"] == kc_secret
+    assert "BW_SESSION" not in os.environ
+
+    # 3. Reports "none" when neither env nor Keychain has a session
+    vault_none = BitwardenVault(bw_bin="/usr/local/bin/bw", keychain_get=lambda: None)
+    st_none = vault_none.status()
+    assert st_none["session_source"] == "none"
+    assert "BW_SESSION" not in seen_envs[-1]
+
+
+def test_cli_unlock_and_lock_safe_json_and_zero_token_leakage(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    secret_session = "SuperSecretKeychainSessionToken999=="
+    stored: dict[str, str] = {}
+    bw_calls: list[list[str]] = []
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.delenv("BW_SESSION", raising=False)
+
+    import bw_broker.vault as vault_mod
+
+    monkeypatch.setattr(vault_mod.shutil, "which", lambda name: "/usr/local/bin/bw" if name == "bw" else None)
+
+    def fake_set(token: str) -> None:
+        stored["BW_SESSION"] = token
+
+    def fake_delete() -> bool:
+        return stored.pop("BW_SESSION", None) is not None
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        bw_calls.append(list(cmd))
+        if cmd[1:] == ["unlock", "--raw"]:
+            assert kwargs.get("stdin") is None
+            assert kwargs.get("stderr") is None
+            assert kwargs.get("stdout") == subprocess.PIPE
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{secret_session}\n", stderr="")
+        if cmd[1:] == ["lock"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Your vault is locked.\n", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(vault_mod, "set_keychain_session", fake_set)
+    monkeypatch.setattr(vault_mod, "delete_keychain_session", fake_delete)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Unlock stores token in Keychain and NEVER prints it to stdout or stderr
+    rc_unlock = broker_main(["unlock"])
+    cap_unlock = capsys.readouterr()
+    assert rc_unlock == 0
+    assert secret_session not in cap_unlock.out
+    assert secret_session not in cap_unlock.err
+    assert json.loads(cap_unlock.out) == {"unlocked": True, "session_stored": "macos_keychain"}
+    assert stored["BW_SESSION"] == secret_session
+
+    # Lock clears Keychain and runs `bw lock`
+    rc_lock1 = broker_main(["lock"])
+    cap_lock1 = capsys.readouterr()
+    assert rc_lock1 == 0
+    assert secret_session not in cap_lock1.out
+    assert secret_session not in cap_lock1.err
+    assert json.loads(cap_lock1.out) == {"locked": True, "keychain_cleared": True}
+    assert "BW_SESSION" not in stored
+
+    # Second lock is idempotent (keychain_cleared=False)
+    rc_lock2 = broker_main(["lock"])
+    cap_lock2 = capsys.readouterr()
+    assert rc_lock2 == 0
+    assert json.loads(cap_lock2.out) == {"locked": True, "keychain_cleared": False}
+    assert bw_calls == [
+        ["/usr/local/bin/bw", "unlock", "--raw"],
+        ["/usr/local/bin/bw", "lock"],
+        ["/usr/local/bin/bw", "lock"],
+    ]
+
+    # Fails cleanly if non-interactive TTY
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    rc_notty = broker_main(["unlock"])
+    cap_notty = capsys.readouterr()
+    assert rc_notty == 1
+    assert "interactive terminal" in cap_notty.err
+
+    # Fails cleanly on non-macOS
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    rc_linux = broker_main(["unlock"])
+    cap_linux = capsys.readouterr()
+    assert rc_linux == 1
+    assert "macOS" in cap_linux.err
+
+
+def test_keychain_session_injected_only_into_bw_and_never_exec_or_ego_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BW_SESSION", raising=False)
+    kc_secret = "KeychainOnlyBwSessionToken777=="
+    item_pw = "VaultItemSecret!123"
+    bw_seen_sessions: list[str | None] = []
+    real_run = subprocess.run
+
+    def patched_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "/usr/local/bin/bw":
+            env = kwargs.get("env") or {}
+            bw_seen_sessions.append(env.get("BW_SESSION"))
+            if cmd[1:] == ["status"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"unlocked","serverUrl":""}', stderr="")
+            if cmd[1:3] == ["list", "items"]:
+                payload = [
+                    {
+                        "id": "item-1",
+                        "name": "github-bot",
+                        "collectionIds": ["col-allowed"],
+                        "folderId": None,
+                        "login": {
+                            "username": "bot-user",
+                            "password": item_pw,
+                            "uris": [{"uri": "https://github.com/login"}],
+                        },
+                    }
+                ]
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+            raise AssertionError(f"Unexpected bw cmd: {cmd}")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", patched_run)
+
+    vault = BitwardenVault(bw_bin="/usr/local/bin/bw", keychain_get=lambda: kc_secret)
+    policy = BrokerPolicy(
+        relay_url="https://knowgate.example.com",
+        default_policy="ask",
+        allowed_collection_ids=("col-allowed",),
+        items={"github-bot": ItemRule(policy="ask", allowed_domains=("github.com",))},
+    )
+    cache = ApprovalPermissionCache(tmp_path / "cache.json")
+
+    # 1. `exec` child process never receives BW_SESSION
+    rc, out, err = run_exec_with_credentials(
+        policy=policy,
+        cache=cache,
+        relay=FakeRelay(decision_status="approved_once"),  # type: ignore[arg-type]
+        vault=vault,
+        item_name="github-bot",
+        target="deploy",
+        command=[
+            sys.executable,
+            "-c",
+            "import os; assert 'BW_SESSION' not in os.environ; print('ok_exec:' + os.environ['MY_PASS'])",
+        ],
+        env_pass="MY_PASS",
+    )
+    assert rc == 0
+    assert "ok_exec:[REDACTED]" in out
+    assert kc_secret not in out
+    assert kc_secret not in err
+    assert "BW_SESSION" not in os.environ
+    assert bw_seen_sessions and all(s == kc_secret for s in bw_seen_sessions)
+
+    # 2. `fill-browser` ego-browser subprocess never receives BW_SESSION
+    ego_seen_env: dict[str, str] = {}
+
+    def spy_ego_runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        ego_seen_env.update(kwargs.get("env") or {})
+        assert kc_secret not in kwargs.get("input", "")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"filled": true}\n', stderr="")
+
+    res = fill_browser_with_credentials(
+        policy=policy,
+        cache=cache,
+        relay=FakeRelay(decision_status="approved_once"),  # type: ignore[arg-type]
+        vault=vault,
+        item_name="github-bot",
+        domain="github.com",
+        ego_bin="/usr/local/bin/ego-browser",
+        runner=spy_ego_runner,
+    )
+    assert res["filled"] is True
+    assert "BW_SESSION" not in ego_seen_env
+    assert "BW_SESSION" not in os.environ
+    assert all(s == kc_secret for s in bw_seen_sessions)

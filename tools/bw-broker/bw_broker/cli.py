@@ -10,6 +10,7 @@ from typing import Any
 
 from bw_broker.broker import BrokerError, fill_browser_with_credentials, run_exec_with_credentials
 from bw_broker.cache import ApprovalPermissionCache
+from bw_broker.keychain import KeychainError
 from bw_broker.policy import BrokerPolicy, PolicyError, load_policy
 from bw_broker.relay import ApprovalRelayClient, RelayError, resolve_relay_token
 from bw_broker.vault import BitwardenVault, VaultError
@@ -63,6 +64,22 @@ def _cmd_status(args: argparse.Namespace) -> int:
         and relay_info.get("reachable") is True
     )
     return 0 if ok else 1
+
+
+def _cmd_unlock(args: argparse.Namespace) -> int:
+    del args
+    vault = BitwardenVault()
+    result = vault.unlock_to_keychain()
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+def _cmd_lock(args: argparse.Namespace) -> int:
+    del args
+    vault = BitwardenVault()
+    result = vault.lock_and_clear_keychain()
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
 
 
 def _cmd_policy_list(args: argparse.Namespace) -> int:
@@ -170,6 +187,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Verify bw CLI, policy config, and Approval Relay reachability")
     p_status.set_defaults(func=_cmd_status)
 
+    p_unlock = sub.add_parser(
+        "unlock",
+        help="Interactively unlock Bitwarden and store BW_SESSION in macOS Keychain (never prints token)",
+    )
+    p_unlock.set_defaults(func=_cmd_unlock)
+
+    p_lock = sub.add_parser(
+        "lock",
+        help="Remove BW_SESSION from macOS Keychain and lock Bitwarden vault",
+    )
+    p_lock.set_defaults(func=_cmd_lock)
+
     p_policy = sub.add_parser("policy", help="Inspect configured policy rules")
     policy_sub = p_policy.add_subparsers(dest="policy_action", required=True)
     p_policy_list = policy_sub.add_parser("list", help="List configured policy rules (never prints secrets)")
@@ -218,6 +247,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (PolicyError, RelayError, VaultError, BrokerError) as exc:
+    except (PolicyError, RelayError, VaultError, KeychainError, BrokerError) as exc:
         print(f"bw-broker error: {exc}", file=sys.stderr)
         return 1
