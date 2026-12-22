@@ -685,7 +685,9 @@ def test_consent_csrf_deny_and_csp_headers() -> None:
     get_resp = client.get("/oauth/authorize", params=params)
     assert get_resp.status_code == 200
     assert "frame-ancestors 'none'" in get_resp.headers["content-security-policy"]
-    assert "form-action 'self' https://client.example.com" in get_resp.headers["content-security-policy"]
+    assert "form-action 'self' https:" in get_resp.headers["content-security-policy"]
+    assert get_resp.headers["referrer-policy"] == "same-origin"
+    assert '<meta name="referrer" content="same-origin">' in get_resp.text
     assert get_resp.headers["cache-control"] == "no-store"
     csrf_token = _extract_csrf(get_resp.text)
 
@@ -696,6 +698,21 @@ def test_consent_csrf_deny_and_csp_headers() -> None:
         follow_redirects=False,
     )
     assert bad_csrf.status_code == 400
+
+    # Origin: null (e.g. sandboxed iframe / opaque origin) is still rejected with 403.
+    get_resp_null = client.get("/oauth/authorize", params=params)
+    null_origin = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": _extract_csrf(get_resp_null.text),
+            "state": _extract_hidden_state(get_resp_null.text) or "",
+            "action": "approve",
+            "approval_token": _STATIC_TOKEN,
+        },
+        headers={"Origin": "null"},
+        follow_redirects=False,
+    )
+    assert null_origin.status_code == 403
 
     # Cross-site Sec-Fetch-Site rejected with 403.
     get_resp2 = client.get("/oauth/authorize", params=params)
@@ -708,18 +725,64 @@ def test_consent_csrf_deny_and_csp_headers() -> None:
     )
     assert cross_site.status_code == 403
 
-    # Deny redirects back with access_denied and state.
+    # Deny redirects back with access_denied, state, and Referrer-Policy: no-referrer.
     get_resp3 = client.get("/oauth/authorize", params=params)
     csrf3 = _extract_csrf(get_resp3.text)
     deny = client.post(
         "/oauth/authorize",
         data={"csrf_token": csrf3, "state": _extract_hidden_state(get_resp3.text) or "", "action": "deny"},
+        headers={"Origin": _ISSUER},
         follow_redirects=False,
     )
     assert deny.status_code == 302
+    assert deny.headers["referrer-policy"] == "no-referrer"
     qs = parse_qs(urlsplit(deny.headers["location"]).query)
     assert qs["error"] == ["access_denied"]
     assert qs["state"] == ["st-deny"]
+
+
+def test_consent_csp_loopback_pinning_and_approval_redirect_no_referrer() -> None:
+    loopback_uri = "http://127.0.0.1:6274/oauth/callback"
+    app = create_app(
+        _oauth_settings(
+            knowgate_mcp_oauth_allowed_redirect_uris=f"{_REDIRECT_URI},{loopback_uri}",
+        )
+    )
+    client = _make_client(app)
+    challenge = pkce_s256_challenge("l" * 48)
+
+    # Loopback HTTP redirect_uri pins form-action strictly to its exact origin (not http:).
+    lb_get = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": _CLIENT_ID,
+            "redirect_uri": loopback_uri,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "st-loopback",
+        },
+        follow_redirects=False,
+    )
+    assert lb_get.status_code == 200
+    assert lb_get.headers["referrer-policy"] == "same-origin"
+    assert "form-action 'self' http://127.0.0.1:6274;" in lb_get.headers["content-security-policy"]
+
+    # Approval 302 redirect keeps Referrer-Policy: no-referrer so code/state never leak.
+    lb_post = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": _extract_csrf(lb_get.text),
+            "state": _extract_hidden_state(lb_get.text) or "",
+            "action": "approve",
+            "approval_token": _STATIC_TOKEN,
+        },
+        headers={"Origin": _ISSUER},
+        follow_redirects=False,
+    )
+    assert lb_post.status_code == 302
+    assert lb_post.headers["referrer-policy"] == "no-referrer"
+    assert lb_post.headers["location"].startswith(f"{loopback_uri}?")
 
 
 def test_token_exchange_security_negatives_and_expiry(caplog: pytest.LogCaptureFixture) -> None:

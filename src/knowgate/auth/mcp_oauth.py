@@ -1215,10 +1215,17 @@ def _apply_oauth_headers(response: Response, *, redirect_origin: str | None = No
     for key, value in SECURITY_HEADERS.items():
         response.headers[key] = value
     if redirect_origin:
-        # Chromium enforces CSP form-action on 302 redirects following form POST submissions.
+        # Per WHATWG Fetch, Referrer-Policy: no-referrer causes Chromium to send Origin: null
+        # on same-origin <form method="post"> navigations. Use same-origin on consent HTML
+        # (never sending Referer cross-origin); 302 callback redirects keep no-referrer.
+        response.headers["Referrer-Policy"] = "same-origin"
+        # Chromium enforces CSP form-action across the entire 302 redirect chain after a form
+        # POST. Allow https: for HTTPS callbacks (which may redirect onward to the app host)
+        # while pinning loopback HTTP callbacks to their exact origin.
+        form_action_target = "https:" if redirect_origin.startswith("https://") else redirect_origin
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; "
-            f"object-src 'none'; base-uri 'none'; form-action 'self' {redirect_origin}; frame-ancestors 'none'"
+            f"object-src 'none'; base-uri 'none'; form-action 'self' {form_action_target}; frame-ancestors 'none'"
         )
     return response
 
@@ -1283,7 +1290,7 @@ def _render_consent_html(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>Authorize MCP Client — KnowGate</title>
 <link rel="stylesheet" href="/oauth/style.css">
 </head>
