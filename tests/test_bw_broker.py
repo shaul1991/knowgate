@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -795,3 +796,50 @@ def test_validate_relay_url_and_cli_policy_list(tmp_path: Path, capsys: pytest.C
     out = json.loads(capsys.readouterr().out)
     assert out["default_policy"] == "ask"
     assert "prod-root-account" in out["items"]
+
+
+def test_relay_client_sends_explicit_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_requests: list[urllib.request.Request] = []
+
+    class _FakeResponse:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._raw = json.dumps(payload).encode("utf-8")
+
+        def read(self) -> bytes:
+            return self._raw
+
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float | None = None) -> _FakeResponse:
+        del timeout
+        captured_requests.append(req)
+        if req.full_url.endswith("/health"):
+            return _FakeResponse({"status": "ok"})
+        if "/approvals?limit=1" in req.full_url:
+            return _FakeResponse({"items": []})
+        return _FakeResponse({"id": "apr-1", "status": "pending"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    client = ApprovalRelayClient(base_url="https://knowgate.example.com", bearer_token="test-token")
+    health = client.check_health()
+    assert health == {"reachable": True, "health_status": "ok", "approvals_authenticated": True}
+
+    created = client.create_approval(
+        item_name="github-bot",
+        requester="agent",
+        target="github.com",
+        mode="cli",
+    )
+    assert created["id"] == "apr-1"
+
+    assert len(captured_requests) == 3
+    for req in captured_requests:
+        user_agent = req.get_header("User-agent")
+        assert user_agent is not None
+        assert user_agent.startswith("bw-broker/")
+        assert "Python-urllib" not in user_agent
