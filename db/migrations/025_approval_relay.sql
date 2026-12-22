@@ -74,14 +74,14 @@ BEGIN
     DROP POLICY IF EXISTS approval_requests_access ON public.approval_requests;
     CREATE POLICY approval_requests_access ON public.approval_requests FOR ALL TO knowgate_app
         USING (
-            tenant_id = current_setting('app.tenant_id', true)
+            tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
             OR (
                 NULLIF(current_setting('app.approval_token_hash', true), '') IS NOT NULL
                 AND action_token_hash = current_setting('app.approval_token_hash', true)
             )
         )
         WITH CHECK (
-            tenant_id = current_setting('app.tenant_id', true)
+            tenant_id = NULLIF(current_setting('app.tenant_id', true), '')
             OR (
                 NULLIF(current_setting('app.approval_token_hash', true), '') IS NOT NULL
                 AND action_token_hash = current_setting('app.approval_token_hash', true)
@@ -92,7 +92,7 @@ BEGIN
     ALTER TABLE public.approval_devices FORCE ROW LEVEL SECURITY;
     DROP POLICY IF EXISTS approval_devices_tenant ON public.approval_devices;
     CREATE POLICY approval_devices_tenant ON public.approval_devices FOR ALL TO knowgate_app
-        USING (tenant_id = current_setting('app.tenant_id', true))
-        WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+        USING (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+        WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 END
 $$;

@@ -248,6 +248,10 @@ class Settings(BaseSettings):
         default=SecretStr(""),
         validation_alias=AliasChoices("approval_token_pepper", "knowgate_approval_token_pepper"),
     )
+    approval_allowed_users: str = Field(
+        default="",
+        validation_alias=AliasChoices("approval_allowed_users", "knowgate_approval_allowed_users"),
+    )
 
     @field_validator(
         "knowgate_authz_mode",

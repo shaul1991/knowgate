@@ -10,11 +10,12 @@ Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with
 ## 1. Security Invariants
 
 1. **Zero-Secret Relay**: KnowGate never accepts, stores, or logs passwords, TOTP seeds, or `BW_SESSION` values. All create/notice endpoints forbid extra fields (`extra="forbid"`) and reject secret patterns in metadata.
-2. **Opt-In Fail-Closed**: Disabled by default (`KNOWGATE_APPROVAL_RELAY_ENABLED=false` -> HTTP `404`).
-3. **Prefetcher-Safe Email Links**: `GET /approvals/{id}?token=...` is strictly read-only and never mutates state. Decisions require explicit `POST /approvals/{id}/decide`.
-4. **One-Time Action Tokens**: 256-bit CSPRNG token stored only as HMAC-SHA256 / SHA-256 hash, compared in constant time (`hmac.compare_digest`), consumed atomically (`409` on replay, `410` on expiry).
-5. **Forced RLS**: PostgreSQL tables `public.approval_requests` and `public.approval_devices` (`db/migrations/025_approval_relay.sql`) enforce Forced RLS for `knowgate_app` with `PUBLIC` and Supabase API roles revoked.
-6. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, enforces `allowed_collection_ids` / `allowed_folder_ids` and domain allowlists, strips `BW_SESSION` and relay tokens from child environments, scrubs secret values from child `stdout`/`stderr`, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
+2. **Opt-In Fail-Closed**: Disabled by default (`KNOWGATE_APPROVAL_RELAY_ENABLED=false` -> HTTP `404`). In `server` mode, `/approvals` requires `KNOWGATE_AUTH_MODE=token`, an `https://` `APPROVAL_PUBLIC_BASE_URL` (or `KNOWGATE_PUBLIC_BASE_URL`), and a 32+ character pepper (`APPROVAL_TOKEN_PEPPER` or `KNOWGATE_AUTH_PEPPER`); otherwise routes are not registered (`404`).
+3. **Caller / Owner Scoping**: Bearer-authenticated `/approvals` routes require either a static token with `"allow_approvals": true`, a user listed in `APPROVAL_ALLOWED_USERS` (in `KNOWGATE_DEFAULT_TENANT`), or—when `APPROVAL_ALLOWED_USERS` is unset—the instance owner (`KNOWGATE_DEFAULT_USER`) or `sec_admin` role. Non-owner users receive `403` and cannot trigger emails to `APPROVAL_TO_EMAIL`.
+4. **Prefetcher-Safe Email Links**: `GET /approvals/{id}?token=...` is strictly read-only and never mutates state. Decisions require explicit `POST /approvals/{id}/decide`.
+5. **One-Time Action Tokens**: 256-bit CSPRNG token stored only as HMAC-SHA256 / SHA-256 hash, compared in constant time (`hmac.compare_digest`), consumed atomically (`409` on replay, `410` on expiry).
+6. **Forced RLS**: PostgreSQL tables `public.approval_requests` and `public.approval_devices` (`db/migrations/025_approval_relay.sql`) enforce Forced RLS (`NULLIF(current_setting('app.tenant_id', true), '')`) for `knowgate_app` with `PUBLIC` and Supabase API roles revoked.
+7. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, fetches secrets/TOTP strictly *after* human approval (or pre-use `auto` audit notice), enforces mode-scoped `(mode, item_name, target)` 10m permission caching, enforces `allowed_collection_ids` / `allowed_folder_ids` and HTTPS-only browser fill (loopback `http://` exempt), strips broker env vars from both `exec` and `ego-browser` subprocesses, scrubs raw + Basic Auth `base64(user:pass)` + URL/JSON-encoded secrets from child output, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
 
 ---
 
@@ -147,8 +148,10 @@ Before invoking `POST /approvals/{id}/decide` for `approved_once` or `approved_1
    APPROVAL_PUBLIC_BASE_URL=https://<your-knowgate-domain>
    APPROVAL_ENABLE_EXPO_PUSH=false
    APPROVAL_TOKEN_PEPPER=<32-char-random-hex>
+   APPROVAL_ALLOWED_USERS=<owner-user-id>
    ```
-3. Recreate containers so the updated environment takes effect:
+3. **Reverse Proxy Access-Log Redaction (Recommended)**: Because email action links pass `?token=<one_time_token>` in the query string on `GET /approvals/{id}`, redact query strings in Caddy access logs (e.g., `format filter { fields { request>uri query { delete token } } }` in your server `Caddyfile`) so one-time tokens are never written to proxy logs during their 120s TTL window.
+4. Recreate containers so the updated environment takes effect:
    ```bash
    deploy/compose.sh up -d --build
    ```

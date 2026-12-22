@@ -1432,8 +1432,10 @@ def test_instruction_observations_rls_order_and_expiry(live: LiveEnv) -> None:
 
 
 def test_approval_relay_postgres_forced_rls_and_atomic_decision(live: LiveEnv) -> None:
+    from datetime import datetime, timedelta, timezone
     from knowgate.approvals import (
         ApprovalConflictError,
+        ApprovalExpiredError,
         PostgresApprovalStore,
         hash_action_token,
     )
@@ -1469,20 +1471,47 @@ def test_approval_relay_postgres_forced_rls_and_atomic_decision(live: LiveEnv) -
         assert store.get_for_owner(tenant_id="tenant-b", user_id="alice", approval_id=req.id) is None
         assert store.get_by_action_token(approval_id=req.id, action_token_hash=tok_hash) is not None
 
-        decided = store.decide_by_action_token(
-            approval_id=req.id,
-            action_token_hash=tok_hash,
-            decision="approved_10m",
-        )
-        assert decided.status == "approved_10m"
-        assert decided.grant_expires_at is not None
+        # Concurrent double-decide race: exactly one succeeds and the other raises ApprovalConflictError
+        def _attempt_decide(decision: str) -> str:
+            try:
+                res = store.decide_by_action_token(
+                    approval_id=req.id,
+                    action_token_hash=tok_hash,
+                    decision=decision,  # type: ignore[arg-type]
+                )
+                return f"ok:{res.status}"
+            except ApprovalConflictError:
+                return "conflict"
 
-        with pytest.raises(ApprovalConflictError):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            race_results = sorted(pool.map(_attempt_decide, ["approved_10m", "denied"]))
+        assert race_results[0] == "conflict"
+        assert race_results[1].startswith("ok:")
+
+        # Persisted status='expired' commits cleanly before raising ApprovalExpiredError
+        t0 = datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc)
+        exp_hash = hash_action_token("live-pg-expiring-token", pepper="pg-test-pepper")
+        exp_req = store.create_request(
+            tenant_id="tenant-a",
+            user_id="alice",
+            item_name="expiring-key",
+            requester="mac-agent",
+            target="staging.example.com",
+            mode="cli",
+            reason="ttl commit check",
+            ttl_seconds=30,
+            action_token_hash=exp_hash,
+            now=t0,
+        )
+        with pytest.raises(ApprovalExpiredError):
             store.decide_by_action_token(
-                approval_id=req.id,
-                action_token_hash=tok_hash,
-                decision="denied",
+                approval_id=exp_req.id,
+                action_token_hash=exp_hash,
+                decision="approved_once",
+                now=t0 + timedelta(seconds=31),
             )
+        persisted = store.get_for_owner(tenant_id="tenant-a", user_id="alice", approval_id=exp_req.id)
+        assert persisted is not None and persisted.status == "expired"
 
         dev = store.register_device(
             tenant_id="tenant-a",

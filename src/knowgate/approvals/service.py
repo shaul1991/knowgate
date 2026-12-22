@@ -205,21 +205,30 @@ class ApprovalRelayService:
         self._wait_hub.notify(approval_id)
         return updated
 
-    def check_wait_state(
+    def read_wait_state(
         self,
         *,
         tenant_id: str,
         user_id: str,
         approval_id: UUID,
     ) -> ApprovalRecord:
-        record = self.store.mark_expired_if_due(
+        """Read-only lookup while pending; issues UPDATE only once past expires_at."""
+        record = self.store.get_for_owner(
             tenant_id=tenant_id,
             user_id=user_id,
             approval_id=approval_id,
-            now=self.now(),
         )
         if record is None:
             raise ApprovalNotFoundError("Approval request not found")
+        if record.status == "pending" and self.now() >= record.expires_at:
+            expired = self.store.mark_expired_if_due(
+                tenant_id=tenant_id,
+                user_id=user_id,
+                approval_id=approval_id,
+                now=self.now(),
+            )
+            if expired is not None:
+                return expired
         return record
 
     async def wait_for_decision(
@@ -229,13 +238,13 @@ class ApprovalRelayService:
         user_id: str,
         approval_id: UUID,
         timeout_seconds: float,
-        poll_interval_seconds: float = 0.5,
+        poll_interval_seconds: float = 2.5,
     ) -> ApprovalRecord:
         """Async long-poll until decided, expired, or timeout slice ends (fail-closed)."""
         from starlette.concurrency import run_in_threadpool
 
         record = await run_in_threadpool(
-            self.check_wait_state,
+            self.read_wait_state,
             tenant_id=tenant_id,
             user_id=user_id,
             approval_id=approval_id,
@@ -248,30 +257,25 @@ class ApprovalRelayService:
 
         while True:
             now = self.now()
-            if now >= record.expires_at:
+            remaining_ttl = (record.expires_at - now).total_seconds()
+            if remaining_ttl <= 0:
                 return await run_in_threadpool(
-                    self.check_wait_state,
+                    self.read_wait_state,
                     tenant_id=tenant_id,
                     user_id=user_id,
                     approval_id=approval_id,
                 )
             remaining_wait = deadline_mono - loop.time()
-            remaining_ttl = (record.expires_at - now).total_seconds()
             step = min(remaining_wait, remaining_ttl, poll_interval_seconds)
             if step <= 0:
-                return await run_in_threadpool(
-                    self.check_wait_state,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    approval_id=approval_id,
-                )
+                return record
 
             event = asyncio.Event()
             self._wait_hub.register(approval_id, loop, event)
             try:
-                # Re-check once after registering to avoid lost wakeups between check and register.
+                # Single read after registering prevents missed wakeups without duplicate queries.
                 record = await run_in_threadpool(
-                    self.check_wait_state,
+                    self.read_wait_state,
                     tenant_id=tenant_id,
                     user_id=user_id,
                     approval_id=approval_id,
@@ -285,16 +289,15 @@ class ApprovalRelayService:
             finally:
                 self._wait_hub.unregister(approval_id, loop, event)
 
-            record = await run_in_threadpool(
-                self.check_wait_state,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                approval_id=approval_id,
-            )
-            if record.status != "pending":
-                return record
-            if loop.time() >= deadline_mono:
-                return record
+            if event.is_set() or loop.time() >= deadline_mono or self.now() >= record.expires_at:
+                record = await run_in_threadpool(
+                    self.read_wait_state,
+                    tenant_id=tenant_id,
+                    user_id=user_id,
+                    approval_id=approval_id,
+                )
+                if record.status != "pending" or loop.time() >= deadline_mono:
+                    return record
 
     def list_approvals(
         self,

@@ -698,6 +698,9 @@ class PostgresApprovalStore:
         now: datetime | None = None,
     ) -> ApprovalRecord:
         ts = _utc_now(now)
+        expired_record: ApprovalRecord | None = None
+        conflict_record: ApprovalRecord | None = None
+        not_found = False
         with self._tenant_cursor(tenant_id) as cur:
             updated = self._decide_atomic(
                 cur,
@@ -719,18 +722,27 @@ class PostgresApprovalStore:
             )
             row = cur.fetchone()
             if not row:
-                raise ApprovalNotFoundError("Approval request not found")
-            existing = self._row_to_request(row)
-            if existing.status == "expired" or (existing.status == "pending" and ts >= existing.expires_at):
-                if existing.status == "pending":
-                    cur.execute(
-                        "UPDATE public.approval_requests SET status = 'expired' "
-                        "WHERE id = %s AND tenant_id = %s AND user_id = %s AND status = 'pending'",
-                        (approval_id, tenant_id, user_id),
-                    )
-                    existing = replace(existing, status="expired")
-                raise ApprovalExpiredError(existing)
-            raise ApprovalConflictError(existing)
+                not_found = True
+            else:
+                existing = self._row_to_request(row)
+                if existing.status == "expired" or (existing.status == "pending" and ts >= existing.expires_at):
+                    if existing.status == "pending":
+                        cur.execute(
+                            "UPDATE public.approval_requests SET status = 'expired' "
+                            "WHERE id = %s AND tenant_id = %s AND user_id = %s AND status = 'pending'",
+                            (approval_id, tenant_id, user_id),
+                        )
+                        existing = replace(existing, status="expired")
+                    expired_record = existing
+                else:
+                    conflict_record = existing
+        # Transaction has committed cleanly above before raising.
+        if not_found:
+            raise ApprovalNotFoundError("Approval request not found")
+        if expired_record is not None:
+            raise ApprovalExpiredError(expired_record)
+        assert conflict_record is not None
+        raise ApprovalConflictError(conflict_record)
 
     def decide_by_action_token(
         self,
@@ -744,6 +756,9 @@ class PostgresApprovalStore:
         if not action_token_hash:
             raise ApprovalInvalidTokenError("Invalid approval action token")
         ts = _utc_now(now)
+        invalid_token = False
+        expired_record: ApprovalRecord | None = None
+        conflict_record: ApprovalRecord | None = None
         with self._token_cursor(action_token_hash) as cur:
             updated = self._decide_atomic(
                 cur,
@@ -765,22 +780,31 @@ class PostgresApprovalStore:
             )
             row = cur.fetchone()
             if not row:
-                raise ApprovalInvalidTokenError("Invalid approval action token")
-            existing = self._row_to_request(row)
-            if not existing.action_token_hash or not hmac.compare_digest(
-                existing.action_token_hash, action_token_hash
-            ):
-                raise ApprovalInvalidTokenError("Invalid approval action token")
-            if existing.status == "expired" or (existing.status == "pending" and ts >= existing.expires_at):
-                if existing.status == "pending":
-                    cur.execute(
-                        "UPDATE public.approval_requests SET status = 'expired' "
-                        "WHERE id = %s AND action_token_hash = %s AND status = 'pending'",
-                        (approval_id, action_token_hash),
-                    )
-                    existing = replace(existing, status="expired")
-                raise ApprovalExpiredError(existing)
-            raise ApprovalConflictError(existing)
+                invalid_token = True
+            else:
+                existing = self._row_to_request(row)
+                if not existing.action_token_hash or not hmac.compare_digest(
+                    existing.action_token_hash, action_token_hash
+                ):
+                    invalid_token = True
+                elif existing.status == "expired" or (existing.status == "pending" and ts >= existing.expires_at):
+                    if existing.status == "pending":
+                        cur.execute(
+                            "UPDATE public.approval_requests SET status = 'expired' "
+                            "WHERE id = %s AND action_token_hash = %s AND status = 'pending'",
+                            (approval_id, action_token_hash),
+                        )
+                        existing = replace(existing, status="expired")
+                    expired_record = existing
+                else:
+                    conflict_record = existing
+        # Transaction has committed cleanly above before raising.
+        if invalid_token:
+            raise ApprovalInvalidTokenError("Invalid approval action token")
+        if expired_record is not None:
+            raise ApprovalExpiredError(expired_record)
+        assert conflict_record is not None
+        raise ApprovalConflictError(conflict_record)
 
     def mark_expired_if_due(
         self,

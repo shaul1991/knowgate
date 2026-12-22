@@ -26,15 +26,23 @@ from knowgate.approvals import (
 from knowgate.config import Settings
 
 TOKEN_OWNER = "tok_owner_approval_test_0123456789abcdef"
-TOKEN_OTHER = "tok_other_approval_test_0123456789abcdef"
+TOKEN_ALLOWED_2 = "tok_carol_approval_test_0123456789abcdef"
+TOKEN_NON_OWNER = "tok_other_approval_test_0123456789abcdef"
 TOKENS_JSON = json.dumps(
     {
         TOKEN_OWNER: {"user_id": "owner_alice", "roles": ["dev_general"], "tenant_id": "personal"},
-        TOKEN_OTHER: {"user_id": "other_bob", "roles": ["dev_general"], "tenant_id": "personal"},
+        TOKEN_ALLOWED_2: {
+            "user_id": "owner_carol",
+            "roles": ["dev_general"],
+            "tenant_id": "personal",
+            "allow_approvals": True,
+        },
+        TOKEN_NON_OWNER: {"user_id": "other_bob", "roles": ["dev_general"], "tenant_id": "personal"},
     }
 )
 OWNER_HEADERS = {"Authorization": f"Bearer {TOKEN_OWNER}"}
-OTHER_HEADERS = {"Authorization": f"Bearer {TOKEN_OTHER}"}
+ALLOWED_2_HEADERS = {"Authorization": f"Bearer {TOKEN_ALLOWED_2}"}
+NON_OWNER_HEADERS = {"Authorization": f"Bearer {TOKEN_NON_OWNER}"}
 
 
 class MutableClock:
@@ -85,6 +93,8 @@ def _make_app(
         knowgate_storage_backend="memory",
         knowgate_auth_mode="token",
         knowgate_api_tokens=TOKENS_JSON,
+        knowgate_default_tenant="personal",
+        knowgate_default_user="owner_alice",
         knowgate_auto_seed=False,
         knowgate_approval_relay_enabled=enabled,
     )
@@ -396,12 +406,23 @@ def test_bearer_json_decision_and_concurrent_wait_wakeup() -> None:
     ).json()
     approval_id = created["id"]
 
-    # Another user cannot wait or decide on owner's request
-    assert client.get(f"/approvals/{approval_id}/wait?timeout=1", headers=OTHER_HEADERS).status_code == 404
+    # Non-owner user without grant is rejected with 403 Forbidden
+    assert client.get(f"/approvals/{approval_id}/wait?timeout=1", headers=NON_OWNER_HEADERS).status_code == 403
     assert (
         client.post(
             f"/approvals/{approval_id}/decide",
-            headers=OTHER_HEADERS,
+            headers=NON_OWNER_HEADERS,
+            json={"decision": "approved_once"},
+        ).status_code
+        == 403
+    )
+
+    # Another authorized user (with allow_approvals grant) still cannot access owner's approval (404)
+    assert client.get(f"/approvals/{approval_id}/wait?timeout=1", headers=ALLOWED_2_HEADERS).status_code == 404
+    assert (
+        client.post(
+            f"/approvals/{approval_id}/decide",
+            headers=ALLOWED_2_HEADERS,
             json={"decision": "approved_once"},
         ).status_code
         == 404
@@ -522,8 +543,9 @@ def test_expo_devices_registration_push_dispatch_and_notice() -> None:
     assert auto_only.json()["count"] == 1
     assert auto_only.json()["items"][0]["item_name"] == "staging-readonly"
 
-    # Other user cannot delete owner's device
-    assert client.delete(f"/approvals/devices/{ios_id}", headers=OTHER_HEADERS).status_code == 404
+    # Non-owner cannot delete owner's device (403); another authorized user gets 404
+    assert client.delete(f"/approvals/devices/{ios_id}", headers=NON_OWNER_HEADERS).status_code == 403
+    assert client.delete(f"/approvals/devices/{ios_id}", headers=ALLOWED_2_HEADERS).status_code == 404
     # Owner can delete device
     assert client.delete(f"/approvals/devices/{ios_id}", headers=OWNER_HEADERS).status_code == 200
     assert client.delete(f"/approvals/devices/{ios_id}", headers=OWNER_HEADERS).status_code == 404
@@ -558,3 +580,193 @@ def test_migration_025_passes_single_transaction_linter() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"Migration linter failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_server_mode_startup_validation_fails_closed_on_http_or_short_pepper() -> None:
+    # 1. server mode with http:// APPROVAL_PUBLIC_BASE_URL -> /approvals not registered (404)
+    cfg_http = Settings(
+        knowgate_deployment="server",
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="token",
+        knowgate_api_tokens=TOKENS_JSON,
+        knowgate_default_tenant="personal",
+        knowgate_default_user="owner_alice",
+        knowgate_auto_seed=False,
+        knowgate_approval_relay_enabled=True,
+        approval_public_base_url="http://knowgate.example.com",
+        approval_token_pepper="p" * 40,
+    )
+    c_http = TestClient(create_app(cfg_http))
+    assert c_http.get("/approvals", headers=OWNER_HEADERS).status_code == 404
+
+    # 2. server mode with short/empty pepper -> /approvals not registered (404)
+    cfg_short_pepper = Settings(
+        knowgate_deployment="server",
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="token",
+        knowgate_api_tokens=TOKENS_JSON,
+        knowgate_default_tenant="personal",
+        knowgate_default_user="owner_alice",
+        knowgate_auto_seed=False,
+        knowgate_approval_relay_enabled=True,
+        approval_public_base_url="https://knowgate.example.com",
+        approval_token_pepper="too-short",
+    )
+    c_short = TestClient(create_app(cfg_short_pepper))
+    assert c_short.get("/approvals", headers=OWNER_HEADERS).status_code == 404
+
+    # 3. local mode with unsafe scheme -> /approvals not registered (404)
+    cfg_bad_scheme = Settings(
+        knowgate_deployment="local",
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="token",
+        knowgate_api_tokens=TOKENS_JSON,
+        knowgate_default_tenant="personal",
+        knowgate_default_user="owner_alice",
+        knowgate_auto_seed=False,
+        knowgate_approval_relay_enabled=True,
+        approval_public_base_url="javascript:alert(1)",
+    )
+    c_bad = TestClient(create_app(cfg_bad_scheme))
+    assert c_bad.get("/approvals", headers=OWNER_HEADERS).status_code == 404
+
+    # 4. server mode with https:// + 32+ char pepper -> registered cleanly (200)
+    cfg_valid = Settings(
+        knowgate_deployment="server",
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="token",
+        knowgate_api_tokens=TOKENS_JSON,
+        knowgate_default_tenant="personal",
+        knowgate_default_user="owner_alice",
+        knowgate_auto_seed=False,
+        knowgate_approval_relay_enabled=True,
+        approval_public_base_url="https://knowgate.example.com",
+        approval_token_pepper="p" * 40,
+    )
+    c_valid = TestClient(create_app(cfg_valid))
+    assert c_valid.get("/approvals", headers=OWNER_HEADERS).status_code == 200
+
+
+def test_non_owner_caller_blocked_from_global_approval_endpoints() -> None:
+    client, _, _ = _make_app()
+    assert (
+        client.post(
+            "/approvals",
+            headers=NON_OWNER_HEADERS,
+            json={
+                "item_name": "spoof",
+                "requester": "intruder",
+                "target": "prod",
+                "mode": "cli",
+            },
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/approvals/notice",
+            headers=NON_OWNER_HEADERS,
+            json={
+                "item_name": "spoof",
+                "requester": "intruder",
+                "target": "prod",
+                "mode": "cli",
+            },
+        ).status_code
+        == 403
+    )
+    assert client.get("/approvals", headers=NON_OWNER_HEADERS).status_code == 403
+    assert (
+        client.post(
+            "/approvals/devices",
+            headers=NON_OWNER_HEADERS,
+            json={
+                "platform": "ios",
+                "expo_push_token": "ExponentPushToken[intruder_device_123456]",
+            },
+        ).status_code
+        == 403
+    )
+
+
+def test_expo_push_notifier_detects_ticket_error_in_200_response() -> None:
+    def error_ticket_handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={"data": [{"status": "error", "message": "DeviceNotRegistered"}]},
+        )
+
+    store = InMemoryApprovalStore()
+    dev = store.register_device(
+        tenant_id="personal",
+        user_id="owner_alice",
+        platform="ios",
+        expo_push_token="ExponentPushToken[stale_device_123456]",
+        device_name="Old Phone",
+        enabled=True,
+    )
+    rec = store.create_request(
+        tenant_id="personal",
+        user_id="owner_alice",
+        item_name="deploy-key",
+        requester="mac-agent",
+        target="prod",
+        mode="cli",
+        reason="test",
+        ttl_seconds=120,
+        action_token_hash="h" * 64,
+    )
+    notifier = ExpoPushNotifier(
+        enabled=True,
+        transport=httpx.MockTransport(error_ticket_handler),
+    )
+    res = notifier.send_approval_request(rec, action_url="", devices=[dev])
+    assert res.sent is False
+    assert res.detail == "expo_ticket_error"
+
+
+def test_wait_for_decision_uses_read_only_poll_while_pending() -> None:
+    class CountingStore(InMemoryApprovalStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mark_expired_calls = 0
+
+        def mark_expired_if_due(self, **kwargs: Any):  # type: ignore[override]
+            self.mark_expired_calls += 1
+            return super().mark_expired_if_due(**kwargs)
+
+    store = CountingStore()
+    clock = MutableClock()
+    service = ApprovalRelayService(
+        store=store,
+        notifiers=[],
+        public_base_url="https://knowgate.example.com",
+        clock=clock,
+    )
+    rec = store.create_request(
+        tenant_id="personal",
+        user_id="owner_alice",
+        item_name="deploy-key",
+        requester="mac-agent",
+        target="prod",
+        mode="cli",
+        reason="poll test",
+        ttl_seconds=120,
+        action_token_hash="a" * 64,
+        now=clock(),
+    )
+
+    import asyncio
+
+    result = asyncio.run(
+        service.wait_for_decision(
+            tenant_id="personal",
+            user_id="owner_alice",
+            approval_id=rec.id,
+            timeout_seconds=0.1,
+            poll_interval_seconds=2.5,
+        )
+    )
+    assert result.status == "pending"
+    assert store.mark_expired_calls == 0

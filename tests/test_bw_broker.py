@@ -19,6 +19,7 @@ if str(_BROKER_ROOT) not in sys.path:
 
 from bw_broker.broker import (  # noqa: E402
     BrokerError,
+    build_ego_fill_script,
     fill_browser_with_credentials,
     run_exec_with_credentials,
     scrub_secrets,
@@ -33,19 +34,36 @@ from bw_broker.policy import (  # noqa: E402
     load_policy,
 )
 from bw_broker.relay import ApprovalRelayClient, RelayError, validate_relay_url  # noqa: E402
-from bw_broker.vault import CredentialBundle, VaultError, VaultItem  # noqa: E402
+from bw_broker.vault import BitwardenVault, CredentialBundle, VaultError, VaultItem  # noqa: E402
 
 
 class FakeVault:
     def __init__(self, items: dict[str, VaultItem], *, locked: bool = False) -> None:
         self._items = items
         self._locked = locked
+        self.events: list[str] = []
 
     def status(self) -> dict[str, Any]:
         return {"installed": True, "status": "locked" if self._locked else "unlocked"}
 
+    def get_item_metadata(self, item_name: str) -> VaultItem:
+        self.events.append(f"meta:{item_name}")
+        if self._locked:
+            raise VaultError("Bitwarden vault is not unlocked (status=locked)")
+        if item_name not in self._items:
+            raise VaultError(f"Item not found: {item_name}")
+        full = self._items[item_name]
+        return VaultItem(
+            id=full.id,
+            name=full.name,
+            collection_ids=full.collection_ids,
+            folder_id=full.folder_id,
+            uris=full.uris,
+            credentials=CredentialBundle(item_name=full.name),
+        )
+
     def get_item(self, item_name: str, *, include_totp: bool = False) -> VaultItem:
-        del include_totp
+        self.events.append(f"get:{item_name}:totp={include_totp}")
         if self._locked:
             raise VaultError("Bitwarden vault is not unlocked (status=locked)")
         if item_name not in self._items:
@@ -60,21 +78,32 @@ class FakeRelay:
         decision_status: str = "approved_once",
         grant_minutes: int = 10,
         raise_on_create: Exception | None = None,
+        raise_on_notice: Exception | None = None,
+        notifications: list[dict[str, Any]] | None = None,
+        events: list[str] | None = None,
     ) -> None:
         self.decision_status = decision_status
         self.grant_minutes = grant_minutes
         self.raise_on_create = raise_on_create
+        self.raise_on_notice = raise_on_notice
+        self.notifications = notifications
+        self.events = events if events is not None else []
         self.created: list[dict[str, Any]] = []
         self.notices: list[dict[str, Any]] = []
 
     def create_approval(self, **kwargs: Any) -> dict[str, Any]:
+        self.events.append(f"create:{kwargs.get('mode')}")
         if self.raise_on_create is not None:
             raise self.raise_on_create
         self.created.append(kwargs)
-        return {"id": f"apr-{len(self.created)}", "status": "pending"}
+        resp: dict[str, Any] = {"id": f"apr-{len(self.created)}", "status": "pending"}
+        if self.notifications is not None:
+            resp["notifications"] = self.notifications
+        return resp
 
     def wait_for_approval(self, approval_id: str, *, total_timeout_seconds: int = 120) -> dict[str, Any]:
         del total_timeout_seconds
+        self.events.append(f"wait:{approval_id}")
         grant_exp = (
             (datetime.now(timezone.utc) + timedelta(minutes=self.grant_minutes)).isoformat()
             if self.decision_status == "approved_10m"
@@ -88,6 +117,9 @@ class FakeRelay:
         }
 
     def send_notice(self, **kwargs: Any) -> dict[str, Any]:
+        self.events.append(f"notice:{kwargs.get('mode')}")
+        if self.raise_on_notice is not None:
+            raise self.raise_on_notice
         self.notices.append(kwargs)
         return {"id": f"notice-{len(self.notices)}", "status": "auto_notified"}
 
@@ -169,6 +201,7 @@ def test_approval_permission_cache_ttl_scoping_and_zero_secrets(tmp_path: Path) 
 
     cache.record_grant(
         approval_id="apr-1",
+        mode="browser",
         item_name="github-bot",
         target="github.com",
         expires_at=t0 + timedelta(minutes=10),
@@ -181,30 +214,345 @@ def test_approval_permission_cache_ttl_scoping_and_zero_secrets(tmp_path: Path) 
     assert "password" not in raw.lower()
     assert "totp" not in raw.lower()
 
-    # Exact (item, target) hit before expiry
-    assert cache.has_valid_grant(item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=9)) is not None
+    # Exact (mode, item, target) hit before expiry
+    assert (
+        cache.has_valid_grant(mode="browser", item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=9))
+        is not None
+    )
+    # Cross-mode isolation: browser grant MUST NOT satisfy cli mode
+    assert (
+        cache.has_valid_grant(mode="cli", item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=1))
+        is None
+    )
     # Different target or different item is a miss
-    assert cache.has_valid_grant(item_name="github-bot", target="other.com", now=t0 + timedelta(minutes=1)) is None
-    assert cache.has_valid_grant(item_name="other-bot", target="github.com", now=t0 + timedelta(minutes=1)) is None
+    assert (
+        cache.has_valid_grant(mode="browser", item_name="github-bot", target="other.com", now=t0 + timedelta(minutes=1))
+        is None
+    )
+    assert (
+        cache.has_valid_grant(mode="browser", item_name="other-bot", target="github.com", now=t0 + timedelta(minutes=1))
+        is None
+    )
     # Expired after 10 minutes
-    assert cache.has_valid_grant(item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=10, seconds=1)) is None
+    assert (
+        cache.has_valid_grant(
+            mode="browser", item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=10, seconds=1)
+        )
+        is None
+    )
 
     # Loose permissions on cache file fail closed (treated as cache miss)
     os.chmod(cache_path, 0o644)
-    assert cache.has_valid_grant(item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=1)) is None
+    assert (
+        cache.has_valid_grant(mode="browser", item_name="github-bot", target="github.com", now=t0 + timedelta(minutes=1))
+        is None
+    )
 
 
-def test_scrub_secrets_redacts_plain_urlencoded_and_base64() -> None:
-    secret = "P@ssw0rd!99/secret"
+def test_cross_mode_browser_10m_grant_never_satisfies_cli_exec(tmp_path: Path) -> None:
+    policy = BrokerPolicy(
+        relay_url="https://knowgate.example.com",
+        default_policy="ask",
+        allowed_collection_ids=("col-allowed",),
+        items={"github-bot": ItemRule(policy="ask", allowed_domains=("github.com",))},
+    )
+    cache = ApprovalPermissionCache(tmp_path / "cache.json")
+    relay_browser = FakeRelay(decision_status="approved_10m")
+    vault = FakeVault({"github-bot": _sample_item(uris=("https://github.com/login",))})
+
+    def ok_runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"filled": true}\n', stderr="")
+
+    fill_browser_with_credentials(
+        policy=policy,
+        cache=cache,
+        relay=relay_browser,  # type: ignore[arg-type]
+        vault=vault,  # type: ignore[arg-type]
+        item_name="github-bot",
+        domain="github.com",
+        ego_bin="/usr/local/bin/ego-browser",
+        runner=ok_runner,
+    )
+    assert len(relay_browser.created) == 1
+
+    # Subsequent CLI exec for the exact same (item_name, target) MUST NOT reuse browser grant
+    relay_cli = FakeRelay(decision_status="denied")
+    with pytest.raises(BrokerError, match="status=denied"):
+        run_exec_with_credentials(
+            policy=policy,
+            cache=cache,
+            relay=relay_cli,  # type: ignore[arg-type]
+            vault=vault,  # type: ignore[arg-type]
+            item_name="github-bot",
+            target="github.com",
+            command=[sys.executable, "-c", "print('must not run')"],
+            env_pass="P",
+        )
+    assert len(relay_cli.created) == 1
+
+
+def test_simple_yaml_fail_closed_on_indentation_quoted_colon_and_unknown_keys(tmp_path: Path) -> None:
+    # 1. Misaligned indentation MUST raise PolicyError (never silently truncate)
+    bad_indent = (
+        "default_policy: ask\n"
+        " items:\n"
+        '  "prod-root": deny\n'
+    )
+    with pytest.raises(PolicyError):
+        _parse_simple_yaml(bad_indent)
+
+    bad_mid_indent = (
+        "default_policy: ask\n"
+        "items:\n"
+        '  "ok-item": ask\n'
+        ' "misaligned-deny": deny\n'
+    )
+    with pytest.raises(PolicyError):
+        _parse_simple_yaml(bad_mid_indent)
+
+    # 2. Quoted keys containing ':' parse without splitting inside quotes
+    quoted_colon = (
+        "default_policy: ask\n"
+        "items:\n"
+        '  "aws:prod-root": deny\n'
+        "  'db:staging':\n"
+        "    policy: auto\n"
+    )
+    parsed = _parse_simple_yaml(quoted_colon)
+    assert parsed["items"]["aws:prod-root"] == "deny"
+    assert parsed["items"]["db:staging"]["policy"] == "auto"
+
+    # 3. Unknown keys at top-level, item-level, and domain-level fail closed in load_policy
+    for bad_yaml in (
+        "default_policy: ask\nallowed_collections:\n  - col-1\n",
+        'default_policy: ask\nitems:\n  "a":\n    policy: ask\n    allowed_domain:\n      - example.com\n',
+        'default_policy: ask\ndomains:\n  "example.com":\n    policy: deny\n    typo_key: true\n',
+    ):
+        p = _write_0600(tmp_path / "bad.yaml", bad_yaml)
+        with pytest.raises(PolicyError, match="Unknown key"):
+            load_policy(p)
+
+
+def test_scrub_secrets_redacts_basic_auth_quote_plus_and_json_escaped() -> None:
+    username = "bot-user"
+    secret = 'P@ss w0rd "quote" \\slash'
+    basic_auth = base64.b64encode(f"{username}:{secret}".encode("utf-8")).decode("ascii")
     encoded_url = urllib.parse.quote(secret, safe="")
+    encoded_plus = urllib.parse.quote_plus(secret)
+    encoded_json = json.dumps(secret)[1:-1]
     encoded_b64 = base64.b64encode(secret.encode("utf-8")).decode("ascii")
-    raw = f"plain={secret} url={encoded_url} b64={encoded_b64} ok=visible"
-    cleaned = scrub_secrets(raw, [secret])
-    assert secret not in cleaned
-    assert encoded_url not in cleaned
-    assert encoded_b64 not in cleaned
+
+    raw = (
+        f"Authorization: Basic {basic_auth}\n"
+        f"plain={secret} url={encoded_url} plus={encoded_plus} json={encoded_json} b64={encoded_b64} ok=visible"
+    )
+    cleaned = scrub_secrets(raw, [secret], username=username)
+    for leaked in (basic_auth, secret, encoded_url, encoded_plus, encoded_json, encoded_b64):
+        assert leaked not in cleaned
     assert "ok=visible" in cleaned
-    assert cleaned.count("[REDACTED]") == 3
+
+
+def test_exec_fetches_totp_after_approval_and_auto_notice_runs_before_exec(tmp_path: Path) -> None:
+    # 1. TOTP and secrets fetched AFTER approval succeeds (and never if denied)
+    events: list[str] = []
+    policy_ask = BrokerPolicy(
+        relay_url="https://knowgate.example.com",
+        default_policy="ask",
+        allowed_collection_ids=("col-allowed",),
+    )
+    cache = ApprovalPermissionCache(tmp_path / "cache.json")
+    vault = FakeVault({"github-bot": _sample_item()})
+    vault.events = events
+    relay = FakeRelay(decision_status="approved_once", events=events)
+
+    rc, _, _ = run_exec_with_credentials(
+        policy=policy_ask,
+        cache=cache,
+        relay=relay,  # type: ignore[arg-type]
+        vault=vault,  # type: ignore[arg-type]
+        item_name="github-bot",
+        target="deploy",
+        command=[sys.executable, "-c", "print('ok')"],
+        env_pass="P",
+        env_totp="T",
+    )
+    assert rc == 0
+    assert events == [
+        "meta:github-bot",
+        "create:cli",
+        "wait:apr-1",
+        "get:github-bot:totp=True",
+    ]
+
+    # If denied, vault.get_item(include_totp=True) is NEVER called
+    denied_events: list[str] = []
+    vault_denied = FakeVault({"github-bot": _sample_item()})
+    vault_denied.events = denied_events
+    relay_denied = FakeRelay(decision_status="denied", events=denied_events)
+    with pytest.raises(BrokerError, match="status=denied"):
+        run_exec_with_credentials(
+            policy=policy_ask,
+            cache=cache,
+            relay=relay_denied,  # type: ignore[arg-type]
+            vault=vault_denied,  # type: ignore[arg-type]
+            item_name="github-bot",
+            target="deploy",
+            command=[sys.executable, "-c", "print('nope')"],
+            env_totp="T",
+        )
+    assert denied_events == ["meta:github-bot", "create:cli", "wait:apr-1"]
+
+    # 2. auto policy sends audit notice BEFORE execution (relay failure blocks execution)
+    marker = tmp_path / "ran.txt"
+    policy_auto = BrokerPolicy(
+        relay_url="https://knowgate.example.com",
+        default_policy="auto",
+        allowed_collection_ids=("col-allowed",),
+    )
+    relay_down = FakeRelay(raise_on_notice=RelayError("Approval Relay unreachable"))
+    with pytest.raises(RelayError, match="unreachable"):
+        run_exec_with_credentials(
+            policy=policy_auto,
+            cache=cache,
+            relay=relay_down,  # type: ignore[arg-type]
+            vault=FakeVault({"github-bot": _sample_item()}),  # type: ignore[arg-type]
+            item_name="github-bot",
+            target="staging",
+            command=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"],
+            env_pass="P",
+        )
+    assert not marker.exists()
+
+    # 3. Zero delivered notifications fails fast without hanging for TTL
+    relay_undelivered = FakeRelay(
+        notifications=[
+            {"channel": "resend_email", "sent": False, "detail": "unconfigured"},
+            {"channel": "expo_push", "sent": False, "detail": "disabled"},
+        ]
+    )
+    with pytest.raises(BrokerError, match="No approval notification channel delivered"):
+        run_exec_with_credentials(
+            policy=policy_ask,
+            cache=cache,
+            relay=relay_undelivered,  # type: ignore[arg-type]
+            vault=FakeVault({"github-bot": _sample_item()}),  # type: ignore[arg-type]
+            item_name="github-bot",
+            target="deploy",
+            command=[sys.executable, "-c", "print('nope')"],
+        )
+
+
+def test_fill_browser_rejects_http_downgrade_and_strips_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BW_SESSION", "secret_bw_session")
+    monkeypatch.setenv("BW_BROKER_RELAY_TOKEN", "secret_relay_tok")
+
+    script = build_ego_fill_script(
+        domain="github.com",
+        username="u",
+        password="p",
+        totp="",
+        user_selector="#u",
+        pass_selector="#p",
+        totp_selector=None,
+        submit_selector=None,
+        space_name=None,
+        page_label="p1",
+    )
+    assert "parsedUrl.protocol !== 'https:'" in script
+    assert "s.ownership === 'agent' || s.state === 'ready'" in script
+
+    # Execute generated JS against mocked ego-browser globals via node if available
+    import shutil
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        def _run_js_with_url(target_domain: str, page_url: str) -> subprocess.CompletedProcess[str]:
+            gen = build_ego_fill_script(
+                domain=target_domain,
+                username="bot",
+                password="secret",
+                totp="",
+                user_selector="#u",
+                pass_selector="#p",
+                totp_selector=None,
+                submit_selector=None,
+                space_name=None,
+                page_label="p1",
+            )
+            harness = (
+                "async function listTaskSpaces() { return [{ id: 1, name: 'work', ownership: 'agent' }]; }\n"
+                "async function useTaskSpace() {\n"
+                "  return { page: () => ({ url: async () => " + json.dumps(page_url) + ", fill: async () => {}, click: async () => {} }) };\n"
+                "}\n"
+                + gen
+            )
+            return subprocess.run(
+                [node_bin, "--input-type=module"],
+                input=harness,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        assert _run_js_with_url("github.com", "http://github.com/login").returncode != 0
+        assert _run_js_with_url("github.com", "https://github.com/login").returncode == 0
+        assert _run_js_with_url("localhost", "http://localhost:3000/login").returncode == 0
+
+    # Verify fill_browser strips broker env vars and passes errors="replace"
+    policy = BrokerPolicy(
+        default_policy="ask",
+        allowed_collection_ids=("col-allowed",),
+        items={"github-bot": ItemRule(policy="ask", allowed_domains=("github.com",))},
+    )
+    cache = ApprovalPermissionCache(tmp_path / "cache.json")
+    relay = FakeRelay(decision_status="approved_once")
+    vault = FakeVault({"github-bot": _sample_item(uris=("https://github.com/login",))})
+    seen: dict[str, Any] = {}
+
+    def spy_runner(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen["env"] = kwargs.get("env")
+        seen["errors"] = kwargs.get("errors")
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout='{"filled": true}\n', stderr="")
+
+    fill_browser_with_credentials(
+        policy=policy,
+        cache=cache,
+        relay=relay,  # type: ignore[arg-type]
+        vault=vault,  # type: ignore[arg-type]
+        item_name="github-bot",
+        domain="github.com",
+        ego_bin="/usr/local/bin/ego-browser",
+        runner=spy_runner,
+    )
+    assert seen["env"] is not None
+    assert "BW_SESSION" not in seen["env"]
+    assert "BW_BROKER_RELAY_TOKEN" not in seen["env"]
+    assert seen["errors"] == "replace"
+
+
+def test_vault_uses_equals_search_flag_against_option_injection(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        calls.append(cmd)
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"unlocked"}', stderr="")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps([{"id": "1", "name": "--weird-name", "login": {"username": "u", "password": "p"}}]),
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    vault = BitwardenVault(bw_bin="/usr/local/bin/bw")
+    meta = vault.get_item_metadata("--weird-name")
+    assert meta.name == "--weird-name"
+    assert calls[1] == ["/usr/local/bin/bw", "list", "items", "--search=--weird-name"]
 
 
 def test_exec_blind_fill_scrubs_stdout_stderr_and_strips_broker_env(

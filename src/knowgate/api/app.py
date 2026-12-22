@@ -42,7 +42,7 @@ from knowgate.auth.mcp_oauth import (
     required_scope_for_mcp_payload,
 )
 from knowgate.auth.membership import MembershipSnapshot, require_workspace
-from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains
+from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains, public_base_url_problem
 from knowgate.auth.service import EmailAuthService
 from knowgate.config import Settings, get_settings, normalize_origin
 from knowgate.domain.models import (
@@ -60,7 +60,7 @@ from knowgate.domain.models import (
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
 from knowgate.mcp.server import SUPPORTED_PROTOCOL_VERSIONS, IdentityDefaults, KnowGateMCPAdapter
-from knowgate.security import validate_runtime_settings
+from knowgate.security import MIN_SERVER_PEPPER_LENGTH, validate_runtime_settings
 from knowgate.services.ask_service import AskService
 from knowgate.services.jev_classifier import (
     DocumentClassificationRecommendation,
@@ -1495,16 +1495,51 @@ def create_app(
             raise HTTPException(status_code=404, detail="Trace not found") from exc
 
     # Opt-in Fail-Closed Bitwarden Credential Approval Relay (/approvals — 기본 꺼짐: 404 fail-closed)
+    approval_token_grants = {
+        token
+        for token, binding in token_registry.items()
+        if auth_mode == "token"
+        and isinstance(binding, dict)
+        and binding.get("allow_approvals") is True
+    }
+    approval_allowed_users = frozenset(
+        u.strip() for u in cfg.approval_allowed_users.split(",") if u.strip()
+    )
+
+    def _authorize_approval_caller(
+        authorization: str | None, user_id: str, roles: list[str], tenant_id: str
+    ) -> None:
+        raw_tok = (
+            authorization[len("Bearer ") :].strip()
+            if authorization and authorization.startswith("Bearer ")
+            else ""
+        )
+        if raw_tok and raw_tok in approval_token_grants:
+            return
+        if tenant_id != default_tenant:
+            raise HTTPException(
+                status_code=403,
+                detail="Approval Relay access denied: cross-tenant caller rejected",
+            )
+        if approval_allowed_users:
+            if user_id in approval_allowed_users:
+                return
+            raise HTTPException(
+                status_code=403,
+                detail="Approval Relay access denied: caller not in APPROVAL_ALLOWED_USERS",
+            )
+        if "sec_admin" in roles or user_id == cfg.knowgate_default_user:
+            return
+        raise HTTPException(
+            status_code=403,
+            detail="Approval Relay access denied: owner or allowlisted grant required",
+        )
+
     approval_relay_service: ApprovalRelayService | None = None
     if serve_http and (approval_relay is not None or cfg.knowgate_approval_relay_enabled):
         if approval_relay is not None:
             approval_relay_service = approval_relay
         else:
-            approval_store = (
-                PostgresApprovalStore(repo)
-                if isinstance(repo, PostgresKnowledgeRepository)
-                else InMemoryApprovalStore()
-            )
             approval_base_url = (
                 cfg.approval_public_base_url.strip() or cfg.knowgate_public_base_url.strip()
             )
@@ -1512,29 +1547,63 @@ def create_app(
                 cfg.approval_token_pepper.get_secret_value().strip()
                 or cfg.knowgate_auth_pepper.get_secret_value().strip()
             )
-            notifiers = [
-                ResendEmailNotifier(
-                    api_key=cfg.resend_api_key.get_secret_value(),
-                    from_email=cfg.approval_from_email,
-                    to_email=cfg.approval_to_email,
+            approval_violations: list[str] = []
+            is_server = cfg.knowgate_deployment == "server"
+            if is_server:
+                if auth_mode != "token":
+                    approval_violations.append("KNOWGATE_AUTH_MODE=token is required in server mode")
+                url_problem = public_base_url_problem(approval_base_url, require_https=True)
+                if url_problem:
+                    approval_violations.append(
+                        f"APPROVAL_PUBLIC_BASE_URL (or KNOWGATE_PUBLIC_BASE_URL) must be https in server mode: {url_problem}"
+                    )
+                if len(approval_pepper) < MIN_SERVER_PEPPER_LENGTH:
+                    approval_violations.append(
+                        f"APPROVAL_TOKEN_PEPPER (or KNOWGATE_AUTH_PEPPER) must be at least {MIN_SERVER_PEPPER_LENGTH} characters in server mode"
+                    )
+            elif approval_base_url:
+                url_problem = public_base_url_problem(approval_base_url, require_https=False)
+                if url_problem:
+                    approval_violations.append(
+                        f"APPROVAL_PUBLIC_BASE_URL (or KNOWGATE_PUBLIC_BASE_URL) is invalid: {url_problem}"
+                    )
+
+            if approval_violations:
+                logger.warning(
+                    "Approval Relay가 활성화되었으나 설정이 미비/유효하지 않아 /approvals 라우트를 등록하지 않습니다(404 fail-closed): %s",
+                    "; ".join(approval_violations),
+                )
+            else:
+                approval_store = (
+                    PostgresApprovalStore(repo)
+                    if isinstance(repo, PostgresKnowledgeRepository)
+                    else InMemoryApprovalStore()
+                )
+                notifiers = [
+                    ResendEmailNotifier(
+                        api_key=cfg.resend_api_key.get_secret_value(),
+                        from_email=cfg.approval_from_email,
+                        to_email=cfg.approval_to_email,
+                        public_base_url=approval_base_url,
+                    ),
+                    ExpoPushNotifier(enabled=cfg.approval_enable_expo_push),
+                ]
+                approval_relay_service = ApprovalRelayService(
+                    store=approval_store,
+                    notifiers=notifiers,
                     public_base_url=approval_base_url,
-                ),
-                ExpoPushNotifier(enabled=cfg.approval_enable_expo_push),
-            ]
-            approval_relay_service = ApprovalRelayService(
-                store=approval_store,
-                notifiers=notifiers,
-                public_base_url=approval_base_url,
-                token_pepper=approval_pepper,
+                    token_pepper=approval_pepper,
+                )
+        if approval_relay_service is not None:
+            register_approval_routes(
+                app,
+                approval_relay_service,
+                resolve_identity=_resolve_identity,
+                authorize_caller=_authorize_approval_caller,
+                demo_user_default=demo_user_default,
+                demo_roles_default=demo_roles_default,
+                demo_tenant_default=demo_tenant_default,
             )
-        register_approval_routes(
-            app,
-            approval_relay_service,
-            resolve_identity=_resolve_identity,
-            demo_user_default=demo_user_default,
-            demo_roles_default=demo_roles_default,
-            demo_tenant_default=demo_tenant_default,
-        )
     app.state.approval_relay = approval_relay_service
 
     return app

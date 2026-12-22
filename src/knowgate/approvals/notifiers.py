@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import logging
 from typing import Any, Protocol
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -39,6 +39,9 @@ class ApprovalNotifier(Protocol):
 
 def build_approval_action_url(public_base_url: str, approval_id: str, action_token: str) -> str:
     base = public_base_url.strip().rstrip("/")
+    parsed = urlsplit(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
     query = urlencode({"token": action_token})
     return f"{base}/approvals/{approval_id}?{query}"
 
@@ -249,6 +252,22 @@ class ExpoPushNotifier:
             return NotificationResult(channel=self.channel, sent=False, detail="network_error")
 
         if 200 <= resp.status_code < 300:
+            try:
+                body = resp.json()
+            except ValueError:
+                return NotificationResult(channel=self.channel, sent=False, detail="invalid_response")
+            tickets = body.get("data") if isinstance(body, dict) else None
+            if isinstance(tickets, list) and tickets:
+                ok_count = sum(1 for t in tickets if isinstance(t, dict) and t.get("status") == "ok")
+                err_count = sum(1 for t in tickets if isinstance(t, dict) and t.get("status") == "error")
+                if err_count > 0 and ok_count == 0:
+                    logger.warning("Expo push dispatch rejected all %d ticket(s)", err_count)
+                    return NotificationResult(channel=self.channel, sent=False, detail="expo_ticket_error")
+                if err_count > 0:
+                    logger.warning(
+                        "Expo push dispatch partial failure: %d ok, %d error", ok_count, err_count
+                    )
+                    return NotificationResult(channel=self.channel, sent=True, detail="partial_error")
             return NotificationResult(channel=self.channel, sent=True)
 
         logger.warning("Expo push dispatch failed with status %d", resp.status_code)

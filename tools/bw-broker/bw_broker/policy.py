@@ -14,6 +14,22 @@ PolicyAction = Literal["ask", "auto", "deny"]
 VALID_POLICIES = frozenset({"ask", "auto", "deny"})
 _STRICTNESS: dict[str, int] = {"auto": 0, "ask": 1, "deny": 2}
 
+_ALLOWED_TOP_LEVEL_KEYS = frozenset(
+    {
+        "relay_url",
+        "requester",
+        "default_policy",
+        "approval_ttl_seconds",
+        "relay_token_file",
+        "allowed_collection_ids",
+        "allowed_folder_ids",
+        "items",
+        "domains",
+    }
+)
+_ALLOWED_ITEM_KEYS = frozenset({"policy", "allowed_domains"})
+_ALLOWED_DOMAIN_KEYS = frozenset({"policy"})
+
 DEFAULT_POLICY_PATH = Path.home() / ".config" / "bw-broker" / "policy.yaml"
 
 
@@ -48,8 +64,17 @@ def domain_matches(candidate: str, pattern: str) -> bool:
 def _strip_yaml_comment(line: str) -> str:
     in_single = False
     in_double = False
+    escaped = False
     out: list[str] = []
     for ch in line:
+        if escaped:
+            out.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            out.append(ch)
+            escaped = True
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
@@ -57,6 +82,8 @@ def _strip_yaml_comment(line: str) -> str:
         elif ch == "#" and not in_single and not in_double:
             break
         out.append(ch)
+    if in_single or in_double:
+        raise PolicyError(f"Unclosed quote in policy.yaml near: {line.strip()}")
     return "".join(out).rstrip()
 
 
@@ -72,21 +99,52 @@ def _parse_yaml_scalar(raw: str) -> Any:
         return True
     if val.lower() == "false":
         return False
-    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-        return val[1:-1]
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError as exc:
+            raise PolicyError(f"Invalid double-quoted YAML scalar: {val}") from exc
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1].replace("''", "'")
     try:
         return int(val)
     except ValueError:
         return val
 
 
+def _split_yaml_key_value(content: str) -> tuple[str, str]:
+    """Split `key: value` on the first `:` outside single/double quotes."""
+    in_single = False
+    in_double = False
+    escaped = False
+    for pos, ch in enumerate(content):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            # Standard YAML requires ':' at end of line or followed by whitespace.
+            if pos + 1 == len(content) or content[pos + 1].isspace():
+                return content[:pos].strip(), content[pos + 1 :].strip()
+    raise PolicyError(f"Invalid YAML mapping entry (expected 'key: value') near: {content}")
+
+
 def _parse_simple_yaml(text: str) -> dict[str, Any]:
-    """Minimal pure-stdlib YAML subset parser fallback when PyYAML is not installed."""
+    """Fail-closed pure-stdlib YAML subset parser fallback when PyYAML is not installed."""
     stripped = text.strip()
     if not stripped:
         return {}
     if stripped.startswith("{"):
-        parsed = json.loads(stripped)
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise PolicyError(f"Invalid JSON policy file: {exc}") from exc
         if not isinstance(parsed, dict):
             raise PolicyError("Policy root must be a mapping")
         return parsed
@@ -101,16 +159,26 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
             raise PolicyError("Tabs are not allowed for indentation in policy.yaml")
         lines.append((indent, cleaned.strip()))
 
-    def parse_block(idx: int, min_indent: int) -> tuple[Any, int]:
+    if not lines:
+        return {}
+
+    def parse_block(idx: int, expected_indent: int) -> tuple[Any, int]:
         if idx >= len(lines):
             return {}, idx
         indent0, content0 = lines[idx]
+        if indent0 != expected_indent:
+            raise PolicyError(f"Unexpected indentation near: {content0}")
+
         if content0.startswith("- "):
             arr: list[Any] = []
             while idx < len(lines):
                 ind, content = lines[idx]
-                if ind < min_indent or ind != indent0 or not content.startswith("- "):
+                if ind < expected_indent:
                     break
+                if ind > expected_indent:
+                    raise PolicyError(f"Unexpected list indentation near: {content}")
+                if not content.startswith("- "):
+                    raise PolicyError(f"Expected list item '-' near: {content}")
                 arr.append(_parse_yaml_scalar(content[2:]))
                 idx += 1
             return arr, idx
@@ -118,13 +186,16 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
         mapping: dict[str, Any] = {}
         while idx < len(lines):
             ind, content = lines[idx]
-            if ind < min_indent or ind != indent0:
+            if ind < expected_indent:
                 break
-            if content.startswith("- ") or ":" not in content:
-                raise PolicyError(f"Invalid YAML syntax near: {content}")
-            key_raw, _, val_raw = content.partition(":")
-            key = str(_parse_yaml_scalar(key_raw.strip()))
-            val_str = val_raw.strip()
+            if ind > expected_indent:
+                raise PolicyError(f"Unexpected mapping indentation near: {content}")
+            if content.startswith("- "):
+                raise PolicyError(f"Unexpected list item in mapping near: {content}")
+            key_raw, val_str = _split_yaml_key_value(content)
+            key = str(_parse_yaml_scalar(key_raw))
+            if not key:
+                raise PolicyError(f"Empty YAML key near: {content}")
             idx += 1
             if val_str:
                 mapping[key] = _parse_yaml_scalar(val_str)
@@ -135,7 +206,13 @@ def _parse_simple_yaml(text: str) -> dict[str, Any]:
                 mapping[key] = {}
         return mapping, idx
 
-    result, _ = parse_block(0, lines[0][0])
+    if lines[0][0] != 0:
+        raise PolicyError(f"Top-level YAML keys must start at column 0 near: {lines[0][1]}")
+    result, consumed = parse_block(0, 0)
+    if consumed != len(lines):
+        raise PolicyError(
+            f"Malformed indentation or trailing content in policy.yaml near: {lines[consumed][1]}"
+        )
     if not isinstance(result, dict):
         raise PolicyError("Policy root must be a YAML mapping")
     return result
@@ -166,6 +243,12 @@ def check_file_mode_0600(path: Path) -> None:
         raise PolicyError(
             f"Insecure file permissions on {path} (expected 0600). Run: chmod 600 {path}"
         )
+
+
+def _reject_unknown_keys(mapping: dict[str, Any], allowed: frozenset[str], *, context: str) -> None:
+    unknown = sorted(str(k) for k in mapping.keys() if str(k) not in allowed)
+    if unknown:
+        raise PolicyError(f"Unknown key(s) in {context}: {', '.join(unknown)}")
 
 
 @dataclass(frozen=True)
@@ -283,6 +366,7 @@ def load_policy(path: Path | None = None, *, enforce_permissions: bool = True) -
     if enforce_permissions:
         check_file_mode_0600(policy_path)
     raw = parse_policy_text(policy_path.read_text(encoding="utf-8"))
+    _reject_unknown_keys(raw, _ALLOWED_TOP_LEVEL_KEYS, context="policy.yaml")
 
     default_pol = _coerce_policy(raw.get("default_policy", "ask"), field_name="default_policy")
     ttl_raw = raw.get("approval_ttl_seconds", 120)
@@ -304,6 +388,7 @@ def load_policy(path: Path | None = None, *, enforce_permissions: bool = True) -
         if isinstance(entry, str):
             items_map[name] = ItemRule(policy=_coerce_policy(entry, field_name=f"items.{name}"))
         elif isinstance(entry, dict):
+            _reject_unknown_keys(entry, _ALLOWED_ITEM_KEYS, context=f"items.{name}")
             pol = _coerce_policy(entry.get("policy", default_pol), field_name=f"items.{name}.policy")
             domains = _coerce_str_tuple(
                 entry.get("allowed_domains"), field_name=f"items.{name}.allowed_domains"
@@ -323,6 +408,7 @@ def load_policy(path: Path | None = None, *, enforce_permissions: bool = True) -
         if isinstance(entry, str):
             domains_map[dom_key] = _coerce_policy(entry, field_name=f"domains.{dom_key}")
         elif isinstance(entry, dict):
+            _reject_unknown_keys(entry, _ALLOWED_DOMAIN_KEYS, context=f"domains.{dom_key}")
             domains_map[dom_key] = _coerce_policy(
                 entry.get("policy", default_pol), field_name=f"domains.{dom_key}.policy"
             )

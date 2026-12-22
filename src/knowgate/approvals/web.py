@@ -33,6 +33,7 @@ from knowgate.approvals.store import (
 )
 
 IdentityResolver = Callable[[str | None, str, str, str], tuple[str, list[str], str, Any]]
+CallerAuthorizer = Callable[[str | None, str, list[str], str], None]
 
 APPROVAL_CSP = (
     "default-src 'none'; style-src 'self'; img-src 'none'; script-src 'none'; "
@@ -275,11 +276,25 @@ def register_approval_routes(
     service: ApprovalRelayService,
     *,
     resolve_identity: IdentityResolver,
+    authorize_caller: CallerAuthorizer | None = None,
     demo_user_default: str,
     demo_roles_default: str,
     demo_tenant_default: str,
 ) -> None:
     """Register /approvals endpoints on the FastAPI application."""
+
+    def _resolve_and_authorize(
+        authorization: str | None,
+        x_demo_user: str,
+        x_demo_roles: str,
+        x_demo_tenant: str,
+    ) -> tuple[str, str]:
+        user_id, roles, tenant_id, _membership = resolve_identity(
+            authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        )
+        if authorize_caller is not None:
+            authorize_caller(authorization, user_id, roles, tenant_id)
+        return user_id, tenant_id
 
     @app.get("/approvals/approval.css", include_in_schema=False)
     def approval_css() -> Response:
@@ -297,8 +312,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         record, results = await run_in_threadpool(
             service.create_approval, tenant_id=tenant_id, user_id=user_id, req=req
@@ -315,8 +330,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         record, results = await run_in_threadpool(
             service.create_notice, tenant_id=tenant_id, user_id=user_id, req=req
@@ -334,8 +349,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         status_filter = status.strip().lower() if isinstance(status, str) and status.strip() else None
         if status_filter is not None and status_filter not in VALID_STATUSES:
@@ -364,8 +379,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         device = await run_in_threadpool(
             service.register_device, tenant_id=tenant_id, user_id=user_id, req=req
@@ -379,8 +394,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         devices = await run_in_threadpool(service.list_devices, tenant_id=tenant_id, user_id=user_id)
         return {"devices": [d.to_public_dict() for d in devices], "count": len(devices)}
@@ -393,8 +408,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         deleted = await run_in_threadpool(
             service.delete_device, tenant_id=tenant_id, user_id=user_id, device_id=device_id
@@ -412,8 +427,8 @@ def register_approval_routes(
         x_demo_roles: str = Header(default=demo_roles_default),
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
-        user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-            resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+        user_id, tenant_id = await run_in_threadpool(
+            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
         )
         try:
             record = await service.wait_for_decision(
@@ -477,8 +492,8 @@ def register_approval_routes(
 
         if is_json_mode:
             # Bearer-authenticated JSON decision (Phase 2 Expo app / API).
-            user_id, _roles, tenant_id, _membership = await run_in_threadpool(
-                resolve_identity, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+            user_id, tenant_id = await run_in_threadpool(
+                _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
             )
             try:
                 parsed_json = json.loads(raw_body.decode("utf-8") if raw_body else "{}")

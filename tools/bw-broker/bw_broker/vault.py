@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import shutil
 import subprocess
@@ -23,7 +24,11 @@ class CredentialBundle:
     totp: str = field(default="", repr=False)
 
     def secret_values(self) -> list[str]:
-        return [s for s in (self.password, self.totp) if s]
+        vals = [s for s in (self.password, self.totp) if s]
+        if self.username and self.password:
+            basic = base64.b64encode(f"{self.username}:{self.password}".encode("utf-8")).decode("ascii")
+            vals.append(basic)
+        return vals
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,7 @@ class BitwardenVault:
                 [bw, *args],
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -90,9 +96,10 @@ class BitwardenVault:
                 f"Bitwarden vault is not unlocked (status={st.get('status')}). Run `bw unlock` and export BW_SESSION."
             )
 
-    def get_item(self, item_name: str, *, include_totp: bool = False) -> VaultItem:
+    def _lookup_raw_item(self, item_name: str) -> dict[str, Any]:
         self.ensure_unlocked()
-        raw = self._run_bw(["list", "items", "--search", item_name])
+        # Use `--search=<value>` to defend against leading-dash option injection.
+        raw = self._run_bw(["list", "items", f"--search={item_name}"])
         try:
             candidates = json.loads(raw)
         except json.JSONDecodeError:
@@ -105,15 +112,14 @@ class BitwardenVault:
             raise VaultError(f"Bitwarden item not found (exact name match required): {item_name}")
         if len(exact) > 1:
             raise VaultError(f"Ambiguous Bitwarden item name (multiple exact matches): {item_name}")
+        return exact[0]
 
-        item = exact[0]
+    @staticmethod
+    def _extract_meta(item: dict[str, Any], item_name: str) -> tuple[str, tuple[str, ...], str | None, tuple[str, ...]]:
         item_id = str(item.get("id") or "")
         if not item_id:
             raise VaultError("Bitwarden item missing id")
-
         login = item.get("login") if isinstance(item.get("login"), dict) else {}
-        username = str(login.get("username") or "")
-        password = str(login.get("password") or "")
         raw_uris = login.get("uris") if isinstance(login.get("uris"), list) else []
         uris = tuple(
             str(u.get("uri")).strip()
@@ -123,11 +129,28 @@ class BitwardenVault:
         raw_cols = item.get("collectionIds") if isinstance(item.get("collectionIds"), list) else []
         collection_ids = tuple(str(c).strip() for c in raw_cols if str(c).strip())
         folder_id = str(item.get("folderId")).strip() if item.get("folderId") else None
+        return item_id, collection_ids, folder_id, uris
 
-        totp = ""
-        if include_totp:
-            totp = self._run_bw(["get", "totp", item_id]).strip()
+    def get_item_metadata(self, item_name: str) -> VaultItem:
+        """Read non-secret scope & URI metadata without retaining passwords or fetching TOTP."""
+        item = self._lookup_raw_item(item_name)
+        item_id, collection_ids, folder_id, uris = self._extract_meta(item, item_name)
+        return VaultItem(
+            id=item_id,
+            name=item_name,
+            collection_ids=collection_ids,
+            folder_id=folder_id,
+            uris=uris,
+            credentials=CredentialBundle(item_name=item_name),
+        )
 
+    def get_item(self, item_name: str, *, include_totp: bool = False) -> VaultItem:
+        item = self._lookup_raw_item(item_name)
+        item_id, collection_ids, folder_id, uris = self._extract_meta(item, item_name)
+        login = item.get("login") if isinstance(item.get("login"), dict) else {}
+        username = str(login.get("username") or "")
+        password = str(login.get("password") or "")
+        totp = self._run_bw(["get", "totp", item_id]).strip() if include_totp else ""
         return VaultItem(
             id=item_id,
             name=item_name,

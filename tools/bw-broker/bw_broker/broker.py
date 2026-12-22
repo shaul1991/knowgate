@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -26,8 +27,17 @@ class BrokerError(RuntimeError):
     """Fail-closed operational error (denied, expired, out of scope, or unreachable)."""
 
 
-def scrub_secrets(text: str, secrets_list: list[str]) -> str:
-    """Replace exact secret values (and common encoded forms) with [REDACTED]."""
+def _sanitized_child_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _STRIPPED_CHILD_ENV_VARS}
+
+
+def scrub_secrets(
+    text: str,
+    secrets_list: list[str],
+    *,
+    username: str = "",
+) -> str:
+    """Replace exact secret values, Basic Auth base64, and common encoded forms with [REDACTED]."""
     if not text or not secrets_list:
         return text
     variants: set[str] = set()
@@ -37,7 +47,14 @@ def scrub_secrets(text: str, secrets_list: list[str]) -> str:
         variants.add(secret)
         if len(secret) >= 6:
             variants.add(urllib.parse.quote(secret, safe=""))
+            variants.add(urllib.parse.quote_plus(secret))
+            json_escaped = json.dumps(secret)[1:-1]
+            if json_escaped != secret:
+                variants.add(json_escaped)
             variants.add(base64.b64encode(secret.encode("utf-8")).decode("ascii"))
+        if username:
+            basic = base64.b64encode(f"{username}:{secret}".encode("utf-8")).decode("ascii")
+            variants.add(basic)
     result = text
     for needle in sorted(variants, key=len, reverse=True):
         if needle:
@@ -67,16 +84,24 @@ def _authorize_action(
     domain: str | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> str:
-    """Enforce policy (`deny`|`auto`|`ask`) and scoped 10m cache. Returns decision kind."""
+    """Enforce policy (`deny`|`auto`|`ask`), mode-scoped 10m cache, and fail-closed auditability."""
     now = now_fn() if now_fn is not None else datetime.now(timezone.utc)
     decision_policy = policy.evaluate(item_name=item_name, domain=domain)
     if decision_policy == "deny":
         raise BrokerError(f"Policy denied credential use for item '{item_name}' (target '{target}')")
 
     if decision_policy == "auto":
+        # Send audit notice BEFORE credential injection so relay outages fail closed.
+        relay.send_notice(
+            item_name=item_name,
+            requester=policy.requester,
+            target=target,
+            mode=mode,
+            reason=reason,
+        )
         return "auto"
 
-    cached = cache.has_valid_grant(item_name=item_name, target=target, now=now)
+    cached = cache.has_valid_grant(mode=mode, item_name=item_name, target=target, now=now)
     if cached is not None:
         return "cached_10m"
 
@@ -92,6 +117,21 @@ def _authorize_action(
     if not approval_id:
         raise BrokerError("Approval Relay returned invalid approval ID")
 
+    notifications = created.get("notifications")
+    if isinstance(notifications, list) and notifications and not any(
+        isinstance(n, dict) and n.get("sent") is True for n in notifications
+    ):
+        details = ", ".join(
+            f"{n.get('channel', '?')}:{n.get('detail', 'failed')}"
+            for n in notifications
+            if isinstance(n, dict)
+        )
+        print(
+            f"bw-broker warning: no approval notification channel delivered ({details})",
+            file=sys.stderr,
+        )
+        raise BrokerError(f"No approval notification channel delivered ({details})")
+
     outcome = relay.wait_for_approval(
         approval_id,
         total_timeout_seconds=policy.approval_ttl_seconds,
@@ -103,6 +143,7 @@ def _authorize_action(
         grant_exp = _parse_iso_dt(outcome.get("grant_expires_at")) or (now + timedelta(minutes=10))
         cache.record_grant(
             approval_id=approval_id,
+            mode=mode,
             item_name=item_name,
             target=target,
             expires_at=grant_exp,
@@ -112,19 +153,27 @@ def _authorize_action(
     raise BrokerError(f"Credential request not approved (status={status})")
 
 
-def _load_scoped_item(
+def _validate_item_scope(policy: BrokerPolicy, item: VaultItem) -> None:
+    if not policy.is_item_in_scope(collection_ids=list(item.collection_ids), folder_id=item.folder_id):
+        raise BrokerError(
+            f"Bitwarden item '{item.name}' is outside allowed_collection_ids/allowed_folder_ids scope"
+        )
+
+
+def _preflight_item_meta(
     *,
     policy: BrokerPolicy,
     vault: BitwardenVault,
     item_name: str,
-    include_totp: bool,
 ) -> VaultItem:
-    item = vault.get_item(item_name, include_totp=include_totp)
-    if not policy.is_item_in_scope(collection_ids=list(item.collection_ids), folder_id=item.folder_id):
-        raise BrokerError(
-            f"Bitwarden item '{item_name}' is outside allowed_collection_ids/allowed_folder_ids scope"
-        )
-    return item
+    """Validate item existence and collection/folder scope BEFORE blocking for human approval."""
+    get_meta = getattr(vault, "get_item_metadata", None)
+    if callable(get_meta):
+        meta = get_meta(item_name)
+    else:
+        meta = vault.get_item(item_name, include_totp=False)
+    _validate_item_scope(policy, meta)
+    return meta
 
 
 def run_exec_with_credentials(
@@ -150,14 +199,11 @@ def run_exec_with_credentials(
     if policy.evaluate(item_name=item_name) == "deny":
         raise BrokerError(f"Policy denied credential use for item '{item_name}'")
 
-    item = _load_scoped_item(
-        policy=policy,
-        vault=vault,
-        item_name=item_name,
-        include_totp=bool(env_totp),
-    )
+    # 1. Preflight existence & scope WITHOUT reading TOTP or keeping secrets prior to approval.
+    _preflight_item_meta(policy=policy, vault=vault, item_name=item_name)
 
-    auth_mode = _authorize_action(
+    # 2. Enforce approval / 10m mode-scoped cache / pre-use auto notice.
+    _authorize_action(
         policy=policy,
         cache=cache,
         relay=relay,
@@ -168,7 +214,11 @@ def run_exec_with_credentials(
         now_fn=now_fn,
     )
 
-    child_env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_CHILD_ENV_VARS}
+    # 3. Fetch fresh credentials (including fresh 30s TOTP) AFTER approval succeeds.
+    item = vault.get_item(item_name, include_totp=bool(env_totp))
+    _validate_item_scope(policy, item)
+
+    child_env = _sanitized_child_env()
     if env_user:
         child_env[env_user] = item.credentials.username
     if env_pass:
@@ -185,18 +235,8 @@ def run_exec_with_credentials(
         check=False,
     )
     secrets_to_scrub = item.credentials.secret_values()
-    clean_stdout = scrub_secrets(proc.stdout, secrets_to_scrub)
-    clean_stderr = scrub_secrets(proc.stderr, secrets_to_scrub)
-
-    if auth_mode == "auto":
-        # Post-use audit notification (metadata only, fail-closed if relay unreachable).
-        relay.send_notice(
-            item_name=item_name,
-            requester=policy.requester,
-            target=target,
-            mode="cli",
-            reason=reason,
-        )
+    clean_stdout = scrub_secrets(proc.stdout, secrets_to_scrub, username=item.credentials.username)
+    clean_stderr = scrub_secrets(proc.stderr, secrets_to_scrub, username=item.credentials.username)
 
     return proc.returncode, clean_stdout, clean_stderr
 
@@ -245,13 +285,18 @@ def build_ego_fill_script(
         "  task = await useTaskSpace(cfg.spaceName);\n"
         "} else {\n"
         "  const spaces = await listTaskSpaces();\n"
-        "  const ready = spaces.find((s) => s.state === 'ready');\n"
+        "  const ready = spaces.find((s) => s.ownership === 'agent' || s.state === 'ready');\n"
         "  if (!ready) { throw new Error('No ready ego-browser task space found (pass --space)'); }\n"
         "  task = await useTaskSpace(ready.name || ready.id);\n"
         "}\n"
         "const page = task.page(cfg.pageLabel);\n"
         "const currentUrl = await page.url();\n"
-        "const currentHost = new URL(currentUrl).hostname.toLowerCase().replace(/\\.$/, '');\n"
+        "const parsedUrl = new URL(currentUrl);\n"
+        "const currentHost = parsedUrl.hostname.toLowerCase().replace(/\\.$/, '');\n"
+        "const isLoopback = currentHost === 'localhost' || currentHost === '127.0.0.1' || currentHost === '::1' || currentHost === '[::1]';\n"
+        "if (parsedUrl.protocol !== 'https:' && !(parsedUrl.protocol === 'http:' && isLoopback)) {\n"
+        "  throw new Error(`Refusing insecure scheme for browser fill: ${parsedUrl.protocol} on ${currentHost}`);\n"
+        "}\n"
         "if (currentHost !== cfg.domain) {\n"
         "  throw new Error(`Browser domain mismatch: expected ${cfg.domain}, got ${currentHost}`);\n"
         "}\n"
@@ -298,22 +343,18 @@ def fill_browser_with_credentials(
     if policy.evaluate(item_name=item_name, domain=norm_domain) == "deny":
         raise BrokerError(f"Policy denied browser fill for item '{item_name}' on domain '{norm_domain}'")
 
-    item = _load_scoped_item(
-        policy=policy,
-        vault=vault,
-        item_name=item_name,
-        include_totp=bool(totp_selector),
-    )
-
+    # 1. Preflight existence, scope, and domain allowlist WITHOUT reading TOTP/secrets.
+    meta = _preflight_item_meta(policy=policy, vault=vault, item_name=item_name)
     if not policy.is_domain_allowed(
         item_name=item_name,
         domain=norm_domain,
-        vault_uris=list(item.uris),
+        vault_uris=list(meta.uris),
     ):
         raise BrokerError(
             f"Domain '{norm_domain}' is not allowed for Bitwarden item '{item_name}'"
         )
 
+    # 2. Enforce approval / mode-scoped 10m cache / pre-use auto notice.
     auth_mode = _authorize_action(
         policy=policy,
         cache=cache,
@@ -325,6 +366,18 @@ def fill_browser_with_credentials(
         domain=norm_domain,
         now_fn=now_fn,
     )
+
+    # 3. Fetch fresh credentials (including fresh 30s TOTP) AFTER approval succeeds.
+    item = vault.get_item(item_name, include_totp=bool(totp_selector))
+    _validate_item_scope(policy, item)
+    if not policy.is_domain_allowed(
+        item_name=item_name,
+        domain=norm_domain,
+        vault_uris=list(item.uris),
+    ):
+        raise BrokerError(
+            f"Domain '{norm_domain}' is not allowed for Bitwarden item '{item_name}'"
+        )
 
     binary = ego_bin or find_ego_browser_bin()
     script = build_ego_fill_script(
@@ -343,24 +396,21 @@ def fill_browser_with_credentials(
     proc = runner(
         [binary, "nodejs"],
         input=script,
+        env=_sanitized_child_env(),
         capture_output=True,
         text=True,
+        errors="replace",
         timeout=30.0,
         check=False,
     )
     secrets_to_scrub = item.credentials.secret_values()
     if proc.returncode != 0:
-        err = scrub_secrets((proc.stderr or proc.stdout or "").strip(), secrets_to_scrub)
-        raise BrokerError(f"ego-browser fill failed (exit {proc.returncode}): {err}")
-
-    if auth_mode == "auto":
-        relay.send_notice(
-            item_name=item_name,
-            requester=policy.requester,
-            target=norm_domain,
-            mode="browser",
-            reason=reason,
+        err = scrub_secrets(
+            (proc.stderr or proc.stdout or "").strip(),
+            secrets_to_scrub,
+            username=item.credentials.username,
         )
+        raise BrokerError(f"ego-browser fill failed (exit {proc.returncode}): {err}")
 
     return {
         "filled": True,
