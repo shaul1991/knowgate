@@ -84,6 +84,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "021_provider_incidents.sql",
         "022_operating_rule_history.sql",
         "023_ai_rule_observations.sql",
+        "025_approval_relay.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1428,3 +1429,99 @@ def test_instruction_observations_rls_order_and_expiry(live: LiveEnv) -> None:
         with pytest.raises(psycopg.errors.InsufficientPrivilege), repo._connect() as conn:
             conn.execute("SELECT set_config('app.tenant_id', 'sync-test', true)")
             conn.execute("UPDATE public.ai_rule_observations SET tenant_id='blocked'")
+
+
+def test_approval_relay_postgres_forced_rls_and_atomic_decision(live: LiveEnv) -> None:
+    from datetime import datetime, timedelta, timezone
+    from knowgate.approvals import (
+        ApprovalConflictError,
+        ApprovalExpiredError,
+        PostgresApprovalStore,
+        hash_action_token,
+    )
+
+    with _admin(live.supa_db) as admin:
+        for table in ("public.approval_requests", "public.approval_devices"):
+            flags = admin.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = %s::regclass",
+                (table,),
+            ).fetchone()
+            assert flags and all(flags.values())
+            for role in API_ROLES:
+                assert not admin.execute(
+                    "SELECT has_table_privilege(%s, %s, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE') AS access",
+                    (role, table),
+                ).fetchone()["access"]
+
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=4) as repo:
+        store = PostgresApprovalStore(repo)
+        tok_hash = hash_action_token("live-pg-one-time-token-xyz", pepper="pg-test-pepper")
+        req = store.create_request(
+            tenant_id="tenant-a",
+            user_id="alice",
+            item_name="deploy-key",
+            requester="mac-agent",
+            target="staging.example.com",
+            mode="cli",
+            reason="deploy check",
+            ttl_seconds=120,
+            action_token_hash=tok_hash,
+        )
+        # Cross-tenant isolation via Forced RLS
+        assert store.get_for_owner(tenant_id="tenant-b", user_id="alice", approval_id=req.id) is None
+        assert store.get_by_action_token(approval_id=req.id, action_token_hash=tok_hash) is not None
+
+        # Concurrent double-decide race: exactly one succeeds and the other raises ApprovalConflictError
+        def _attempt_decide(decision: str) -> str:
+            try:
+                res = store.decide_by_action_token(
+                    approval_id=req.id,
+                    action_token_hash=tok_hash,
+                    decision=decision,  # type: ignore[arg-type]
+                )
+                return f"ok:{res.status}"
+            except ApprovalConflictError:
+                return "conflict"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            race_results = sorted(pool.map(_attempt_decide, ["approved_10m", "denied"]))
+        assert race_results[0] == "conflict"
+        assert race_results[1].startswith("ok:")
+
+        # Persisted status='expired' commits cleanly before raising ApprovalExpiredError
+        t0 = datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc)
+        exp_hash = hash_action_token("live-pg-expiring-token", pepper="pg-test-pepper")
+        exp_req = store.create_request(
+            tenant_id="tenant-a",
+            user_id="alice",
+            item_name="expiring-key",
+            requester="mac-agent",
+            target="staging.example.com",
+            mode="cli",
+            reason="ttl commit check",
+            ttl_seconds=30,
+            action_token_hash=exp_hash,
+            now=t0,
+        )
+        with pytest.raises(ApprovalExpiredError):
+            store.decide_by_action_token(
+                approval_id=exp_req.id,
+                action_token_hash=exp_hash,
+                decision="approved_once",
+                now=t0 + timedelta(seconds=31),
+            )
+        persisted = store.get_for_owner(tenant_id="tenant-a", user_id="alice", approval_id=exp_req.id)
+        assert persisted is not None and persisted.status == "expired"
+
+        dev = store.register_device(
+            tenant_id="tenant-a",
+            user_id="alice",
+            platform="ios",
+            expo_push_token="ExponentPushToken[live_pg_device_123456]",
+            device_name="Test iPhone",
+            enabled=True,
+        )
+        assert store.list_devices(tenant_id="tenant-b", user_id="alice") == []
+        assert len(store.list_devices(tenant_id="tenant-a", user_id="alice")) == 1
+        assert store.delete_device(tenant_id="tenant-b", user_id="alice", device_id=dev.id) is False
+        assert store.delete_device(tenant_id="tenant-a", user_id="alice", device_id=dev.id) is True

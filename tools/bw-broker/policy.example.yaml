@@ -1,0 +1,38 @@
+# bw-broker policy configuration
+# Install:
+#   mkdir -p ~/.config/bw-broker
+#   cp tools/bw-broker/policy.example.yaml ~/.config/bw-broker/policy.yaml
+#   chmod 600 ~/.config/bw-broker/policy.yaml
+#
+# Relay Bearer token must be provided via environment variable (never stored in this file):
+#   export BW_BROKER_RELAY_TOKEN="<knowgate-api-token>"
+# Or via a dedicated 0600 file path set in relay_token_file below.
+
+relay_url: https://knowgate.example.com
+requester: mac-agent
+default_policy: ask # ask | auto | deny
+approval_ttl_seconds: 120
+
+# Optional: restrict Bitwarden access strictly to dedicated shared collections or folders.
+# When non-empty, bw-broker refuses to read any item outside these IDs (fail-closed).
+allowed_collection_ids:
+  - "00000000-0000-0000-0000-000000000001"
+allowed_folder_ids: []
+
+# Per-item policy rules (key = exact Bitwarden item name)
+items:
+  "staging-api-readonly":
+    policy: auto
+    allowed_domains:
+      - "staging.example.com"
+  "github-deploy-bot":
+    policy: ask
+    allowed_domains:
+      - "github.com"
+  "prod-root-account":
+    policy: deny
+
+# Per-domain policy overrides (stricter of item vs domain wins: deny > ask > auto)
+domains:
+  "prod.example.com":
+    policy: deny

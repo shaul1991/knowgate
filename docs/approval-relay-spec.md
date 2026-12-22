@@ -1,0 +1,183 @@
+# Bitwarden Credential Approval Relay — Spec & Setup Guide
+
+Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with a local macOS Blind-Fill Credential Broker (`tools/bw-broker/`).
+
+- **Phase 1**: Resend email one-time action link + local `bw-broker` (`exec` & `ego-browser` `fill-browser`).
+- **Phase 2**: Separate Expo (React Native) iOS/Android mobile app using the exact same `/approvals` API and Expo Push token endpoints with zero breaking changes.
+
+---
+
+## 1. Security Invariants
+
+1. **Zero-Secret Relay**: KnowGate never accepts, stores, or logs passwords, TOTP seeds, or `BW_SESSION` values. All create/notice endpoints forbid extra fields (`extra="forbid"`) and reject secret patterns in metadata.
+2. **Opt-In Fail-Closed**: Disabled by default (`KNOWGATE_APPROVAL_RELAY_ENABLED=false` -> HTTP `404`). In `server` mode, `/approvals` requires `KNOWGATE_AUTH_MODE=token`, an `https://` `APPROVAL_PUBLIC_BASE_URL` (or `KNOWGATE_PUBLIC_BASE_URL`), and a 32+ character pepper (`APPROVAL_TOKEN_PEPPER` or `KNOWGATE_AUTH_PEPPER`); otherwise routes are not registered (`404`).
+3. **Caller / Owner Scoping**: Bearer-authenticated `/approvals` routes require either a static token with `"allow_approvals": true`, a user listed in `APPROVAL_ALLOWED_USERS` (in `KNOWGATE_DEFAULT_TENANT`), or—when `APPROVAL_ALLOWED_USERS` is unset—the instance owner (`KNOWGATE_DEFAULT_USER`) or `sec_admin` role. Non-owner users receive `403` and cannot trigger emails to `APPROVAL_TO_EMAIL`.
+4. **Prefetcher-Safe Email Links**: `GET /approvals/{id}?token=...` is strictly read-only and never mutates state. Decisions require explicit `POST /approvals/{id}/decide`.
+5. **One-Time Action Tokens**: 256-bit CSPRNG token stored only as HMAC-SHA256 / SHA-256 hash, compared in constant time (`hmac.compare_digest`), consumed atomically (`409` on replay, `410` on expiry).
+6. **Forced RLS**: PostgreSQL tables `public.approval_requests` and `public.approval_devices` (`db/migrations/025_approval_relay.sql`) enforce Forced RLS (`NULLIF(current_setting('app.tenant_id', true), '')`) for `knowgate_app` with `PUBLIC` and Supabase API roles revoked.
+7. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, fetches secrets/TOTP strictly *after* human approval (or pre-use `auto` audit notice), enforces mode-scoped `(mode, item_name, target)` 10m permission caching, enforces `allowed_collection_ids` / `allowed_folder_ids` and HTTPS-only browser fill (loopback `http://` exempt), strips broker env vars from both `exec` and `ego-browser` subprocesses, scrubs raw + Basic Auth `base64(user:pass)` + URL/JSON-encoded secrets from child output, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
+
+---
+
+## 2. Phase 2 Expo App API Contract
+
+Base path: `https://<your-knowgate-domain>/approvals`  
+Auth header (all endpoints except email-link `GET /approvals/{id}` and form `POST /approvals/{id}/decide`):  
+`Authorization: Bearer <KNOWGATE_API_TOKEN>`
+
+### Endpoints
+
+| Method | Path | Auth | Purpose |
+| --- | --- | --- | --- |
+| `POST` | `/approvals` | Bearer | Create pending approval (default TTL `120s`, range `15..600s`) and dispatch enabled notifiers. Returns `201`. |
+| `POST` | `/approvals/notice` | Bearer | Record & dispatch post-use audit notification for `auto`-policy items (no block). Returns `201`. |
+| `GET` | `/approvals/{id}/wait?timeout=30` | Bearer | Long-poll until decided/expired or timeout slice (`1..90s`, safe under Caddy `120s` timeout). Fail-closed on expiry. |
+| `GET` | `/approvals/{id}?token=<tok>` | One-time token | Mobile-friendly read-only HTML approval page (strict CSP, escaped metadata, 3 POST buttons). Never mutates state. |
+| `POST` | `/approvals/{id}/decide` | Form token OR Bearer JSON | Atomically decide `approved_once` \| `approved_10m` \| `denied`. Returns `200`, `409` (replay), `410` (expired), `403` (bad token). |
+| `GET` | `/approvals?status=<st>&limit=50` | Bearer | List pending and recent approval/audit history (`status` in `pending`, `approved_once`, `approved_10m`, `denied`, `expired`, `auto_notified`). |
+| `POST` | `/approvals/devices` | Bearer | Register/upsert Expo push token (`ios` \| `android`). Returns `201`. |
+| `GET` | `/approvals/devices` | Bearer | List registered devices for the authenticated owner (masked token previews). |
+| `DELETE` | `/approvals/devices/{device_id}` | Bearer | Remove a registered device. Returns `200` or `404`. |
+
+### Key Request / Response Schemas
+
+**Create approval (`POST /approvals`)**
+```json
+{
+  "item_name": "github-deploy-bot",
+  "requester": "mac-agent",
+  "target": "github.com",
+  "mode": "browser",
+  "reason": "PR review login",
+  "ttl_seconds": 120
+}
+```
+
+**Approval object (returned by `POST`, `GET /wait`, `POST /decide`, `GET /approvals`)**
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "item_name": "github-deploy-bot",
+  "requester": "mac-agent",
+  "target": "github.com",
+  "mode": "browser",
+  "reason": "PR review login",
+  "ttl_seconds": 120,
+  "status": "approved_10m",
+  "approved": true,
+  "created_at": "2026-12-23T00:00:00+00:00",
+  "expires_at": "2026-12-23T00:02:00+00:00",
+  "decided_at": "2026-12-23T00:00:12+00:00",
+  "decided_by_channel": "expo_push",
+  "decision_scope": "10m",
+  "grant_expires_at": "2026-12-23T00:10:12+00:00"
+}
+```
+
+**Register Expo device (`POST /approvals/devices`)**
+```json
+{
+  "platform": "ios",
+  "expo_push_token": "ExponentPushToken[xxxxxxxxxxxxxxxxxxxxxx]",
+  "device_name": "Owner iPhone",
+  "enabled": true
+}
+```
+
+**Mobile JSON decision (`POST /approvals/{id}/decide`)**
+```json
+{
+  "decision": "approved_once",
+  "channel": "expo_push"
+}
+```
+Allowed `decision` values: `approved_once`, `approved_10m`, `denied`.  
+Allowed `channel` values: `api`, `expo_push`, `mobile_app`.
+
+### Expo Push Payload (`APPROVAL_ENABLE_EXPO_PUSH=true`)
+
+Sent to `https://exp.host/--/api/v2/push/send` for every enabled device owned by `(tenant_id, user_id)`:
+```json
+{
+  "to": "ExponentPushToken[...]",
+  "title": "Approve: github-deploy-bot",
+  "body": "mac-agent -> github.com (browser)",
+  "sound": "default",
+  "priority": "high",
+  "categoryId": "approval_request",
+  "data": {
+    "type": "approval_request",
+    "approval_id": "550e8400-e29b-41d4-a716-446655440000",
+    "item_name": "github-deploy-bot",
+    "requester": "mac-agent",
+    "target": "github.com",
+    "mode": "browser",
+    "reason": "PR review login",
+    "expires_at": "2026-12-23T00:02:00+00:00"
+  }
+}
+```
+No email one-time token or secret is sent via push; the Expo app calls `GET /approvals` and `POST /approvals/{id}/decide` with its own Bearer token stored in `expo-secure-store`.
+
+### Recommended Phase 2 Biometric Gate
+
+Before invoking `POST /approvals/{id}/decide` for `approved_once` or `approved_10m`, require local device authentication with `expo-local-authentication`:
+1. Check `LocalAuthentication.hasHardwareAsync()` and `isEnrolledAsync()`.
+2. Prompt `LocalAuthentication.authenticateAsync({ promptMessage: "Approve credential use", cancelLabel: "Cancel", disableDeviceFallback: false })`.
+3. Only send `POST /approvals/{id}/decide` when `result.success === true`; `denied` may be sent immediately without biometric friction.
+
+---
+
+## 3. Owner Setup Checklist
+
+### A. Resend Domain & API Key
+1. In Resend Dashboard, add your sending domain (`<your-domain>`) and verify the required DNS records (SPF, DKIM, and DMARC).
+2. Create a sending-only API key (`RESEND_API_KEY`) scoped to that domain.
+
+### B. Server Deployment (`.env.server` + Migration)
+1. Apply DB migration `db/migrations/025_approval_relay.sql`:
+   ```bash
+   sudo deploy/apply-migrations.sh --env-file /etc/knowgate/admin.env --skip-app-password
+   ```
+2. Add the following to `deploy/.env.server` (`chmod 600`):
+   ```env
+   KNOWGATE_APPROVAL_RELAY_ENABLED=true
+   RESEND_API_KEY=<resend-api-key>
+   APPROVAL_FROM_EMAIL=noreply@<your-domain>
+   APPROVAL_TO_EMAIL=<your-receiving-email>
+   APPROVAL_PUBLIC_BASE_URL=https://<your-knowgate-domain>
+   APPROVAL_ENABLE_EXPO_PUSH=false
+   APPROVAL_TOKEN_PEPPER=<32-char-random-hex>
+   APPROVAL_ALLOWED_USERS=<owner-user-id>
+   ```
+3. **Reverse Proxy Access-Log Redaction (Recommended)**: Because email action links pass `?token=<one_time_token>` in the query string on `GET /approvals/{id}`, redact query strings in Caddy access logs (e.g., `format filter { fields { request>uri query { delete token } } }` in your server `Caddyfile`) so one-time tokens are never written to proxy logs during their 120s TTL window.
+4. Recreate containers so the updated environment takes effect:
+   ```bash
+   deploy/compose.sh up -d --build
+   ```
+
+### C. Local Machine (`bw` CLI + `bw-broker`)
+1. Create a dedicated Bitwarden agent account (or grant it read-only access to a dedicated shared collection) so personal vault items remain isolated.
+2. Install and authenticate Bitwarden CLI:
+   ```bash
+   brew install bitwarden-cli
+   bw login
+   export BW_SESSION="$(bw unlock --raw)"
+   ```
+3. Symlink `bw-broker` into `~/.local/bin`:
+   ```bash
+   mkdir -p ~/.local/bin ~/.config/bw-broker
+   ln -sf "$(pwd)/tools/bw-broker/bw-broker" ~/.local/bin/bw-broker
+   ```
+4. Create `~/.config/bw-broker/policy.yaml` from the template and lock permissions:
+   ```bash
+   cp tools/bw-broker/policy.example.yaml ~/.config/bw-broker/policy.yaml
+   chmod 600 ~/.config/bw-broker/policy.yaml
+   ```
+   Fill in `relay_url`, `allowed_collection_ids` (from `bw list collections`), and per-item `ask`/`auto`/`deny` rules.
+5. Export the KnowGate API Bearer token (`export BW_BROKER_RELAY_TOKEN="<token>"` or configure a `0600` `relay_token_file`) and run dry-run checks:
+   ```bash
+   bw-broker status
+   bw-broker policy list
+   bw-broker test-approval --item demo-item --target dry-run
+   ```
