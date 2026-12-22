@@ -2,7 +2,7 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 UsageRate = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False, strict=True)]
@@ -217,6 +217,37 @@ class Settings(BaseSettings):
     knowgate_mcp_oauth_code_ttl_seconds: int = Field(default=120, ge=30, le=600)
     knowgate_mcp_oauth_access_token_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     knowgate_mcp_oauth_refresh_token_ttl_seconds: int = Field(default=2592000, ge=300, le=31536000)
+
+    # Opt-in Fail-Closed Bitwarden Credential Approval Relay (/approvals — 기본 꺼짐: 404 fail-closed)
+    # Zero-secret invariant: 서버는 비밀번호·토큰·Bitwarden 세션을 저장·로그하지 않고 승인 메타데이터만 중계한다.
+    knowgate_approval_relay_enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("knowgate_approval_relay_enabled", "approval_relay_enabled"),
+    )
+    resend_api_key: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("resend_api_key", "knowgate_resend_api_key"),
+    )
+    approval_from_email: str = Field(
+        default="",
+        validation_alias=AliasChoices("approval_from_email", "knowgate_approval_from_email"),
+    )
+    approval_to_email: str = Field(
+        default="",
+        validation_alias=AliasChoices("approval_to_email", "knowgate_approval_to_email"),
+    )
+    approval_public_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("approval_public_base_url", "knowgate_approval_public_base_url"),
+    )
+    approval_enable_expo_push: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("approval_enable_expo_push", "knowgate_approval_enable_expo_push"),
+    )
+    approval_token_pepper: SecretStr = Field(
+        default=SecretStr(""),
+        validation_alias=AliasChoices("approval_token_pepper", "knowgate_approval_token_pepper"),
+    )
 
     @field_validator(
         "knowgate_authz_mode",

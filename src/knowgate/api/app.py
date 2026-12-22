@@ -25,6 +25,14 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.approvals import (
+    ApprovalRelayService,
+    ExpoPushNotifier,
+    InMemoryApprovalStore,
+    PostgresApprovalStore,
+    ResendEmailNotifier,
+    register_approval_routes,
+)
 from knowgate.auth.mcp_oauth import (
     McpOAuthService,
     VerifiedMcpOAuthToken,
@@ -217,6 +225,7 @@ def create_app(
     task_hub: TaskHubService | None = None,
     status_verifier: CloudflareAccessVerifier | None = None,
     mcp_oauth: McpOAuthService | None = None,
+    approval_relay: ApprovalRelayService | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -1002,7 +1011,13 @@ def create_app(
         """
         if auth_mode != "demo":
             path = _route_path(request.scope).rstrip("/")
-            if path == "/mcp" or path.startswith("/api/v1/"):
+            if (
+                path == "/mcp"
+                or path.startswith("/api/v1/")
+                or path in ("/approvals", "/approvals/notice", "/approvals/devices")
+                or path.startswith("/approvals/devices/")
+                or (path.startswith("/approvals/") and path.endswith("/wait"))
+            ):
                 resolver = _resolve_mcp_identity if path == "/mcp" else _resolve_identity
                 try:
                     await run_in_threadpool(resolver, request.headers.get("authorization"), "", "", "")
@@ -1478,6 +1493,49 @@ def create_app(
             raise HTTPException(status_code=403, detail="Forbidden") from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail="Trace not found") from exc
+
+    # Opt-in Fail-Closed Bitwarden Credential Approval Relay (/approvals — 기본 꺼짐: 404 fail-closed)
+    approval_relay_service: ApprovalRelayService | None = None
+    if serve_http and (approval_relay is not None or cfg.knowgate_approval_relay_enabled):
+        if approval_relay is not None:
+            approval_relay_service = approval_relay
+        else:
+            approval_store = (
+                PostgresApprovalStore(repo)
+                if isinstance(repo, PostgresKnowledgeRepository)
+                else InMemoryApprovalStore()
+            )
+            approval_base_url = (
+                cfg.approval_public_base_url.strip() or cfg.knowgate_public_base_url.strip()
+            )
+            approval_pepper = (
+                cfg.approval_token_pepper.get_secret_value().strip()
+                or cfg.knowgate_auth_pepper.get_secret_value().strip()
+            )
+            notifiers = [
+                ResendEmailNotifier(
+                    api_key=cfg.resend_api_key.get_secret_value(),
+                    from_email=cfg.approval_from_email,
+                    to_email=cfg.approval_to_email,
+                    public_base_url=approval_base_url,
+                ),
+                ExpoPushNotifier(enabled=cfg.approval_enable_expo_push),
+            ]
+            approval_relay_service = ApprovalRelayService(
+                store=approval_store,
+                notifiers=notifiers,
+                public_base_url=approval_base_url,
+                token_pepper=approval_pepper,
+            )
+        register_approval_routes(
+            app,
+            approval_relay_service,
+            resolve_identity=_resolve_identity,
+            demo_user_default=demo_user_default,
+            demo_roles_default=demo_roles_default,
+            demo_tenant_default=demo_tenant_default,
+        )
+    app.state.approval_relay = approval_relay_service
 
     return app
 
