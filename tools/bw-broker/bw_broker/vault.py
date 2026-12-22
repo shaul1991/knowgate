@@ -4,10 +4,21 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
+
+from bw_broker.keychain import (
+    KeychainError,
+    delete_keychain_session,
+    get_keychain_session,
+    set_keychain_session,
+)
+
+_UNSET_SESSION = object()
 
 
 class VaultError(RuntimeError):
@@ -44,8 +55,18 @@ class VaultItem:
 class BitwardenVault:
     """Thin wrapper over the official `bw` CLI."""
 
-    def __init__(self, bw_bin: str | None = None) -> None:
+    def __init__(
+        self,
+        bw_bin: str | None = None,
+        *,
+        keychain_get: Callable[[], str | None] | None = None,
+        keychain_set: Callable[[str], None] | None = None,
+        keychain_delete: Callable[[], bool] | None = None,
+    ) -> None:
         self._bw_bin = bw_bin
+        self._keychain_get = keychain_get
+        self._keychain_set = keychain_set
+        self._keychain_delete = keychain_delete
 
     def _resolve_bin(self) -> str:
         if self._bw_bin:
@@ -55,11 +76,42 @@ class BitwardenVault:
             raise VaultError("Bitwarden CLI (`bw`) not found in PATH")
         return found
 
-    def _run_bw(self, args: list[str], *, timeout: float = 20.0) -> str:
+    def resolve_session(self) -> tuple[str | None, str]:
+        """Resolve BW_SESSION in precedence order: env -> macOS Keychain -> none."""
+        env_session = (os.environ.get("BW_SESSION") or "").strip()
+        if env_session:
+            return env_session, "env"
+        getter = self._keychain_get if self._keychain_get is not None else get_keychain_session
+        kc_session = getter()
+        if kc_session:
+            return kc_session, "macos_keychain"
+        return None, "none"
+
+    def _run_bw(
+        self,
+        args: list[str],
+        *,
+        timeout: float = 20.0,
+        session: str | None | object = _UNSET_SESSION,
+        error_hint: str = "ensure vault is unlocked",
+    ) -> str:
         bw = self._resolve_bin()
+        if session is _UNSET_SESSION:
+            resolved_session, _ = self.resolve_session()
+        else:
+            resolved_session = session if isinstance(session, str) else None
+
+        # Never mutate global os.environ; inject BW_SESSION strictly into the `bw` child env.
+        child_env = dict(os.environ)
+        if resolved_session:
+            child_env["BW_SESSION"] = resolved_session
+        else:
+            child_env.pop("BW_SESSION", None)
+
         try:
             proc = subprocess.run(
                 [bw, *args],
+                env=child_env,
                 capture_output=True,
                 text=True,
                 errors="replace",
@@ -69,23 +121,89 @@ class BitwardenVault:
         except (OSError, subprocess.SubprocessError) as exc:
             raise VaultError(f"Failed to run bw CLI: {type(exc).__name__}") from None
         if proc.returncode != 0:
-            raise VaultError(f"Bitwarden CLI failed (exit {proc.returncode}); ensure vault is unlocked")
+            raise VaultError(f"Bitwarden CLI failed (exit {proc.returncode}); {error_hint}")
         return proc.stdout
 
     def status(self) -> dict[str, Any]:
+        resolved_session, session_source = self.resolve_session()
         bw = self._bw_bin or shutil.which("bw")
         if not bw:
-            return {"installed": False, "status": "missing"}
+            return {"installed": False, "status": "missing", "session_source": session_source}
         try:
-            raw = self._run_bw(["status"], timeout=10.0)
+            raw = self._run_bw(["status"], timeout=10.0, session=resolved_session)
             parsed = json.loads(raw)
         except (VaultError, json.JSONDecodeError):
-            return {"installed": True, "status": "error"}
+            return {"installed": True, "status": "error", "session_source": session_source}
         return {
             "installed": True,
             "status": str(parsed.get("status") or "unknown"),
             "server_url": parsed.get("serverUrl") or "",
+            "session_source": session_source,
         }
+
+    def unlock_to_keychain(
+        self,
+        *,
+        is_tty: Callable[[], bool] | None = None,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> dict[str, Any]:
+        """Interactively unlock Bitwarden via `bw unlock --raw` and store BW_SESSION in macOS Keychain."""
+        if sys.platform != "darwin":
+            raise VaultError(
+                "`bw-broker unlock` requires macOS Keychain (darwin). "
+                "On other platforms, run `export BW_SESSION=\"$(bw unlock --raw)\"`."
+            )
+        tty_ok = is_tty() if is_tty is not None else (sys.stdin.isatty() and sys.stderr.isatty())
+        if not tty_ok:
+            raise VaultError(
+                "`bw-broker unlock` requires an interactive terminal (TTY) to enter your Bitwarden master password."
+            )
+
+        bw = self._resolve_bin()
+        child_env = dict(os.environ)
+        child_env.pop("BW_SESSION", None)
+        run_fn = runner if runner is not None else subprocess.run
+        try:
+            proc = run_fn(
+                [bw, "unlock", "--raw"],
+                stdin=None,
+                stdout=subprocess.PIPE,
+                stderr=None,
+                text=True,
+                errors="replace",
+                env=child_env,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise VaultError(f"Failed to run `bw unlock`: {type(exc).__name__}") from None
+        if proc.returncode != 0:
+            raise VaultError(f"Bitwarden unlock failed (exit {proc.returncode})")
+        session = (proc.stdout or "").strip()
+        if not session:
+            raise VaultError("Bitwarden unlock returned an empty session token")
+
+        setter = self._keychain_set if self._keychain_set is not None else set_keychain_session
+        try:
+            setter(session)
+        except KeychainError as exc:
+            raise VaultError(str(exc)) from None
+        return {"unlocked": True, "session_stored": "macos_keychain"}
+
+    def lock_and_clear_keychain(self) -> dict[str, Any]:
+        """Remove BW_SESSION from macOS Keychain and lock the Bitwarden vault."""
+        deleter = self._keychain_delete if self._keychain_delete is not None else delete_keychain_session
+        try:
+            keychain_cleared = bool(deleter())
+        except KeychainError as exc:
+            raise VaultError(str(exc)) from None
+
+        self._run_bw(
+            ["lock"],
+            timeout=15.0,
+            session=None,
+            error_hint="ensure Bitwarden CLI is logged in",
+        )
+        return {"locked": True, "keychain_cleared": keychain_cleared}
 
     def ensure_unlocked(self) -> None:
         st = self.status()
@@ -93,7 +211,8 @@ class BitwardenVault:
             raise VaultError("Bitwarden CLI (`bw`) is not installed")
         if st.get("status") != "unlocked":
             raise VaultError(
-                f"Bitwarden vault is not unlocked (status={st.get('status')}). Run `bw unlock` and export BW_SESSION."
+                f"Bitwarden vault is not unlocked (status={st.get('status')}). "
+                "Run `bw-broker unlock` (macOS Keychain) or export BW_SESSION."
             )
 
     def _lookup_raw_item(self, item_name: str) -> dict[str, Any]:

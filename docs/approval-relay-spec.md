@@ -15,7 +15,7 @@ Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with
 4. **Prefetcher-Safe Email Links**: `GET /approvals/{id}?token=...` is strictly read-only and never mutates state. Decisions require explicit `POST /approvals/{id}/decide`.
 5. **One-Time Action Tokens**: 256-bit CSPRNG token stored only as HMAC-SHA256 / SHA-256 hash, compared in constant time (`hmac.compare_digest`), consumed atomically (`409` on replay, `410` on expiry).
 6. **Forced RLS**: PostgreSQL tables `public.approval_requests` and `public.approval_devices` (`db/migrations/025_approval_relay.sql`) enforce Forced RLS (`NULLIF(current_setting('app.tenant_id', true), '')`) for `knowgate_app` with `PUBLIC` and Supabase API roles revoked.
-7. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, fetches secrets/TOTP strictly *after* human approval (or pre-use `auto` audit notice), enforces mode-scoped `(mode, item_name, target)` 10m permission caching, enforces `allowed_collection_ids` / `allowed_folder_ids` and HTTPS-only browser fill (loopback `http://` exempt), strips broker env vars from both `exec` and `ego-browser` subprocesses, scrubs raw + Basic Auth `base64(user:pass)` + URL/JSON-encoded secrets from child output, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
+7. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, fetches secrets/TOTP strictly *after* human approval (or pre-use `auto` audit notice), enforces mode-scoped `(mode, item_name, target)` 10m permission caching, enforces `allowed_collection_ids` / `allowed_folder_ids` and HTTPS-only browser fill (loopback `http://` exempt), supports macOS Keychain `BW_SESSION` storage (`bw-broker unlock` / `bw-broker lock`) via `/usr/bin/security -i` stdin with zero plaintext files or argv secrets, injects `BW_SESSION` strictly into the `bw` subprocess, strips broker env vars from both `exec` and `ego-browser` subprocesses, scrubs raw + Basic Auth `base64(user:pass)` + URL/JSON-encoded secrets from child output, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
 
 ---
 
@@ -158,12 +158,18 @@ Before invoking `POST /approvals/{id}/decide` for `approved_once` or `approved_1
 
 ### C. Local Machine (`bw` CLI + `bw-broker`)
 1. Create a dedicated Bitwarden agent account (or grant it read-only access to a dedicated shared collection) so personal vault items remain isolated.
-2. Install and authenticate Bitwarden CLI:
+2. Install and authenticate Bitwarden CLI, then unlock into macOS Keychain (so separate shell sessions such as bots, agents, and cron can access the unlocked vault without plaintext session files):
    ```bash
    brew install bitwarden-cli
    bw login
-   export BW_SESSION="$(bw unlock --raw)"
+   bw-broker unlock
    ```
+   - `bw-broker unlock` prompts interactively via `bw unlock --raw` and stores `BW_SESSION` in macOS Keychain (`service="bw-broker"`, `account="BW_SESSION"`) over `/usr/bin/security -i` stdin (never prints the token and never passes it on process `argv`).
+   - Session lookup precedence: `BW_SESSION` environment variable (`session_source: "env"`) -> macOS Keychain (`session_source: "macos_keychain"`) -> none (`session_source: "none"`). On non-macOS systems, export `BW_SESSION="$(bw unlock --raw)"` in your shell.
+   - To lock the vault and clear the Keychain entry when finished:
+     ```bash
+     bw-broker lock
+     ```
 3. Symlink `bw-broker` into `~/.local/bin`:
    ```bash
    mkdir -p ~/.local/bin ~/.config/bw-broker
