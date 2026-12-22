@@ -15,6 +15,7 @@ from bw_broker.policy import PolicyError, check_file_mode_0600
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MAX_WAIT_SLICE_SECONDS = 60
+_USER_AGENT = "bw-broker/1.0"
 
 
 class RelayError(RuntimeError):
@@ -75,7 +76,10 @@ class ApprovalRelayClient:
         authenticated: bool = True,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
-        headers = {"Accept": "application/json"}
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
+        }
         if authenticated:
             headers["Authorization"] = f"Bearer {self._token}"
         data: bytes | None = None
