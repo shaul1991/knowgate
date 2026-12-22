@@ -204,6 +204,20 @@ class Settings(BaseSettings):
     knowgate_auth_oidc_token_url: str = ""
     knowgate_auth_oidc_jwks_url: str = ""
 
+    # Opt-in Fail-Closed MCP OAuth 2.1 Authorization (RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707)
+    # 기본 꺼짐: 미설정·설정 미비 시 모든 /.well-known/oauth-* 및 /oauth/* 경로는 HTTP 404 Fail-Closed 유지
+    knowgate_mcp_oauth_enabled: bool = False
+    knowgate_mcp_oauth_issuer: str = ""  # 비우면 KNOWGATE_PUBLIC_BASE_URL 사용 (server 모드 https 필수)
+    knowgate_mcp_oauth_signing_secret: SecretStr = SecretStr("")  # access/refresh JWT 및 CSRF 쿠키 서명 비밀값(server 모드 32자 이상)
+    knowgate_mcp_oauth_client_id: str = ""  # 단일 사전 등록 클라이언트 ID (선택: clients_json과 병행 가능)
+    knowgate_mcp_oauth_client_secret: SecretStr = SecretStr("")
+    knowgate_mcp_oauth_allowed_redirect_uris: str = ""  # 쉼표 구분 정확 일치 redirect_uri 허용 목록
+    knowgate_mcp_oauth_clients_json: str = ""  # 다중 클라이언트 JSON(객체 또는 배열)
+    knowgate_mcp_oauth_scopes: str = "mcp:read mcp:write"  # 공백/쉼표 구분 지원 스코프 목록
+    knowgate_mcp_oauth_code_ttl_seconds: int = Field(default=120, ge=30, le=600)
+    knowgate_mcp_oauth_access_token_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
+    knowgate_mcp_oauth_refresh_token_ttl_seconds: int = Field(default=2592000, ge=300, le=31536000)
+
     @field_validator(
         "knowgate_authz_mode",
         "knowgate_auth_mode",
