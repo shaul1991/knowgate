@@ -1,6 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { validateRelayBaseUrl } from "../api/urlValidation";
+import { ApprovalApiError, createApprovalClient } from "../api/approvalClient";
+import { resolveAllowInsecureDevHttp, validateRelayBaseUrl } from "../api/urlValidation";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("validateRelayBaseUrl", () => {
   it("accepts valid https URLs and strips trailing slashes", () => {
@@ -56,5 +61,29 @@ describe("validateRelayBaseUrl", () => {
     expect(validateRelayBaseUrl("ftp://knowgate.example.com").ok).toBe(false);
     expect(validateRelayBaseUrl("javascript:alert(1)").ok).toBe(false);
     expect(validateRelayBaseUrl("").ok).toBe(false);
+  });
+
+  it("blocks persisted allowInsecureDevHttp in release mode (__DEV__ === false)", () => {
+    expect(resolveAllowInsecureDevHttp(true, false)).toBe(false);
+    expect(resolveAllowInsecureDevHttp(true, true)).toBe(true);
+    expect(resolveAllowInsecureDevHttp(false, true)).toBe(false);
+
+    vi.stubGlobal("__DEV__", false);
+    expect(() =>
+      createApprovalClient({
+        baseUrl: "http://192.168.1.42:8000",
+        bearerToken: "kg_test_token_123456",
+        allowInsecureDevHttp: true,
+      }),
+    ).toThrow(ApprovalApiError);
+
+    vi.stubGlobal("__DEV__", true);
+    expect(() =>
+      createApprovalClient({
+        baseUrl: "http://192.168.1.42:8000",
+        bearerToken: "kg_test_token_123456",
+        allowInsecureDevHttp: true,
+      }),
+    ).not.toThrow();
   });
 });

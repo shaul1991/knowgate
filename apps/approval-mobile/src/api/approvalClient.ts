@@ -10,9 +10,14 @@ import {
   ApprovalStatus,
   DecisionChannel,
 } from "../types/approval";
-import { validateRelayBaseUrl } from "./urlValidation";
+import { resolveAllowInsecureDevHttp, validateRelayBaseUrl } from "./urlValidation";
 
-export { validateRelayBaseUrl, type UrlValidationOptions, type UrlValidationResult } from "./urlValidation";
+export {
+  resolveAllowInsecureDevHttp,
+  validateRelayBaseUrl,
+  type UrlValidationOptions,
+  type UrlValidationResult,
+} from "./urlValidation";
 
 export type ApprovalApiErrorCode =
   | "INVALID_URL"
@@ -86,15 +91,28 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function isApprovalRecord(value: unknown): value is ApprovalRecord {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.status === "string" &&
+    typeof value.item_name === "string"
+  );
+}
+
+function isApprovalDeviceRecord(value: unknown): value is ApprovalDeviceRecord {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    (value.platform === "ios" || value.platform === "android")
+  );
+}
+
 function extractApproval(body: unknown): ApprovalRecord | undefined {
   if (!isRecord(body)) {
     return undefined;
   }
-  const candidate = body.approval;
-  if (isRecord(candidate) && typeof candidate.id === "string" && typeof candidate.status === "string") {
-    return candidate as unknown as ApprovalRecord;
-  }
-  return undefined;
+  return isApprovalRecord(body.approval) ? body.approval : undefined;
 }
 
 function extractDetail(body: unknown, bearerToken: string): string | undefined {
@@ -165,9 +183,17 @@ function mapHttpError(status: number, body: unknown, bearerToken: string): Appro
   });
 }
 
+function invalidResponseError(status: number, reason: string): ApprovalApiError {
+  return new ApprovalApiError({
+    code: "SERVER_ERROR",
+    status,
+    message: `Relay 서버 응답 형식이 올바르지 않습니다 (${reason}). Relay URL을 확인하세요.`,
+  });
+}
+
 export function createApprovalClient(config: ApprovalClientConfig): ApprovalClient {
   const urlCheck = validateRelayBaseUrl(config.baseUrl, {
-    allowInsecureDevHttp: config.allowInsecureDevHttp,
+    allowInsecureDevHttp: resolveAllowInsecureDevHttp(Boolean(config.allowInsecureDevHttp)),
   });
   if (!urlCheck.ok) {
     throw new ApprovalApiError({
@@ -188,10 +214,10 @@ export function createApprovalClient(config: ApprovalClientConfig): ApprovalClie
   const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const fetchFn = config.fetchImpl ?? globalThis.fetch;
 
-  async function requestJson<T>(
+  async function requestJson(
     path: string,
     init: { method: "GET" | "POST" | "DELETE"; body?: unknown },
-  ): Promise<T> {
+  ): Promise<{ status: number; data: unknown }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -227,21 +253,28 @@ export function createApprovalClient(config: ApprovalClientConfig): ApprovalClie
       clearTimeout(timer);
     }
 
+    const rawText = await response.text();
     let parsedBody: unknown = null;
-    try {
-      const text = await response.text();
-      if (text.trim().length > 0) {
-        parsedBody = JSON.parse(text);
+    let jsonValid = false;
+    if (rawText.trim().length > 0) {
+      try {
+        parsedBody = JSON.parse(rawText);
+        jsonValid = true;
+      } catch {
+        parsedBody = null;
+        jsonValid = false;
       }
-    } catch {
-      parsedBody = null;
     }
 
     if (!response.ok) {
       throw mapHttpError(response.status, parsedBody, token);
     }
 
-    return parsedBody as T;
+    if (!jsonValid) {
+      throw invalidResponseError(response.status, "JSON 파싱 실패");
+    }
+
+    return { status: response.status, data: parsedBody };
   }
 
   return {
@@ -256,7 +289,11 @@ export function createApprovalClient(config: ApprovalClientConfig): ApprovalClie
       }
       const query = search.toString();
       const path = query ? `/approvals?${query}` : "/approvals";
-      return requestJson<ApprovalListResponse>(path, { method: "GET" });
+      const { status, data } = await requestJson(path, { method: "GET" });
+      if (!isRecord(data) || !Array.isArray(data.items) || typeof data.count !== "number") {
+        throw invalidResponseError(status, "승인 목록 스키마 불일치");
+      }
+      return data as unknown as ApprovalListResponse;
     },
 
     async decideApproval(
@@ -272,10 +309,17 @@ export function createApprovalClient(config: ApprovalClientConfig): ApprovalClie
         });
       }
       const payload: ApprovalDecidePayload = { decision, channel };
-      return requestJson<ApprovalRecord>(`/approvals/${encodeURIComponent(trimmedId)}/decide`, {
-        method: "POST",
-        body: payload,
-      });
+      const { status, data } = await requestJson(
+        `/approvals/${encodeURIComponent(trimmedId)}/decide`,
+        {
+          method: "POST",
+          body: payload,
+        },
+      );
+      if (!isApprovalRecord(data)) {
+        throw invalidResponseError(status, "승인 결정 응답 스키마 불일치");
+      }
+      return data;
     },
 
     async registerDevice(payload: ApprovalDeviceRegisterPayload): Promise<ApprovalDeviceRecord> {
@@ -285,14 +329,22 @@ export function createApprovalClient(config: ApprovalClientConfig): ApprovalClie
         device_name: payload.device_name?.trim() ?? "",
         enabled: payload.enabled ?? true,
       };
-      return requestJson<ApprovalDeviceRecord>("/approvals/devices", {
+      const { status, data } = await requestJson("/approvals/devices", {
         method: "POST",
         body,
       });
+      if (!isApprovalDeviceRecord(data)) {
+        throw invalidResponseError(status, "디바이스 등록 응답 스키마 불일치");
+      }
+      return data;
     },
 
     async listDevices(): Promise<ApprovalDeviceListResponse> {
-      return requestJson<ApprovalDeviceListResponse>("/approvals/devices", { method: "GET" });
+      const { status, data } = await requestJson("/approvals/devices", { method: "GET" });
+      if (!isRecord(data) || !Array.isArray(data.devices) || typeof data.count !== "number") {
+        throw invalidResponseError(status, "디바이스 목록 스키마 불일치");
+      }
+      return data as unknown as ApprovalDeviceListResponse;
     },
 
     async deleteDevice(deviceId: string): Promise<ApprovalDeviceDeleteResponse> {
@@ -303,14 +355,18 @@ export function createApprovalClient(config: ApprovalClientConfig): ApprovalClie
           message: "디바이스 ID가 비어 있습니다.",
         });
       }
-      return requestJson<ApprovalDeviceDeleteResponse>(
+      const { status, data } = await requestJson(
         `/approvals/devices/${encodeURIComponent(trimmedId)}`,
         { method: "DELETE" },
       );
+      if (!isRecord(data) || typeof data.deleted !== "boolean" || typeof data.id !== "string") {
+        throw invalidResponseError(status, "디바이스 삭제 응답 스키마 불일치");
+      }
+      return data as unknown as ApprovalDeviceDeleteResponse;
     },
 
     async testConnection(): Promise<{ ok: true; pendingCount: number }> {
-      const res = await this.listApprovals({ status: "pending", limit: 1 });
+      const res = await this.listApprovals({ status: "pending", limit: 50 });
       return { ok: true, pendingCount: res.count };
     },
   };

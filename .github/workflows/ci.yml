@@ -37,7 +37,9 @@ jobs:
         with:
           node-version: "22"
           cache: "npm"
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            apps/approval-mobile/package-lock.json
 
       - name: Install, test, and build Status Web Console
         working-directory: web
@@ -46,6 +48,13 @@ jobs:
           npm run typecheck
           npm test
           npm run build
+
+      - name: Install, typecheck, and test Approval Mobile app
+        working-directory: apps/approval-mobile
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5

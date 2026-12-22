@@ -14,6 +14,7 @@ const { deviceMock, notificationsMock } = vi.hoisted(() => ({
     getPermissionsAsync: vi.fn(),
     requestPermissionsAsync: vi.fn(),
     getExpoPushTokenAsync: vi.fn(),
+    getLastNotificationResponse: vi.fn(),
     getLastNotificationResponseAsync: vi.fn(),
     addNotificationResponseReceivedListener: vi.fn(),
   },
@@ -35,13 +36,20 @@ import { ApprovalClient } from "../api/approvalClient";
 import {
   extractNotificationTarget,
   registerDeviceForPush,
+  resetHandledNotificationIds,
+  subscribeToNotificationTaps,
   unregisterDeviceForPush,
 } from "../notifications/pushService";
 
 describe("pushService", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    resetHandledNotificationIds();
     deviceMock.isDevice = true;
+    notificationsMock.getLastNotificationResponse.mockReturnValue(null);
+    notificationsMock.addNotificationResponseReceivedListener.mockReturnValue({
+      remove: vi.fn(),
+    });
   });
 
   it("extracts server approval_id and type from Expo push payload", () => {
@@ -76,6 +84,68 @@ describe("pushService", () => {
     expect(extractNotificationTarget(null)).toBeNull();
     expect(extractNotificationTarget({})).toBeNull();
     expect(extractNotificationTarget({ approval_id: "   " })).toBeNull();
+  });
+
+  it("deduplicates notification taps by request identifier across re-subscriptions and live events", () => {
+    const listeners: Array<(response: unknown) => void> = [];
+    notificationsMock.addNotificationResponseReceivedListener.mockImplementation(
+      (cb: (response: unknown) => void) => {
+        listeners.push(cb);
+        return { remove: vi.fn() };
+      },
+    );
+
+    const launchResponse = {
+      notification: {
+        request: {
+          identifier: "notif-id-1",
+          content: {
+            data: {
+              type: "approval_request",
+              approval_id: "550e8400-e29b-41d4-a716-446655440000",
+            },
+          },
+        },
+      },
+    };
+    notificationsMock.getLastNotificationResponse.mockReturnValue(launchResponse);
+
+    const onTarget = vi.fn();
+    const unsub1 = subscribeToNotificationTaps(onTarget);
+    expect(onTarget).toHaveBeenCalledTimes(1);
+    expect(onTarget).toHaveBeenCalledWith({
+      approvalId: "550e8400-e29b-41d4-a716-446655440000",
+      type: "approval_request",
+    });
+    expect(notificationsMock.getLastNotificationResponse).toHaveBeenCalledTimes(1);
+    expect(notificationsMock.getLastNotificationResponseAsync).not.toHaveBeenCalled();
+
+    // Replaying the same identifier via live listener or re-subscription must be ignored.
+    listeners[0]?.(launchResponse);
+    unsub1();
+    const unsub2 = subscribeToNotificationTaps(onTarget);
+    expect(onTarget).toHaveBeenCalledTimes(1);
+
+    // Distinct identifier is still processed.
+    listeners[1]?.({
+      notification: {
+        request: {
+          identifier: "notif-id-2",
+          content: {
+            data: {
+              type: "approval_notice",
+              approval_id: "550e8400-e29b-41d4-a716-446655440001",
+            },
+          },
+        },
+      },
+    });
+    expect(onTarget).toHaveBeenCalledTimes(2);
+    expect(onTarget).toHaveBeenLastCalledWith({
+      approvalId: "550e8400-e29b-41d4-a716-446655440001",
+      type: "approval_notice",
+    });
+    unsub2();
   });
 
   it("rejects push registration on simulators/emulators", async () => {

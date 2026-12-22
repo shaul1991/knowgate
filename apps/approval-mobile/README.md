@@ -6,9 +6,9 @@ See [docs/approval-relay-spec.md](../../docs/approval-relay-spec.md) for the ser
 ## Features
 
 - **Pending Approvals**: pull-to-refresh + 5s foreground polling, live remaining-TTL countdown, `BROWSER`/`CLI` mode badge, and one-tap `1회 허용`, `10분 허용`, `거부` actions.
-- **Biometric Approval Lock (Default ON)**: requires Face ID / Touch ID / Android Biometric (with device passcode fallback) before `approved_once` or `approved_10m`. `denied` executes immediately with zero friction.
+- **Biometric Approval Lock (Default ON)**: requires Face ID / Touch ID / Android Biometric (with device passcode fallback) before `approved_once`, `approved_10m`, or disabling the biometric lock itself. `denied` executes immediately with zero friction.
 - **History & Audit**: chronological view of past decisions and `auto_notified` audit events with `All`, `Approved`, `Denied`, `Expired`, and `Notice` filter chips.
-- **Secure Storage & HTTPS Enforcement**: Bearer token is stored strictly in `expo-secure-store` (iOS Keychain / Android Keystore, `WHEN_UNLOCKED_THIS_DEVICE_ONLY`) and never logged or leaked in errors. External `http://` relay URLs are always rejected.
+- **Secure Storage & HTTPS Enforcement**: Bearer token is stored strictly in `expo-secure-store` (iOS Keychain / Android Keystore, `WHEN_UNLOCKED_THIS_DEVICE_ONLY`) and never logged or leaked in errors. Release builds enforce `https://` unconditionally; local dev `http://` is restricted to `__DEV__` loopback/RFC1918/mDNS hosts.
 - **Expo Push Notifications**: registers physical devices with `POST /approvals/devices` and focuses the matching approval card when a push notification is tapped.
 
 ## Quick Start (Expo Go — Local Testing)
@@ -25,7 +25,7 @@ npm start
    - **Bearer Token**: your KnowGate API token authorized for `/approvals`.
 3. Tap **저장** and **연결 테스트**.
 
-> Remote Expo Push notifications (APNs / FCM) require an EAS Development Build or Production Build on a physical device; Expo Go is for local UI/API testing only.
+> Remote Expo Push notifications (APNs / FCM) require an EAS Preview or Production Build on a physical device; Expo Go is for local UI/API testing only.
 
 ## EAS Build (Required for Real Push Notifications)
 
@@ -35,11 +35,11 @@ npm start
    npx eas-cli login
    npx eas-cli init
    ```
-3. Build a Development or Production binary:
+3. Build a standalone internal Preview binary or Production binary:
    ```bash
-   # Development build (internal distribution)
-   npx eas-cli build --profile development --platform ios
-   npx eas-cli build --profile development --platform android
+   # Internal standalone build (install directly on your device; no Metro server needed)
+   npx eas-cli build --profile preview --platform ios
+   npx eas-cli build --profile preview --platform android
 
    # Production build
    npx eas-cli build --profile production --platform ios

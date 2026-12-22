@@ -208,6 +208,76 @@ describe("createApprovalClient", () => {
     });
   });
 
+  it("rejects non-JSON HTTP 200 HTML and malformed JSON payloads", async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response("<!doctype html><html><body>Captive Portal Login</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        }),
+      )
+      .mockResolvedValueOnce(new Response("", { status: 200 }))
+      .mockResolvedValueOnce(mockJsonResponse(200, {}))
+      .mockResolvedValueOnce(mockJsonResponse(200, { unexpected: true }))
+      .mockResolvedValueOnce(mockJsonResponse(201, { ok: true }));
+
+    const client = createApprovalClient({
+      baseUrl: "https://knowgate.example.com",
+      bearerToken: "kg_secret_token_999",
+      fetchImpl: fetchMock,
+    });
+
+    await expect(client.listApprovals()).rejects.toMatchObject({
+      code: "SERVER_ERROR",
+      status: 200,
+    });
+    await expect(client.listApprovals()).rejects.toMatchObject({
+      code: "SERVER_ERROR",
+      status: 200,
+    });
+    await expect(client.testConnection()).rejects.toMatchObject({
+      code: "SERVER_ERROR",
+      status: 200,
+    });
+    await expect(client.decideApproval(SAMPLE_RECORD.id, "approved_once")).rejects.toMatchObject({
+      code: "SERVER_ERROR",
+      status: 200,
+    });
+    await expect(
+      client.registerDevice({
+        platform: "ios",
+        expo_push_token: "ExponentPushToken[abcdefghijklmnop1234]",
+      }),
+    ).rejects.toMatchObject({
+      code: "SERVER_ERROR",
+      status: 201,
+    });
+  });
+
+  it("reports accurate pending count in testConnection without capping at 1", async () => {
+    const items = [
+      SAMPLE_RECORD,
+      { ...SAMPLE_RECORD, id: "550e8400-e29b-41d4-a716-446655440001" },
+      { ...SAMPLE_RECORD, id: "550e8400-e29b-41d4-a716-446655440002" },
+    ];
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+      mockJsonResponse(200, { items, count: 3 }),
+    );
+
+    const client = createApprovalClient({
+      baseUrl: "https://knowgate.example.com",
+      bearerToken: "kg_secret_token_999",
+      fetchImpl: fetchMock,
+    });
+
+    const result = await client.testConnection();
+    expect(result).toEqual({ ok: true, pendingCount: 3 });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe(
+      "https://knowgate.example.com/approvals?status=pending&limit=50",
+    );
+  });
+
   it("never leaks Bearer token in HTTP or network error messages", async () => {
     const secretToken = "kg_super_secret_token_do_not_leak_42";
 

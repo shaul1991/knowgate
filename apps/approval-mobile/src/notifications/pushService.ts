@@ -8,9 +8,16 @@ import { ApprovalDeviceRecord, DevicePlatform } from "../types/approval";
 
 export const APPROVAL_ANDROID_CHANNEL_ID = "approval_requests";
 
+const MAX_TRACKED_NOTIFICATION_IDS = 200;
+const handledNotificationIds = new Set<string>();
+
 export interface PushNotificationTarget {
   approvalId: string;
   type: "approval_request" | "approval_notice";
+}
+
+export function resetHandledNotificationIds(): void {
+  handledNotificationIds.clear();
 }
 
 export function configureForegroundNotifications(): void {
@@ -137,36 +144,69 @@ export async function unregisterDeviceForPush(
   await client.deleteDevice(deviceId);
 }
 
+function trackNotificationIdentifier(identifier: string | undefined): boolean {
+  if (!identifier) {
+    return true;
+  }
+  if (handledNotificationIds.has(identifier)) {
+    return false;
+  }
+  if (handledNotificationIds.size >= MAX_TRACKED_NOTIFICATION_IDS) {
+    const oldest = handledNotificationIds.values().next().value;
+    if (oldest !== undefined) {
+      handledNotificationIds.delete(oldest);
+    }
+  }
+  handledNotificationIds.add(identifier);
+  return true;
+}
+
+function handleNotificationResponse(
+  response: Notifications.NotificationResponse | null | undefined,
+  onTarget: (target: PushNotificationTarget) => void,
+): void {
+  if (!response) {
+    return;
+  }
+  const identifier = response.notification.request.identifier;
+  if (!trackNotificationIdentifier(identifier)) {
+    return;
+  }
+  const data = response.notification.request.content.data as
+    | Record<string, unknown>
+    | undefined;
+  const target = extractNotificationTarget(data);
+  if (target) {
+    onTarget(target);
+  }
+}
+
 export function subscribeToNotificationTaps(
   onTarget: (target: PushNotificationTarget) => void,
 ): () => void {
   let active = true;
 
-  void Notifications.getLastNotificationResponseAsync()
-    .then((response) => {
-      if (!active || !response) {
-        return;
-      }
-      const data = response.notification.request.content.data as
-        | Record<string, unknown>
-        | undefined;
-      const target = extractNotificationTarget(data);
-      if (target) {
-        onTarget(target);
-      }
-    })
-    .catch(() => {
+  if (typeof Notifications.getLastNotificationResponse === "function") {
+    try {
+      const initial = Notifications.getLastNotificationResponse();
+      handleNotificationResponse(initial, onTarget);
+    } catch {
       // Non-fatal if OS has no cached launch notification.
-    });
+    }
+  } else if (typeof Notifications.getLastNotificationResponseAsync === "function") {
+    void Notifications.getLastNotificationResponseAsync()
+      .then((response) => {
+        if (active) {
+          handleNotificationResponse(response, onTarget);
+        }
+      })
+      .catch(() => {
+        // Non-fatal if OS has no cached launch notification.
+      });
+  }
 
   const subscription = Notifications.addNotificationResponseReceivedListener((response) => {
-    const data = response.notification.request.content.data as
-      | Record<string, unknown>
-      | undefined;
-    const target = extractNotificationTarget(data);
-    if (target) {
-      onTarget(target);
-    }
+    handleNotificationResponse(response, onTarget);
   });
 
   return () => {

@@ -10,6 +10,17 @@ export type UrlValidationResult =
   | { ok: true; normalizedUrl: string }
   | { ok: false; error: string };
 
+/**
+ * Runtime gate for plaintext dev HTTP. Release builds (`__DEV__ === false`)
+ * always force this to `false` even if a debug build persisted `true`.
+ */
+export function resolveAllowInsecureDevHttp(
+  persistedAllowDevHttp: boolean,
+  isDev: boolean = typeof __DEV__ !== "undefined" && __DEV__,
+): boolean {
+  return Boolean(isDev && persistedAllowDevHttp);
+}
+
 const IPV4_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 function isPrivateOrLoopbackHost(rawHostname: string): boolean {

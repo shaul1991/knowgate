@@ -11,7 +11,11 @@ import {
 } from "react-native";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 
-import { ApprovalApiError, createApprovalClient } from "./src/api/approvalClient";
+import {
+  ApprovalApiError,
+  createApprovalClient,
+  resolveAllowInsecureDevHttp,
+} from "./src/api/approvalClient";
 import {
   configureAndroidNotificationChannels,
   configureForegroundNotifications,
@@ -20,7 +24,7 @@ import {
 import { HistoryScreen } from "./src/screens/HistoryScreen";
 import { PendingScreen } from "./src/screens/PendingScreen";
 import { SettingsScreen } from "./src/screens/SettingsScreen";
-import { authorizeDecision } from "./src/security/biometricGate";
+import { authorizeDecision, authorizeDisableBiometricLock } from "./src/security/biometricGate";
 import {
   AppConfig,
   DEFAULT_APP_CONFIG,
@@ -62,9 +66,13 @@ function ApprovalAppRoot(): React.JSX.Element {
     Record<string, ApprovalDecision | undefined>
   >({});
   const [banner, setBanner] = useState<{ kind: "info" | "error"; text: string } | null>(null);
+
   const appStateRef = useRef(AppState.currentState);
+  const inFlightDecisionsRef = useRef<Set<string>>(new Set());
+  const fetchSeqRef = useRef(0);
 
   const configured = Boolean(config.serverBaseUrl && config.bearerToken);
+  const effectiveAllowDevHttp = resolveAllowInsecureDevHttp(config.allowInsecureDevHttp);
 
   const client = useMemo(() => {
     if (!configured) {
@@ -74,29 +82,36 @@ function ApprovalAppRoot(): React.JSX.Element {
       return createApprovalClient({
         baseUrl: config.serverBaseUrl,
         bearerToken: config.bearerToken,
-        allowInsecureDevHttp: config.allowInsecureDevHttp,
+        allowInsecureDevHttp: effectiveAllowDevHttp,
       });
     } catch {
       return null;
     }
-  }, [configured, config.serverBaseUrl, config.bearerToken, config.allowInsecureDevHttp]);
+  }, [configured, config.serverBaseUrl, config.bearerToken, effectiveAllowDevHttp]);
 
   const fetchApprovals = useCallback(
     async (manual = false) => {
       if (!client) {
         return;
       }
+      const seq = ++fetchSeqRef.current;
       if (manual) {
         setRefreshing(true);
       }
       try {
         const response = await client.listApprovals({ limit: 100 });
+        if (seq !== fetchSeqRef.current) {
+          return;
+        }
         setRecords(response.items);
         setNowMs(Date.now());
         if (manual) {
           setBanner(null);
         }
       } catch (err) {
+        if (seq !== fetchSeqRef.current) {
+          return;
+        }
         const message =
           err instanceof ApprovalApiError
             ? err.message
@@ -110,6 +125,11 @@ function ApprovalAppRoot(): React.JSX.Element {
     },
     [client],
   );
+
+  const fetchApprovalsRef = useRef(fetchApprovals);
+  useEffect(() => {
+    fetchApprovalsRef.current = fetchApprovals;
+  }, [fetchApprovals]);
 
   // Initial config boot + Android notification channel setup.
   useEffect(() => {
@@ -137,14 +157,14 @@ function ApprovalAppRoot(): React.JSX.Element {
     };
   }, []);
 
-  // Push notification tap routing.
+  // Push notification tap routing — mount once and read latest fetchApprovals from ref.
   useEffect(() => {
     return subscribeToNotificationTaps((target) => {
       setFocusedApprovalId(target.approvalId);
       setActiveTab(target.type === "approval_notice" ? "history" : "pending");
-      void fetchApprovals(false);
+      void fetchApprovalsRef.current(false);
     });
-  }, [fetchApprovals]);
+  }, []);
 
   // Foreground polling + immediate refresh on AppState active.
   useEffect(() => {
@@ -181,23 +201,27 @@ function ApprovalAppRoot(): React.JSX.Element {
     [records, nowMs],
   );
 
-  // 1-second live countdown tick while pending approvals exist.
+  const pendingItemsRef = useRef<ApprovalRecord[]>(pendingItems);
+  pendingItemsRef.current = pendingItems;
+  const hasPending = pendingItems.length > 0;
+
+  // Stable 1-second live countdown tick while pending approvals exist.
   useEffect(() => {
-    if (pendingItems.length === 0) {
+    if (!hasPending) {
       return;
     }
     const timer = setInterval(() => {
       const nextNow = Date.now();
       setNowMs(nextNow);
-      const justExpired = pendingItems.some(
+      const justExpired = pendingItemsRef.current.some(
         (item) => getRemainingSeconds(item.expires_at, nextNow) === 0,
       );
       if (justExpired) {
-        void fetchApprovals(false);
+        void fetchApprovalsRef.current(false);
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [pendingItems, fetchApprovals]);
+  }, [hasPending]);
 
   const handleDecide = useCallback(
     async (record: ApprovalRecord, decision: ApprovalDecision) => {
@@ -205,6 +229,12 @@ function ApprovalAppRoot(): React.JSX.Element {
         setActiveTab("settings");
         return;
       }
+
+      // Synchronous double-tap / multi-button race guard.
+      if (inFlightDecisionsRef.current.has(record.id)) {
+        return;
+      }
+      inFlightDecisionsRef.current.add(record.id);
 
       setPendingDecisions((prev) => ({ ...prev, [record.id]: decision }));
       setBanner(null);
@@ -221,6 +251,7 @@ function ApprovalAppRoot(): React.JSX.Element {
         }
 
         const updated = await client.decideApproval(record.id, decision, "mobile_app");
+        fetchSeqRef.current += 1;
         setRecords((prev) => applyApprovalUpdate(prev, updated));
         if (focusedApprovalId === record.id) {
           setFocusedApprovalId(null);
@@ -237,9 +268,10 @@ function ApprovalAppRoot(): React.JSX.Element {
         if (err instanceof ApprovalApiError) {
           if (err.code === "ALREADY_DECIDED" || err.code === "EXPIRED") {
             if (err.approval) {
+              fetchSeqRef.current += 1;
               setRecords((prev) => applyApprovalUpdate(prev, err.approval!));
             } else {
-              void fetchApprovals(false);
+              void fetchApprovalsRef.current(false);
             }
             if (focusedApprovalId === record.id) {
               setFocusedApprovalId(null);
@@ -250,6 +282,7 @@ function ApprovalAppRoot(): React.JSX.Element {
           setBanner({ kind: "error", text: "승인 결정 전송 중 오류가 발생했습니다." });
         }
       } finally {
+        inFlightDecisionsRef.current.delete(record.id);
         setPendingDecisions((prev) => {
           const next = { ...prev };
           delete next[record.id];
@@ -257,12 +290,16 @@ function ApprovalAppRoot(): React.JSX.Element {
         });
       }
     },
-    [client, config.biometricRequired, fetchApprovals, focusedApprovalId],
+    [client, config.biometricRequired, focusedApprovalId],
   );
 
   const handleSaveConfig = useCallback(async (next: AppConfig) => {
-    await saveAppConfig(next);
-    setConfig(next);
+    const sanitized: AppConfig = {
+      ...next,
+      allowInsecureDevHttp: resolveAllowInsecureDevHttp(next.allowInsecureDevHttp),
+    };
+    await saveAppConfig(sanitized);
+    setConfig(sanitized);
   }, []);
 
   const handleUpdateDeviceId = useCallback(async (deviceId: string | null) => {
@@ -270,10 +307,20 @@ function ApprovalAppRoot(): React.JSX.Element {
     setConfig((prev) => ({ ...prev, registeredDeviceId: deviceId }));
   }, []);
 
-  const handleToggleBiometric = useCallback(async (required: boolean) => {
-    await saveBiometricRequired(required);
-    setConfig((prev) => ({ ...prev, biometricRequired: required }));
-  }, []);
+  const handleToggleBiometric = useCallback(
+    async (required: boolean): Promise<{ updated: boolean; message?: string }> => {
+      if (config.biometricRequired && !required) {
+        const gate = await authorizeDisableBiometricLock();
+        if (!gate.allowed) {
+          return { updated: false, message: gate.message };
+        }
+      }
+      await saveBiometricRequired(required);
+      setConfig((prev) => ({ ...prev, biometricRequired: required }));
+      return { updated: true };
+    },
+    [config.biometricRequired],
+  );
 
   if (booting) {
     return (

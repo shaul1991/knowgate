@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
+  AppState,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -15,6 +16,7 @@ import {
 import {
   ApprovalApiError,
   createApprovalClient,
+  resolveAllowInsecureDevHttp,
   validateRelayBaseUrl,
 } from "../api/approvalClient";
 import { registerDeviceForPush, unregisterDeviceForPush } from "../notifications/pushService";
@@ -27,7 +29,7 @@ interface SettingsScreenProps {
   palette: AppPalette;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onUpdateDeviceId: (deviceId: string | null) => Promise<void>;
-  onToggleBiometric: (required: boolean) => Promise<void>;
+  onToggleBiometric: (required: boolean) => Promise<{ updated: boolean; message?: string }>;
 }
 
 interface StatusMessage {
@@ -44,21 +46,38 @@ export function SettingsScreen({
 }: SettingsScreenProps): React.JSX.Element {
   const [serverUrl, setServerUrl] = useState(config.serverBaseUrl);
   const [bearerToken, setBearerToken] = useState(config.bearerToken);
-  const [allowDevHttp, setAllowDevHttp] = useState(config.allowInsecureDevHttp);
+  const [allowDevHttp, setAllowDevHttp] = useState(() =>
+    resolveAllowInsecureDevHttp(config.allowInsecureDevHttp),
+  );
   const [showToken, setShowToken] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [biometricBusy, setBiometricBusy] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<StatusMessage | null>(null);
   const [pushStatus, setPushStatus] = useState<StatusMessage | null>(null);
+  const [biometricFeedback, setBiometricFeedback] = useState<StatusMessage | null>(null);
   const [biometricStatusText, setBiometricStatusText] = useState<string>("확인 중...");
+
+  const effectiveAllowDevHttp = resolveAllowInsecureDevHttp(allowDevHttp);
+  const formBusy = saving || testing || pushBusy;
 
   useEffect(() => {
     setServerUrl(config.serverBaseUrl);
     setBearerToken(config.bearerToken);
-    setAllowDevHttp(config.allowInsecureDevHttp);
+    setAllowDevHttp(resolveAllowInsecureDevHttp(config.allowInsecureDevHttp));
   }, [config.serverBaseUrl, config.bearerToken, config.allowInsecureDevHttp]);
+
+  // Re-mask Bearer token whenever app leaves active foreground (prevents OS switcher snapshots).
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (nextState) => {
+      if (nextState !== "active") {
+        setShowToken(false);
+      }
+    });
+    return () => subscription.remove();
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -87,11 +106,12 @@ export function SettingsScreen({
 
   const urlCheck =
     serverUrl.trim().length > 0
-      ? validateRelayBaseUrl(serverUrl, { allowInsecureDevHttp: allowDevHttp })
+      ? validateRelayBaseUrl(serverUrl, { allowInsecureDevHttp: effectiveAllowDevHttp })
       : null;
 
   async function handleSave(): Promise<AppConfig | null> {
-    const check = validateRelayBaseUrl(serverUrl, { allowInsecureDevHttp: allowDevHttp });
+    const safeAllowDevHttp = resolveAllowInsecureDevHttp(allowDevHttp);
+    const check = validateRelayBaseUrl(serverUrl, { allowInsecureDevHttp: safeAllowDevHttp });
     if (!check.ok) {
       setConnectionStatus({ kind: "error", text: check.error });
       return null;
@@ -110,7 +130,7 @@ export function SettingsScreen({
         ...config,
         serverBaseUrl: check.normalizedUrl,
         bearerToken: trimmedToken,
-        allowInsecureDevHttp: allowDevHttp,
+        allowInsecureDevHttp: safeAllowDevHttp,
         registeredDeviceId: serverChanged ? null : config.registeredDeviceId,
       };
       await onSaveConfig(next);
@@ -126,7 +146,8 @@ export function SettingsScreen({
   }
 
   async function handleTestConnection(): Promise<void> {
-    const check = validateRelayBaseUrl(serverUrl, { allowInsecureDevHttp: allowDevHttp });
+    const safeAllowDevHttp = resolveAllowInsecureDevHttp(allowDevHttp);
+    const check = validateRelayBaseUrl(serverUrl, { allowInsecureDevHttp: safeAllowDevHttp });
     if (!check.ok) {
       setConnectionStatus({ kind: "error", text: check.error });
       return;
@@ -143,7 +164,7 @@ export function SettingsScreen({
       const client = createApprovalClient({
         baseUrl: check.normalizedUrl,
         bearerToken: trimmedToken,
-        allowInsecureDevHttp: allowDevHttp,
+        allowInsecureDevHttp: safeAllowDevHttp,
       });
       const result = await client.testConnection();
       setConnectionStatus({
@@ -171,7 +192,7 @@ export function SettingsScreen({
       const client = createApprovalClient({
         baseUrl: saved.serverBaseUrl,
         bearerToken: saved.bearerToken,
-        allowInsecureDevHttp: saved.allowInsecureDevHttp,
+        allowInsecureDevHttp: resolveAllowInsecureDevHttp(saved.allowInsecureDevHttp),
       });
       const device = await registerDeviceForPush(client);
       await onUpdateDeviceId(device.id);
@@ -198,7 +219,7 @@ export function SettingsScreen({
       const client = createApprovalClient({
         baseUrl: config.serverBaseUrl,
         bearerToken: config.bearerToken,
-        allowInsecureDevHttp: config.allowInsecureDevHttp,
+        allowInsecureDevHttp: resolveAllowInsecureDevHttp(config.allowInsecureDevHttp),
       });
       await unregisterDeviceForPush(client, config.registeredDeviceId);
       await onUpdateDeviceId(null);
@@ -216,6 +237,27 @@ export function SettingsScreen({
       }
     } finally {
       setPushBusy(false);
+    }
+  }
+
+  async function handleBiometricSwitchChange(nextValue: boolean): Promise<void> {
+    if (biometricBusy) {
+      return;
+    }
+    setBiometricBusy(true);
+    setBiometricFeedback(null);
+    try {
+      const result = await onToggleBiometric(nextValue);
+      if (!result.updated && result.message) {
+        setBiometricFeedback({ kind: "error", text: result.message });
+      }
+    } catch {
+      setBiometricFeedback({
+        kind: "error",
+        text: "생체인증 설정 변경 중 오류가 발생했습니다.",
+      });
+    } finally {
+      setBiometricBusy(false);
     }
   }
 
@@ -270,6 +312,9 @@ export function SettingsScreen({
             secureTextEntry={!showToken}
             autoCapitalize="none"
             autoCorrect={false}
+            autoComplete="off"
+            textContentType="none"
+            spellCheck={false}
             style={[
               styles.input,
               {
@@ -293,18 +338,18 @@ export function SettingsScreen({
                   localhost / 사설 LAN(10.x, 172.16-31.x, 192.168.x)만 허용. 외부 호스트는 항상 차단.
                 </Text>
               </View>
-              <Switch value={allowDevHttp} onValueChange={setAllowDevHttp} />
+              <Switch value={effectiveAllowDevHttp} onValueChange={setAllowDevHttp} />
             </View>
           ) : null}
 
           <View style={styles.buttonRow}>
             <Pressable
               accessibilityRole="button"
-              disabled={saving || testing}
+              disabled={formBusy}
               onPress={() => void handleSave()}
               style={[
                 styles.button,
-                { backgroundColor: palette.primary, opacity: saving ? 0.6 : 1 },
+                { backgroundColor: palette.primary, opacity: formBusy ? 0.6 : 1 },
               ]}
             >
               {saving ? (
@@ -316,12 +361,12 @@ export function SettingsScreen({
 
             <Pressable
               accessibilityRole="button"
-              disabled={saving || testing}
+              disabled={formBusy}
               onPress={() => void handleTestConnection()}
               style={[
                 styles.button,
                 styles.outlineButton,
-                { borderColor: palette.border, opacity: testing ? 0.6 : 1 },
+                { borderColor: palette.border, opacity: formBusy ? 0.6 : 1 },
               ]}
             >
               {testing ? (
@@ -355,11 +400,11 @@ export function SettingsScreen({
           <View style={styles.buttonRow}>
             <Pressable
               accessibilityRole="button"
-              disabled={pushBusy}
+              disabled={formBusy}
               onPress={() => void handleRegisterPush()}
               style={[
                 styles.button,
-                { backgroundColor: palette.accent, opacity: pushBusy ? 0.6 : 1 },
+                { backgroundColor: palette.accent, opacity: formBusy ? 0.6 : 1 },
               ]}
             >
               {pushBusy ? (
@@ -374,7 +419,7 @@ export function SettingsScreen({
             {config.registeredDeviceId ? (
               <Pressable
                 accessibilityRole="button"
-                disabled={pushBusy}
+                disabled={formBusy}
                 onPress={() => void handleUnregisterPush()}
                 style={[
                   styles.button,
@@ -382,7 +427,7 @@ export function SettingsScreen({
                   {
                     backgroundColor: palette.dangerBg,
                     borderColor: palette.dangerBorder,
-                    opacity: pushBusy ? 0.6 : 1,
+                    opacity: formBusy ? 0.6 : 1,
                   },
                 ]}
               >
@@ -418,10 +463,25 @@ export function SettingsScreen({
               </Text>
             </View>
             <Switch
+              disabled={biometricBusy}
               value={config.biometricRequired}
-              onValueChange={(value) => void onToggleBiometric(value)}
+              onValueChange={(value) => void handleBiometricSwitchChange(value)}
             />
           </View>
+
+          {biometricFeedback ? (
+            <Text
+              style={[
+                styles.statusText,
+                {
+                  color:
+                    biometricFeedback.kind === "ok" ? palette.okText : palette.dangerText,
+                },
+              ]}
+            >
+              {biometricFeedback.text}
+            </Text>
+          ) : null}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
