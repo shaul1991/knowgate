@@ -1,0 +1,39 @@
+{
+  "expo": {
+    "name": "KnowGate Approval",
+    "slug": "knowgate-approval",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.example.knowgateapproval",
+      "infoPlist": {
+        "NSFaceIDUsageDescription": "Authenticate with Face ID before approving credential access requests."
+      }
+    },
+    "android": {
+      "package": "com.example.knowgateapproval",
+      "permissions": [
+        "USE_BIOMETRIC",
+        "USE_FINGERPRINT",
+        "POST_NOTIFICATIONS"
+      ]
+    },
+    "plugins": [
+      "expo-secure-store",
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "Authenticate with Face ID before approving credential access requests."
+        }
+      ],
+      [
+        "expo-notifications",
+        {
+          "defaultChannel": "approval_requests"
+        }
+      ]
+    ]
+  }
+}
