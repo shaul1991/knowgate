@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html as html_lib
 import json
 import logging
 import re
@@ -152,7 +153,12 @@ def _make_client(app: FastAPI) -> TestClient:
 def _extract_csrf(html_body: str) -> str:
     match = re.search(r'name="csrf_token"\s+value="([^"]+)"', html_body)
     assert match is not None, f"csrf_token input not found in:\n{html_body}"
-    return match.group(1)
+    return html_lib.unescape(match.group(1))
+
+
+def _extract_hidden_state(html_body: str) -> str | None:
+    match = re.search(r'name="state"\s+value="([^"]*)"', html_body)
+    return html_lib.unescape(match.group(1)) if match is not None else None
 
 
 def _basic_header(client_id: str, client_secret: str) -> dict[str, str]:
@@ -197,8 +203,11 @@ def _complete_pkce_flow(
     get_resp = client.get("/oauth/authorize", params=params, follow_redirects=False)
     assert get_resp.status_code == 200, get_resp.text
     csrf_token = _extract_csrf(get_resp.text)
+    hidden_state = _extract_hidden_state(get_resp.text)
 
     form_data: dict[str, str] = {"csrf_token": csrf_token, "action": "approve"}
+    if hidden_state is not None:
+        form_data["state"] = hidden_state
     if approval_token is not None:
         form_data["approval_token"] = approval_token
 
@@ -704,7 +713,7 @@ def test_consent_csrf_deny_and_csp_headers() -> None:
     csrf3 = _extract_csrf(get_resp3.text)
     deny = client.post(
         "/oauth/authorize",
-        data={"csrf_token": csrf3, "action": "deny"},
+        data={"csrf_token": csrf3, "state": _extract_hidden_state(get_resp3.text) or "", "action": "deny"},
         follow_redirects=False,
     )
     assert deny.status_code == 302
@@ -978,4 +987,148 @@ def test_cross_client_grant_isolation_and_plus_in_basic_secret() -> None:
     )
     assert stolen_refresh.status_code == 400
     assert stolen_refresh.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("state_len", [1024, 2048])
+def test_long_oauth_state_succeeds_and_keeps_consent_cookie_under_4096_bytes(state_len: int) -> None:
+    app = create_app(_oauth_settings())
+    client = _make_client(app)
+    verifier = "s" * 48
+    challenge = pkce_s256_challenge(verifier)
+    # Mix URL-safe & base64-like characters similar to encrypted OAuth state tokens.
+    pattern = "AbCd0123+/_=-"
+    long_state = (pattern * ((state_len // len(pattern)) + 1))[:state_len]
+    assert len(long_state) == state_len
+
+    get_resp = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": _CLIENT_ID,
+            "redirect_uri": _REDIRECT_URI,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": long_state,
+            "scope": "mcp:read",
+        },
+        follow_redirects=False,
+    )
+    assert get_resp.status_code == 200, get_resp.text
+    csrf_cookie_val = client.cookies.get(app.state.mcp_oauth_service.csrf_cookie_name)
+    assert csrf_cookie_val is not None
+    # Signed consent cookie binds state by SHA-256 hash so it stays safely under the 4096-byte browser cap.
+    assert len(csrf_cookie_val) < 2048
+
+    csrf_token = _extract_csrf(get_resp.text)
+    hidden_state = _extract_hidden_state(get_resp.text)
+    assert hidden_state == long_state
+
+    # Tampering with the hidden state field must fail closed with 400.
+    tampered = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": csrf_token,
+            "state": long_state[:-1] + ("X" if long_state[-1] != "X" else "Y"),
+            "action": "approve",
+            "approval_token": _STATIC_TOKEN,
+        },
+        follow_redirects=False,
+    )
+    assert tampered.status_code == 400
+
+    # Fresh GET + untampered POST succeeds and preserves the exact long state in the redirect.
+    get_resp2 = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": _CLIENT_ID,
+            "redirect_uri": _REDIRECT_URI,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": long_state,
+            "scope": "mcp:read",
+        },
+        follow_redirects=False,
+    )
+    assert get_resp2.status_code == 200
+    post_resp = client.post(
+        "/oauth/authorize",
+        data={
+            "csrf_token": _extract_csrf(get_resp2.text),
+            "state": _extract_hidden_state(get_resp2.text) or "",
+            "action": "approve",
+            "approval_token": _STATIC_TOKEN,
+        },
+        follow_redirects=False,
+    )
+    assert post_resp.status_code == 302, post_resp.text
+    qs = parse_qs(urlsplit(post_resp.headers["location"]).query)
+    assert qs["state"] == [long_state]
+    assert qs["code"][0]
+
+
+def test_oauth_state_over_2048_chars_is_rejected() -> None:
+    app = create_app(_oauth_settings())
+    client = _make_client(app)
+    challenge = pkce_s256_challenge("t" * 48)
+    oversized_state = "x" * 2049
+
+    resp = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": _CLIENT_ID,
+            "redirect_uri": _REDIRECT_URI,
+            "response_type": "code",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": oversized_state,
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 302
+    qs = parse_qs(urlsplit(resp.headers["location"]).query)
+    assert qs["error"] == ["invalid_request"]
+    assert "state" not in qs
+
+
+def test_oidc_login_link_preserved_for_long_oauth_state() -> None:
+    app = create_app(
+        _oauth_settings(
+            knowgate_auth_pepper=_PEPPER,
+            knowgate_auth_oidc_enabled=True,
+            knowgate_auth_oidc_provider_name="Corp SSO",
+            knowgate_auth_oidc_issuer="https://idp.example.com",
+            knowgate_auth_oidc_client_id="oidc-client",
+            knowgate_auth_oidc_client_secret="oidc-secret",
+            knowgate_auth_oidc_authorize_url="https://idp.example.com/authorize",
+            knowgate_auth_oidc_token_url="https://idp.example.com/token",
+            knowgate_auth_oidc_jwks_url="https://idp.example.com/jwks",
+            knowgate_public_base_url=_ISSUER,
+        )
+    )
+    client = _make_client(app)
+    long_state = "s" * 1024
+    resp = client.get(
+        "/oauth/authorize",
+        params={
+            "client_id": _CLIENT_ID,
+            "redirect_uri": _REDIRECT_URI,
+            "response_type": "code",
+            "code_challenge": pkce_s256_challenge("o" * 48),
+            "code_challenge_method": "S256",
+            "state": long_state,
+        },
+    )
+    assert resp.status_code == 200
+    assert "/auth/oidc/login?purpose=session&amp;next=" in resp.text
+    # Ensure OidcSsoService can round-trip the flow cookie carrying this long next path.
+    oidc_svc = app.state.oidc_service
+    _, flow_cookie = oidc_svc.build_authorize_redirect(
+        purpose="session",
+        next_path=f"/oauth/authorize?client_id={_CLIENT_ID}&state={long_state}",
+    )
+    assert len(flow_cookie) < 4096
+    decoded = oidc_svc._decode_flow_cookie(flow_cookie)
+    assert long_state in decoded["next"]
+
 

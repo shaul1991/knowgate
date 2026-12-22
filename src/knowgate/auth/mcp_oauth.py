@@ -52,6 +52,8 @@ MCP_OAUTH_CSRF_COOKIE_LOCAL = "knowgate-oauth-csrf"
 
 _CSRF_TTL_SECONDS = 600
 _MAX_PENDING_CODES = 1024
+_MAX_STATE_LENGTH = 2048
+_MAX_OIDC_NEXT_LEN = 2700
 _MIN_SERVER_SIGNING_SECRET_LEN = 32
 _MIN_SERVER_CLIENT_SECRET_LEN = 16
 _JWT_LEEWAY_SECONDS = 15
@@ -568,7 +570,7 @@ class McpOAuthService:
 
         clean_state: str | None = None
         if state is not None and state != "":
-            if len(state) > 512 or any(ch in state for ch in ("\r", "\n", "\x00")):
+            if len(state) > _MAX_STATE_LENGTH or any(ch in state for ch in ("\r", "\n", "\x00")):
                 raise McpOAuthError(
                     "invalid_request",
                     "Invalid state parameter",
@@ -655,7 +657,11 @@ class McpOAuthService:
         return hmac.new(self._csrf_key, body_b64.encode("ascii"), hashlib.sha256).hexdigest()
 
     def build_consent_csrf(self, auth_req: AuthorizeRequest) -> tuple[str, str]:
-        """Return (csrf_token, signed_cookie_value) bound to the exact authorize parameters."""
+        """Return (csrf_token, signed_cookie_value) bound to the exact authorize parameters.
+
+        Binds `state` by SHA-256 digest (`sth`) so the signed cookie stays well under the
+        4096-byte browser cookie limit even with a 2048-character OAuth `state` value.
+        """
         csrf_token = secrets.token_urlsafe(32)
         payload = {
             "c": csrf_token,
@@ -664,13 +670,19 @@ class McpOAuthService:
             "cc": auth_req.code_challenge,
             "res": auth_req.resource,
             "sc": list(auth_req.scopes),
-            "st": auth_req.state,
+            "sth": _sha256_hex(auth_req.state) if auth_req.state is not None else None,
             "x": int(self.now().timestamp()) + _CSRF_TTL_SECONDS,
         }
         body = _b64url(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8"))
         return csrf_token, f"{body}.{self._sign_csrf_body(body)}"
 
-    def verify_consent_csrf(self, cookie_raw: str | None, form_csrf: str | None) -> AuthorizeRequest:
+    def verify_consent_csrf(
+        self,
+        cookie_raw: str | None,
+        form_csrf: str | None,
+        *,
+        form_state: str | None = None,
+    ) -> AuthorizeRequest:
         """Verify HMAC-signed consent cookie and CSRF token, returning the bound AuthorizeRequest."""
         if not cookie_raw or "." not in cookie_raw or len(cookie_raw) > 4096:
             raise McpOAuthError("invalid_request", "Missing or invalid authorization session", status_code=400)
@@ -700,6 +712,28 @@ class McpOAuthService:
         ):
             raise McpOAuthError("invalid_request", "CSRF token mismatch", status_code=400)
 
+        verified_state: str | None
+        if "sth" in data:
+            expected_state_hash = data.get("sth")
+            if expected_state_hash is None:
+                if form_state is not None and form_state != "":
+                    raise McpOAuthError("invalid_request", "State parameter mismatch", status_code=400)
+                verified_state = None
+            else:
+                if (
+                    not isinstance(expected_state_hash, str)
+                    or not isinstance(form_state, str)
+                    or not form_state
+                    or not hmac.compare_digest(
+                        _sha256_hex(form_state).encode("ascii"),
+                        expected_state_hash.encode("ascii", errors="replace"),
+                    )
+                ):
+                    raise McpOAuthError("invalid_request", "State parameter mismatch", status_code=400)
+                verified_state = form_state
+        else:
+            verified_state = data.get("st") if isinstance(data.get("st"), str) else None
+
         return self.validate_authorize_params(
             client_id=data.get("cid") if isinstance(data.get("cid"), str) else None,
             redirect_uri=data.get("ru") if isinstance(data.get("ru"), str) else None,
@@ -707,7 +741,7 @@ class McpOAuthService:
             code_challenge=data.get("cc") if isinstance(data.get("cc"), str) else None,
             code_challenge_method="S256",
             scope=" ".join(data.get("sc") or []) if isinstance(data.get("sc"), list) else None,
-            state=data.get("st") if isinstance(data.get("st"), str) else None,
+            state=verified_state,
             resource=data.get("res") if isinstance(data.get("res"), str) else None,
         )
 
@@ -1204,6 +1238,11 @@ def _render_consent_html(
     esc_redirect = html.escape(auth_req.redirect_uri)
     esc_resource = html.escape(auth_req.resource)
     esc_csrf = html.escape(csrf_token, quote=True)
+    state_input = (
+        f'\n    <input type="hidden" name="state" value="{html.escape(auth_req.state, quote=True)}">'
+        if auth_req.state is not None
+        else ""
+    )
     scope_items = "".join(f"<li>{html.escape(s)}</li>" for s in auth_req.scopes)
     error_block = f'<div class="error-banner" role="alert">{html.escape(error_message)}</div>' if error_message else ""
 
@@ -1260,7 +1299,7 @@ def _render_consent_html(
     <dt>Scopes</dt><dd><ul class="scope-list">{scope_items}</ul></dd>
   </dl>
   <form method="post" action="/oauth/authorize">
-    <input type="hidden" name="csrf_token" value="{esc_csrf}">
+    <input type="hidden" name="csrf_token" value="{esc_csrf}">{state_input}
     {auth_section}
     <div class="actions-row">
       {approve_btn}
@@ -1343,7 +1382,7 @@ def register_mcp_oauth_routes(app: FastAPI, oauth_service: McpOAuthService) -> N
             return None
         query = request.url.query
         next_path = f"/oauth/authorize?{query}" if query else "/oauth/authorize"
-        if len(next_path) > 1024:
+        if len(next_path) > _MAX_OIDC_NEXT_LEN:
             return None
         return f"/auth/oidc/login?{urlencode({'purpose': 'session', 'next': next_path})}"
 
@@ -1423,9 +1462,11 @@ def register_mcp_oauth_routes(app: FastAPI, oauth_service: McpOAuthService) -> N
 
         form = await request.form()
         raw_csrf = form.get("csrf_token")
+        raw_state = form.get("state")
         raw_action = form.get("action")
         raw_token = form.get("approval_token")
         form_csrf = raw_csrf if isinstance(raw_csrf, str) else None
+        form_state = raw_state if isinstance(raw_state, str) else None
         action = raw_action.strip().lower() if isinstance(raw_action, str) else ""
         approval_token = raw_token if isinstance(raw_token, str) else None
 
@@ -1433,6 +1474,7 @@ def register_mcp_oauth_routes(app: FastAPI, oauth_service: McpOAuthService) -> N
             auth_req = oauth_service.verify_consent_csrf(
                 request.cookies.get(oauth_service.csrf_cookie_name),
                 form_csrf,
+                form_state=form_state,
             )
         except McpOAuthError as exc:
             return _clear_csrf(
@@ -1483,7 +1525,7 @@ def register_mcp_oauth_routes(app: FastAPI, oauth_service: McpOAuthService) -> N
                 if auth_req.state is not None:
                     retry_params["state"] = auth_req.state
                 next_retry = f"/oauth/authorize?{urlencode(retry_params)}"
-                if len(next_retry) <= 1024:
+                if len(next_retry) <= _MAX_OIDC_NEXT_LEN:
                     retry_oidc_url = f"/auth/oidc/login?{urlencode({'purpose': 'session', 'next': next_retry})}"
             page_html = _render_consent_html(
                 auth_req=auth_req,

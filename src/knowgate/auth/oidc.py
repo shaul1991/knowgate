@@ -254,7 +254,7 @@ class OidcSsoService:
         return f"{body}.{self._sign_flow(body)}"
 
     def _decode_flow_cookie(self, raw: str | None) -> dict[str, Any]:
-        if not raw or "." not in raw or len(raw) > 2048:
+        if not raw or "." not in raw or len(raw) > 4096:
             raise OidcAuthError("Missing or invalid SSO login state", status_code=400)
         body, _, sig = raw.partition(".")
         if not body or not sig:
