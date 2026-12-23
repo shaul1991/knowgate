@@ -183,7 +183,6 @@ def notify(record, push, notifiers, devices, url):
             result = notifier.send_approval_request(
                 record, action_url="", devices=devices
             )
-            accepted |= result.sent
             results.append(result)
         except Exception:  # noqa: BLE001 - isolate each external delivery failure
             results.append(NotificationResult(notifier.channel, False, "unavailable"))

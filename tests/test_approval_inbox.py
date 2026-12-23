@@ -1,11 +1,13 @@
 import hashlib
 import json
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import cbor2
+import httpx
 import pytest
 import requests
 from cryptography.fernet import Fernet
@@ -14,10 +16,11 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from test_live_pg_hardening import ADMIN_URL, live  # noqa: F401
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.approvals import ApprovalRelayService, PostgresApprovalStore
+from knowgate.approvals import ApprovalRelayService, ExpoPushNotifier, PostgresApprovalStore
 from knowgate.approvals.browser_push import (
     BrowserPush,
     InboxStore,
@@ -99,7 +102,10 @@ def test_delivery(monkeypatch, codes, expected):
         expires_at=datetime.now(UTC) + timedelta(seconds=60),
     )
     mail = Mock(channel="resend_email")
-    notify(record, push, [mail], [], ORIGIN + "/inbox/")
+    expo = Mock(channel="expo_push")
+    expo.send_approval_request.return_value = NotificationResult("expo_push", True)
+    notify(record, push, [mail, expo], [], ORIGIN + "/inbox/")
+    expo.send_approval_request.assert_called_once()
     assert len(sent) == len(codes)
     assert mail.send_inbox.call_count == expected
     for req, kw in sent:
@@ -117,7 +123,8 @@ def test_fallback():
     expo = Mock(channel="expo_push")
     expo.send_approval_request.return_value = NotificationResult("expo_push", True)
     notify(None, None, [mail, expo], [], ORIGIN)
-    mail.send_inbox.assert_not_called()
+    mail.send_inbox.assert_called_once_with(ORIGIN)
+    mail.reset_mock()
     expo.send_approval_request.side_effect = RuntimeError()
     notify(None, None, [mail, expo], [], ORIGIN)
     mail.send_inbox.assert_called_once_with(ORIGIN)
@@ -268,10 +275,32 @@ def test_inbox(live):  # noqa: F811
             ) == [200, 409]
         expired, _ = relay.create_approval(tenant_id="one", user_id="u", req=req)
         expired_action = dict(allow, id=str(expired.id))
-        old_clock = relay._clock
-        relay._clock = lambda: expired.expires_at + timedelta(seconds=1)
-        assert call(expired_action, **signed(expired_action)).status_code == 410
-        relay._clock = old_clock
+        signed_action = signed(expired_action)
+        with _admin(live.supa_db) as lock, ThreadPoolExecutor(max_workers=1) as pool:
+            lock.execute(
+                "UPDATE approval_requests SET expires_at=clock_timestamp()+interval '2 seconds' WHERE id=%s",
+                (expired.id,),
+            )
+            with lock.transaction():
+                lock.execute("SELECT id FROM approval_requests WHERE id=%s FOR UPDATE", (expired.id,))
+                result = pool.submit(call, expired_action, **signed_action)
+                deadline = time.monotonic() + 5
+                while not lock.execute(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pg_backend_pid() "
+                    "= ANY(pg_blocking_pids(pid))) AS blocked"
+                ).fetchone()["blocked"]:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.02)
+                remaining = lock.execute(
+                    "SELECT expires_at-clock_timestamp() AS ttl FROM approval_requests WHERE id=%s",
+                    (expired.id,),
+                ).fetchone()["ttl"].total_seconds()
+                assert remaining > 0
+                time.sleep(remaining + 0.05)
+            assert result.result(timeout=5).status_code == 410
+        saved = store.get_for_owner(tenant_id="one", user_id="u", approval_id=expired.id)
+        assert saved.status == "expired" and saved.decided_at is None
+        assert saved.decision_scope is None and saved.grant_expires_at is None
         assert call(deny, **signed(deny)).status_code == 409
         sub = {"kind": "subscribe", "device": device()}
         assert call(sub, **signed(sub)).status_code == 200
@@ -284,3 +313,82 @@ def test_inbox(live):  # noqa: F811
         assert not db.devices()
         owner.email = "other@example.org"
         assert call({"kind": "list"}, view=view).status_code == 403
+
+        # Expo acceptance never replaces browser delivery. Rebind after rotation.
+        deliveries = []
+        tickets = [{"status": "ok"}]
+
+        def provider(request):
+            deliveries.append(json.loads(request.content))
+            return httpx.Response(200, json={"data": tickets})
+
+        mail = Mock(channel="resend_email")
+        relay.notifiers = [mail, ExpoPushNotifier(enabled=True, transport=httpx.MockTransport(provider))]
+        principal = {"tenant_id": "one", "user_id": "u"}
+
+        def register_phone(name):
+            return store.register_device(
+                **principal, platform="ios", expo_push_token=f"ExpoPushToken[{name}_synthetic_12345]",
+                device_name=name, enabled=True,
+            )
+
+        def request():
+            mail.reset_mock()
+            relay.create_approval(**principal, req=req)
+            mail.send_inbox.assert_called_once_with(ORIGIN + "/inbox/")
+
+        cfg.approval_mobile_sha256 = SecretStr(secrets.token_hex(32))
+        setup()
+        register_phone("old")
+        request()
+        assert len(deliveries) == 1
+        cfg.approval_mobile_sha256 = SecretStr(secrets.token_hex(32))
+        setup()
+        request()
+        assert len(deliveries) == 1
+        phone = register_phone("new")
+        register_phone("new")
+        tickets[:] = [{"status": "error", "details": {"error": "DeviceNotRegistered"}}]
+        request()
+        assert [m["to"] for m in deliveries[-1]] == [phone.expo_push_token]
+        assert not store.list_devices(**principal, enabled_only=True)
+        register_phone("new")
+        register_phone("second")
+        tickets.append({"status": "ok"})
+        request()
+        assert len(deliveries[-1]) == 2
+        remaining = store.list_devices(**principal, enabled_only=True)
+        assert [d.expo_push_token for d in remaining] == [deliveries[-1][1]["to"]]
+        cfg.approval_mobile_sha256 = SecretStr("")
+        setup()
+        request()
+        assert len(deliveries) == 3
+
+
+@pytest.mark.skipif(not ADMIN_URL, reason="Isolated PG16 required")
+def test_email_decision_uses_db_clock(live):  # noqa: F811
+    from test_live_pg_hardening import _admin, _apply_all_twice
+
+    from knowgate.approvals.store import ApprovalExpiredError
+
+    with _admin(live.supa_db) as c:
+        c.execute("SET search_path = public,extensions")
+        _apply_all_twice(c)
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db)) as repo:
+        store = PostgresApprovalStore(repo)
+        for ttl in (0, 60):
+            token_hash = secrets.token_hex(32)
+            record = store.create_request(
+                tenant_id="one", user_id="u", item_name="test", requester="test",
+                target="example.org", mode="browser", reason="", ttl_seconds=ttl,
+                action_token_hash=token_hash,
+            )
+            args = dict(approval_id=record.id, action_token_hash=token_hash, decision="approved_10m")
+            if ttl:
+                result = store.decide_by_action_token(**args, now=record.expires_at)
+                assert result.grant_expires_at == result.decided_at + timedelta(minutes=10)
+            else:
+                with pytest.raises(ApprovalExpiredError):
+                    store.decide_by_action_token(**args, now=record.created_at - timedelta(days=1))
+                saved = store.get_for_owner(tenant_id="one", user_id="u", approval_id=record.id)
+                assert saved.status == "expired" and saved.grant_expires_at is None

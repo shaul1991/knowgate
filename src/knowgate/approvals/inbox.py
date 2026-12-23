@@ -24,6 +24,7 @@ from webauthn.helpers.structs import (
 from knowgate.auth.web import BROWSER_SESSION_COOKIE
 
 from .browser_push import BrowserPush, InboxStore, digest, encode, subscription
+from .notifiers import ExpoPushNotifier
 from .store import (
     ApprovalConflictError,
     ApprovalExpiredError,
@@ -104,6 +105,15 @@ def configure_inbox(app, cfg, relay, auth, registry):
     ):
         raise RuntimeError("Invalid approval inbox configuration")
     db = InboxStore(relay.store, tenant, user, relay._pepper)
+    mobile_hash = cfg.approval_mobile_sha256.get_secret_value()
+    relay.store.mobile_binding = (
+        relay.hash_token("expo:" + mobile_hash)
+        if re.fullmatch("[0-9a-f]{64}", mobile_hash)
+        else ""
+    )
+    for notifier in relay.notifiers:
+        if isinstance(notifier, ExpoPushNotifier):
+            notifier.retire_device = relay.store.retire_device
     relay.inbox_url = origin + "/inbox/"
     relay.browser_push = BrowserPush(db, cfg)
     app.state.approval_inbox = True

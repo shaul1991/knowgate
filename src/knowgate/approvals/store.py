@@ -473,6 +473,7 @@ class PostgresApprovalStore:
 
     def __init__(self, repo: PostgresKnowledgeRepository) -> None:
         self._repo = repo
+        self.mobile_binding: str | None = None
 
     @contextmanager
     def _tenant_cursor(self, tenant_id: str) -> Iterator[Any]:
@@ -665,27 +666,41 @@ class PostgresApprovalStore:
         where_params: tuple[Any, ...],
         decision: ApprovalDecision,
         channel: str,
-        ts: datetime,
     ) -> ApprovalRecord | None:
-        scope = decision_to_scope(decision)
-        grant_expires_at = ts + timedelta(seconds=GRANT_10M_SECONDS) if decision == "approved_10m" else None
+        # A lock-only blocker need not create a new tuple. Even a volatile
+        # UPDATE predicate can therefore run before the wait and never rerun.
+        cur.execute(
+            f"SELECT {_REQUEST_COLUMNS} FROM public.approval_requests WHERE {where_sql} FOR UPDATE",
+            where_params,
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        existing = self._row_to_request(row)
+        if existing.status == "expired":
+            return existing
+        if existing.status != "pending":
+            raise ApprovalConflictError(existing)
+        cur.execute("SELECT clock_timestamp() AS decision_time")
+        ts = cur.fetchone()["decision_time"]
+        if ts >= existing.expires_at:
+            cur.execute(
+                f"UPDATE public.approval_requests SET status = 'expired' WHERE {where_sql}",
+                where_params,
+            )
+            return replace(existing, status="expired")
+        grant = ts + timedelta(seconds=GRANT_10M_SECONDS) if decision == "approved_10m" else None
         cur.execute(
             f"""
             UPDATE public.approval_requests
-            SET status = %s,
-                decided_at = %s,
-                decided_by_channel = %s,
-                decision_scope = %s,
-                grant_expires_at = %s
+            SET status = %s, decided_at = %s, decided_by_channel = %s,
+                decision_scope = %s, grant_expires_at = %s
             WHERE {where_sql}
-              AND status = 'pending'
-              AND expires_at > %s
             RETURNING {_REQUEST_COLUMNS}
             """,
-            (decision, ts, channel, scope, grant_expires_at, *where_params, ts),
+            (decision, ts, channel, decision_to_scope(decision), grant, *where_params),
         )
-        row = cur.fetchone()
-        return self._row_to_request(row) if row else None
+        return self._row_to_request(cur.fetchone())
 
     def decide_by_owner(
         self,
@@ -697,10 +712,6 @@ class PostgresApprovalStore:
         channel: str,
         now: datetime | None = None,
     ) -> ApprovalRecord:
-        ts = _utc_now(now)
-        expired_record: ApprovalRecord | None = None
-        conflict_record: ApprovalRecord | None = None
-        not_found = False
         with self._tenant_cursor(tenant_id) as cur:
             updated = self._decide_atomic(
                 cur,
@@ -708,41 +719,13 @@ class PostgresApprovalStore:
                 where_params=(approval_id, tenant_id, user_id),
                 decision=decision,
                 channel=channel,
-                ts=ts,
             )
-            if updated is not None:
-                return updated
-            cur.execute(
-                f"""
-                SELECT {_REQUEST_COLUMNS}
-                FROM public.approval_requests
-                WHERE id = %s AND tenant_id = %s AND user_id = %s
-                """,
-                (approval_id, tenant_id, user_id),
-            )
-            row = cur.fetchone()
-            if not row:
-                not_found = True
-            else:
-                existing = self._row_to_request(row)
-                if existing.status == "expired" or (existing.status == "pending" and ts >= existing.expires_at):
-                    if existing.status == "pending":
-                        cur.execute(
-                            "UPDATE public.approval_requests SET status = 'expired' "
-                            "WHERE id = %s AND tenant_id = %s AND user_id = %s AND status = 'pending'",
-                            (approval_id, tenant_id, user_id),
-                        )
-                        existing = replace(existing, status="expired")
-                    expired_record = existing
-                else:
-                    conflict_record = existing
-        # Transaction has committed cleanly above before raising.
-        if not_found:
+        # Commit a newly expired row before reporting HTTP 410.
+        if updated is None:
             raise ApprovalNotFoundError("Approval request not found")
-        if expired_record is not None:
-            raise ApprovalExpiredError(expired_record)
-        assert conflict_record is not None
-        raise ApprovalConflictError(conflict_record)
+        if updated.status == "expired":
+            raise ApprovalExpiredError(updated)
+        return updated
 
     def decide_by_action_token(
         self,
@@ -755,10 +738,6 @@ class PostgresApprovalStore:
     ) -> ApprovalRecord:
         if not action_token_hash:
             raise ApprovalInvalidTokenError("Invalid approval action token")
-        ts = _utc_now(now)
-        invalid_token = False
-        expired_record: ApprovalRecord | None = None
-        conflict_record: ApprovalRecord | None = None
         with self._token_cursor(action_token_hash) as cur:
             updated = self._decide_atomic(
                 cur,
@@ -766,45 +745,13 @@ class PostgresApprovalStore:
                 where_params=(approval_id, action_token_hash),
                 decision=decision,
                 channel=channel,
-                ts=ts,
             )
-            if updated is not None:
-                return updated
-            cur.execute(
-                f"""
-                SELECT {_REQUEST_COLUMNS}
-                FROM public.approval_requests
-                WHERE id = %s AND action_token_hash = %s
-                """,
-                (approval_id, action_token_hash),
-            )
-            row = cur.fetchone()
-            if not row:
-                invalid_token = True
-            else:
-                existing = self._row_to_request(row)
-                if not existing.action_token_hash or not hmac.compare_digest(
-                    existing.action_token_hash, action_token_hash
-                ):
-                    invalid_token = True
-                elif existing.status == "expired" or (existing.status == "pending" and ts >= existing.expires_at):
-                    if existing.status == "pending":
-                        cur.execute(
-                            "UPDATE public.approval_requests SET status = 'expired' "
-                            "WHERE id = %s AND action_token_hash = %s AND status = 'pending'",
-                            (approval_id, action_token_hash),
-                        )
-                        existing = replace(existing, status="expired")
-                    expired_record = existing
-                else:
-                    conflict_record = existing
-        # Transaction has committed cleanly above before raising.
-        if invalid_token:
+        # Commit a newly expired row before reporting HTTP 410.
+        if updated is None:
             raise ApprovalInvalidTokenError("Invalid approval action token")
-        if expired_record is not None:
-            raise ApprovalExpiredError(expired_record)
-        assert conflict_record is not None
-        raise ApprovalConflictError(conflict_record)
+        if updated.status == "expired":
+            raise ApprovalExpiredError(updated)
+        return updated
 
     def mark_expired_if_due(
         self,
@@ -902,11 +849,12 @@ class PostgresApprovalStore:
                 f"""
                 INSERT INTO public.approval_devices (
                     id, tenant_id, user_id, platform, expo_push_token,
-                    device_name, enabled, created_at, updated_at
+                    device_name, enabled, created_at, updated_at, mobile_binding
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (tenant_id, user_id, expo_push_token) DO UPDATE SET
                     platform = EXCLUDED.platform,
+                    mobile_binding = EXCLUDED.mobile_binding,
                     device_name = EXCLUDED.device_name,
                     enabled = EXCLUDED.enabled,
                     updated_at = EXCLUDED.updated_at
@@ -922,6 +870,7 @@ class PostgresApprovalStore:
                     enabled,
                     ts,
                     ts,
+                    self.mobile_binding,
                 ),
             )
             return self._row_to_device(cur.fetchone())
@@ -933,6 +882,8 @@ class PostgresApprovalStore:
         user_id: str,
         enabled_only: bool = False,
     ) -> list[ApprovalDeviceRecord]:
+        if enabled_only and self.mobile_binding == "":
+            return []
         with self._tenant_cursor(tenant_id) as cur:
             if enabled_only:
                 cur.execute(
@@ -940,9 +891,10 @@ class PostgresApprovalStore:
                     SELECT {_DEVICE_COLUMNS}
                     FROM public.approval_devices
                     WHERE tenant_id = %s AND user_id = %s AND enabled = true
+                      AND mobile_binding IS NOT DISTINCT FROM %s
                     ORDER BY updated_at DESC
                     """,
-                    (tenant_id, user_id),
+                    (tenant_id, user_id, self.mobile_binding),
                 )
             else:
                 cur.execute(
@@ -972,3 +924,12 @@ class PostgresApprovalStore:
                 (device_id, tenant_id, user_id),
             )
             return (cur.rowcount or 0) > 0
+
+    def retire_device(self, device: ApprovalDeviceRecord) -> None:
+        # A delayed ticket must not delete a more recent re-registration.
+        with self._tenant_cursor(device.tenant_id) as cur:
+            cur.execute(
+                "DELETE FROM public.approval_devices WHERE id = %s AND tenant_id = %s "
+                "AND user_id = %s AND updated_at = %s AND mobile_binding = %s",
+                (device.id, device.tenant_id, device.user_id, device.updated_at, self.mobile_binding),
+            )

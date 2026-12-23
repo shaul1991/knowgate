@@ -456,7 +456,7 @@ export function SettingsScreen({
                 생체인증 승인 잠금
               </Text>
               <Text style={[styles.helper, { color: palette.muted }]}>
-                1회 허용 · 10분 허용 전 Face ID / Touch ID / 기기 암호 인증을 요구합니다. 거부는 즉시 실행됩니다.
+                허용 전 Face ID / Touch ID / 기기 암호 인증을 요구합니다. 거부는 즉시 실행됩니다.
               </Text>
               <Text style={[styles.helper, { color: palette.muted, marginTop: 4 }]}>
                 {biometricStatusText}

@@ -24,7 +24,7 @@ from knowgate.approvals.models import (
     ApprovalNoticeRequest,
     ApprovalRecord,
 )
-from knowgate.approvals.service import ApprovalRelayService
+from knowgate.approvals.service import ApprovalRelayService, DecisionForbidden
 from knowgate.approvals.store import (
     ApprovalConflictError,
     ApprovalExpiredError,
@@ -378,7 +378,10 @@ def register_approval_routes(
         )
         now = service.now()
         return {
-            "items": [r.to_public_dict(now=now) for r in records],
+            "items": [
+                {**r.to_public_dict(now=now), "allow_10m": not bool(service.inbox_url)}
+                for r in records
+            ],
             "count": len(records),
         }
 
@@ -524,6 +527,8 @@ def register_approval_routes(
                     decision=req_model.decision,
                     channel=req_model.channel or "api",
                 )
+            except DecisionForbidden as exc:
+                raise HTTPException(403, str(exc)) from exc
             except ApprovalNotFoundError:
                 return _apply_security_headers(
                     JSONResponse(status_code=404, content={"detail": "Approval request not found"})

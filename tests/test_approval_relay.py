@@ -788,3 +788,19 @@ def test_wait_for_decision_uses_read_only_poll_while_pending() -> None:
     )
     assert result.status == "pending"
     assert store.mark_expired_calls == 0
+
+
+def test_inbox_rejects_legacy_decisions_and_requester_without_consuming_request() -> None:
+    client, service, _ = _make_app()
+    service.inbox_url = "https://example.org/inbox/"
+    created = client.post("/approvals", headers=OWNER_HEADERS, json={
+        "item_name": "demo", "requester": "test", "target": "example.org", "mode": "browser",
+    }).json()
+    url = f"/approvals/{created['id']}/decide"
+    items = client.get("/approvals", headers=MOBILE_HEADERS).json()["items"]
+    assert items[0]["allow_10m"] is False
+    assert client.post(url, data={"token": "old", "decision": "approved_10m"}).status_code == 403
+    assert client.post(url, headers=OWNER_HEADERS, json={"decision": "approved_once"}).status_code == 403
+    assert client.post(url, headers=MOBILE_HEADERS, json={"decision": "approved_10m"}).status_code == 403
+    result = client.post(url, headers=MOBILE_HEADERS, json={"decision": "approved_once"})
+    assert result.status_code == 200 and result.json()["grant_expires_at"] is None

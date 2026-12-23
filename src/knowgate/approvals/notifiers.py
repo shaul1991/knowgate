@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import logging
+from collections.abc import Callable
 from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
@@ -240,8 +241,9 @@ class ExpoPushNotifier:
         self._enabled = enabled
         self._timeout = timeout
         self._transport = transport
+        self.retire_device: Callable[[ApprovalDeviceRecord], None] | None = None
 
-    def _send_messages(self, messages: list[dict[str, Any]]) -> NotificationResult:
+    def _send_messages(self, messages: list[dict[str, Any]], devices: list[ApprovalDeviceRecord]) -> NotificationResult:
         if not self._enabled:
             return NotificationResult(channel=self.channel, sent=False, detail="disabled")
         if not messages:
@@ -264,6 +266,13 @@ class ExpoPushNotifier:
             except ValueError:
                 return NotificationResult(channel=self.channel, sent=False, detail="invalid_response")
             tickets = body.get("data") if isinstance(body, dict) else None
+            if self.retire_device and isinstance(tickets, list) and len(tickets) == len(devices):
+                for ticket, device in zip(tickets, devices, strict=True):
+                    if not isinstance(ticket, dict) or ticket.get("status") != "error":
+                        continue
+                    details = ticket.get("details")
+                    if isinstance(details, dict) and details.get("error") == "DeviceNotRegistered":
+                        self.retire_device(device)
             if not isinstance(tickets, list) or not any(
                 isinstance(ticket, dict) and ticket.get("status") == "ok" for ticket in tickets
             ):
@@ -300,7 +309,7 @@ class ExpoPushNotifier:
             }
             for d in active
         ]
-        return self._send_messages(messages)
+        return self._send_messages(messages, active)
 
     def send_auto_use_notice(
         self,
@@ -325,4 +334,4 @@ class ExpoPushNotifier:
             }
             for d in active
         ]
-        return self._send_messages(messages)
+        return self._send_messages(messages, active)
