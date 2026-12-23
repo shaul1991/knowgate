@@ -169,7 +169,20 @@ def register(app, relay, login, cfg, db, origin, rp):
         cookie = cookies.get(SESSION)
         require(login.authenticated(cookie))
         scope = digest([cookie, login.scope])
-        require(pin or kind in ("status", "enroll"))
+        if "proof" in body:
+            challenge = body["challenge"]
+            require(isinstance(challenge, str))
+            expected = db.get("challenge", digest(challenge), consume=True)
+            require(expected and kind not in ("status", "list"))
+        key = None
+        if not pin:
+            require(cfg.approval_enrollment and kind in ("status", "enroll", "recheck"))
+            mode, key = db.registration()
+            if kind == "status":
+                return {"enroll": True, "registration": mode}
+            require(kind == mode)
+        else:
+            require(kind not in ("enroll", "recheck"))
         if kind == "list":
             require(db.get("view", digest([scope, body.get("view")])) is True)
             records = relay.list_approvals(
@@ -180,22 +193,31 @@ def register(app, relay, login, cfg, db, origin, rp):
                 "now": int(relay.now().timestamp()),
             }
         if kind == "status":
-            return {"enroll": not pin, "vapid": relay.browser_push.public}
+            return {"enroll": False, "vapid": relay.browser_push.public}
         require(
-            kind in ("enroll", "open", "approved_once", "denied", "subscribe", "remove")
+            kind
+            in (
+                "enroll",
+                "recheck",
+                "open",
+                "approved_once",
+                "denied",
+                "subscribe",
+                "remove",
+            )
         )
-        require((kind == "enroll") == bool(not pin and cfg.approval_enrollment))
-        key = db.get("credential", pin) if pin else None
         if pin:
+            key = db.get("credential", pin)
             require(key and digest(key) == pin)
         if kind in ("approved_once", "denied"):
             request_id = UUID(action["id"])
         if kind in ("subscribe", "remove"):
             device = subscription(action["device"])
             device_id = digest(device["endpoint"])
-        binding = digest([scope, action])
+        binding = digest([scope, action, digest(key) if key else None])
         if "proof" not in body:
             if kind == "enroll":
+                require(db.reserve_registration())
                 options = webauthn.generate_registration_options(
                     rp_id=rp,
                     rp_name="KnowGate",
@@ -216,8 +238,7 @@ def register(app, relay, login, cfg, db, origin, rp):
             db.put("challenge", digest(encode(options.challenge)), binding, 90)
             return json.loads(webauthn.options_to_json(options))
 
-        challenge = body["challenge"]
-        require(db.get("challenge", digest(challenge), consume=True) == binding)
+        require(expected == binding)
         args = {
             "credential": body["proof"],
             "expected_challenge": base64url_to_bytes(challenge),
@@ -231,15 +252,18 @@ def register(app, relay, login, cfg, db, origin, rp):
                 "id": encode(result.credential_id),
                 "key": encode(result.credential_public_key),
             }
-            fingerprint = digest(public)
-            db.put("credential", fingerprint, public, 315360000)
-            return {"fingerprint": fingerprint}
+            require(db.register_first(public))
+            return {"fingerprint": digest(public)}
         require(body["proof"]["rawId"] == key["id"])
         webauthn.verify_authentication_response(
             **args,
             credential_public_key=base64url_to_bytes(key["key"]),
             credential_current_sign_count=0,
         )
+        if kind == "recheck":
+            # No view, grant, notification subscription or pin change.
+            require(db.registration() == ("recheck", key))
+            return {"fingerprint": digest(key)}
         if kind == "open":
             view = secrets.token_urlsafe()
             db.put("view", digest([scope, view]), True, 300)

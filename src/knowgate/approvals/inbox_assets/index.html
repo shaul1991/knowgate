@@ -39,6 +39,14 @@
         <button class="primary" id="confirm">코드 확인</button>
       </div>
     </section>
+    <article id="comparison" hidden aria-live="polite">
+      <h2>등록 지문</h2>
+      <p id="fingerprint"></p>
+      <p>
+        운영자가 별도로 확인한 지문과 64자 전체를 대조하세요. 다르다면 진행을
+        멈추고 기존 패스키를 유지하세요.
+      </p>
+    </article>
     <button class="primary" id="unlock" hidden>패스키로 열기</button>
     <button id="retry" hidden>다시 시도</button>
     <section aria-label="대기 요청" id="items"></section>
