@@ -73,10 +73,10 @@ async function run(fn) {
   } catch (err) {
     if (err === 429) {
       message(
-        "코드 요청 횟수를 초과했습니다. 1분 뒤 다시 시도하세요. 한 시간에 5회까지 받을 수 있습니다.",
+        "요청이 많습니다. 받은 코드는 지금 입력할 수 있습니다. 재발송은 1분 뒤 시도하세요.",
       );
       return;
-    } else if (err === 403 && !el("verification").hidden) {
+    } else if (err === 403 && !el("login").hidden) {
       message(
         "코드를 확인하세요. 5분이 지났거나 5회 틀렸다면 새 코드를 받으세요.",
       );
@@ -181,7 +181,7 @@ async function setup() {
   el("disable").hidden = true;
   el("retry").hidden = true;
   el("login").hidden = true;
-  el("verification").hidden = true;
+  el("code").value = "";
   el("logout").hidden = true;
   el("notifications").hidden = true;
   let data;
@@ -258,11 +258,9 @@ el("send").addEventListener("click", () =>
   run(async () => {
     if (!el("email").reportValidity()) return;
     await api({ kind: "request_code", email: el("email").value.trim() });
-    message("등록된 주소라면 코드를 보냈습니다. 5분 안에 입력하세요.");
+    message("등록된 주소로만 발송합니다. 받은 코드는 5분간 유효합니다. 발송은 1분에 한 번, 시간당 5회까지 가능합니다.");
     el("send").textContent = "코드 다시 받기";
     el("send").classList.remove("primary");
-    el("verification").hidden = false;
-    el("code").value = "";
     el("code").focus();
   }),
 );
@@ -330,7 +328,10 @@ document.addEventListener("visibilitychange", () => {
 navigator.serviceWorker?.addEventListener("message", (event) => {
   if (event.data === "refresh" && !busy) void (view ? refresh() : run(setup));
 });
-window.addEventListener("pagehide", lock);
+window.addEventListener("pagehide", () => {
+  el("code").value = "";
+  lock();
+});
 window.addEventListener("pageshow", (event) => {
   if (event.persisted) void run(setup);
 });

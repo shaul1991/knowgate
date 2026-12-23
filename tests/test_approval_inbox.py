@@ -36,7 +36,7 @@ from knowgate.approvals.browser_push import (
     subscription,
 )
 from knowgate.approvals.inbox import configure_inbox
-from knowgate.approvals.inbox_login import PENDING, SESSION
+from knowgate.approvals.inbox_login import PENDING, SESSION, InboxLogin
 from knowgate.approvals.models import ApprovalCreateRequest, NotificationResult
 from knowgate.approvals.notifiers import ResendEmailNotifier
 from knowgate.auth.web import BROWSER_SESSION_COOKIE
@@ -286,7 +286,7 @@ def test_inbox(live):  # noqa: F811
             assert messages[-1]["to"] == [owner.email]
             code = re.search(r"[0-9]{8}", messages[-1]["text"])[0]
             assert code not in reply.text and owner.email not in reply.text
-            assert call(send).status_code == 429
+            assert call(send).status_code == 202
             nonce = client.cookies[PENDING]
             verify = {"kind": "verify_code", "code": code}
             other = setup()
@@ -547,8 +547,10 @@ def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
     email = "only@example.org"
     codes = []
     provider_status = 200
+    events = []
 
     def provider(request):
+        events.append("provider")
         data = json.loads(request.content)
         assert data["to"] == [email]
         codes.append(re.search(r"[0-9]{8}", data["text"])[0])
@@ -589,8 +591,21 @@ def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
             token_pepper=secrets.token_urlsafe(),
         )
         app = create_app(cfg, approval_relay=relay)
+
+        async def observe(scope, receive, send):
+            async def capture(message):
+                await send(message)
+                if message["type"] == "http.response.body" and not message.get(
+                    "more_body"
+                ):
+                    events.append("body")
+
+            await app(scope, receive, capture)
+
         client = TestClient(
-            app, base_url=ORIGIN, headers={"Origin": ORIGIN, "X-KnowGate-Browser": "1"}
+            observe,
+            base_url=ORIGIN,
+            headers={"Origin": ORIGIN, "X-KnowGate-Browser": "1"},
         )
         db = relay.browser_push.db
 
@@ -605,14 +620,31 @@ def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
                 )
                 state = json.loads(db.cipher.decrypt(cur.fetchone()["payload"]))
                 state["sent"] = [t - seconds for t in state["sent"]]
-                if "pending" in state:
-                    state["pending"]["expires"] -= seconds
+                for entry in state["codes"].values():
+                    entry["expires"] -= seconds
                 cur.execute(
                     "UPDATE approval_inbox SET payload=%s WHERE digest LIKE 'login:%%'",
                     (db.cipher.encrypt(json.dumps(state).encode()).decode(),),
                 )
 
-        assert call("request_code", email=email).status_code == 202
+        def request(address):
+            events.clear()
+            return call("request_code", email=address)
+
+        def shape(response):
+            return (
+                response.status_code,
+                response.content,
+                hashlib.sha256(response.headers["set-cookie"].encode()).digest(),
+            )
+
+        unknown = request("other@example.org")
+        assert events == ["body"] and not codes
+        accepted = request(email)
+        assert events == ["body", "provider"]
+        assert accepted.status_code == 202 and shape(accepted) == shape(unknown)
+        assert shape(request(email)) == shape(unknown)
+        assert events == ["body"] and len(codes) == 1
         wrong = "00000000" if codes[-1] != "00000000" else "11111111"
         for _ in range(5):
             assert call("verify_code", code=wrong).status_code == 403
@@ -622,15 +654,23 @@ def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
         age(301)
         assert call("verify_code", code=codes[-1]).status_code == 403
         provider_status = 500
-        assert call("request_code", email=email).status_code == 503
+        assert shape(request(email)) == shape(unknown)
+        assert events == ["body", "provider"]
         assert call("verify_code", code=codes[-1]).status_code == 403
         provider_status = 200
         for _ in range(2):
             age(61)
             assert call("request_code", email=email).status_code == 202
         age(61)
-        assert call("request_code", email=email).status_code == 429
+        assert call("request_code", email=email).status_code == 202
         assert len(codes) == 5
+        assert shape(request("other@example.org")) == shape(unknown)
+        assert shape(request(email)) == shape(unknown)
+        for address in ("other@example.org", email):
+            limited = request(address)
+            assert limited.status_code == 429 and "set-cookie" not in limited.headers
+        assert len(codes) == 5
+        assert client.get("/inbox/").status_code == 200
         assert call("verify_code", code=codes[-1]).status_code == 200
         assert call("status").status_code == 200
         client.headers["Origin"] = "https://other.example.org"
@@ -677,3 +717,27 @@ def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
         cfg.approval_owner_email = "different@example.org"
         with pytest.raises(RuntimeError, match="Invalid approval inbox"):
             create_app(cfg, approval_relay=relay)
+
+
+def test_retry_binding_rejects_forgery_and_scope_changes():
+    db = SimpleNamespace(owner=("tenant", "owner"))
+    relay = ApprovalRelayService(
+        store=Mock(),
+        notifiers=[],
+        public_base_url=ORIGIN,
+        token_pepper=secrets.token_urlsafe(),
+    )
+
+    def login(origin=ORIGIN, email="owner@example.org", pin=""):
+        return InboxLogin(db, Mock(), relay, origin, email, pin)
+
+    nonce = login()._browser(None)
+    assert login()._browser(nonce) == nonce
+    forged = ("A" if nonce[0] != "A" else "B") + nonce[1:]
+    assert login()._browser(forged) != forged
+    for different in (
+        login(origin="https://other.example.org"),
+        login(email="other@example.org"),
+        login(pin="a" * 64),
+    ):
+        assert different._browser(nonce) != nonce

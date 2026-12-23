@@ -161,11 +161,11 @@ def register(app, relay, login, cfg, db, origin, rp):
         path = Path(__file__).with_name("inbox_assets") / (asset or "index.html")
         return Response(path.read_bytes(), media_type=ASSETS[asset], headers=HEADERS)
 
-    def execute(cookies, body):
+    def execute(cookies, body, ip):
         action = body["action"]
         kind = action["kind"]
         if kind in ("request_code", "verify_code", "logout"):
-            return login.handle(action, cookies, HEADERS)
+            return login.handle(action, cookies, HEADERS, ip)
         cookie = cookies.get(SESSION)
         require(login.authenticated(cookie))
         scope = digest([cookie, login.scope])
@@ -275,7 +275,12 @@ def register(app, relay, login, cfg, db, origin, rp):
             async for chunk in request.stream():
                 require(len(data) + len(chunk) <= 32768)
                 data.extend(chunk)
-            result = await run_in_threadpool(execute, request.cookies, json.loads(data))
+            result = await run_in_threadpool(
+                execute,
+                request.cookies,
+                json.loads(data),
+                request.client.host if request.client else None,
+            )
             if isinstance(result, Response):
                 return result
             return JSONResponse(result, headers=HEADERS)
