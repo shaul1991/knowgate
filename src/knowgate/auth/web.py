@@ -642,7 +642,10 @@ def register_email_auth_routes(
 
     @app.get("/login", include_in_schema=False)
     def login_page() -> Response:
-        return _secure(Response(content=login_html, media_type="text/html; charset=utf-8"))
+        page = login_html
+        if getattr(app.state, "approval_inbox", False):
+            page = page.replace("</h1>", '</h1><nav><a href="/inbox/">승인함 열기</a></nav>', 1)
+        return _secure(Response(content=page, media_type="text/html; charset=utf-8"))
 
     @app.get("/login.js", include_in_schema=False)
     def login_script() -> Response:

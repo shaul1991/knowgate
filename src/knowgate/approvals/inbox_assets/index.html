@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ko">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="theme-color" content="#143c39" />
+  <title>승인함 · KnowGate</title>
+  <link rel="manifest" href="app.webmanifest" />
+  <link rel="icon" href="icon.svg" />
+  <link rel="stylesheet" href="style.css" />
+  <script defer src="inbox.js"></script>
+  <main>
+    <nav><strong>KnowGate</strong><a href="/login">로그인 · 계정</a></nav>
+    <header>
+      <h1>승인함</h1>
+      <button id="refresh" hidden>새로고침</button>
+    </header>
+    <p id="message" role="status">계정을 확인하고 있습니다.</p>
+    <button class="primary" id="unlock" hidden>패스키로 열기</button>
+    <button id="retry" hidden>다시 시도</button>
+    <section aria-label="대기 요청" id="items"></section>
+    <aside>
+      <h2>이 기기의 알림</h2>
+      <p id="hint">알림 없이도 승인함에서 직접 확인할 수 있습니다.</p>
+      <button id="enable" hidden>알림 켜기</button>
+      <button id="disable" hidden>알림 끄기</button>
+      <p>
+        iPhone은 iOS 16.4 이상에서 공유 → 홈 화면에 추가 후 그 앱을 열어 알림을
+        허용하세요.
+      </p>
+    </aside>
+  </main>
+</html>

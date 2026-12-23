@@ -3,7 +3,7 @@
 Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with a local macOS Blind-Fill Credential Broker (`tools/bw-broker/`).
 
 - **Phase 1**: Resend email one-time action link + local `bw-broker` (`exec` & `ego-browser` `fill-browser`).
-- **Phase 2**: Separate Expo (React Native) iOS/Android mobile app using the exact same `/approvals` API and Expo Push token endpoints with zero breaking changes.
+- **Owner access**: [Web inbox, Web Push and native credential migration](approval-inbox.md). Rotate the Expo app credential before updating the server.
 
 ---
 
@@ -11,7 +11,7 @@ Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with
 
 1. **Zero-Secret Relay**: KnowGate never accepts, stores, or logs passwords, TOTP seeds, or `BW_SESSION` values. All create/notice endpoints forbid extra fields (`extra="forbid"`) and reject secret patterns in metadata.
 2. **Opt-In Fail-Closed**: Disabled by default (`KNOWGATE_APPROVAL_RELAY_ENABLED=false` -> HTTP `404`). In `server` mode, `/approvals` requires `KNOWGATE_AUTH_MODE=token`, an `https://` `APPROVAL_PUBLIC_BASE_URL` (or `KNOWGATE_PUBLIC_BASE_URL`), and a 32+ character pepper (`APPROVAL_TOKEN_PEPPER` or `KNOWGATE_AUTH_PEPPER`); otherwise routes are not registered (`404`).
-3. **Caller / Owner Scoping**: Bearer-authenticated `/approvals` routes require either a static token with `"allow_approvals": true`, a user listed in `APPROVAL_ALLOWED_USERS` (in `KNOWGATE_DEFAULT_TENANT`), or—when `APPROVAL_ALLOWED_USERS` is unset—the instance owner (`KNOWGATE_DEFAULT_USER`) or `sec_admin` role. Non-owner users receive `403` and cannot trigger emails to `APPROVAL_TO_EMAIL`.
+3. **Caller / Owner Scoping**: Request creation, audit notices, requester checks and wait routes require either a static token with `"allow_approvals": true`, a user listed in `APPROVAL_ALLOWED_USERS` (in `KNOWGATE_DEFAULT_TENANT`), or—when `APPROVAL_ALLOWED_USERS` is unset—the instance owner (`KNOWGATE_DEFAULT_USER`) or `sec_admin` role. Non-owner users receive `403` and cannot trigger emails to `APPROVAL_TO_EMAIL`.
 4. **Prefetcher-Safe Email Links**: `GET /approvals/{id}?token=...` is strictly read-only and never mutates state. Decisions require explicit `POST /approvals/{id}/decide`.
 5. **One-Time Action Tokens**: 256-bit CSPRNG token stored only as HMAC-SHA256 / SHA-256 hash, compared in constant time (`hmac.compare_digest`), consumed atomically (`409` on replay, `410` on expiry).
 6. **Forced RLS**: PostgreSQL tables `public.approval_requests` and `public.approval_devices` (`db/migrations/025_approval_relay.sql`) enforce Forced RLS (`NULLIF(current_setting('app.tenant_id', true), '')`) for `knowgate_app` with `PUBLIC` and Supabase API roles revoked.
@@ -23,21 +23,22 @@ Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with
 
 Base path: `https://<your-knowgate-domain>/approvals`  
 Auth header (all endpoints except email-link `GET /approvals/{id}` and form `POST /approvals/{id}/decide`):  
-`Authorization: Bearer <KNOWGATE_API_TOKEN>`
+`Authorization: Bearer <requester-or-dedicated-mobile-credential>`. Legacy email forms are disabled when the web inbox is enabled.
 
 ### Endpoints
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
+| `GET` | `/approvals/requester` | Bearer | Verify broker access without returning any approvals. |
 | `POST` | `/approvals` | Bearer | Create pending approval (default TTL `120s`, range `15..600s`) and dispatch enabled notifiers. Returns `201`. |
 | `POST` | `/approvals/notice` | Bearer | Record & dispatch post-use audit notification for `auto`-policy items (no block). Returns `201`. |
 | `GET` | `/approvals/{id}/wait?timeout=30` | Bearer | Long-poll until decided/expired or timeout slice (`1..90s`, safe under Caddy `120s` timeout). Fail-closed on expiry. |
 | `GET` | `/approvals/{id}?token=<tok>` | One-time token | Mobile-friendly read-only HTML approval page (strict CSP, escaped metadata, 3 POST buttons). Never mutates state. |
-| `POST` | `/approvals/{id}/decide` | Form token OR Bearer JSON | Atomically decide `approved_once` \| `approved_10m` \| `denied`. Returns `200`, `409` (replay), `410` (expired), `403` (bad token). |
-| `GET` | `/approvals?status=<st>&limit=50` | Bearer | List pending and recent approval/audit history (`status` in `pending`, `approved_once`, `approved_10m`, `denied`, `expired`, `auto_notified`). |
-| `POST` | `/approvals/devices` | Bearer | Register/upsert Expo push token (`ios` \| `android`). Returns `201`. |
-| `GET` | `/approvals/devices` | Bearer | List registered devices for the authenticated owner (masked token previews). |
-| `DELETE` | `/approvals/devices/{device_id}` | Bearer | Remove a registered device. Returns `200` or `404`. |
+| `POST` | `/approvals/{id}/decide` | Form token OR Mobile owner Bearer JSON | Atomically decide once or deny. Ten minutes and form tokens require inbox off. Returns `200`, `409` (replay), `410` (expired), `403` (bad token). |
+| `GET` | `/approvals?status=<st>&limit=50` | Mobile owner Bearer | List pending and recent approval/audit history (`status` in `pending`, `approved_once`, `approved_10m`, `denied`, `expired`, `auto_notified`). |
+| `POST` | `/approvals/devices` | Mobile owner Bearer | Register/upsert Expo push token (`ios` \| `android`). Returns `201`. |
+| `GET` | `/approvals/devices` | Mobile owner Bearer | List registered devices for the authenticated owner (masked token previews). |
+| `DELETE` | `/approvals/devices/{device_id}` | Mobile owner Bearer | Remove a registered device. Returns `200` or `404`. |
 
 ### Key Request / Response Schemas
 
@@ -91,7 +92,8 @@ Auth header (all endpoints except email-link `GET /approvals/{id}` and form `POS
   "channel": "expo_push"
 }
 ```
-Allowed `decision` values: `approved_once`, `approved_10m`, `denied`.  
+With the inbox off, the relay accepts `approved_once`, `approved_10m` and `denied`. With it on, each list item has `allow_10m: false`. Only `approved_once` and `denied` are allowed. Old app attempts at ten minutes and all token forms return 403. Older servers may omit the flag. PostgreSQL checks its clock after locking the request and commits expiry before returning 410. Expired requests issue no grant.
+
 Allowed `channel` values: `api`, `expo_push`, `mobile_app`.
 
 ### Expo Push Payload (`APPROVAL_ENABLE_EXPO_PUSH=true`)

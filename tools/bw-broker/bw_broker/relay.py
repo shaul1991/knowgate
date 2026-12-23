@@ -101,11 +101,11 @@ class ApprovalRelayClient:
 
     def check_health(self) -> dict[str, Any]:
         health = self._request_json("GET", "/health", authenticated=False)
-        approvals = self._request_json("GET", "/approvals?limit=1", authenticated=True)
+        approvals = self._request_json("GET", "/approvals/requester", authenticated=True)
         return {
             "reachable": True,
             "health_status": health.get("status", "unknown"),
-            "approvals_authenticated": isinstance(approvals.get("items"), list),
+            "approvals_authenticated": approvals.get("authenticated") is True,
         }
 
     def create_approval(

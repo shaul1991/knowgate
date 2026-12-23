@@ -93,6 +93,9 @@ export function DesktopShell({
             </button>
           ))}
         </nav>
+          {document.querySelector('[data-inbox="on"]') && (
+            <a className="sidebar-nav-btn" href="/inbox/">승인함 열기</a>
+          )}
 
         <div className="sidebar-footer">
           <div className="sidebar-card">

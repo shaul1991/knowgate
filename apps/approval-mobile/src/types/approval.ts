@@ -17,6 +17,7 @@ export type DevicePlatform = "ios" | "android";
 export type DecisionChannel = "api" | "expo_push" | "mobile_app";
 
 export interface ApprovalRecord {
+  allow_10m?: boolean;
   id: string;
   item_name: string;
   requester: string;

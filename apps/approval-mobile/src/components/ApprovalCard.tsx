@@ -96,25 +96,27 @@ export function ApprovalCard({
           )}
         </Pressable>
 
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel={`10분 허용: ${record.item_name}`}
-          disabled={disabled}
-          onPress={() => onDecide(record, "approved_10m")}
-          style={({ pressed }) => [
-            styles.button,
-            {
-              backgroundColor: palette.accent,
-              opacity: disabled ? 0.5 : pressed ? 0.85 : 1,
-            },
-          ]}
-        >
-          {pendingDecision === "approved_10m" ? (
-            <ActivityIndicator size="small" color={palette.accentText} />
-          ) : (
-            <Text style={[styles.buttonText, { color: palette.accentText }]}>10분 허용</Text>
-          )}
-        </Pressable>
+        {record.allow_10m !== false && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`10분 허용: ${record.item_name}`}
+            disabled={disabled}
+            onPress={() => onDecide(record, "approved_10m")}
+            style={({ pressed }) => [
+              styles.button,
+              {
+                backgroundColor: palette.accent,
+                opacity: disabled ? 0.5 : pressed ? 0.85 : 1,
+              },
+            ]}
+          >
+            {pendingDecision === "approved_10m" ? (
+              <ActivityIndicator size="small" color={palette.accentText} />
+            ) : (
+              <Text style={[styles.buttonText, { color: palette.accentText }]}>10분 허용</Text>
+            )}
+          </Pressable>
+        )}
 
         <Pressable
           accessibilityRole="button"

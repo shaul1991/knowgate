@@ -145,6 +145,8 @@ def register_status_routes(
 
     def _render_html(template_path: Path, headers: dict[str, str], weekly: bool = False) -> HTMLResponse:
         html = template_path.read_text(encoding="utf-8")
+        if getattr(app.state, "approval_inbox", False):
+            html = html.replace('data-console="react"', 'data-console="react" data-inbox="on"')
         if hasattr(app.state, "orchestration_store"):
             html = html.replace('data-orchestration="off"', 'data-orchestration="on"')
         if weekly:

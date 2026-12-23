@@ -24,7 +24,7 @@ from knowgate.approvals.models import (
     ApprovalNoticeRequest,
     ApprovalRecord,
 )
-from knowgate.approvals.service import ApprovalRelayService
+from knowgate.approvals.service import ApprovalRelayService, DecisionForbidden
 from knowgate.approvals.store import (
     ApprovalConflictError,
     ApprovalExpiredError,
@@ -277,6 +277,7 @@ def register_approval_routes(
     *,
     resolve_identity: IdentityResolver,
     authorize_caller: CallerAuthorizer | None = None,
+    owner_auth: Callable[[str | None], tuple[str, str]],
     demo_user_default: str,
     demo_roles_default: str,
     demo_tenant_default: str,
@@ -303,6 +304,16 @@ def register_approval_routes(
             resp.headers[key] = value
         resp.headers["Cache-Control"] = "public, max-age=3600"
         return resp
+
+    @app.get("/approvals/requester")
+    def check_requester(
+        authorization: str | None = Header(default=None),
+        x_demo_user: str = Header(default=demo_user_default),
+        x_demo_roles: str = Header(default=demo_roles_default),
+        x_demo_tenant: str = Header(default=demo_tenant_default),
+    ) -> dict[str, bool]:
+        _resolve_and_authorize(authorization, x_demo_user, x_demo_roles, x_demo_tenant)
+        return {"authenticated": True}
 
     @app.post("/approvals", status_code=201)
     async def create_approval_endpoint(
@@ -350,7 +361,7 @@ def register_approval_routes(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
         user_id, tenant_id = await run_in_threadpool(
-            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+            owner_auth, authorization
         )
         status_filter = status.strip().lower() if isinstance(status, str) and status.strip() else None
         if status_filter is not None and status_filter not in VALID_STATUSES:
@@ -367,7 +378,10 @@ def register_approval_routes(
         )
         now = service.now()
         return {
-            "items": [r.to_public_dict(now=now) for r in records],
+            "items": [
+                {**r.to_public_dict(now=now), "allow_10m": not bool(service.inbox_url)}
+                for r in records
+            ],
             "count": len(records),
         }
 
@@ -380,7 +394,7 @@ def register_approval_routes(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
         user_id, tenant_id = await run_in_threadpool(
-            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+            owner_auth, authorization
         )
         device = await run_in_threadpool(
             service.register_device, tenant_id=tenant_id, user_id=user_id, req=req
@@ -395,7 +409,7 @@ def register_approval_routes(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
         user_id, tenant_id = await run_in_threadpool(
-            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+            owner_auth, authorization
         )
         devices = await run_in_threadpool(service.list_devices, tenant_id=tenant_id, user_id=user_id)
         return {"devices": [d.to_public_dict() for d in devices], "count": len(devices)}
@@ -409,7 +423,7 @@ def register_approval_routes(
         x_demo_tenant: str = Header(default=demo_tenant_default),
     ) -> dict[str, Any]:
         user_id, tenant_id = await run_in_threadpool(
-            _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+            owner_auth, authorization
         )
         deleted = await run_in_threadpool(
             service.delete_device, tenant_id=tenant_id, user_id=user_id, device_id=device_id
@@ -447,6 +461,8 @@ def register_approval_routes(
         token: str = Query(default=""),
     ) -> Response:
         """Read-only mobile approval page. GET MUST NEVER mutate approval state."""
+        if service.inbox_url:
+            raise HTTPException(403, "Use the approval inbox")
         cleaned_token = token.strip()
         if not cleaned_token:
             return _render_decision_result_page(
@@ -493,7 +509,7 @@ def register_approval_routes(
         if is_json_mode:
             # Bearer-authenticated JSON decision (Phase 2 Expo app / API).
             user_id, tenant_id = await run_in_threadpool(
-                _resolve_and_authorize, authorization, x_demo_user, x_demo_roles, x_demo_tenant
+                owner_auth, authorization
             )
             try:
                 parsed_json = json.loads(raw_body.decode("utf-8") if raw_body else "{}")
@@ -511,6 +527,8 @@ def register_approval_routes(
                     decision=req_model.decision,
                     channel=req_model.channel or "api",
                 )
+            except DecisionForbidden as exc:
+                raise HTTPException(403, str(exc)) from exc
             except ApprovalNotFoundError:
                 return _apply_security_headers(
                     JSONResponse(status_code=404, content={"detail": "Approval request not found"})
@@ -531,6 +549,8 @@ def register_approval_routes(
                 )
             return _apply_security_headers(JSONResponse(status_code=200, content=updated.to_public_dict()))
 
+        if service.inbox_url:
+            raise HTTPException(403, "Use the approval inbox")
         if content_type in ("application/x-www-form-urlencoded", "multipart/form-data"):
             fetch_site = request.headers.get("sec-fetch-site")
             if fetch_site is not None and fetch_site.strip().lower() not in _ALLOWED_FORM_FETCH_SITES:

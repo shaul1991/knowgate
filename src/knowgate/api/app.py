@@ -1020,13 +1020,20 @@ def create_app(
             ):
                 resolver = _resolve_mcp_identity if path == "/mcp" else _resolve_identity
                 try:
-                    await run_in_threadpool(resolver, request.headers.get("authorization"), "", "", "")
+                    if path.startswith("/approvals/devices") or (
+                        path == "/approvals" and request.method == "GET"
+                    ):
+                        await run_in_threadpool(owner_auth, request.headers.get("authorization"))
+                    else:
+                        await run_in_threadpool(resolver, request.headers.get("authorization"), "", "", "")
                 except HTTPException as auth_exc:
                     return JSONResponse(
                         status_code=auth_exc.status_code,
                         content={"detail": auth_exc.detail},
                         headers=auth_exc.headers,
                     )
+        if _route_path(request.scope).startswith("/approvals"):
+            return JSONResponse(status_code=422, content={"detail": "Invalid approval input"})
         return await request_validation_exception_handler(request, exc)
 
     def _require_admin(
@@ -1514,6 +1521,10 @@ def create_app(
             if authorization and authorization.startswith("Bearer ")
             else ""
         )
+        if cfg.approval_inbox_enabled and (tenant_id, user_id) != (
+            cfg.approval_owner_tenant, cfg.approval_owner_user
+        ):
+            raise HTTPException(403, "Unmapped approval requester")
         if raw_tok and raw_tok in approval_token_grants:
             return
         if tenant_id != default_tenant:
@@ -1585,8 +1596,12 @@ def create_app(
                         from_email=cfg.approval_from_email,
                         to_email=cfg.approval_to_email,
                         public_base_url=approval_base_url,
+                        timeout=3 if cfg.approval_inbox_enabled else 10,
                     ),
-                    ExpoPushNotifier(enabled=cfg.approval_enable_expo_push),
+                    ExpoPushNotifier(
+                        enabled=cfg.approval_enable_expo_push,
+                        timeout=3 if cfg.approval_inbox_enabled else 10,
+                    ),
                 ]
                 approval_relay_service = ApprovalRelayService(
                     store=approval_store,
@@ -1595,11 +1610,15 @@ def create_app(
                     token_pepper=approval_pepper,
                 )
         if approval_relay_service is not None:
+            from knowgate.approvals.inbox import configure_inbox
+
+            owner_auth = configure_inbox(app, cfg, approval_relay_service, auth_service, token_registry)
             register_approval_routes(
                 app,
                 approval_relay_service,
                 resolve_identity=_resolve_identity,
                 authorize_caller=_authorize_approval_caller,
+                owner_auth=owner_auth,
                 demo_user_default=demo_user_default,
                 demo_roles_default=demo_roles_default,
                 demo_tenant_default=demo_tenant_default,

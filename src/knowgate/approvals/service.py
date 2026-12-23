@@ -75,6 +75,10 @@ class _ApprovalWaitHub:
                     pass
 
 
+class DecisionForbidden(PermissionError):
+    """Decision unavailable under the active relay policy."""
+
+
 class ApprovalRelayService:
     """Orchestrates zero-secret approval requests, notices, decisions, devices, and notifiers."""
 
@@ -87,6 +91,8 @@ class ApprovalRelayService:
         token_pepper: str = "",
         clock: Clock | None = None,
     ) -> None:
+        self.inbox_url = ""
+        self.browser_push = None
         self.store = store
         self.notifiers = list(notifiers)
         self.public_base_url = public_base_url.strip().rstrip("/")
@@ -122,6 +128,14 @@ class ApprovalRelayService:
             action_token_hash=token_hash,
             now=self.now(),
         )
+        if self.inbox_url:
+            from .browser_push import notify
+
+            try:
+                devices = self.store.list_devices(tenant_id=tenant_id, user_id=user_id, enabled_only=True)
+            except Exception:
+                devices = []
+            return record, notify(record, self.browser_push, self.notifiers, devices, self.inbox_url)
         action_url = (
             build_approval_action_url(self.public_base_url, str(record.id), raw_token)
             if self.public_base_url
@@ -174,6 +188,8 @@ class ApprovalRelayService:
         raw_token: str,
         decision: ApprovalDecision,
     ) -> ApprovalRecord:
+        if self.inbox_url:
+            raise DecisionForbidden("Use the approval inbox")
         token_hash = self.hash_token(raw_token.strip()) if raw_token.strip() else ""
         updated = self.store.decide_by_action_token(
             approval_id=approval_id,
@@ -194,6 +210,8 @@ class ApprovalRelayService:
         decision: ApprovalDecision,
         channel: str = "api",
     ) -> ApprovalRecord:
+        if self.inbox_url and decision not in ("approved_once", "denied"):
+            raise DecisionForbidden("Inbox allows only approved_once or denied")
         updated = self.store.decide_by_owner(
             tenant_id=tenant_id,
             user_id=user_id,

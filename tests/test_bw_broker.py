@@ -828,8 +828,8 @@ def test_relay_client_sends_explicit_user_agent(monkeypatch: pytest.MonkeyPatch)
         captured_requests.append(req)
         if req.full_url.endswith("/health"):
             return _FakeResponse({"status": "ok"})
-        if "/approvals?limit=1" in req.full_url:
-            return _FakeResponse({"items": []})
+        if "/approvals/requester" in req.full_url:
+            return _FakeResponse({"authenticated": True})
         return _FakeResponse({"id": "apr-1", "status": "pending"})
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)

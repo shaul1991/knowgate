@@ -47,7 +47,7 @@ describe("createApprovalClient", () => {
 
   it("calls GET /approvals with Bearer header and query params", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      mockJsonResponse(200, { items: [SAMPLE_RECORD], count: 1 }),
+      mockJsonResponse(200, { items: [{ ...SAMPLE_RECORD, allow_10m: false }], count: 1 }),
     );
 
     const client = createApprovalClient({
@@ -58,6 +58,7 @@ describe("createApprovalClient", () => {
 
     const res = await client.listApprovals({ status: "pending", limit: 25 });
     expect(res.count).toBe(1);
+    expect(res.items[0]?.allow_10m).toBe(false);
     expect(res.items[0]?.id).toBe(SAMPLE_RECORD.id);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
