@@ -1,10 +1,13 @@
 import hashlib
 import json
+import re
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import cbor2
 import httpx
@@ -20,7 +23,11 @@ from pydantic import SecretStr
 from test_live_pg_hardening import ADMIN_URL, live  # noqa: F401
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.approvals import ApprovalRelayService, ExpoPushNotifier, PostgresApprovalStore
+from knowgate.approvals import (
+    ApprovalRelayService,
+    ExpoPushNotifier,
+    PostgresApprovalStore,
+)
 from knowgate.approvals.browser_push import (
     BrowserPush,
     InboxStore,
@@ -29,7 +36,9 @@ from knowgate.approvals.browser_push import (
     subscription,
 )
 from knowgate.approvals.inbox import configure_inbox
+from knowgate.approvals.inbox_login import PENDING, SESSION
 from knowgate.approvals.models import ApprovalCreateRequest, NotificationResult
+from knowgate.approvals.notifiers import ResendEmailNotifier
 from knowgate.auth.web import BROWSER_SESSION_COOKIE
 from knowgate.config import Settings
 
@@ -187,11 +196,22 @@ def test_inbox(live):  # noqa: F811
         c.execute("SET search_path = public,extensions")
         _apply_all_twice(c)
     owner = SimpleNamespace(email="owner@example.org", tenant_id="one")
-    auth = SimpleNamespace(
-        resolve_browser_session=lambda raw: owner if raw == "synthetic" else None
+    messages = []
+
+    def resend(request):
+        messages.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    mail = ResendEmailNotifier(
+        api_key="synthetic",
+        from_email="test@example.org",
+        to_email=owner.email,
+        public_base_url=ORIGIN,
+        transport=httpx.MockTransport(resend),
     )
     cfg = Settings(
-        knowgate_auth_email_enabled=True,
+        knowgate_auth_email_enabled=False,
+        approval_to_email=owner.email,
         knowgate_public_base_url=ORIGIN,
         approval_inbox_enabled=True,
         approval_owner_user="u",
@@ -208,14 +228,14 @@ def test_inbox(live):  # noqa: F811
         store = PostgresApprovalStore(repo)
         relay = ApprovalRelayService(
             store=store,
-            notifiers=[],
+            notifiers=[mail],
             public_base_url=ORIGIN,
             token_pepper=secrets.token_urlsafe(),
         )
 
         def setup():
             app = FastAPI()
-            configure_inbox(app, cfg, relay, auth, {})
+            configure_inbox(app, cfg, relay, {})
             client = TestClient(app, base_url=ORIGIN)
             client.cookies.set(BROWSER_SESSION_COOKIE, "synthetic")
             client.headers.update({"Origin": ORIGIN, "X-KnowGate-Browser": "1"})
@@ -241,9 +261,95 @@ def test_inbox(live):  # noqa: F811
             ).status_code
             == 403
         )
+        status = {"kind": "status"}
+        send = {"kind": "request_code", "email": owner.email}
+        assert call(status).status_code == 403
+        assert call(dict(send, email="other@example.org")).status_code == 202
+        assert not messages
+        for headers in (
+            {"Origin": "https://other.example.org"},
+            {"Authorization": "Bearer test"},
+            {"X-KnowGate-Browser": ""},
+            {"Sec-Fetch-Site": "cross-site"},
+        ):
+            assert (
+                client.post(
+                    "/inbox/action", headers=headers, json={"action": send}
+                ).status_code
+                == 403
+            )
+        assert not messages
+
+        def login():
+            reply = call(send)
+            assert reply.status_code == 202
+            assert messages[-1]["to"] == [owner.email]
+            code = re.search(r"[0-9]{8}", messages[-1]["text"])[0]
+            assert code not in reply.text and owner.email not in reply.text
+            assert call(send).status_code == 429
+            nonce = client.cookies[PENDING]
+            verify = {"kind": "verify_code", "code": code}
+            other = setup()
+            assert (
+                other.post("/inbox/action", json={"action": verify}).status_code == 403
+            )
+
+            def attempt(_):
+                browser = setup()
+                browser.cookies.set(PENDING, nonce, domain="example.org", path="/")
+                return browser.post("/inbox/action", json={"action": verify})
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                responses = list(pool.map(attempt, range(2)))
+            assert sorted(r.status_code for r in responses) == [200, 403]
+            success = next(r for r in responses if r.status_code == 200)
+            assert all(
+                v in success.headers["set-cookie"]
+                for v in ("Secure", "HttpOnly", "SameSite=strict")
+            )
+            assert code not in success.text and "token" not in success.text
+            assert call(verify).status_code == 403
+            client.cookies.set(
+                SESSION, success.cookies[SESSION], domain="example.org", path="/"
+            )
+            assert call(status).status_code == 200
+
+        login()
+        assert call(unlock).status_code == 403
+        assert call({"kind": "list"}).status_code == 403
+        assert call({"kind": "subscribe", "device": device()}).status_code == 403
+        req = ApprovalCreateRequest(
+            mode="browser", item_name="test", requester="test", target="example.org"
+        )
+
+        def legacy():
+            record, _ = relay.create_approval(tenant_id="one", user_id="u", req=req)
+            url = re.search(
+                r"https://example.org/approvals/[^\s]+", messages[-1]["text"]
+            )[0]
+            return {
+                "approval_id": record.id,
+                "raw_token": parse_qs(urlsplit(url).query)["token"][0],
+                "decision": "approved_once",
+            }
+
+        assert relay.decide_by_token(**legacy()).status == "approved_once"
         cfg.approval_passkey_pin = call(enroll, **signed(enroll)).json()["fingerprint"]
+        assert relay.decide_by_token(**legacy()).status == "approved_once"
+        outstanding = legacy()
         cfg.approval_enrollment = False
+        pinned = cfg.approval_passkey_pin
+        cfg.approval_passkey_pin = "0" * 64
+        with pytest.raises(RuntimeError, match="Pinned"):
+            setup()
+        cfg.approval_passkey_pin = pinned
+        previous = client.cookies[SESSION]
         client = setup()
+        with pytest.raises(PermissionError):
+            relay.decide_by_token(**outstanding)
+        client.cookies.set(SESSION, previous, domain="example.org", path="/")
+        assert call(status).status_code == 403
+        login()
         assert client.get("/inbox/").headers["cache-control"] == "no-store"
         assert call(enroll).status_code == 403
         assert call(unlock, **signed(unlock, 1)).status_code == 403
@@ -266,7 +372,6 @@ def test_inbox(live):  # noqa: F811
         allow = {"kind": "approved_once", "id": str(record.id)}
         deny = dict(allow, kind="denied")
         assert call(allow, **signed(deny)).status_code == 403
-        from concurrent.futures import ThreadPoolExecutor
 
         proofs = [signed(allow), signed(allow)]
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -282,7 +387,10 @@ def test_inbox(live):  # noqa: F811
                 (expired.id,),
             )
             with lock.transaction():
-                lock.execute("SELECT id FROM approval_requests WHERE id=%s FOR UPDATE", (expired.id,))
+                lock.execute(
+                    "SELECT id FROM approval_requests WHERE id=%s FOR UPDATE",
+                    (expired.id,),
+                )
                 result = pool.submit(call, expired_action, **signed_action)
                 deadline = time.monotonic() + 5
                 while not lock.execute(
@@ -291,14 +399,20 @@ def test_inbox(live):  # noqa: F811
                 ).fetchone()["blocked"]:
                     assert time.monotonic() < deadline
                     time.sleep(0.02)
-                remaining = lock.execute(
-                    "SELECT expires_at-clock_timestamp() AS ttl FROM approval_requests WHERE id=%s",
-                    (expired.id,),
-                ).fetchone()["ttl"].total_seconds()
+                remaining = (
+                    lock.execute(
+                        "SELECT expires_at-clock_timestamp() AS ttl FROM approval_requests WHERE id=%s",
+                        (expired.id,),
+                    )
+                    .fetchone()["ttl"]
+                    .total_seconds()
+                )
                 assert remaining > 0
                 time.sleep(remaining + 0.05)
             assert result.result(timeout=5).status_code == 410
-        saved = store.get_for_owner(tenant_id="one", user_id="u", approval_id=expired.id)
+        saved = store.get_for_owner(
+            tenant_id="one", user_id="u", approval_id=expired.id
+        )
         assert saved.status == "expired" and saved.decided_at is None
         assert saved.decision_scope is None and saved.grant_expires_at is None
         assert call(deny, **signed(deny)).status_code == 409
@@ -311,7 +425,9 @@ def test_inbox(live):  # noqa: F811
         remove = dict(sub, kind="remove")
         assert call(remove, **signed(remove)).status_code == 200
         assert not db.devices()
-        owner.email = "other@example.org"
+        old_session = client.cookies[SESSION]
+        assert call({"kind": "logout"}).status_code == 200
+        client.cookies.set(SESSION, old_session, domain="example.org", path="/")
         assert call({"kind": "list"}, view=view).status_code == 403
 
         # Expo acceptance never replaces browser delivery. Rebind after rotation.
@@ -322,20 +438,28 @@ def test_inbox(live):  # noqa: F811
             deliveries.append(json.loads(request.content))
             return httpx.Response(200, json={"data": tickets})
 
-        mail = Mock(channel="resend_email")
-        relay.notifiers = [mail, ExpoPushNotifier(enabled=True, transport=httpx.MockTransport(provider))]
+        relay.notifiers = [
+            mail,
+            ExpoPushNotifier(enabled=True, transport=httpx.MockTransport(provider)),
+        ]
         principal = {"tenant_id": "one", "user_id": "u"}
 
         def register_phone(name):
             return store.register_device(
-                **principal, platform="ios", expo_push_token=f"ExpoPushToken[{name}_synthetic_12345]",
-                device_name=name, enabled=True,
+                **principal,
+                platform="ios",
+                expo_push_token=f"ExpoPushToken[{name}_synthetic_12345]",
+                device_name=name,
+                enabled=True,
             )
 
         def request():
-            mail.reset_mock()
+            messages.clear()
             relay.create_approval(**principal, req=req)
-            mail.send_inbox.assert_called_once_with(ORIGIN + "/inbox/")
+            assert len(messages) == 1 and messages[0]["text"].endswith(
+                ORIGIN + "/inbox/"
+            )
+            assert "token=" not in messages[0]["html"]
 
         cfg.approval_mobile_sha256 = SecretStr(secrets.token_hex(32))
         setup()
@@ -379,16 +503,177 @@ def test_email_decision_uses_db_clock(live):  # noqa: F811
         for ttl in (0, 60):
             token_hash = secrets.token_hex(32)
             record = store.create_request(
-                tenant_id="one", user_id="u", item_name="test", requester="test",
-                target="example.org", mode="browser", reason="", ttl_seconds=ttl,
+                tenant_id="one",
+                user_id="u",
+                item_name="test",
+                requester="test",
+                target="example.org",
+                mode="browser",
+                reason="",
+                ttl_seconds=ttl,
                 action_token_hash=token_hash,
             )
-            args = dict(approval_id=record.id, action_token_hash=token_hash, decision="approved_10m")
+            args = {
+                "approval_id": record.id,
+                "action_token_hash": token_hash,
+                "decision": "approved_10m",
+            }
             if ttl:
                 result = store.decide_by_action_token(**args, now=record.expires_at)
-                assert result.grant_expires_at == result.decided_at + timedelta(minutes=10)
+                assert result.grant_expires_at == result.decided_at + timedelta(
+                    minutes=10
+                )
             else:
                 with pytest.raises(ApprovalExpiredError):
-                    store.decide_by_action_token(**args, now=record.created_at - timedelta(days=1))
-                saved = store.get_for_owner(tenant_id="one", user_id="u", approval_id=record.id)
+                    store.decide_by_action_token(
+                        **args, now=record.created_at - timedelta(days=1)
+                    )
+                saved = store.get_for_owner(
+                    tenant_id="one", user_id="u", approval_id=record.id
+                )
                 assert saved.status == "expired" and saved.grant_expires_at is None
+
+
+@pytest.mark.skipif(not ADMIN_URL, reason="Isolated PG16 required")
+def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
+    from test_live_pg_hardening import _admin, _apply_all_twice
+
+    from knowgate.api.app import create_app
+
+    with _admin(live.supa_db) as c:
+        c.execute("SET search_path = public,extensions")
+        _apply_all_twice(c)
+
+    email = "only@example.org"
+    codes = []
+    provider_status = 200
+
+    def provider(request):
+        data = json.loads(request.content)
+        assert data["to"] == [email]
+        codes.append(re.search(r"[0-9]{8}", data["text"])[0])
+        return httpx.Response(provider_status)
+
+    mail = ResendEmailNotifier(
+        api_key="synthetic",
+        from_email="test@example.org",
+        to_email=email,
+        public_base_url=ORIGIN,
+        transport=httpx.MockTransport(provider),
+    )
+    cfg = Settings(
+        _env_file=None,
+        knowgate_auth_mode="token",
+        knowgate_auto_seed=False,
+        knowgate_api_tokens=json.dumps(
+            {
+                secrets.token_urlsafe(32): {
+                    "user_id": "owner",
+                    "roles": ["dev_general"],
+                    "tenant_id": "private",
+                }
+            }
+        ),
+        approval_inbox_enabled=True,
+        approval_enrollment=True,
+        approval_owner_user="owner",
+        approval_owner_tenant="private",
+        approval_owner_email=email,
+        approval_to_email=email,
+    )
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db)) as repo:
+        relay = ApprovalRelayService(
+            store=PostgresApprovalStore(repo),
+            notifiers=[mail],
+            public_base_url=ORIGIN,
+            token_pepper=secrets.token_urlsafe(),
+        )
+        app = create_app(cfg, approval_relay=relay)
+        client = TestClient(
+            app, base_url=ORIGIN, headers={"Origin": ORIGIN, "X-KnowGate-Browser": "1"}
+        )
+        db = relay.browser_push.db
+
+        def call(kind, **data):
+            return client.post("/inbox/action", json={"action": {"kind": kind, **data}})
+
+        def age(seconds):
+            # Advance only this synthetic owner's encrypted attempt ledger.
+            with db.cursor() as cur:
+                cur.execute(
+                    "SELECT payload FROM approval_inbox WHERE digest LIKE 'login:%' FOR UPDATE"
+                )
+                state = json.loads(db.cipher.decrypt(cur.fetchone()["payload"]))
+                state["sent"] = [t - seconds for t in state["sent"]]
+                if "pending" in state:
+                    state["pending"]["expires"] -= seconds
+                cur.execute(
+                    "UPDATE approval_inbox SET payload=%s WHERE digest LIKE 'login:%%'",
+                    (db.cipher.encrypt(json.dumps(state).encode()).decode(),),
+                )
+
+        assert call("request_code", email=email).status_code == 202
+        wrong = "00000000" if codes[-1] != "00000000" else "11111111"
+        for _ in range(5):
+            assert call("verify_code", code=wrong).status_code == 403
+        assert call("verify_code", code=codes[-1]).status_code == 403
+        age(61)
+        assert call("request_code", email=email).status_code == 202
+        age(301)
+        assert call("verify_code", code=codes[-1]).status_code == 403
+        provider_status = 500
+        assert call("request_code", email=email).status_code == 503
+        assert call("verify_code", code=codes[-1]).status_code == 403
+        provider_status = 200
+        for _ in range(2):
+            age(61)
+            assert call("request_code", email=email).status_code == 202
+        age(61)
+        assert call("request_code", email=email).status_code == 429
+        assert len(codes) == 5
+        assert call("verify_code", code=codes[-1]).status_code == 200
+        assert call("status").status_code == 200
+        client.headers["Origin"] = "https://other.example.org"
+        assert call("status").status_code == 403
+        client.headers["Origin"] = ORIGIN
+        for changed in (
+            {"approval_owner_user": "another"},
+            {"approval_owner_tenant": "another"},
+        ):
+            other = TestClient(
+                create_app(cfg.model_copy(update=changed), approval_relay=relay),
+                base_url=ORIGIN,
+                headers={"Origin": ORIGIN, "X-KnowGate-Browser": "1"},
+            )
+            other.cookies.set(
+                SESSION, client.cookies[SESSION], domain="example.org", path="/"
+            )
+            assert (
+                other.post(
+                    "/inbox/action", json={"action": {"kind": "status"}}
+                ).status_code
+                == 403
+            )
+        assert client.get("/login").status_code == 404
+        assert client.post("/auth/login/verify", json={}).status_code == 404
+        assert client.get("/approvals").status_code == 401
+        assert client.get("/approvals/requester").status_code == 401
+        client.headers.pop("Origin")
+        assert (
+            client.post(
+                "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            ).status_code
+            == 401
+        )
+        client.headers["Origin"] = ORIGIN
+        assert app.state.auth_service is None and app.state.mcp_oauth_service is None
+        assert all(code not in caplog.text for code in codes)
+        assert client.cookies[SESSION] not in caplog.text
+        with db.cursor() as cur:
+            cur.execute(
+                "UPDATE approval_inbox SET expires_at=clock_timestamp() WHERE kind='view'"
+            )
+        assert call("status").status_code == 403
+        cfg.approval_owner_email = "different@example.org"
+        with pytest.raises(RuntimeError, match="Invalid approval inbox"):
+            create_app(cfg, approval_relay=relay)

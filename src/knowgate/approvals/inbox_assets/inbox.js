@@ -10,7 +10,8 @@ const b64 = (b) =>
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "");
-let view,
+let enrolling,
+  view,
   vapid,
   reg,
   busy = false,
@@ -70,7 +71,17 @@ async function run(fn) {
   try {
     await fn();
   } catch (err) {
-    if (err === 403) {
+    if (err === 429) {
+      message(
+        "코드 요청 횟수를 초과했습니다. 1분 뒤 다시 시도하세요. 한 시간에 5회까지 받을 수 있습니다.",
+      );
+      return;
+    } else if (err === 403 && !el("verification").hidden) {
+      message(
+        "코드를 확인하세요. 5분이 지났거나 5회 틀렸다면 새 코드를 받으세요.",
+      );
+      return;
+    } else if (err === 403) {
       lock();
       el("unlock").hidden = true;
       message("접근할 수 없습니다. 소유자 계정 로그인과 패스키를 확인하세요.");
@@ -87,20 +98,32 @@ async function run(fn) {
 }
 function card(item) {
   const node = document.createElement("article");
-  node.innerHTML =
-    '<time></time><h2></h2><p></p><footer><button>거부</button><button class="primary">1회 허용</button></footer>';
+  const footer = document.createElement("footer");
+  for (const label of ["거부", "1회 허용"]) {
+    const button = document.createElement("button");
+    button.textContent = label;
+    if (label === "1회 허용") button.className = "primary";
+    footer.append(button);
+  }
+  node.append(
+    document.createElement("time"),
+    document.createElement("h2"),
+    document.createElement("p"),
+    footer,
+  );
   node.querySelector("time").dataset.end = String(item.expires);
   node.querySelector("h2").textContent = item.target;
   node.querySelector("p").textContent =
     item.requester + " · " + (item.mode === "browser" ? "브라우저" : "CLI");
   node.querySelectorAll("button").forEach((button, i) => {
-    button.onclick = () =>
+    button.addEventListener("click", () =>
       run(async () => {
         generation++;
         await verify({ kind: i ? "approved_once" : "denied", id: item.id });
         message(i ? "한 번 허용했습니다." : "거부했습니다.");
         el("refresh").focus();
-      });
+      }),
+    );
   });
   return node;
 }
@@ -157,7 +180,22 @@ async function setup() {
   el("enable").hidden = true;
   el("disable").hidden = true;
   el("retry").hidden = true;
-  const data = await api({ kind: "status" });
+  el("login").hidden = true;
+  el("verification").hidden = true;
+  el("logout").hidden = true;
+  el("notifications").hidden = true;
+  let data;
+  try {
+    data = await api({ kind: "status" });
+  } catch (err) {
+    if (err !== 403) throw err;
+    el("login").hidden = false;
+    message(
+      "등록된 소유자만 로그인할 수 있습니다. 코드는 요청한 브라우저에서 입력하세요.",
+    );
+    return;
+  }
+  el("logout").hidden = false;
   if (!window.PublicKeyCredential) {
     message("패스키를 지원하는 브라우저로 접속하세요.");
     return;
@@ -168,23 +206,12 @@ async function setup() {
     : "패스키로 열기";
   message(
     data.enroll
-      ? "등록 후 별도 관리자 확인이 필요합니다."
+      ? "패스키를 등록한 뒤 지문을 별도로 대조하세요. 전환 전까지 기존 메일에서 승인할 수 있습니다."
       : "본인 확인 후 5분 동안 새 요청을 확인합니다.",
   );
-  el("unlock").onclick = () =>
-    run(async () => {
-      const result = await verify({ kind: data.enroll ? "enroll" : "open" });
-      el("unlock").hidden = true;
-      if (data.enroll) {
-        message(
-          "신뢰하는 기기에서 직접 확인할 등록 지문 " + result.fingerprint,
-        );
-        return;
-      }
-      view = result.view;
-      el("refresh").hidden = false;
-      message("요청 기기와 사이트를 확인하세요.");
-    });
+  enrolling = data.enroll;
+  if (data.enroll) return;
+  el("notifications").hidden = false;
   vapid = data.vapid;
   if (
     !(
@@ -214,7 +241,48 @@ async function setup() {
         ? "브라우저 구독이 있습니다. 90일 이내에 갱신하세요."
         : "알림 없이도 승인함을 직접 열 수 있습니다.";
 }
-el("enable").onclick = () =>
+el("unlock").addEventListener("click", () =>
+  run(async () => {
+    const result = await verify({ kind: enrolling ? "enroll" : "open" });
+    el("unlock").hidden = true;
+    if (enrolling) {
+      message("신뢰하는 기기에서 직접 확인할 등록 지문 " + result.fingerprint);
+      return;
+    }
+    view = result.view;
+    el("refresh").hidden = false;
+    message("요청 기기와 사이트를 확인하세요.");
+  }),
+);
+el("send").addEventListener("click", () =>
+  run(async () => {
+    if (!el("email").reportValidity()) return;
+    await api({ kind: "request_code", email: el("email").value.trim() });
+    message("등록된 주소라면 코드를 보냈습니다. 5분 안에 입력하세요.");
+    el("send").textContent = "코드 다시 받기";
+    el("send").classList.remove("primary");
+    el("verification").hidden = false;
+    el("code").value = "";
+    el("code").focus();
+  }),
+);
+el("confirm").addEventListener("click", () =>
+  run(async () => {
+    const code = el("code").value.trim();
+    el("code").value = "";
+    await api({ kind: "verify_code", code });
+    el("email").value = "";
+    await setup();
+  }),
+);
+el("logout").addEventListener("click", () =>
+  run(async () => {
+    lock();
+    await api({ kind: "logout" });
+    location.reload();
+  }),
+);
+el("enable").addEventListener("click", () =>
   run(async () => {
     if ((await Notification.requestPermission()) !== "granted") {
       el("hint").textContent =
@@ -240,8 +308,9 @@ el("enable").onclick = () =>
     await verify({ kind: "subscribe", device: sub.toJSON() });
     el("enable").textContent = "알림 갱신";
     el("hint").textContent = "이 기기를 연결했습니다. 90일 이내에 갱신하세요.";
-  });
-el("disable").onclick = () =>
+  }),
+);
+el("disable").addEventListener("click", () =>
   run(async () => {
     const sub = await reg.pushManager.getSubscription();
     if (sub) {
@@ -251,9 +320,10 @@ el("disable").onclick = () =>
     el("disable").hidden = true;
     el("enable").textContent = "알림 켜기";
     el("hint").textContent = "이 기기의 알림을 껐습니다.";
-  });
-el("retry").onclick = () => run(setup);
-el("refresh").onclick = refresh;
+  }),
+);
+el("retry").addEventListener("click", () => run(setup));
+el("refresh").addEventListener("click", refresh);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void refresh();
 });

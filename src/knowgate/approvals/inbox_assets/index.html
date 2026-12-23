@@ -9,16 +9,40 @@
   <link rel="stylesheet" href="style.css" />
   <script defer src="inbox.js"></script>
   <main>
-    <nav><strong>KnowGate</strong><a href="/login">로그인 · 계정</a></nav>
+    <nav>
+      <strong>KnowGate</strong><button id="logout" hidden>로그아웃</button>
+    </nav>
     <header>
       <h1>승인함</h1>
       <button id="refresh" hidden>새로고침</button>
     </header>
     <p id="message" role="status">계정을 확인하고 있습니다.</p>
+    <section id="login" hidden aria-label="승인함 로그인">
+      <label for="email">승인 메일을 받는 주소</label>
+      <input
+        id="email"
+        type="email"
+        autocomplete="email"
+        autocapitalize="none"
+        required
+      />
+      <button id="send" class="primary">로그인 코드 받기</button>
+      <div id="verification" hidden>
+        <label for="code">이메일 코드 8자리</label>
+        <input
+          id="code"
+          type="text"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          maxlength="8"
+        />
+        <button class="primary" id="confirm">코드 확인</button>
+      </div>
+    </section>
     <button class="primary" id="unlock" hidden>패스키로 열기</button>
     <button id="retry" hidden>다시 시도</button>
     <section aria-label="대기 요청" id="items"></section>
-    <aside>
+    <aside id="notifications" hidden>
       <h2>이 기기의 알림</h2>
       <p id="hint">알림 없이도 승인함에서 직접 확인할 수 있습니다.</p>
       <button id="enable" hidden>알림 켜기</button>

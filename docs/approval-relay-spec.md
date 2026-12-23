@@ -34,7 +34,7 @@ Auth header (all endpoints except email-link `GET /approvals/{id}` and form `POS
 | `POST` | `/approvals/notice` | Bearer | Record & dispatch post-use audit notification for `auto`-policy items (no block). Returns `201`. |
 | `GET` | `/approvals/{id}/wait?timeout=30` | Bearer | Long-poll until decided/expired or timeout slice (`1..90s`, safe under Caddy `120s` timeout). Fail-closed on expiry. |
 | `GET` | `/approvals/{id}?token=<tok>` | One-time token | Mobile-friendly read-only HTML approval page (strict CSP, escaped metadata, 3 POST buttons). Never mutates state. |
-| `POST` | `/approvals/{id}/decide` | Form token OR Mobile owner Bearer JSON | Atomically decide once or deny. Ten minutes and form tokens require inbox off. Returns `200`, `409` (replay), `410` (expired), `403` (bad token). |
+| `POST` | `/approvals/{id}/decide` | Form token OR Mobile owner Bearer JSON | Atomically decide once or deny. Ten minutes and form tokens remain available until passkey cutover. Returns `200`, `409` (replay), `410` (expired), `403` (bad token). |
 | `GET` | `/approvals?status=<st>&limit=50` | Mobile owner Bearer | List pending and recent approval/audit history (`status` in `pending`, `approved_once`, `approved_10m`, `denied`, `expired`, `auto_notified`). |
 | `POST` | `/approvals/devices` | Mobile owner Bearer | Register/upsert Expo push token (`ios` \| `android`). Returns `201`. |
 | `GET` | `/approvals/devices` | Mobile owner Bearer | List registered devices for the authenticated owner (masked token previews). |
@@ -92,7 +92,7 @@ Auth header (all endpoints except email-link `GET /approvals/{id}` and form `POS
   "channel": "expo_push"
 }
 ```
-With the inbox off, the relay accepts `approved_once`, `approved_10m` and `denied`. With it on, each list item has `allow_10m: false`. Only `approved_once` and `denied` are allowed. Old app attempts at ten minutes and all token forms return 403. Older servers may omit the flag. PostgreSQL checks its clock after locking the request and commits expiry before returning 410. Expired requests issue no grant.
+With the inbox off or in registration only, the relay accepts `approved_once`, `approved_10m` and `denied`. After pinning, each list item has `allow_10m: false`. Only `approved_once` and `denied` are allowed. Old app attempts at ten minutes and all token forms return 403. Older servers may omit the flag. PostgreSQL checks its clock after locking the request and commits expiry before returning 410. Expired requests issue no grant.
 
 Allowed `channel` values: `api`, `expo_push`, `mobile_app`.
 

@@ -80,6 +80,13 @@ class ResendEmailNotifier:
     def is_configured(self) -> bool:
         return bool(self._api_key and self._from_email and self._to_email)
 
+    def matches_owner(self, email: str) -> bool:
+        return self.is_configured and self._to_email == email
+
+    def send_login_code(self, code: str) -> NotificationResult:
+        text = f"승인함 로그인 코드 {code} (5분 유효). 직접 요청하지 않았다면 무시하세요. 코드를 공유하지 마세요."
+        return self._post_email(subject="KnowGate 승인함 로그인", html_body=html.escape(text), text_body=text)
+
     def send_inbox(self, url: str) -> NotificationResult:
         return self._post_email(
             subject="KnowGate 승인 요청",

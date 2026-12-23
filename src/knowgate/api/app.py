@@ -1521,7 +1521,7 @@ def create_app(
             if authorization and authorization.startswith("Bearer ")
             else ""
         )
-        if cfg.approval_inbox_enabled and (tenant_id, user_id) != (
+        if cfg.approval_inbox_enabled and not cfg.approval_enrollment and (tenant_id, user_id) != (
             cfg.approval_owner_tenant, cfg.approval_owner_user
         ):
             raise HTTPException(403, "Unmapped approval requester")
@@ -1612,7 +1612,7 @@ def create_app(
         if approval_relay_service is not None:
             from knowgate.approvals.inbox import configure_inbox
 
-            owner_auth = configure_inbox(app, cfg, approval_relay_service, auth_service, token_registry)
+            owner_auth = configure_inbox(app, cfg, approval_relay_service, token_registry)
             register_approval_routes(
                 app,
                 approval_relay_service,

@@ -95,3 +95,30 @@ time {
   margin-bottom: 12px;
   font-variant-numeric: tabular-nums;
 }
+
+#login {
+  background: white;
+  border: 1px solid #d8e3df;
+  border-radius: 18px;
+  padding: 22px;
+}
+#login input {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px;
+  border: 1px solid #789891;
+  border-radius: 10px;
+  font: inherit;
+  margin: 6px 0 14px;
+}
+#login button {
+  width: 100%;
+}
+#verification {
+  margin-top: 22px;
+}
+#code {
+  letter-spacing: 0.18em;
+  font-variant-numeric: tabular-nums;
+}

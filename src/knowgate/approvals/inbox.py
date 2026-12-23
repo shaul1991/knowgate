@@ -21,10 +21,9 @@ from webauthn.helpers.structs import (
     UserVerificationRequirement,
 )
 
-from knowgate.auth.web import BROWSER_SESSION_COOKIE
-
 from .browser_push import BrowserPush, InboxStore, digest, encode, subscription
-from .notifiers import ExpoPushNotifier
+from .inbox_login import SESSION, InboxLogin
+from .notifiers import ExpoPushNotifier, ResendEmailNotifier
 from .store import (
     ApprovalConflictError,
     ApprovalExpiredError,
@@ -54,7 +53,7 @@ def require(condition):
         raise HTTPException(403, "Owner verification required")
 
 
-def configure_inbox(app, cfg, relay, auth, registry):
+def configure_inbox(app, cfg, relay, registry):
     tenant, user = cfg.approval_owner_tenant, cfg.approval_owner_user
 
     def mobile(header):
@@ -78,33 +77,41 @@ def configure_inbox(app, cfg, relay, auth, registry):
         return mobile
     origin = relay.public_base_url
     parsed = urlsplit(origin)
+    email = cfg.approval_owner_email
+    mail = [n for n in relay.notifiers if isinstance(n, ResendEmailNotifier)]
     if not (
-        auth
-        and cfg.knowgate_auth_email_enabled
-        and cfg.knowgate_auth_mode == "token"
+        cfg.knowgate_auth_mode == "token"
         and tenant
         and user
-        and cfg.approval_owner_email.strip()
-        and (
-            not cfg.approval_to_email
-            or cfg.approval_owner_email.casefold() == cfg.approval_to_email.casefold()
-        )
+        and re.fullmatch(r"[a-zA-Z0-9_+.%-]+@[a-zA-Z0-9.-]+", email)
+        and email == cfg.approval_to_email
+        and len(mail) == 1
+        and mail[0].matches_owner(email)
         and parsed.scheme == "https"
         and parsed.hostname
         and not parsed.username
         and not parsed.password
-        and origin
-        == f"https://{parsed.netloc}"
-        == cfg.knowgate_public_base_url.rstrip("/")
+        and origin == f"https://{parsed.netloc}"
+        and (
+            not cfg.knowgate_public_base_url
+            or origin == cfg.knowgate_public_base_url.rstrip("/")
+        )
         and isinstance(relay.store, PostgresApprovalStore)
         and len(relay._pepper) >= 32
         and (
-            re.fullmatch("[0-9a-f]{64}", cfg.approval_passkey_pin)
+            (
+                not cfg.approval_enrollment
+                and re.fullmatch("[0-9a-f]{64}", cfg.approval_passkey_pin)
+            )
             or (not cfg.approval_passkey_pin and cfg.approval_enrollment)
         )
     ):
         raise RuntimeError("Invalid approval inbox configuration")
     db = InboxStore(relay.store, tenant, user, relay._pepper)
+    if cfg.approval_passkey_pin:
+        registered = db.get("credential", cfg.approval_passkey_pin)
+        if not registered or digest(registered) != cfg.approval_passkey_pin:
+            raise RuntimeError("Pinned inbox credential unavailable")
     mobile_hash = cfg.approval_mobile_sha256.get_secret_value()
     relay.store.mobile_binding = (
         relay.hash_token("expo:" + mobile_hash)
@@ -114,10 +121,12 @@ def configure_inbox(app, cfg, relay, auth, registry):
     for notifier in relay.notifiers:
         if isinstance(notifier, ExpoPushNotifier):
             notifier.retire_device = relay.store.retire_device
-    relay.inbox_url = origin + "/inbox/"
+    # Enrollment must not strand an existing owner without a decision path.
+    relay.inbox_url = "" if cfg.approval_enrollment else origin + "/inbox/"
     relay.browser_push = BrowserPush(db, cfg)
     app.state.approval_inbox = True
-    register(app, relay, auth, cfg, db, origin, parsed.hostname)
+    login = InboxLogin(db, mail[0], relay, origin, email, cfg.approval_passkey_pin)
+    register(app, relay, login, cfg, db, origin, parsed.hostname)
     return mobile
 
 
@@ -141,7 +150,7 @@ def summary(record):
     }
 
 
-def register(app, relay, auth, cfg, db, origin, rp):
+def register(app, relay, login, cfg, db, origin, rp):
     tenant, user = db.owner
     pin = cfg.approval_passkey_pin
 
@@ -152,16 +161,15 @@ def register(app, relay, auth, cfg, db, origin, rp):
         path = Path(__file__).with_name("inbox_assets") / (asset or "index.html")
         return Response(path.read_bytes(), media_type=ASSETS[asset], headers=HEADERS)
 
-    def execute(cookie, body):
-        session = auth.resolve_browser_session(cookie)
-        require(
-            session
-            and session.tenant_id == tenant
-            and session.email.casefold() == cfg.approval_owner_email.casefold()
-        )
-        scope = digest([cookie, pin, origin, session.email])
+    def execute(cookies, body):
         action = body["action"]
         kind = action["kind"]
+        if kind in ("request_code", "verify_code", "logout"):
+            return login.handle(action, cookies, HEADERS)
+        cookie = cookies.get(SESSION)
+        require(login.authenticated(cookie))
+        scope = digest([cookie, login.scope])
+        require(pin or kind in ("status", "enroll"))
         if kind == "list":
             require(db.get("view", digest([scope, body.get("view")])) is True)
             records = relay.list_approvals(
@@ -267,9 +275,9 @@ def register(app, relay, auth, cfg, db, origin, rp):
             async for chunk in request.stream():
                 require(len(data) + len(chunk) <= 32768)
                 data.extend(chunk)
-            result = await run_in_threadpool(
-                execute, request.cookies.get(BROWSER_SESSION_COOKIE), json.loads(data)
-            )
+            result = await run_in_threadpool(execute, request.cookies, json.loads(data))
+            if isinstance(result, Response):
+                return result
             return JSONResponse(result, headers=HEADERS)
         except ApprovalExpiredError:
             status = 410
