@@ -122,3 +122,9 @@ time {
   letter-spacing: 0.18em;
   font-variant-numeric: tabular-nums;
 }
+
+#fingerprint {
+  font: 600 1rem/1.7 ui-monospace, monospace;
+  white-space: pre-line;
+  color: #143c39;
+}

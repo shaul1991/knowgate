@@ -31,6 +31,7 @@ from knowgate.approvals import (
 from knowgate.approvals.browser_push import (
     BrowserPush,
     InboxStore,
+    digest,
     encode,
     notify,
     subscription,
@@ -144,12 +145,12 @@ class Authenticator:
         self.private = ec.generate_private_key(ec.SECP256R1())
         self.raw = secrets.token_bytes(32)
 
-    def proof(self, challenge, enroll=False, flags=5):
+    def proof(self, challenge, enroll=False, flags=5, origin=ORIGIN):
         client = json.dumps(
             {
                 "type": "webauthn.create" if enroll else "webauthn.get",
                 "challenge": challenge,
-                "origin": ORIGIN,
+                "origin": origin,
             }
         ).encode()
         rp = hashlib.sha256(b"example.org").digest()
@@ -334,7 +335,81 @@ def test_inbox(live):  # noqa: F811
             }
 
         assert relay.decide_by_token(**legacy()).status == "approved_once"
-        cfg.approval_passkey_pin = call(enroll, **signed(enroll)).json()["fingerprint"]
+        recheck = {"kind": "recheck"}
+        assert call(status).json()["registration"] == "enroll"
+        assert call(recheck).status_code == 403
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            starts = list(pool.map(lambda _: call(enroll), range(2)))
+        assert sorted(r.status_code for r in starts) == [200, 403]
+        creation = key.proof(
+            next(r for r in starts if r.is_success).json()["challenge"], True
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            created = list(pool.map(lambda _: call(enroll, **creation), range(2)))
+        assert sorted(r.status_code for r in created) == [200, 403]
+        fingerprint = next(r for r in created if r.is_success).json()["fingerprint"]
+        assert call(status).json() == {"enroll": True, "registration": "recheck"}
+        assert call(enroll).status_code == 403
+        assert call(enroll, **creation).status_code == 403
+        assert call(recheck, **signed(recheck, 1)).status_code == 403
+        options = call(recheck).json()
+        assert options["userVerification"] == "required"
+        assert "fingerprint" not in options and len(options["allowCredentials"]) == 1
+        cross = key.proof(options["challenge"], origin="https://other.example.org")
+        assert call(recheck, **cross).status_code == 403
+        assert call(recheck, **key.proof(options["challenge"])).status_code == 403
+        impostor = Authenticator()
+        impostor.raw = key.raw
+        assert (
+            call(
+                recheck, **impostor.proof(call(recheck).json()["challenge"])
+            ).status_code
+            == 403
+        )
+        proof = signed(recheck)
+        assert call(dict(recheck, purpose="open"), **proof).status_code == 403
+        assert call(recheck, **proof).status_code == 403
+        db = relay.browser_push.db
+        proof = signed(recheck)
+        with db.cursor() as cur:
+            cur.execute(
+                "UPDATE approval_inbox SET expires_at=clock_timestamp() WHERE digest=%s",
+                (digest(proof["challenge"]),),
+            )
+        assert call(recheck, **proof).status_code == 403
+        proof = signed(recheck)
+        other = setup()
+        second_cookie = secrets.token_urlsafe()
+        second_login = InboxLogin(db, mail, relay, ORIGIN, owner.email, "")
+        db.put("view", second_login._session_key(second_cookie), True, 300)
+        other.cookies.set(SESSION, second_cookie, domain="example.org", path="/")
+        assert (
+            other.post("/inbox/action", json={"action": recheck, **proof}).status_code
+            == 403
+        )
+        assert call(recheck, **proof).status_code == 403
+        proof = signed(recheck)
+        with db.cursor() as cur:
+            cur.execute("""INSERT INTO approval_inbox
+                SELECT tenant_id,user_id,kind,'extra',payload,expires_at
+                FROM approval_inbox WHERE kind='credential'""")
+        assert call(status).json()["registration"] == "blocked"
+        assert call(recheck, **proof).status_code == call(enroll).status_code == 403
+        with db.cursor() as cur:
+            cur.execute(
+                "DELETE FROM approval_inbox WHERE kind='credential' AND digest='extra'"
+            )
+        assert call(recheck, **proof).status_code == 403
+        proof = signed(recheck)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: call(recheck, **proof), range(2)))
+        assert sorted(r.status_code for r in results) == [200, 403]
+        assert next(r for r in results if r.is_success).json() == {
+            "fingerprint": fingerprint
+        }
+        assert call(recheck, **proof).status_code == 403
+        assert call(unlock).status_code == call({"kind": "list"}).status_code == 403
+        cfg.approval_passkey_pin = fingerprint
         assert relay.decide_by_token(**legacy()).status == "approved_once"
         outstanding = legacy()
         cfg.approval_enrollment = False
@@ -352,6 +427,7 @@ def test_inbox(live):  # noqa: F811
         login()
         assert client.get("/inbox/").headers["cache-control"] == "no-store"
         assert call(enroll).status_code == 403
+        assert call(recheck).status_code == 403
         assert call(unlock, **signed(unlock, 1)).status_code == 403
         assert call({"kind": "list"}).status_code == 403
         proof = signed(unlock)

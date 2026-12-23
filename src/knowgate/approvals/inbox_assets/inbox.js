@@ -10,7 +10,7 @@ const b64 = (b) =>
     .replaceAll("+", "-")
     .replaceAll("/", "_")
     .replace(/=+$/, "");
-let enrolling,
+let unlockKind,
   view,
   vapid,
   reg,
@@ -60,6 +60,8 @@ function lock() {
   generation++;
   view = null;
   last = "";
+  el("comparison").hidden = true;
+  el("fingerprint").textContent = "";
   el("items").replaceChildren();
   el("refresh").hidden = true;
   el("unlock").hidden = false;
@@ -84,7 +86,11 @@ async function run(fn) {
     } else if (err === 403) {
       lock();
       el("unlock").hidden = true;
-      message("접근할 수 없습니다. 소유자 계정 로그인과 패스키를 확인하세요.");
+      message(
+        unlockKind === "enroll"
+          ? "등록 상태를 다시 확인하세요. 등록을 취소했다면 90초 후 다시 시도하세요."
+          : "접근할 수 없습니다. 소유자 계정 로그인과 패스키를 확인하세요.",
+      );
     } else if ([404, 409, 410].includes(err))
       message("만료되었거나 이미 처리된 요청입니다.");
     else
@@ -200,17 +206,28 @@ async function setup() {
     message("패스키를 지원하는 브라우저로 접속하세요.");
     return;
   }
+  unlockKind = data.enroll ? data.registration : "open";
+  if (!["open", "enroll", "recheck"].includes(unlockKind)) {
+    message(
+      "등록 상태를 확인할 수 없습니다. 패스키를 삭제하거나 다시 등록하지 말고 운영자에게 문의하세요.",
+    );
+    return;
+  }
   el("unlock").hidden = false;
-  el("unlock").textContent = data.enroll
-    ? "소유자 패스키 등록"
-    : "패스키로 열기";
-  message(
-    data.enroll
-      ? "패스키를 등록한 뒤 지문을 별도로 대조하세요. 전환 전까지 기존 메일에서 승인할 수 있습니다."
-      : "본인 확인 후 5분 동안 새 요청을 확인합니다.",
-  );
-  enrolling = data.enroll;
-  if (data.enroll) return;
+  if (data.enroll) {
+    const existing = unlockKind === "recheck";
+    el("unlock").textContent = existing
+      ? "패스키로 지문 다시 확인"
+      : "소유자 패스키 등록";
+    message(
+      existing
+        ? "저장한 패스키를 선택하고 본인 확인을 마치면 등록 지문이 표시됩니다. 전환 전까지 기존 메일에서 승인하세요."
+        : "처음 등록하는 경우에만 진행하세요. 이미 저장한 패스키가 있다면 다시 등록하지 말고 운영자에게 문의하세요.",
+    );
+    return;
+  }
+  el("unlock").textContent = "패스키로 열기";
+  message("본인 확인 후 5분 동안 새 요청을 확인합니다.");
   el("notifications").hidden = false;
   vapid = data.vapid;
   if (
@@ -243,10 +260,16 @@ async function setup() {
 }
 el("unlock").addEventListener("click", () =>
   run(async () => {
-    const result = await verify({ kind: enrolling ? "enroll" : "open" });
+    const result = await verify({ kind: unlockKind });
     el("unlock").hidden = true;
-    if (enrolling) {
-      message("신뢰하는 기기에서 직접 확인할 등록 지문 " + result.fingerprint);
+    if (unlockKind !== "open") {
+      message(
+        "본인 확인을 마쳤습니다. 화면을 다시 열면 기존 패스키로 지문을 확인할 수 있습니다.",
+      );
+      el("fingerprint").textContent = result.fingerprint
+        .match(/.{16}/g)
+        .join("\n");
+      el("comparison").hidden = false;
       return;
     }
     view = result.view;
@@ -258,7 +281,9 @@ el("send").addEventListener("click", () =>
   run(async () => {
     if (!el("email").reportValidity()) return;
     await api({ kind: "request_code", email: el("email").value.trim() });
-    message("등록된 주소로만 발송합니다. 받은 코드는 5분간 유효합니다. 발송은 1분에 한 번, 시간당 5회까지 가능합니다.");
+    message(
+      "등록된 주소로만 발송합니다. 받은 코드는 5분간 유효합니다. 발송은 1분에 한 번, 시간당 5회까지 가능합니다.",
+    );
     el("send").textContent = "코드 다시 받기";
     el("send").classList.remove("primary");
     el("code").focus();
@@ -326,7 +351,8 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) void refresh();
 });
 navigator.serviceWorker?.addEventListener("message", (event) => {
-  if (event.data === "refresh" && !busy) void (view ? refresh() : run(setup));
+  if (event.data === "refresh" && !busy && el("comparison").hidden)
+    void (view ? refresh() : run(setup));
 });
 window.addEventListener("pagehide", () => {
   el("code").value = "";

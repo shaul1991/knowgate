@@ -65,9 +65,62 @@ class InboxStore:
             )
             yield cur
 
+    def registration(self):
+        """Resolve only an unambiguous record under the current owner RLS scope."""
+        with self.cursor() as cur:
+            cur.execute("""SELECT digest, payload, expires_at > clock_timestamp() AS live
+                FROM public.approval_inbox WHERE kind='credential' LIMIT 2""")
+            rows = cur.fetchall()
+        if not rows:
+            return "enroll", None
+        if len(rows) != 1 or not rows[0]["live"]:
+            return "blocked", None
+        row = rows[0]
+        key = json.loads(self.cipher.decrypt(row["payload"]))
+        if digest(key) != row["digest"]:
+            return "blocked", None
+        return "recheck", key
+
+    def reserve_registration(self):
+        # Keep a short reservation through proof verification, including the
+        # gap after consuming the one-time challenge. Do not prompt twice.
+        with self.cursor() as cur:
+            cur.execute(
+                """INSERT INTO public.approval_inbox
+                SELECT %s, %s, 'challenge', 'enrolling', '', clock_timestamp()+interval '90 seconds'
+                WHERE NOT EXISTS (SELECT FROM public.approval_inbox WHERE kind='credential')
+                ON CONFLICT (tenant_id,user_id,kind,digest) DO UPDATE
+                SET expires_at=excluded.expires_at
+                WHERE approval_inbox.expires_at <= clock_timestamp()""",
+                self.owner,
+            )
+            return cur.rowcount == 1
+
+    def register_first(self, public):
+        with self.cursor() as cur:
+            # Serialize the empty-set check across workers. Never upsert a key.
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",
+                ("inbox-enroll:" + digest(self.owner),),
+            )
+            cur.execute(
+                """INSERT INTO public.approval_inbox
+                SELECT %s, %s, 'credential', %s, %s, clock_timestamp()+interval '3650 days'
+                WHERE NOT EXISTS (SELECT FROM public.approval_inbox WHERE kind='credential')
+                ON CONFLICT DO NOTHING""",
+                (
+                    *self.owner,
+                    digest(public),
+                    self.cipher.encrypt(json.dumps(public).encode()).decode(),
+                ),
+            )
+            return cur.rowcount == 1
+
     def put(self, kind, key, value, seconds):
         with self.cursor() as cur:
-            cur.execute("DELETE FROM public.approval_inbox WHERE expires_at <= now()")
+            cur.execute(
+                "DELETE FROM public.approval_inbox WHERE kind <> 'credential' AND expires_at <= now()"
+            )
             cur.execute(
                 """INSERT INTO public.approval_inbox VALUES (%s,%s,%s,%s,%s,now()+%s*interval '1 second')
                 ON CONFLICT (tenant_id,user_id,kind,digest) DO UPDATE
@@ -85,13 +138,17 @@ class InboxStore:
         with self.cursor() as cur:
             where = " WHERE kind=%s AND digest=%s AND expires_at>now()"
             sql = (
-                "DELETE FROM public.approval_inbox" + where + " RETURNING payload"
+                "DELETE FROM public.approval_inbox"
+                + where
+                + " RETURNING payload, expires_at > clock_timestamp() AS live"
                 if consume
                 else "SELECT payload FROM public.approval_inbox" + where
             )
             cur.execute(sql, (kind, key))
             row = cur.fetchone()
-        return json.loads(self.cipher.decrypt(row["payload"])) if row else None
+        if not row or (consume and not row["live"]):
+            return None
+        return json.loads(self.cipher.decrypt(row["payload"]))
 
     def devices(self):
         with self.cursor() as cur:
