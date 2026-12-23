@@ -79,6 +79,13 @@ class ResendEmailNotifier:
     def is_configured(self) -> bool:
         return bool(self._api_key and self._from_email and self._to_email)
 
+    def send_inbox(self, url: str) -> NotificationResult:
+        return self._post_email(
+            subject="KnowGate 승인 요청",
+            html_body=f'<a href="{html.escape(url, quote=True)}">승인함에서 확인</a>',
+            text_body=f"승인함에서 확인 {url}",
+        )
+
     def _post_email(self, *, subject: str, html_body: str, text_body: str) -> NotificationResult:
         if not self.is_configured:
             return NotificationResult(channel=self.channel, sent=False, detail="unconfigured")
@@ -257,17 +264,12 @@ class ExpoPushNotifier:
             except ValueError:
                 return NotificationResult(channel=self.channel, sent=False, detail="invalid_response")
             tickets = body.get("data") if isinstance(body, dict) else None
-            if isinstance(tickets, list) and tickets:
-                ok_count = sum(1 for t in tickets if isinstance(t, dict) and t.get("status") == "ok")
-                err_count = sum(1 for t in tickets if isinstance(t, dict) and t.get("status") == "error")
-                if err_count > 0 and ok_count == 0:
-                    logger.warning("Expo push dispatch rejected all %d ticket(s)", err_count)
-                    return NotificationResult(channel=self.channel, sent=False, detail="expo_ticket_error")
-                if err_count > 0:
-                    logger.warning(
-                        "Expo push dispatch partial failure: %d ok, %d error", ok_count, err_count
-                    )
-                    return NotificationResult(channel=self.channel, sent=True, detail="partial_error")
+            if not isinstance(tickets, list) or not any(
+                isinstance(ticket, dict) and ticket.get("status") == "ok" for ticket in tickets
+            ):
+                return NotificationResult(channel=self.channel, sent=False, detail="expo_ticket_error")
+            if any(not isinstance(t, dict) or t.get("status") != "ok" for t in tickets):
+                return NotificationResult(channel=self.channel, sent=True, detail="partial_error")
             return NotificationResult(channel=self.channel, sent=True)
 
         logger.warning("Expo push dispatch failed with status %d", resp.status_code)
@@ -285,19 +287,14 @@ class ExpoPushNotifier:
         messages = [
             {
                 "to": d.expo_push_token,
-                "title": f"Approve: {record.item_name}",
-                "body": f"{record.requester} -> {record.target} ({record.mode})",
+                "title": "KnowGate",
+                "body": "앱에서 새 알림을 확인하세요.",
                 "sound": "default",
                 "priority": "high",
                 "categoryId": "approval_request",
                 "data": {
                     "type": "approval_request",
                     "approval_id": str(record.id),
-                    "item_name": record.item_name,
-                    "requester": record.requester,
-                    "target": record.target,
-                    "mode": record.mode,
-                    "reason": record.reason,
                     "expires_at": record.expires_at.isoformat(),
                 },
             }
@@ -315,19 +312,14 @@ class ExpoPushNotifier:
         messages = [
             {
                 "to": d.expo_push_token,
-                "title": f"Auto-Used: {record.item_name}",
-                "body": f"{record.requester} -> {record.target} ({record.mode})",
+                "title": "KnowGate",
+                "body": "앱에서 새 알림을 확인하세요.",
                 "sound": "default",
                 "priority": "default",
                 "categoryId": "approval_notice",
                 "data": {
                     "type": "approval_notice",
                     "approval_id": str(record.id),
-                    "item_name": record.item_name,
-                    "requester": record.requester,
-                    "target": record.target,
-                    "mode": record.mode,
-                    "reason": record.reason,
                     "created_at": record.created_at.isoformat(),
                 },
             }

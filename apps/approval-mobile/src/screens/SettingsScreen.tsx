@@ -307,7 +307,7 @@ export function SettingsScreen({
           <TextInput
             value={bearerToken}
             onChangeText={setBearerToken}
-            placeholder="KNOWGATE_API_TOKEN"
+            placeholder="소유자 전용 앱 토큰"
             placeholderTextColor={palette.muted}
             secureTextEntry={!showToken}
             autoCapitalize="none"

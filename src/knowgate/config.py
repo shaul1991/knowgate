@@ -225,6 +225,16 @@ class Settings(BaseSettings):
 
     # Opt-in Fail-Closed Bitwarden Credential Approval Relay (/approvals — 기본 꺼짐: 404 fail-closed)
     # Zero-secret invariant: 서버는 비밀번호·토큰·Bitwarden 세션을 저장·로그하지 않고 승인 메타데이터만 중계한다.
+    approval_inbox_enabled: bool = False
+    approval_owner_email: str = ""
+    approval_owner_user: str = ""
+    approval_owner_tenant: str = ""
+    approval_enrollment: bool = False
+    approval_passkey_pin: str = ""
+    approval_mobile_sha256: SecretStr = SecretStr("")
+    approval_vapid_private: SecretStr = SecretStr("")
+    approval_vapid_subject: str = ""
+
     knowgate_approval_relay_enabled: bool = Field(
         default=False,
         validation_alias=AliasChoices("knowgate_approval_relay_enabled", "approval_relay_enabled"),

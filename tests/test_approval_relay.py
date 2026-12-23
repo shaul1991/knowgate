@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import secrets
 import json
 import logging
 import re
@@ -25,6 +27,8 @@ from knowgate.approvals import (
 )
 from knowgate.config import Settings
 
+MOBILE = "kgmobile_" + secrets.token_urlsafe(32)
+MOBILE_HEADERS = {"Authorization": "Bearer " + MOBILE}
 TOKEN_OWNER = "tok_owner_approval_test_0123456789abcdef"
 TOKEN_ALLOWED_2 = "tok_carol_approval_test_0123456789abcdef"
 TOKEN_NON_OWNER = "tok_other_approval_test_0123456789abcdef"
@@ -97,6 +101,9 @@ def _make_app(
         knowgate_default_user="owner_alice",
         knowgate_auto_seed=False,
         knowgate_approval_relay_enabled=enabled,
+        approval_owner_user="owner_alice",
+        approval_owner_tenant="personal",
+        approval_mobile_sha256=hashlib.sha256(MOBILE.encode()).hexdigest(),
     )
     if not enabled:
         app = create_app(cfg)
@@ -267,7 +274,7 @@ def test_get_prefetcher_safety_and_xss_escaping() -> None:
     assert "text/css" in css_resp.headers["content-type"]
 
     # Confirm approval is STILL pending after repeated GETs
-    listed = client.get("/approvals?status=pending", headers=OWNER_HEADERS)
+    listed = client.get("/approvals?status=pending", headers=MOBILE_HEADERS)
     assert listed.status_code == 200
     assert listed.json()["count"] == 1
     assert listed.json()["items"][0]["id"] == approval_id
@@ -379,7 +386,7 @@ def test_expired_approval_returns_410_and_wait_fails_closed() -> None:
 
     expired_json = client.post(
         f"/approvals/{approval_id}/decide",
-        headers=OWNER_HEADERS,
+        headers=MOBILE_HEADERS,
         json={"decision": "approved_once", "channel": "expo_push"},
     )
     assert expired_json.status_code == 410
@@ -417,7 +424,7 @@ def test_bearer_json_decision_and_concurrent_wait_wakeup() -> None:
         == 403
     )
 
-    # Another authorized user (with allow_approvals grant) still cannot access owner's approval (404)
+    # Another authorized user (with allow_approvals grant) still cannot access owner's approval
     assert client.get(f"/approvals/{approval_id}/wait?timeout=1", headers=ALLOWED_2_HEADERS).status_code == 404
     assert (
         client.post(
@@ -425,7 +432,7 @@ def test_bearer_json_decision_and_concurrent_wait_wakeup() -> None:
             headers=ALLOWED_2_HEADERS,
             json={"decision": "approved_once"},
         ).status_code
-        == 404
+        == 403
     )
 
     # Trigger Bearer JSON decision shortly after wait starts
@@ -463,7 +470,7 @@ def test_expo_devices_registration_push_dispatch_and_notice() -> None:
     # Invalid Expo push token rejected
     bad_dev = client.post(
         "/approvals/devices",
-        headers=OWNER_HEADERS,
+        headers=MOBILE_HEADERS,
         json={"platform": "ios", "expo_push_token": "not-a-valid-token"},
     )
     assert bad_dev.status_code == 422
@@ -471,7 +478,7 @@ def test_expo_devices_registration_push_dispatch_and_notice() -> None:
     # Register enabled iOS device and disabled Android device
     ios_resp = client.post(
         "/approvals/devices",
-        headers=OWNER_HEADERS,
+        headers=MOBILE_HEADERS,
         json={
             "platform": "ios",
             "expo_push_token": "ExponentPushToken[ios_device_token_123456]",
@@ -485,7 +492,7 @@ def test_expo_devices_registration_push_dispatch_and_notice() -> None:
 
     android_resp = client.post(
         "/approvals/devices",
-        headers=OWNER_HEADERS,
+        headers=MOBILE_HEADERS,
         json={
             "platform": "android",
             "expo_push_token": "ExpoPushToken[android_disabled_123456]",
@@ -538,17 +545,17 @@ def test_expo_devices_registration_push_dispatch_and_notice() -> None:
     assert len(expo_calls) == 2
 
     # History filter works
-    auto_only = client.get("/approvals?status=auto_notified", headers=OWNER_HEADERS)
+    auto_only = client.get("/approvals?status=auto_notified", headers=MOBILE_HEADERS)
     assert auto_only.status_code == 200
     assert auto_only.json()["count"] == 1
     assert auto_only.json()["items"][0]["item_name"] == "staging-readonly"
 
-    # Non-owner cannot delete owner's device (403); another authorized user gets 404
+    # Non-owner cannot delete owner's device (403); another requester is also forbidden
     assert client.delete(f"/approvals/devices/{ios_id}", headers=NON_OWNER_HEADERS).status_code == 403
-    assert client.delete(f"/approvals/devices/{ios_id}", headers=ALLOWED_2_HEADERS).status_code == 404
+    assert client.delete(f"/approvals/devices/{ios_id}", headers=ALLOWED_2_HEADERS).status_code == 403
     # Owner can delete device
-    assert client.delete(f"/approvals/devices/{ios_id}", headers=OWNER_HEADERS).status_code == 200
-    assert client.delete(f"/approvals/devices/{ios_id}", headers=OWNER_HEADERS).status_code == 404
+    assert client.delete(f"/approvals/devices/{ios_id}", headers=MOBILE_HEADERS).status_code == 200
+    assert client.delete(f"/approvals/devices/{ios_id}", headers=MOBILE_HEADERS).status_code == 404
 
 
 def test_unconfigured_resend_and_disabled_expo_degrade_cleanly() -> None:
@@ -643,8 +650,19 @@ def test_server_mode_startup_validation_fails_closed_on_http_or_short_pepper() -
         approval_public_base_url="https://knowgate.example.com",
         approval_token_pepper="p" * 40,
     )
+    cfg_valid.approval_owner_user = "owner_alice"
+    cfg_valid.approval_owner_tenant = "personal"
+    from pydantic import SecretStr
+    cfg_valid.approval_mobile_sha256 = SecretStr(hashlib.sha256(MOBILE.encode()).hexdigest())
     c_valid = TestClient(create_app(cfg_valid))
-    assert c_valid.get("/approvals", headers=OWNER_HEADERS).status_code == 200
+    assert c_valid.get("/approvals/requester", headers=OWNER_HEADERS).json() == {"authenticated": True}
+    assert c_valid.get("/approvals", headers=OWNER_HEADERS).status_code == 403
+    assert c_valid.get("/approvals", headers=MOBILE_HEADERS).status_code == 200
+    assert c_valid.post("/approvals/devices", headers=OWNER_HEADERS, json={
+        "platform":"ios","expo_push_token":"ExpoPushToken[synthetic_123456]","device_name":"demo"
+    }).status_code == 403
+    assert c_valid.post("/approvals/00000000-0000-0000-0000-000000000001/decide",
+                        headers=OWNER_HEADERS, json={"decision":"approved_once"}).status_code == 403
 
 
 def test_non_owner_caller_blocked_from_global_approval_endpoints() -> None:

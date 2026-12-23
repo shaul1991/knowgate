@@ -152,6 +152,9 @@ export function MobileShell({
         >
           <div className="bottom-sheet" id="mobile-control-sheet">
             <div className="sheet-handle" aria-hidden="true" />
+            {document.querySelector('[data-inbox="on"]') && (
+              <a className="sidebar-nav-btn" href="/inbox/">승인함 열기</a>
+            )}
             <div className="drawer-header">
               <h3 id="mobile-sheet-title">관제 메뉴 및 제어</h3>
               <button

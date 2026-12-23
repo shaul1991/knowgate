@@ -22,7 +22,7 @@ npm start
 1. Scan the QR code with Expo Go on your device.
 2. Open the **Settings** tab and enter:
    - **Relay Server URL**: `https://knowgate.example.com` (in `__DEV__`, loopback/LAN `http://` can be opted in explicitly for local testing).
-   - **Bearer Token**: your KnowGate API token authorized for `/approvals`.
+   - **Bearer Token**: a dedicated owner-only mobile credential. See the [rotation procedure](../../docs/approval-inbox.md).
 3. Tap **저장** and **연결 테스트**.
 
 > Remote Expo Push notifications (APNs / FCM) require an EAS Preview or Production Build on a physical device; Expo Go is for local UI/API testing only.

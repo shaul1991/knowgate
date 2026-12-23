@@ -87,6 +87,8 @@ class ApprovalRelayService:
         token_pepper: str = "",
         clock: Clock | None = None,
     ) -> None:
+        self.inbox_url = ""
+        self.browser_push = None
         self.store = store
         self.notifiers = list(notifiers)
         self.public_base_url = public_base_url.strip().rstrip("/")
@@ -122,6 +124,14 @@ class ApprovalRelayService:
             action_token_hash=token_hash,
             now=self.now(),
         )
+        if self.inbox_url:
+            from .browser_push import notify
+
+            try:
+                devices = self.store.list_devices(tenant_id=tenant_id, user_id=user_id, enabled_only=True)
+            except Exception:
+                devices = []
+            return record, notify(record, self.browser_push, self.notifiers, devices, self.inbox_url)
         action_url = (
             build_approval_action_url(self.public_base_url, str(record.id), raw_token)
             if self.public_base_url
