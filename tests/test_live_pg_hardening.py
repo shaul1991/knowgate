@@ -88,6 +88,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "026_weekly_reports.sql",
         "027_approval_inbox.sql",
         "028_approval_mobile_binding.sql",
+        "029_weekly_owner_confirmation.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1549,6 +1550,7 @@ def test_weekly_reports_isolated_and_idempotent(live: LiveEnv, tmp_path, monkeyp
 
     with _admin(live.plain_db) as conn:
         _apply(conn, "026_weekly_reports.sql")
+        _apply(conn, "029_weekly_owner_confirmation.sql")
     tokens = ["kgw_" + secrets.token_urlsafe(32) for _ in range(3)]
     cfg = Settings(
         _env_file=None,
@@ -1631,6 +1633,33 @@ def test_weekly_reports_isolated_and_idempotent(live: LiveEnv, tmp_path, monkeyp
         assert current["bots"][2]["result"] == {"execution": "failed"}
         assert response.json()["weeks"][-1]["bots"][0]["result"]["improvement"] == "restored"
         assert "no-store" in response.headers["cache-control"]
+        headers = {**owner, "sec-fetch-site": "same-origin", "x-weekly-confirm": "1"}
+        assert client.post(read + "/personal", headers=headers, json=personal).status_code == 403
+
+    cfg = cfg.model_copy(update={"knowgate_weekly_writers": {}})
+    with TestClient(create_app(cfg, status_verifier=Verifier())) as client:
+        latest, = client.get(read, headers=owner).json()["weeks"]  # removed writers stay hidden
+        assert [b["confirm_source"] for b in latest["bots"]] == ["personal", "family", None]
+        url = read + "/family"
+        family = dict(abstract, week=latest["week"])
+        mine = dict(personal, week=latest["week"])
+        assert client.post(url, json=family).status_code == 401
+        for bad in (owner, {**headers, "cf-access-jwt-assertion": "guest"},
+                    {**headers, "sec-fetch-site": "cross-site"}, {**headers, "x-weekly-confirm": ""}):
+            assert client.post(url, headers=bad, json=family).status_code == 403
+        assert client.post(read + "/work", headers=headers, json=family).status_code == 403
+        for invalid in (abstract, mine, dict(family, notes="x"), dict(family, execution=""), dict(family, tenant="other")):
+            assert client.post(url, headers=headers, json=invalid).status_code == 422
+        assert client.post(read + "/personal", headers=headers, json=family).status_code == 422
+        assert client.post(read + "/personal", headers=headers, json=mine).status_code == 201
+        assert client.post(url, headers=headers, json=family).status_code == 201
+        assert client.post(url, headers=headers, json=family).status_code == 204
+        assert client.post(url, headers=headers, json=dict(family, execution="failed")).status_code == 409
+        result, = client.get(read, headers=owner).json()["weeks"]
+        assert result["submitted"] == 2
+        assert [b["owner_confirmed"] for b in result["bots"]] == [True, True, False]
+        assert all(not b["confirm_source"] for b in result["bots"])
+        assert result["bots"][1]["result"] == {"execution": "completed"}
     with PostgresKnowledgeRepository(live.app_url(live.plain_db)) as repo, repo._connect() as conn:
         conn.execute("SELECT set_config('app.tenant_id', 'other', true)")
         assert not conn.execute("SELECT * FROM public.weekly_reports").fetchall()
