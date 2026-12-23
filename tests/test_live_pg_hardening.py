@@ -1528,9 +1528,14 @@ def test_approval_relay_postgres_forced_rls_and_atomic_decision(live: LiveEnv) -
         assert store.delete_device(tenant_id="tenant-a", user_id="alice", device_id=dev.id) is True
 
 
-def test_weekly_reports_isolated_and_idempotent(live: LiveEnv) -> None:
+def test_weekly_reports_isolated_and_idempotent(live: LiveEnv, tmp_path, monkeypatch) -> None:
     import hashlib
+    from types import SimpleNamespace
+
+    import httpx
     from fastapi.testclient import TestClient
+
+    from knowgate import weekly_publish as cli
     from knowgate.api.app import create_app
     from knowgate.status.cf_access import VerifiedAccessIdentity
 
@@ -1586,8 +1591,42 @@ def test_weekly_reports_isolated_and_idempotent(live: LiveEnv) -> None:
             assert client.post(url, headers=auth, json=data).status_code == 204
             changed = dict(data, execution="failed") if i else dict(data, evaluation="improved")
             assert client.post(url, headers=auth, json=changed).status_code == 409
+
+        # Only replace the wire. The CLI still reads the account config and the API uses real PG.
+        def forward(request):
+            return client.post(request.url.path, headers=dict(request.headers), content=request.content)
+
+        monkeypatch.setattr(cli, "_build_pinned_transport", lambda: httpx.MockTransport(forward))
+
+        def publish(source, key, *args):
+            home = tmp_path.resolve() / source
+            path = home / ".config/knowgate/weekly.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for directory in (home, path.parent.parent, path.parent):
+                directory.chmod(0o700)
+            path.write_text(json.dumps({"source": source, "origin": "https://reports.example.org", "token": key}))
+            path.chmod(0o600)
+            monkeypatch.setattr(cli.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
+            monkeypatch.setattr(cli.sys, "argv", ["knowgate-weekly", "2021-W01", *args])
+            return cli.main()
+
+        assert publish("personal", tokens[0], "unmeasured", "unchanged", "not_due") == 0
+        assert publish("personal", tokens[0], "unmeasured", "unchanged", "not_due") == 0
+        assert publish("personal", tokens[0], "stable", "verified", "not_due") == 3
+        assert publish("work", tokens[1], "failed") == 0
+        assert client.get(read, headers=owner).json()["weeks"][-2]["bots"][1]["state"] == "missing"
+        assert publish("family", tokens[2], "skipped") == 0
         response = client.get(read, headers=owner)
-        assert response.json()["weeks"][-1]["submitted"] == 3
+        current, prior = response.json()["weeks"][-2:]
+        assert (current["week"], prior["week"]) == ("2021-W01", "2020-W53")
+        assert current["submitted"] == prior["submitted"] == 3
+        assert current["bots"][0]["result"] == {
+            "evaluation": "unmeasured",
+            "improvement": "unchanged",
+            "monthly": "not_due",
+        }
+        assert current["bots"][1]["result"] == {"execution": "skipped"}
+        assert current["bots"][2]["result"] == {"execution": "failed"}
         assert response.json()["weeks"][-1]["bots"][0]["result"]["improvement"] == "restored"
         assert "no-store" in response.headers["cache-control"]
     with PostgresKnowledgeRepository(live.app_url(live.plain_db)) as repo, repo._connect() as conn:
