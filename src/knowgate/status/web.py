@@ -32,6 +32,7 @@ from knowgate.status.rules import (
 )
 from knowgate.status.service import StatusService
 from knowgate.status.skill_catalog import SkillCatalogStore, validate_catalog_filter_kind
+from knowgate.status.weekly import register_weekly
 from knowgate.status.usage import WINDOWS, UsageStore
 
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
@@ -140,19 +141,24 @@ def register_status_routes(
         app, status_service.cfg, status_service.repo, _authenticate, _SECURITY_HEADERS,
     )
 
-    def _render_html(template_path: Path, headers: dict[str, str]) -> HTMLResponse:
+    weekly_owner = register_weekly(app, status_service, _authenticate, _SECURITY_HEADERS)
+
+    def _render_html(template_path: Path, headers: dict[str, str], weekly: bool = False) -> HTMLResponse:
         html = template_path.read_text(encoding="utf-8")
         if hasattr(app.state, "orchestration_store"):
             html = html.replace('data-orchestration="off"', 'data-orchestration="on"')
+        if weekly:
+            html = html.replace('data-weekly="off"', 'data-weekly="on"')
         if instruction_status:
             html = html.replace('data-instructions="off"', 'data-instructions="on"')
         return HTMLResponse(content=html, headers=headers)
 
     @app.get("/status", response_class=HTMLResponse)
     async def status_page(request: Request) -> HTMLResponse:
-        await run_in_threadpool(_authenticate, request)
+        identity = await run_in_threadpool(_authenticate, request)
         if _DIST_INDEX_PATH.is_file():
-            return await run_in_threadpool(_render_html, _DIST_INDEX_PATH, _SPA_SECURITY_HEADERS)
+            return await run_in_threadpool(_render_html, _DIST_INDEX_PATH, _SPA_SECURITY_HEADERS,
+                                           bool(weekly_owner and identity.email.lower() == weekly_owner))
         return await run_in_threadpool(_render_html, _TEMPLATE_PATH, _SECURITY_HEADERS)
 
     @app.get("/status/legacy", response_class=HTMLResponse)

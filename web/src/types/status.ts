@@ -1,4 +1,4 @@
-export type TabId = "overview" | "clients" | "activity" | "usage" | "database" | "rules";
+export type TabId = "overview" | "clients" | "activity" | "usage" | "database" | "rules" | "weekly";
 
 export type HealthStatus = "ok" | "configured" | "warn" | "fail" | "down" | "degraded" | "off" | string;
 

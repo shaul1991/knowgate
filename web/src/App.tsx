@@ -1,3 +1,4 @@
+import { WeeklyTab, weeklyEnabled } from "./tabs/WeeklyTab";
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { fetchInstructions, fetchStatus } from "./api/client";
 import { DesktopShell, type NavItem } from "./components/DesktopShell";
@@ -24,6 +25,7 @@ import type {
 } from "./types/status";
 
 const VALID_TABS: TabId[] = ["overview", "clients", "activity", "usage", "database", "rules"];
+if (weeklyEnabled) VALID_TABS.push("weekly");
 
 function readInitialTab(): TabId {
   const hash = window.location.hash.replace(/^#/, "").trim().toLowerCase();
@@ -192,6 +194,7 @@ export function StatusConsole({
       { id: "usage", label: "사용량", shortLabel: "사용량", shortcut: "4" },
       { id: "database", label: "DB·인덱스", shortLabel: "DB", shortcut: "5", badge: workspacesCount },
       { id: "rules", label: "운영 규칙", shortLabel: "규칙", shortcut: "6", badge: rulesEnabledCount },
+      ...(weeklyEnabled ? [{ id: "weekly" as const, label: "주간 리포트", shortLabel: "주간", shortcut: "7" }] : []),
     ],
     [clientsCount, recentErrorsCount, recentEventsCount, workspacesCount, rulesEnabledCount],
   );
@@ -235,6 +238,7 @@ export function StatusConsole({
                 refreshSeq={refreshSeq}
               />
             )}
+            {weeklyEnabled && activeTab === "weekly" && <WeeklyTab refreshSeq={refreshSeq} />}
             {activeTab === "database" && status && <DatabaseTab status={status} layout={layout} />}
             {activeTab === "rules" && (
               <RulesTab

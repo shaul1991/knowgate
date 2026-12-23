@@ -695,6 +695,21 @@ uv run knowgate members audit --email alice@example.com
 - 선택 설정 `KNOWGATE_USAGE_RATES='{"gemini/demo-flash":[1,2]}'`는 가상의 예시입니다. 키는 `공급자/모델`, 배열은 입력과 출력 100만 토큰당 USD 단가입니다. 호출별로 `(입력 × 입력 단가 + 출력 × 출력 단가) / 1000000`을 저장합니다. 과거 비용은 재계산하지 않습니다. 캐시 할인, 무료 할당량이나 구간별 단가를 적용하지 않아 실제 청구와 다를 수 있습니다. 추적 활성화 시 기존 질의 API는 숫자 형식을 유지하며 단가 미설정 시 채팅 비용에 0을 반환합니다. 추적과 단가를 모두 설정하지 않은 기존 설치는 이전 Gemini 계산식을 유지합니다.
 - 사용량 테이블에는 본문·인증정보 없이 수치와 분류, 시각을 기록합니다. PostgreSQL은 테넌트별 강제 RLS를 적용하며 쓰기 시 주기적으로 30일 초과 데이터를 정리합니다. 메모리 모드에서는 프로세스당 최근 10,000건까지만 유지합니다. 저장 오류가 발생한 호출은 집계에서 빠질 수 있습니다.
 
+### 자가개선 주간 리포트 (개인 서버 전용)
+
+PostgreSQL 마이그레이션 026과 웹 빌드를 적용합니다. 개인 프로필, token 인증, Cloudflare Access로 보호하는 기존 상태 페이지가 필요합니다. `KNOWGATE_WEEKLY_OWNER`에는 상태 페이지 허용 목록 중 소유자 이메일 하나를, `KNOWGATE_WEEKLY_TENANT`에는 해당 서버의 기본 테넌트를 명시합니다. 미설정 시 경로가 등록되지 않습니다. 소유자는 `/status#weekly`(모바일 더보기 → 주간 리포트)에서 확인합니다. 조회 API `GET /status/api/weekly-reports`에는 봇 키로 접근할 수 없습니다.
+
+- 각 출처에 대해 별도 허용을 받은 뒤에만 전용 키를 발급합니다. 안전한 로컬 비밀 저장소에서 `"kgw_" + secrets.token_urlsafe(32)`로 생성하고, 해당 봇에만 원본을 전달합니다. 서버의 `KNOWGATE_WEEKLY_WRITERS`에는 접두어 포함 전체 키의 SHA-256 소문자 hex만 JSON으로 설정합니다. 예시 형식은 `{"personal":"<64자리 해시>"}`입니다. 가족(family)과 업무(work)는 각각 별도 승인 전까지 생략합니다. 항목을 지우면 기존 기록은 숨겨지고 신규 접수는 차단됩니다. 선택 설정 `KNOWGATE_WEEKLY_ALIASES` 예시는 `{"personal":"개인 도우미"}`입니다. 변경 후 서버를 재시작합니다.
+- 기존 일요일 23시 KST 회고의 마지막 단계에서 해당 봇 자신의 결과만 HTTPS `POST /api/v1/weekly-reports`로 보냅니다. 프록시는 이 쓰기 경로에만 전용 인증을 전달하고 본문과 인증 헤더를 기록하지 않습니다. `Authorization: Bearer <전용 키>`, `Content-Type: application/json`이 필요합니다. 리디렉션을 따르지 말고 512바이트 이하의 JSON 객체 하나만 전송합니다. 키는 명령 인자나 기록에 남기지 않습니다.
+- 주차는 KST 월요일 00시부터 다음 월요일 직전까지의 ISO 주 연도와 번호입니다. 회고 대상 일요일 23시부터 접수하며 늦게 제출할 때도 원래 주차를 유지합니다. 최초 201, 같은 값 재전송 204, 다른 값 409(덮어쓰기 금지), 잘못된 필드·주차 422입니다. 일시 오류에만 같은 본문으로 재시도합니다. 조회 시점마다 주별로 집계합니다.
+
+| 출처 | 허용 본문 예시 | 허용 값 |
+|---|---|---|
+| 개인 | `{"week":"2026-W51","evaluation":"stable","improvement":"restored","monthly":"not_due"}` | 4단계 평가 improved/stable/regressed/unmeasured, 5단계 개선 verified/restored/unchanged/unmeasured, 6단계 월간 보완 verified/unchanged/unmeasured/not_due |
+| 가족·업무 | `{"week":"2026-W51","execution":"completed"}` | completed/skipped/failed |
+
+각 열의 예시 필드는 모두 필수입니다. 개인 결과는 검증한 변경·복원만 표시하고 측정 근거가 없으면 unmeasured를 사용합니다. 서버는 제출 형식과 출처를 검사하며 봇의 검증을 다시 실행하지 않습니다. 원문, 이름, 산출물, 수치, 기타 식별자는 보내지 않습니다.
+
 ### 에이전트 작업별 사용량 (선택)
 
 `/status?view=agents#usage`에서 HUB 번호를 선택하면 연결된 메인 턴과 하위 실행을 볼 수 있습니다. 역할, 실행 모델, 추론 설정, 기기와 도구별로 비교합니다. **KnowGate 호출**과 **에이전트 작업**은 서로 다른 측정 범위이므로 합산하지 않습니다. 이 기능은 기기 기록 전체를 스캔해서 서버로 보내지 않습니다.
