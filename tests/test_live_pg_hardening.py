@@ -85,6 +85,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "022_operating_rule_history.sql",
         "023_ai_rule_observations.sql",
         "025_approval_relay.sql",
+        "026_weekly_reports.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1525,3 +1526,109 @@ def test_approval_relay_postgres_forced_rls_and_atomic_decision(live: LiveEnv) -
         assert len(store.list_devices(tenant_id="tenant-a", user_id="alice")) == 1
         assert store.delete_device(tenant_id="tenant-b", user_id="alice", device_id=dev.id) is False
         assert store.delete_device(tenant_id="tenant-a", user_id="alice", device_id=dev.id) is True
+
+
+def test_weekly_reports_isolated_and_idempotent(live: LiveEnv, tmp_path, monkeypatch) -> None:
+    import hashlib
+    from types import SimpleNamespace
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from knowgate import weekly_publish as cli
+    from knowgate.api.app import create_app
+    from knowgate.status.cf_access import VerifiedAccessIdentity
+
+    class Verifier:
+        def verify_token(self, token):
+            if token not in ("owner", "guest"):
+                raise ValueError
+            return VerifiedAccessIdentity(email=f"{token}@example.org"), None
+
+    with _admin(live.plain_db) as conn:
+        _apply(conn, "026_weekly_reports.sql")
+    tokens = ["kgw_" + secrets.token_urlsafe(32) for _ in range(3)]
+    cfg = Settings(
+        _env_file=None,
+        knowgate_database_url=live.app_url(live.plain_db),
+        knowgate_storage_backend="postgres",
+        knowgate_auth_mode="token",
+        knowgate_auto_seed=False,
+        knowgate_api_tokens=json.dumps({"tok": {"user_id": "demo", "roles": ["owner"], "tenant_id": "personal"}}),
+        knowgate_status_page_enabled=True,
+        knowgate_jev_profile="personal",
+        knowgate_status_allowed_emails="owner@example.org,guest@example.org",
+        knowgate_default_tenant="personal",
+        knowgate_weekly_tenant="personal",
+        knowgate_weekly_owner="owner@example.org",
+        knowgate_weekly_writers={
+            name: hashlib.sha256(key.encode()).hexdigest()
+            for name, key in zip(("personal", "work", "family"), tokens)
+        },
+    )
+    url = "/api/v1/weekly-reports"
+    read = "/status/api/weekly-reports"
+    owner = {"cf-access-jwt-assertion": "owner"}
+    personal = dict(week="2020-W53", evaluation="stable", improvement="restored", monthly="not_due")
+    abstract = dict(week="2020-W53", execution="completed")
+    with TestClient(create_app(cfg, status_verifier=Verifier())) as client:
+        assert client.get(read).status_code == 401
+        assert client.get(read, headers={"cf-access-jwt-assertion": "guest"}).status_code == 403
+        assert client.post(url, json=personal).status_code == 401
+        for i, key in enumerate(tokens):
+            auth = {"Authorization": "Bearer " + key}
+            assert client.get(read, headers=auth).status_code == 401
+            data = abstract if i else personal
+            for invalid in [
+                personal if i else abstract,
+                dict(data, source="personal"),
+                dict(data, count=1),
+                dict(data, notes="private"),
+            ]:
+                response = client.post(url, headers=auth, json=invalid)
+                assert response.status_code == 422 and "private" not in response.text
+            assert client.post(url, headers=auth, json=data).status_code == 201
+            assert client.post(url, headers=auth, json=data).status_code == 204
+            changed = dict(data, execution="failed") if i else dict(data, evaluation="improved")
+            assert client.post(url, headers=auth, json=changed).status_code == 409
+
+        # Only replace the wire. The CLI still reads the account config and the API uses real PG.
+        def forward(request):
+            return client.post(request.url.path, headers=dict(request.headers), content=request.content)
+
+        monkeypatch.setattr(cli, "_build_pinned_transport", lambda: httpx.MockTransport(forward))
+
+        def publish(source, key, *args):
+            home = tmp_path.resolve() / source
+            path = home / ".config/knowgate/weekly.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            for directory in (home, path.parent.parent, path.parent):
+                directory.chmod(0o700)
+            path.write_text(json.dumps({"source": source, "origin": "https://reports.example.org", "token": key}))
+            path.chmod(0o600)
+            monkeypatch.setattr(cli.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=str(home)))
+            monkeypatch.setattr(cli.sys, "argv", ["knowgate-weekly", "2021-W01", *args])
+            return cli.main()
+
+        assert publish("personal", tokens[0], "unmeasured", "unchanged", "not_due") == 0
+        assert publish("personal", tokens[0], "unmeasured", "unchanged", "not_due") == 0
+        assert publish("personal", tokens[0], "stable", "verified", "not_due") == 3
+        assert publish("work", tokens[1], "failed") == 0
+        assert client.get(read, headers=owner).json()["weeks"][-2]["bots"][1]["state"] == "missing"
+        assert publish("family", tokens[2], "skipped") == 0
+        response = client.get(read, headers=owner)
+        current, prior = response.json()["weeks"][-2:]
+        assert (current["week"], prior["week"]) == ("2021-W01", "2020-W53")
+        assert current["submitted"] == prior["submitted"] == 3
+        assert current["bots"][0]["result"] == {
+            "evaluation": "unmeasured",
+            "improvement": "unchanged",
+            "monthly": "not_due",
+        }
+        assert current["bots"][1]["result"] == {"execution": "skipped"}
+        assert current["bots"][2]["result"] == {"execution": "failed"}
+        assert response.json()["weeks"][-1]["bots"][0]["result"]["improvement"] == "restored"
+        assert "no-store" in response.headers["cache-control"]
+    with PostgresKnowledgeRepository(live.app_url(live.plain_db)) as repo, repo._connect() as conn:
+        conn.execute("SELECT set_config('app.tenant_id', 'other', true)")
+        assert not conn.execute("SELECT * FROM public.weekly_reports").fetchall()

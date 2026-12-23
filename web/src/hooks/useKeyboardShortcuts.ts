@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import type { TabId } from "../types/status";
 
 const TAB_ORDER: TabId[] = ["overview", "clients", "activity", "usage", "database", "rules"];
+if (document.getElementById("root")?.dataset.weekly === "on") TAB_ORDER.push("weekly");
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -27,7 +28,7 @@ export function useKeyboardShortcuts(actions: {
 
       if (isTypingTarget(event.target)) return;
 
-      if (event.key >= "1" && event.key <= "6") {
+      if (event.key >= "1" && event.key <= String(TAB_ORDER.length)) {
         const tab = TAB_ORDER[Number(event.key) - 1];
         if (tab) {
           event.preventDefault();

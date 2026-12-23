@@ -135,7 +135,7 @@ export function MobileShell({
           onClick={() => setSheetOpen(true)}
         >
           <span className="bottom-nav-label">
-            {activeTab === "database" ? "DB" : activeTab === "rules" ? "규칙" : "더보기"}
+            {activeTab === "weekly" ? "주간" : activeTab === "database" ? "DB" : activeTab === "rules" ? "규칙" : "더보기"}
           </span>
         </button>
       </nav>
