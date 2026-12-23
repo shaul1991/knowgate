@@ -33,3 +33,11 @@
   .weekly small { grid-column: 1 / -1; }
   .weekly .select { width: 100%; }
 }
+.weekly .weekly-help { margin: 16px 14px 0; }
+.weekly form { grid-column: 2 / -1; min-width: 0; }
+.weekly-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr)); gap: 12px; }
+.weekly-fields label { display: grid; gap: 4px; font-size: 14px; }
+.weekly-confirm { display: flex; align-items: center; gap: 8px; margin: 12px 0; font-size: 14px; }
+.weekly-confirm input { width: 20px; height: 20px; flex-shrink: 0; }
+.weekly form .btn { min-height: 44px; }
+.weekly form [role="alert"] { color: var(--warn-ink); margin-top: 8px; }
