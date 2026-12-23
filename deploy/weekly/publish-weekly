@@ -10,6 +10,8 @@ from knowgate.weekly_publish import main
 source = {
     "kg-publish-personal": "personal",
     "kg-publish-family": "family",
+    "kgpubpersonal": "personal",
+    "kgpubfamily": "family",
 }.get(pwd.getpwuid(os.getuid()).pw_name)
 if source is None or len(sys.argv) != 1:
     sys.exit(2)

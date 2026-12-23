@@ -1,0 +1,5 @@
+# macOS only. Administrator-managed policy, root:wheel 0440.
+# No arguments, no shell, no generic Python interpreter, no root target.
+Defaults!/opt/knowgate/bin/publish-weekly env_reset, !setenv, secure_path=/usr/bin:/bin
+kgpersonal ALL = (kgpubpersonal) NOPASSWD: NOSETENV: /opt/knowgate/bin/publish-weekly ""
+kgfamily   ALL = (kgpubfamily)   NOPASSWD: NOSETENV: /opt/knowgate/bin/publish-weekly ""
