@@ -142,7 +142,7 @@ in_db pg_restore --no-owner --exit-on-error -U postgres -d "$db" -L /tmp/restore
     kg_die "복원 실패"
 kg_log "복원 완료 (${SECONDS}초)"
 
-sql <"$KG_DEPLOY_DIR/lib/table-counts.sql" >"$work/counts"
+sql --single-transaction -f - <"$KG_DEPLOY_DIR/lib/table-counts.sql" >"$work/counts"
 [[ -s "$work/counts" ]] || kg_die "복원한 DB에 표가 없습니다"
 if ((without_counts)); then
     cat "$work/counts"

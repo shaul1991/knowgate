@@ -276,6 +276,9 @@ def test_schema_change_during_the_backup_does_not_block_the_backup(source, tmp_p
                     last_table.rollback()
                     altered.result(timeout=20)  # the dump is finished; now the count waits for this lock
                     time.sleep(1.5)  # longer than the role's lock_timeout
+                    # Tables already counted are free again, so a migration cannot deadlock with the count.
+                    assert not watch.execute("SELECT 1 FROM pg_locks WHERE relation = 'approval_devices'::regclass").fetchone()
+                    waiting(watch, "documents")
                     change.rollback()
                     output, _ = process.communicate("", timeout=60)
                 finally:
