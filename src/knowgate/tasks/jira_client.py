@@ -35,6 +35,8 @@ class TaskTrackerPort(Protocol):
 
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None: ...
 
+    def available_statuses(self, issue_key: str) -> list[str]: ...
+
     def link_issues(self, source_key: str, target_key: str, link_type: str) -> None: ...
 
 
@@ -165,6 +167,7 @@ class JiraClient:
             summary=str(fields.get("summary") or ""),
             description=adf_to_text(fields.get("description")),
             status=str(status_obj.get("name") or ""),
+            status_category=str((status_obj.get("statusCategory") or {}).get("key") or ""),
             priority=str(priority_obj.get("name")) if priority_obj.get("name") else None,
             issue_type=str(issuetype_obj.get("name") or "Task"),
             labels=[str(lb) for lb in (fields.get("labels") or [])],
@@ -251,9 +254,16 @@ class JiraClient:
             },
         )
 
+    def _list_transitions(self, issue_key: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/rest/api/3/issue/{issue_key}/transitions").get("transitions") or []
+
+    def available_statuses(self, issue_key: str) -> list[str]:
+        """Names of the statuses the issue can move to from its current status."""
+        names = [str((tr.get("to") or {}).get("name") or tr.get("name") or "") for tr in self._list_transitions(issue_key)]
+        return list(dict.fromkeys(name for name in names if name))
+
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None:
-        data = self._request("GET", f"/rest/api/3/issue/{issue_key}/transitions")
-        transitions = data.get("transitions") or []
+        transitions = self._list_transitions(issue_key)
         wanted = [name.strip().lower() for name in target_names if name.strip()]
         chosen: dict[str, Any] | None = None
         for want in wanted:
