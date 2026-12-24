@@ -194,6 +194,60 @@ def test_unreadable_file_and_directory_keep_previous_versions(svc: KnowledgeServ
         (vault / "n000.md").chmod(0o644)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root는 권한과 상관없이 읽는다")
+@pytest.mark.parametrize("target", ["new.md", "new-dir"])
+def test_cli_reports_unreadable_new_entries_and_syncs_the_rest(
+    cfg: Settings, svc: KnowledgeService, tmp_path: Path, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    vault = _vault(tmp_path / "v", 2)
+    path = vault / target
+    if target == "new-dir":
+        _vault(path, 1)
+    else:
+        path.write_text("# 새 글\n본문\n", encoding="utf-8")
+    mode = path.stat().st_mode
+    path.chmod(0)
+    try:
+        assert cli_main(["sync", str(vault), "--prune", "--json"], settings=cfg) == 1
+        captured = capsys.readouterr()
+        assert target in captured.err
+        out = json.loads(captured.out)
+        assert (out["created"], len(out["problems"])) == (2, 1)
+        assert _active(svc) == {"n000.md", "n001.md"}
+    finally:
+        path.chmod(mode)
+    assert cli_main(["sync", str(vault), "--prune"], settings=cfg) == 0
+    assert len(_active(svc)) == 3
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root는 권한과 상관없이 읽는다")
+def test_unreadable_new_pdf_is_a_problem_but_broken_new_pdf_is_not(svc: KnowledgeService, tmp_path: Path) -> None:
+    vault = _vault(tmp_path / "v", 1)
+    (vault / "broken.pdf").write_bytes(b"not a pdf")
+    locked = vault / "locked.pdf"
+    locked.write_bytes(b"%PDF-fake")
+    locked.chmod(0)
+    try:
+        rep = _sync(svc, vault, include_pdf=True)
+    finally:
+        locked.chmod(0o644)
+    assert len(rep.problems) == 1 and rep.problems[0].startswith("locked.pdf: ")
+    assert {f.path: f.action for f in rep.files if f.path.endswith(".pdf")} == {
+        "broken.pdf": "skipped_invalid_pdf",
+        "locked.pdf": "skipped_unreadable",
+    }
+
+
+def test_cli_lists_malformed_new_file_by_name_with_exit_0(
+    cfg: Settings, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    vault = _vault(tmp_path / "v", 1)
+    (vault / "bad-header.md").write_text("---\ntags: [unclosed\n---\n본문\n", encoding="utf-8")
+    assert cli_main(["sync", str(vault), "--prune"], settings=cfg) == 0
+    captured = capsys.readouterr()
+    assert "[skipped_invalid_frontmatter] bad-header.md" in captured.out and captured.err == ""
+
+
 # --- CLI: 종료 코드와 여러 폴더 ---------------------------------------------
 
 

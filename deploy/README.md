@@ -312,7 +312,7 @@ deploy/compose.sh run --rm --no-deps -T -v /srv/knowgate/docs:/docs:ro api \
 - `--tier` 기본값은 `personal`(Fail-Closed)입니다. 팀 전체 공개 문서는 `company`, 역할 제한 문서는 `--tier group --roles <역할>`로 따로 동기화합니다.
 - `--prune`은 같은 출처 경로(컨테이너 안 경로, 위 예시는 `/docs`)로 올린 문서만 보관 처리합니다. **같은 폴더는 항상 같은 마운트 경로로** 동기화하고, 폴더가 여러 개면 `/sources/<이름>`처럼 서로 다른 경로에 마운트합니다. `knowgate sync /sources/a /sources/b`처럼 한 번에 적으면 한 폴더가 실패해도 나머지는 이어서 동기화합니다.
 - 폴더가 비었거나 사라진 문서가 10건과 20%를 모두 넘으면 보관하지 않고 0이 아닌 코드로 끝납니다. 직접 확인한 정리만 `--allow-mass-archive`를 붙여 한 번 실행하고, cron에는 넣지 않습니다.
-- 형식 오류나 읽기 실패로 건너뛴 파일은 이전본을 유지하고 로그의 `ERROR` 줄에 파일 이름을 남깁니다(종료 코드 1).
+- 형식 오류나 읽기 실패로 건너뛴 파일은 이전본을 유지하고 로그의 `ERROR` 줄에 파일 이름을 남깁니다(종료 코드 1). 읽지 못한 파일과 폴더는 이전본이 없어도 같습니다. 이전본이 없는 형식 오류 파일은 `skipped_` 줄에만 이름이 나오고 종료 코드를 바꾸지 않습니다.
 - 바뀐 문서만 다시 임베딩하므로(Gemini 비용) 주기를 너무 짧게 잡을 필요는 없습니다.
 - api 컨테이너는 권한 없는 사용자(uid 10001)로 실행되므로 문서 파일·폴더를 다른 사용자도 읽을 수 있어야 합니다(기본 `git clone`이면 문제없음).
 
@@ -323,6 +323,25 @@ cron 예시(`/etc/cron.d/knowgate-sync`, 매시 15분, 서버 사용자 `<배포
 ```
 
 `sudo install -d -o <배포-사용자> /var/log/knowgate`로 로그 디렉터리를 먼저 만듭니다.
+
+**대량 보관이 막혔을 때** — 먼저 원본 폴더의 경로, 마운트, 권한, 최근 커밋을 봅니다. 문서가 실수로 사라졌다면 원본만 복구합니다. 막힌 문서는 아직 활성이므로 되살릴 필요가 없습니다. 정리한 것이 맞을 때만 한 번 허용합니다.
+
+```bash
+# 1) 자동 동기화와 같은 잠금을 쥔 셸을 연다
+flock /tmp/knowgate-sync.lock bash
+# 2) 보관될 문서를 미리 본다. [archived] 줄이 모두 정리한 문서인지 확인한다
+deploy/compose.sh run --rm --no-deps -T -v /srv/knowgate/docs:/docs:ro api knowgate sync /docs --tier company --workspace <워크스페이스-ID> --prune --allow-mass-archive --dry-run
+# 3) 목록이 맞으면 --dry-run만 빼고 한 번 실행한다
+deploy/compose.sh run --rm --no-deps -T -v /srv/knowgate/docs:/docs:ro api knowgate sync /docs --tier company --workspace <워크스페이스-ID> --prune --allow-mass-archive
+# 4) 잠금을 푼다. 다음 자동 동기화부터는 다시 막는다
+exit
+```
+
+**대량 보관 방지가 없는 이전 버전으로 되돌리기 전에** — 자동 동기화를 먼저 끕니다. 막힌 상태로 되돌리면 이전 버전의 다음 `--prune` 동기화가 막아 둔 문서를 모두 보관합니다. 형식 오류나 읽기 실패로 유지하던 이전본도 보관됩니다.
+
+- 위 cron 예시를 쓰면 `/etc/cron.d/knowgate-sync`의 줄을 주석으로 바꿉니다.
+- 동기화 스크립트가 `knowgate rule-check sync-5min-change-detect`로 실행 여부를 정하면 `/status`에서 그 규칙을 끕니다. `knowgate sync` 자체는 이 규칙을 확인하지 않으므로, 스크립트가 확인하지 않으면 cron을 꺼야 합니다.
+- 되돌린 뒤에는 `--prune --dry-run`에서 보관 예정 문서를 확인하고 나서 다시 켭니다.
 
 **잘못 보관된 문서 되살리기** — 원본 폴더를 고치기 전에 자동 동기화부터 멈춥니다. 원본만 복구된 상태에서 cron이 먼저 돌면 문서를 새로 임베딩해 비용이 듭니다. 원본을 복구하지 않으면 다음 동기화가 다시 보관할 수 있습니다.
 

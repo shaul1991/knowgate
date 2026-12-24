@@ -349,6 +349,7 @@ def sync_markdown_folder(
     - 문서 파일이 하나도 없는데 활성 문서가 있으면 `EmptySyncFolderError`로 멈춘다
     - 사라진 문서가 10건과 20%를 모두 넘으면 보관하지 않고 `problems`에 남긴다
     - 형식 오류나 읽기 실패로 건너뛴 파일의 이전본은 보관하지 않고 `problems`에 남긴다
+    - 읽지 못한 파일과 폴더는 이전본이 없어도 `problems`에 남긴다
     - 앞의 두 가지는 `allow_mass_archive=True`로 넘길 수 있다
     - 개인키, `knowgate_ignore`, frontmatter `status`, 폴더 밖 링크로 뺀 파일의 이전본은 건수와 상관없이 보관한다
     """
@@ -384,10 +385,13 @@ def sync_markdown_folder(
     kept_paths: set[str] = set()  # 형식 오류·읽기 실패: 이전본을 보관하지 않음
 
     def _skip_broken(rel: str, action: str, reason: str, **extra: Any) -> None:
+        reason = " ".join(reason.split())
         if rel in existing_by_path:
             kept_paths.add(rel)
-            report.problems.append(f"{rel}: {' '.join(reason.split())} ({_KEPT_NOTE})")
             reason = f"{reason}; {_KEPT_NOTE}"
+        # 읽기 실패는 이전본이 없어도 알린다. 권한만 고치면 내용이 그대로라 변경 감지로는 다시 색인되지 않는다
+        if rel in kept_paths or action == "skipped_unreadable":
+            report.problems.append(f"{rel}: {reason}")
         report.skipped += 1
         report.files.append(SyncFileResult(path=rel, action=action, reason=reason, **extra))
 
@@ -405,7 +409,7 @@ def sync_markdown_folder(
         reason = "폴더를 읽을 수 없음"
         if under:
             reason += f"; 이 폴더의 이전본 {len(under)}건은 보관하지 않고 유지"
-            report.problems.append(f"{rel_dir}/: {reason}")
+        report.problems.append(f"{rel_dir}/: {reason}")
         report.skipped += 1
         report.files.append(SyncFileResult(path=f"{rel_dir}/", action="skipped_unreadable", reason=reason))
 
@@ -448,7 +452,15 @@ def sync_markdown_folder(
             try:
                 if resolved_file.stat().st_size > DEFAULT_MAX_PDF_BYTES:
                     raise ValueError(f"PDF payload exceeds limit ({DEFAULT_MAX_PDF_BYTES} bytes)")
-                parsed_pdf = extract_pdf_to_markdown(resolved_file.read_bytes())
+                raw_pdf = resolved_file.read_bytes()
+            except OSError as exc:
+                _skip_broken(rel_posix, "skipped_unreadable", f"Unreadable file: {type(exc).__name__}")
+                continue
+            except ValueError as exc:
+                _skip_broken(rel_posix, "skipped_invalid_pdf", f"Invalid PDF: {exc}")
+                continue
+            try:
+                parsed_pdf = extract_pdf_to_markdown(raw_pdf)
             except (ValueError, RuntimeError, OSError) as exc:
                 _skip_broken(rel_posix, "skipped_invalid_pdf", f"Invalid PDF: {exc}")
                 continue
