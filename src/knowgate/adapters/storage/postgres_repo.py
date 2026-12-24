@@ -446,6 +446,50 @@ class PostgresKnowledgeRepository:
             conn.commit()
         return DocumentRecord(**row) if row else None
 
+    def document_embedding_models(self, doc_ids: list[UUID]) -> dict[UUID, set[str]]:
+        """문서별 청크 임베딩 모델. 보관 문서의 청크도 읽는다."""
+        out: dict[UUID, set[str]] = {}
+        with self._connect() as conn, conn.cursor() as cur:
+            # 트랜잭션 로컬 관리자 플래그: SELECT RLS가 archived 청크를 숨기지 않게 한다
+            cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
+            cur.execute(
+                "SELECT DISTINCT document_id, embedding_model FROM document_chunks WHERE document_id = ANY(%s)",
+                (doc_ids,),
+            )
+            for r in cur.fetchall():
+                out.setdefault(r["document_id"], set()).add(r["embedding_model"])
+            conn.rollback()
+        return out
+
+    def restore_archived_documents(self, tenant_id: str, workspace_id: str, doc_ids: list[UUID]) -> list[UUID]:
+        """보관본을 한 트랜잭션에서 활성으로 되돌리고 실제로 되돌린 ID를 돌려준다.
+
+        계산한 뒤 상태가 바뀐 문서와, 그사이 같은 출처·경로에 활성본이 생긴 문서는 건드리지 않는다.
+        """
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
+            cur.execute(
+                """
+                UPDATE documents d
+                SET status = 'active', updated_at = now()
+                WHERE d.id = ANY(%s) AND d.tenant_id = %s AND d.workspace_id = %s AND d.status = 'archived'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM documents a
+                      WHERE a.tenant_id = d.tenant_id AND a.workspace_id = d.workspace_id
+                        AND a.source_type = d.source_type
+                        AND a.linked_repo IS NOT DISTINCT FROM d.linked_repo
+                        AND a.source_filename = d.source_filename
+                        AND a.status = 'active'
+                  )
+                RETURNING d.id
+                """,
+                (doc_ids, tenant_id, workspace_id),
+            )
+            restored = [r["id"] for r in cur.fetchall()]
+            cur.execute("UPDATE document_chunks SET doc_status = 'active' WHERE document_id = ANY(%s)", (restored,))
+            conn.commit()
+        return restored
+
     def mark_drift(
         self,
         doc_id: UUID,

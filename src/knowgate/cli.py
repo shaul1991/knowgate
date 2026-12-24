@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import psycopg
+from pydantic import ValidationError
 
 from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
@@ -22,13 +23,16 @@ from knowgate.auth.service import utc_now
 from knowgate.auth.store import ApiTokenRecord, AuthStore
 from knowgate.config import Settings, get_settings
 from knowgate.domain.models import KnowledgeTier
-from knowgate.services.folder_sync import sync_markdown_folder
+from knowgate.services.folder_sync import FolderSyncReport, restore_archived_folder, sync_markdown_folder
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.user_tags import normalize_tag, normalize_tags
 
 if TYPE_CHECKING:
     from knowgate.auth.postgres_store import PostgresAuthStore
+
+
+PURGE_RULE_KEY = "ops-archive-purge"
 
 
 def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassifier]:
@@ -84,6 +88,16 @@ def _purge_days(raw: str) -> int:
     return value
 
 
+def _aware_datetime(raw: str) -> datetime:
+    try:
+        value = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"ISO 8601 시각이 아닙니다: {raw}") from exc
+    if value.tzinfo is None:
+        raise argparse.ArgumentTypeError(f"시간대가 필요합니다 (예: 2026-01-31T09:00+09:00): {raw}")
+    return value
+
+
 def _ttl_days(raw: str) -> int:
     try:
         value = int(raw)
@@ -136,7 +150,11 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_sync = sub.add_parser("sync", help="로컬 폴더 또는 Obsidian Vault의 .md 파일을 KnowGate에 동기화")
-    p_sync.add_argument("directory", help="동기화할 로컬 폴더 / Obsidian Vault 경로")
+    p_sync.add_argument(
+        "directory",
+        nargs="+",
+        help="동기화할 로컬 폴더 / Obsidian Vault 경로. 여러 개면 한 폴더가 실패해도 나머지를 이어서 동기화",
+    )
     p_sync.add_argument("--owner", default=owner, help=f"문서 소유자 ID (기본: {owner_h}, KNOWGATE_DEFAULT_USER)")
     p_sync.add_argument(
         "--tier",
@@ -157,7 +175,12 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_sync.add_argument(
         "--prune",
         action="store_true",
-        help="로컬에서 삭제되거나 제외된 이 폴더 출처 문서를 archived 처리",
+        help="로컬에서 삭제되거나 제외된 이 폴더 출처 문서를 archived 처리 (10건과 20%%를 모두 넘으면 건너뛰고 종료 코드 1)",
+    )
+    p_sync.add_argument(
+        "--allow-mass-archive",
+        action="store_true",
+        help="빈 폴더와 대량 보관 방지를 이번 실행에서만 넘김 (직접 확인한 정리에만 사용, 예약 작업에 넣지 않음)",
     )
     p_sync.add_argument(
         "--dry-run",
@@ -181,9 +204,19 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_purge = sub.add_parser(
         "purge-archived",
         help="보관(archived) 상태 문서와 그 청크를 영구 삭제 (활성·deprecated 문서는 대상 아님)",
+        description=(
+            "보관(archived) 문서와 그 청크를 영구 삭제한다. 실제 삭제에는 --older-than-days가 필요하다. "
+            f"운영 규칙 {PURGE_RULE_KEY}가 꺼졌거나 조회에 실패하면 지우지 않는다. "
+            "종료 코드: 0 완료, 1 규칙이 꺼져 지우지 않음, 2 오류."
+        ),
     )
     p_purge.add_argument(
-        "--workspace", default=workspace, help=f"워크스페이스 ID (기본: {workspace_h}, KNOWGATE_DEFAULT_WORKSPACE)"
+        "--workspace",
+        default=workspace,
+        help=(
+            f"워크스페이스 ID 하나 (기본: {workspace_h}, KNOWGATE_DEFAULT_WORKSPACE). "
+            "지정하지 않으면 기본 워크스페이스만 정리하고 다른 워크스페이스는 지우지 않음"
+        ),
     )
     p_purge.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
     p_purge.add_argument(
@@ -191,14 +224,42 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
         type=_purge_days,
         default=None,
         metavar="N",
-        help=f"마지막 변경(updated_at)이 N일보다 오래된 보관 문서만 삭제 (0~{MAX_PURGE_OLDER_THAN_DAYS}, 기본: 기간 무관 전체)",
+        help=f"마지막 변경(updated_at)이 N일보다 오래된 보관 문서만 삭제 (1~{MAX_PURGE_OLDER_THAN_DAYS}, 0은 --dry-run에서만)",
     )
+    p_purge.add_argument(
+        "--all-ages", action="store_true", help="기간과 상관없이 보관 문서 전체를 삭제 (--yes와 함께 줄 때만)"
+    )
+    p_purge.add_argument("--yes", action="store_true", help="--all-ages 전체 삭제를 확인")
     p_purge.add_argument("--dry-run", action="store_true", help="삭제하지 않고 대상 문서·청크 수만 출력")
     p_purge.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
+    p_restore = sub.add_parser(
+        "restore-archived",
+        help="폴더 동기화가 보관한 문서를 시각 범위로 묶어 되살리기 (기본: 미리 보기)",
+        description=(
+            "한 폴더에서 온 보관 문서를 보관 시각 범위로 묶어 되살린다. 다시 임베딩하지 않는다. "
+            "같은 경로에 활성본이 있으면 건너뛰고, 없으면 가장 최근 보관본 하나만 되살린다. "
+            "자동 동기화를 멈추고 원본 폴더를 먼저 복구한 뒤 실행한다. "
+            "일부러 제외한 문서도 범위에 들면 함께 돌아오므로 미리 보기 목록을 확인한다."
+        ),
+    )
+    p_restore.add_argument("directory", help="동기화할 때 쓴 폴더 경로 (컨테이너에서 동기화했다면 컨테이너 안 경로)")
+    p_restore.add_argument(
+        "--since", type=_aware_datetime, required=True, metavar="TIME", help="이 시각 이후 보관분 (시간대 포함 ISO 8601)"
+    )
+    p_restore.add_argument(
+        "--until", type=_aware_datetime, default=None, metavar="TIME", help="이 시각까지 보관분 (기본: 지금)"
+    )
+    p_restore.add_argument(
+        "--workspace", default=workspace, help=f"워크스페이스 ID (기본: {workspace_h}, KNOWGATE_DEFAULT_WORKSPACE)"
+    )
+    p_restore.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
+    p_restore.add_argument("--apply", action="store_true", help="실제로 되살리기 (없으면 미리 보기)")
+    p_restore.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
     p_rchk = sub.add_parser(
         "rule-check",
-        help="/status 운영 규칙 활성 여부 확인 (활성/미등록 시 exit 0, 명시적 OFF 시 exit 1)",
+        help="/status 운영 규칙 활성 여부 확인 (활성/미등록 시 exit 0, 명시적 OFF 시 exit 1, 조회 실패 시 exit 2)",
     )
     p_rchk.add_argument("rule_key", help="확인할 운영 규칙 키 (예: sync-5min-change-detect, ops-archive-purge)")
     p_rchk.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
@@ -289,52 +350,104 @@ def _run_sync(
         auto_path_tags = PostgresOperatingRulesStore(knowledge_svc.repo, flag_cache_ttl=0.0).is_rule_enabled(
             args.tenant, "sync-path-auto-tags", default=True
         )
+    reports: list[FolderSyncReport] = []
+    exit_code = 0
+    for directory in args.directory:
+        try:
+            report = sync_markdown_folder(
+                knowledge_svc,
+                directory,
+                owner_id=args.owner,
+                default_tier=KnowledgeTier(args.tier),
+                default_roles=roles,
+                tenant_id=args.tenant,
+                workspace_id=args.workspace,
+                allow_frontmatter_tier=args.allow_frontmatter_tier,
+                prune=args.prune,
+                dry_run=args.dry_run,
+                recommend=args.recommend,
+                jev_classifier=jev_classifier if args.recommend else None,
+                auto_path_tags=auto_path_tags,
+                allow_mass_archive=args.allow_mass_archive,
+            )
+        except Exception as exc:
+            # 어떤 오류든 한 폴더의 실패가 나머지 폴더의 동기화를 막지 않게 한다
+            detail = " ".join(str(exc).split()) or type(exc).__name__
+            if not isinstance(exc, (OSError, RuntimeError, ValueError, psycopg.Error)):
+                detail = f"{type(exc).__name__}: {detail}"
+            prefix = f"{directory}: " if len(args.directory) > 1 else ""
+            print(f"ERROR: {prefix}{detail}", file=sys.stderr)
+            exit_code = 2
+            continue
+        reports.append(report)
+        for problem in report.problems:
+            print(f"ERROR: {report.root_dir}: {problem}", file=sys.stderr)
+        if report.problems:
+            exit_code = max(exit_code, 1)
+        if not args.as_json:
+            _print_sync_report(report)
+
+    if args.as_json:
+        if len(args.directory) > 1:
+            print(json.dumps([r.model_dump(mode="json") for r in reports], ensure_ascii=False, indent=2))
+        elif reports:
+            print(reports[0].model_dump_json(indent=2))
+    return exit_code
+
+
+def _print_sync_report(report: FolderSyncReport) -> None:
+    mode = "DRY-RUN" if report.dry_run else "SYNCED"
+    blocked = f", archive_blocked={report.archive_blocked}" if report.archive_blocked else ""
+    print(
+        f"[{mode}] {report.root_dir} "
+        f"(created={report.created}, updated={report.updated}, "
+        f"unchanged={report.unchanged}, archived={report.archived}, skipped={report.skipped}{blocked})"
+    )
+    for item in report.files:
+        if item.action == "unchanged":
+            continue
+        extra = ""
+        if item.chunk_count:
+            extra += f" chunks={item.chunk_count}"
+        if item.reason:
+            extra += f" ({item.reason})"
+        if item.recommendation:
+            rec = item.recommendation
+            extra += (
+                f" | jev_rec={rec.recommended_tier.value}"
+                f" labels={rec.recommended_scope_labels}"
+                f" approval={rec.requires_human_approval}"
+            )
+        print(f"  - [{item.action}] {item.path}{extra}")
+
+
+def _run_restore_archived(args: argparse.Namespace, knowledge_svc: KnowledgeService) -> int:
     try:
-        report = sync_markdown_folder(
+        report = restore_archived_folder(
             knowledge_svc,
             args.directory,
-            owner_id=args.owner,
-            default_tier=KnowledgeTier(args.tier),
-            default_roles=roles,
+            since=args.since,
+            until=args.until or utc_now(),
             tenant_id=args.tenant,
             workspace_id=args.workspace,
-            allow_frontmatter_tier=args.allow_frontmatter_tier,
-            prune=args.prune,
-            dry_run=args.dry_run,
-            recommend=args.recommend,
-            jev_classifier=jev_classifier if args.recommend else None,
-            auto_path_tags=auto_path_tags,
+            dry_run=not args.apply,
         )
-    except FileNotFoundError as exc:
+    except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
-
     if args.as_json:
         print(report.model_dump_json(indent=2))
     else:
-        mode = "DRY-RUN" if report.dry_run else "SYNCED"
+        mode, verb = ("DRY-RUN", "되살릴 예정") if report.dry_run else ("RESTORED", "되살림")
         print(
-            f"[{mode}] {report.root_dir} "
-            f"(created={report.created}, updated={report.updated}, "
-            f"unchanged={report.unchanged}, archived={report.archived}, skipped={report.skipped})"
+            f"[{mode}] {report.root_dir} (tenant={report.tenant_id}, workspace={report.workspace_id}): "
+            f"{verb} {report.restored}건 · 건너뜀 {report.skipped}건"
         )
         for item in report.files:
-            if item.action == "unchanged":
-                continue
-            extra = ""
-            if item.chunk_count:
-                extra += f" chunks={item.chunk_count}"
-            if item.reason:
-                extra += f" ({item.reason})"
-            if item.recommendation:
-                rec = item.recommendation
-                extra += (
-                    f" | jev_rec={rec.recommended_tier.value}"
-                    f" labels={rec.recommended_scope_labels}"
-                    f" approval={rec.requires_human_approval}"
-                )
-            print(f"  - [{item.action}] {item.path}{extra}")
-    return 0
+            print(f"  - [{item.action}] {item.path} (보관 {item.archived_at.isoformat()})")
+        if report.dry_run and report.restored:
+            print("실제로 되살리려면 자동 동기화를 멈추고 --apply를 붙여 다시 실행하세요.")
+    return 1 if any(f.action == "skipped_changed" for f in report.files) else 0
 
 
 def _run_status(args: argparse.Namespace, cfg: Settings, knowledge_svc: KnowledgeService) -> int:
@@ -363,8 +476,65 @@ def _run_status(args: argparse.Namespace, cfg: Settings, knowledge_svc: Knowledg
     return 0
 
 
+def _lookup_rule(knowledge_svc: KnowledgeService, tenant_id: str, rule_key: str) -> bool | None:
+    """켜짐 True, 꺼짐 False, 미등록 None. 조회 실패는 _CliError다."""
+    if not isinstance(knowledge_svc.repo, PostgresKnowledgeRepository):
+        return None
+    from knowgate.status.rules import PostgresOperatingRulesStore
+
+    try:
+        return PostgresOperatingRulesStore(knowledge_svc.repo, flag_cache_ttl=0.0).lookup_rule_enabled(
+            tenant_id, rule_key
+        )
+    except Exception as exc:  # 어떤 실패도 켜짐이나 꺼짐으로 답하지 않는다
+        detail = " ".join(str(exc).split()) or type(exc).__name__
+        raise _CliError(f"운영 규칙 {rule_key}를 조회하지 못했습니다: {detail}") from exc
+
+
+_RULE_STATES = {True: "enabled", False: "disabled", None: "unregistered"}
+
+
+def _run_rule_check(args: argparse.Namespace, knowledge_svc: KnowledgeService) -> int:
+    found = _lookup_rule(knowledge_svc, args.tenant, args.rule_key)
+    enabled = found is not False
+    if args.as_json:
+        print(
+            json.dumps(
+                {"tenant_id": args.tenant, "rule_key": args.rule_key, "enabled": enabled, "state": _RULE_STATES[found]}
+            )
+        )
+    else:
+        print(f"{args.rule_key}={'enabled' if enabled else 'disabled'}")
+        if found is None:
+            print(f"NOTE: {args.rule_key}는 등록되지 않은 규칙이라 켜짐으로 답했습니다.", file=sys.stderr)
+    return 0 if enabled else 1
+
+
+def _purge_option_error(args: argparse.Namespace) -> str | None:
+    if args.all_ages and args.older_than_days is not None:
+        return "--all-ages와 --older-than-days는 함께 쓸 수 없습니다."
+    if args.dry_run:
+        return None
+    if args.all_ages:
+        return None if args.yes else "보관 문서 전체를 지우려면 --all-ages와 --yes를 함께 주세요."
+    if not args.older_than_days:
+        return (
+            "실제 삭제에는 1 이상의 --older-than-days N이 필요합니다. 대상만 보려면 --dry-run을, "
+            "기간과 상관없이 모두 지우려면 --all-ages --yes를 쓰세요."
+        )
+    return None
+
+
 def _run_purge_archived(args: argparse.Namespace, cfg: Settings, knowledge_svc: KnowledgeService) -> int:
-    result = knowledge_svc.purge_archived_documents(
+    rule_state = "unknown"
+    try:
+        rule_state = _RULE_STATES[_lookup_rule(knowledge_svc, args.tenant, PURGE_RULE_KEY)]
+    except _CliError as exc:
+        if not args.dry_run:
+            raise _CliError(f"{exc} 보관 문서를 지우지 않았습니다.") from exc
+        print(f"WARNING: {exc}", file=sys.stderr)
+    skipped = rule_state == "disabled" and not args.dry_run
+    result = {"documents": 0, "chunks": 0} if skipped else knowledge_svc.purge_archived_documents(
         tenant_id=args.tenant,
         workspace_id=args.workspace,
         older_than_days=args.older_than_days,
@@ -376,19 +546,23 @@ def _run_purge_archived(args: argparse.Namespace, cfg: Settings, knowledge_svc: 
         "workspace_id": args.workspace,
         "older_than_days": args.older_than_days,
         "dry_run": args.dry_run,
+        "rule_state": rule_state,
         "documents": result["documents"],
         "chunks": result["chunks"],
     }
     if args.as_json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        mode = "DRY-RUN" if args.dry_run else "PURGED"
+        mode = "DRY-RUN" if args.dry_run else "SKIPPED" if skipped else "PURGED"
         verb = "삭제 예정" if args.dry_run else "삭제"
         period = "전체" if args.older_than_days is None else f"{args.older_than_days}일 이전 변경분"
         print(
-            f"[{mode}] 보관 문서 정리 (tenant={args.tenant}, workspace={args.workspace}, 기간={period}): "
-            f"문서 {summary['documents']}건 · 청크 {summary['chunks']}건 {verb}"
+            f"[{mode}] 보관 문서 정리 (tenant={args.tenant}, workspace={args.workspace}, 기간={period}, "
+            f"규칙={rule_state}): 문서 {summary['documents']}건 · 청크 {summary['chunks']}건 {verb}"
         )
+    if skipped:
+        print(f"운영 규칙 {PURGE_RULE_KEY}가 꺼져 있어 지우지 않았습니다.", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -610,8 +784,20 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         except FileNotFoundError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
+        except ValidationError as exc:
+            # 입력값에는 비밀값이 섞일 수 있어 항목 이름만 알린다. 종료 코드 1은 rule-check의 '꺼짐'이라 쓰지 않는다.
+            names = ", ".join(sorted({".".join(map(str, e["loc"])) or "settings" for e in exc.errors()}))
+            print(f"ERROR: 설정 값이 올바르지 않습니다: {names}", file=sys.stderr)
+            return 2
+        except (OSError, RuntimeError, ValueError) as exc:  # 읽을 수 없거나 형식이 틀린 설정 파일
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     parser = _build_parser(cfg)
     args = parser.parse_args(argv)
+
+    if args.command == "purge-archived" and (option_error := _purge_option_error(args)):
+        print(f"ERROR: {option_error}", file=sys.stderr)
+        return 2
 
     if args.command == "members":
         return _run_members(args, cfg)
@@ -628,7 +814,7 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         if args.command == "sync" and args.tenant != cfg.knowgate_default_tenant:
             cfg = cfg.model_copy(update={"knowgate_default_tenant": args.tenant})
         knowledge_svc, jev_classifier = _build_services(cfg)
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     try:
@@ -642,18 +828,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         if args.command == "purge-archived":
             return _run_purge_archived(args, cfg, knowledge_svc)
         if args.command == "rule-check":
-            enabled = True
-            if isinstance(knowledge_svc.repo, PostgresKnowledgeRepository):
-                from knowgate.status.rules import PostgresOperatingRulesStore
-
-                enabled = PostgresOperatingRulesStore(knowledge_svc.repo, flag_cache_ttl=0.0).is_rule_enabled(
-                    args.tenant, args.rule_key, default=True
-                )
-            if args.as_json:
-                print(json.dumps({"tenant_id": args.tenant, "rule_key": args.rule_key, "enabled": enabled}))
-            else:
-                print(f"{args.rule_key}={'enabled' if enabled else 'disabled'}")
-            return 0 if enabled else 1
+            return _run_rule_check(args, knowledge_svc)
+        if args.command == "restore-archived":
+            return _run_restore_archived(args, knowledge_svc)
         return 1
     except (RuntimeError, psycopg.Error) as exc:
         print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)

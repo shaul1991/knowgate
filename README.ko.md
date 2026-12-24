@@ -187,7 +187,7 @@ knowgate/
 │   ├── demo/                      # 로컬/데모 전용 3화면 콘솔 (/demo, 엄격 CSP)
 │   ├── eval/                      # 80문항 벤치마크 러너, 로컬/회사 평가 웹 UI
 │   ├── status/                    # 옵트인 운영 모니터링 대시보드 (/status, Cloudflare Access 이중 검증)
-│   └── cli.py                     # knowgate CLI (sync, status, purge-archived, tokens, user-tags, members)
+│   └── cli.py                     # knowgate CLI (sync, status, purge-archived, restore-archived, tokens, user-tags, members)
 ├── db/migrations/                 # 001~016 멱등 SQL 마이그레이션 (pgvector, Forced RLS, pg_trgm, Auth 등)
 ├── deploy/                        # 중앙 서버(Caddy TLS) & 셀프호스팅 Docker Compose, 백업·마이그레이션 도구
 ├── seed/ & eval_suites/           # eng_ops 시드 12종·평가 80문항, answer_targeting 회귀 세트
@@ -398,13 +398,25 @@ effective_date: 2026-12-01
 # 변경 예정 내역 미리보기 (DB 쓰기 없음)
 uv run knowgate sync ~/notes --workspace main --dry-run
 
-# 실제 증분 동기화 + 삭제된 로컬 파일 archived 처리
+# 실제 증분 동기화 + 삭제된 로컬 파일 archived 처리 (폴더를 여러 개 적을 수 있음)
 uv run knowgate sync ~/notes --workspace main --prune
 
 # 현재 색인 현황 조회 및 보관(archived) 문서 영구 정리
 uv run knowgate status
-uv run knowgate purge-archived --yes
+uv run knowgate purge-archived --workspace main --dry-run
+uv run knowgate purge-archived --workspace main --older-than-days 30
+
+# 폴더 동기화가 잘못 보관한 문서를 묶어 되살리기 (--apply가 없으면 미리 보기, 재임베딩 없음)
+uv run knowgate restore-archived ~/notes --workspace main --since 2026-01-31T09:00+09:00
 ```
+
+- **대량 보관 방지**: 폴더에 문서 파일이 하나도 없는데 활성 문서가 있으면 동기화를 멈춥니다. 사라진 문서가 10건과 20%를 모두 넘으면 보관만 건너뜁니다. 직접 확인한 정리라면 이번 실행에만 `--allow-mass-archive`를 붙입니다.
+- **형식 오류·읽기 실패**: 이전본을 보관하지 않고 파일 이름을 오류로 알립니다. 고칠 때까지 이전 내용이 계속 검색됩니다. 읽지 못한 파일과 폴더는 이전본이 없어도 오류로 알립니다. 이전본이 없는 형식 오류 파일은 출력의 건너뜀 목록에만 이름이 나옵니다.
+- **`sync` 종료 코드**: `0` 정상, `1` 동기화했지만 보관을 건너뛰었거나 이전본을 유지했거나 읽지 못한 파일이 있음, `2` 실패한 폴더가 있음.
+
+> **변경 안내**: `purge-archived`는 이제 기간 없이 지우지 않습니다(종료 코드 2). 예약 작업에 `--older-than-days N`(1 이상)을 넣으세요. 기간과 상관없이 모두 지우려면 `--all-ages --yes`를 함께 씁니다. 운영 규칙 `ops-archive-purge`가 꺼져 있거나(종료 코드 1) 조회에 실패하면(종료 코드 2) 지우지 않습니다. 규칙을 등록하지 않았다면 기간만 확인합니다.
+>
+> 전에는 종료 코드 0이던 빈 폴더, 대량 보관, 이전본이 있는 형식 오류 파일, 읽지 못한 폴더에서 `sync`가 이제 0이 아닌 코드로 끝납니다. 읽지 못한 파일이 있으면 전에는 동기화 전체가 중단됐지만 이제 나머지를 이어서 처리하고 1로 끝납니다. `rule-check`도 조회에 실패하면 0 대신 2로 답합니다. 이 명령을 감싸는 스크립트를 확인하세요.
 
 > Python API에서 PDF까지 함께 폴더 동기화하려면 `sync_markdown_folder(knowledge_service, Path("~/docs"), include_pdf=True)`를 사용합니다.
 

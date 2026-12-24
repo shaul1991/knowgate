@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import stat
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -13,6 +15,7 @@ from pydantic import BaseModel, Field
 from knowgate.domain.models import (
     DocumentCreateRequest,
     DocumentPatchRequest,
+    DocumentRecord,
     DocumentStatus,
     KnowledgeTier,
 )
@@ -42,11 +45,20 @@ _H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
 _ISO_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _WIKILINK_RE = re.compile(r"^\[\[(.+?)\]\]$")
 MAX_DOC_TAGS = 40
+# 한 번에 보관할 문서가 두 기준을 모두 넘으면 --prune 보관을 건너뛴다.
+MASS_ARCHIVE_MIN_DOCS = 10
+MASS_ARCHIVE_MAX_RATIO = 0.2
+# PostgreSQL이 저장하지 못하는 문자: NUL과 짝이 맞지 않게 이스케이프된 서로게이트
+_UNSTORABLE_RE = re.compile("[\x00\ud800-\udfff]")
+_KEPT_NOTE = "이전본은 보관하지 않고 유지"
 
 
 class SyncFileResult(BaseModel):
     path: str
-    action: str  # created | updated | unchanged | archived | skipped_ignored | skipped_security | skipped_outside_root
+    # created | updated | unchanged | archived | archive_blocked | skipped_ignored | skipped_security
+    # | skipped_outside_root | skipped_unreadable | skipped_invalid_frontmatter | skipped_invalid_pdf
+    # | skipped_invalid_text
+    action: str
     title: str | None = None
     tier: str | None = None
     chunk_count: int = 0
@@ -64,11 +76,18 @@ class FolderSyncReport(BaseModel):
     unchanged: int = 0
     archived: int = 0
     skipped: int = 0
+    archive_blocked: int = 0
+    # 비어 있지 않으면 사람이 확인해야 한다(CLI는 종료 코드 1).
+    problems: list[str] = Field(default_factory=list)
     files: list[SyncFileResult] = Field(default_factory=list)
 
 
 class FrontmatterParseError(ValueError):
     """YAML frontmatter 파싱 실패 시 Fail-Closed로 문서를 건너뛰기 위한 예외."""
+
+
+class EmptySyncFolderError(RuntimeError):
+    """문서 파일이 하나도 없는데 이 폴더에서 온 활성 문서가 남아 있어 동기화를 멈춘다."""
 
 
 def parse_markdown_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
@@ -89,8 +108,8 @@ def parse_markdown_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
 
     try:
         loaded = yaml.safe_load(fm_block)
-    except yaml.YAMLError as exc:
-        raise FrontmatterParseError(f"Invalid YAML frontmatter: {exc}") from exc
+    except Exception as exc:  # PyYAML은 잘못된 값에 ValueError·KeyError·AttributeError·RecursionError도 낸다
+        raise FrontmatterParseError(f"Invalid YAML frontmatter: {type(exc).__name__}: {exc}") from exc
 
     if loaded is None:
         return {}, body
@@ -265,6 +284,41 @@ def _compute_sync_sha(
     return f"sync-sha256:{digest}"
 
 
+def _active_mcp_memory_paths(docs: list[DocumentRecord], workspace_id: str) -> set[str]:
+    paths: set[str] = set()
+    for d in docs:
+        if d.source_type == "mcp_memory" and d.status == DocumentStatus.ACTIVE and d.source_filename:
+            paths.add(d.source_filename)
+            if d.source_filename.startswith("mcp/"):
+                paths.add(f"mcp/{workspace_id}/{d.source_filename[len('mcp/'):]}")
+    return paths
+
+
+def _scan_documents(root_path: Path, suffixes: frozenset[str]) -> tuple[list[Path], list[str]]:
+    """문서 파일 목록과, 목록을 읽지 못한 하위 폴더의 상대 경로를 돌려준다."""
+    files: list[Path] = []
+    unreadable_dirs: list[str] = []
+
+    def _on_error(exc: OSError) -> None:
+        unreadable_dirs.append(Path(exc.filename).relative_to(root_path).as_posix())
+
+    for current, dirnames, filenames in os.walk(root_path, onerror=_on_error):
+        dirnames[:] = [d for d in dirnames if d not in DEFAULT_SKIP_DIRS and not d.startswith(".")]
+        for name in filenames:
+            path = Path(current, name)
+            if name.startswith(".") or path.suffix.lower() not in suffixes:
+                continue
+            try:
+                if not stat.S_ISREG(path.stat().st_mode):
+                    continue
+            except (FileNotFoundError, NotADirectoryError):
+                continue  # 스캔 중 지워졌거나 대상이 없는 링크
+            except OSError:
+                pass  # 존재하지만 확인할 수 없음: 아래 단계에서 읽기 실패로 처리
+            files.append(path)
+    return sorted(files), sorted(unreadable_dirs)
+
+
 def sync_markdown_folder(
     knowledge_service: KnowledgeService,
     root_dir: str | Path,
@@ -282,6 +336,7 @@ def sync_markdown_folder(
     jev_classifier: KnowGateJevClassifier | None = None,
     include_pdf: bool = False,
     auto_path_tags: bool = True,
+    allow_mass_archive: bool = False,
 ) -> FolderSyncReport:
     """로컬 폴더 / Obsidian Vault의 Markdown(.md) 문서를 KnowGate에 멱등 동기화한다.
 
@@ -289,6 +344,14 @@ def sync_markdown_folder(
     - 기본 계층은 `personal`이며 `allow_frontmatter_tier=True`가 아니면 frontmatter로 공용 계층 승격 불가
     - 루트 폴더 밖을 가리키는 심볼릭 링크와 PEM 개인키가 포함된 파일은 자동 제외
     - `--prune`은 해당 `root_dir`(`source_type == "local_sync"`, `linked_repo == str(root_resolved)`)가 만든 문서만 아카이브
+
+    대량 보관 방지:
+    - 문서 파일이 하나도 없는데 활성 문서가 있으면 `EmptySyncFolderError`로 멈춘다
+    - 사라진 문서가 10건과 20%를 모두 넘으면 보관하지 않고 `problems`에 남긴다
+    - 형식 오류나 읽기 실패로 건너뛴 파일의 이전본은 보관하지 않고 `problems`에 남긴다
+    - 읽지 못한 파일과 폴더는 이전본이 없어도 `problems`에 남긴다
+    - 앞의 두 가지는 `allow_mass_archive=True`로 넘길 수 있다
+    - 개인키, `knowgate_ignore`, frontmatter `status`, 폴더 밖 링크로 뺀 파일의 이전본은 건수와 상관없이 보관한다
     """
     root_path = Path(root_dir).expanduser().resolve()
     if not root_path.exists() or not root_path.is_dir():
@@ -306,12 +369,7 @@ def sync_markdown_folder(
         for d in all_ws_docs
         if d.source_type == "local_sync" and d.linked_repo == root_key and d.status == DocumentStatus.ACTIVE
     ]
-    active_mcp_memory_paths: set[str] = set()
-    for d in all_ws_docs:
-        if d.source_type == "mcp_memory" and d.status == DocumentStatus.ACTIVE and d.source_filename:
-            active_mcp_memory_paths.add(d.source_filename)
-            if d.source_filename.startswith("mcp/"):
-                active_mcp_memory_paths.add(f"mcp/{workspace_id}/{d.source_filename[len('mcp/'):]}")
+    active_mcp_memory_paths = _active_mcp_memory_paths(all_ws_docs, workspace_id)
     existing_by_path: dict[str, list[Any]] = {}
     for d in existing_docs:
         existing_by_path.setdefault(d.source_filename, []).append(d)
@@ -323,20 +381,37 @@ def sync_markdown_folder(
         dry_run=dry_run,
     )
     seen_active_paths: set[str] = set()
+    excluded_paths: set[str] = set()  # 파일에 명시한 제외: 대량 보관 기준과 상관없이 보관
+    kept_paths: set[str] = set()  # 형식 오류·읽기 실패: 이전본을 보관하지 않음
 
-    allowed_suffixes = MARKDOWN_SUFFIXES | ({".pdf"} if include_pdf else frozenset())
-    candidates: list[Path] = []
-    for path in sorted(root_path.rglob("*")):
-        rel_parts = path.relative_to(root_path).parts
-        if any(part in DEFAULT_SKIP_DIRS or part.startswith(".") for part in rel_parts[:-1]):
-            continue
-        if path.name.startswith("."):
-            continue
-        if path.suffix.lower() not in allowed_suffixes:
-            continue
-        if not path.is_file():
-            continue
-        candidates.append(path)
+    def _skip_broken(rel: str, action: str, reason: str, **extra: Any) -> None:
+        reason = " ".join(reason.split())
+        if rel in existing_by_path:
+            kept_paths.add(rel)
+            reason = f"{reason}; {_KEPT_NOTE}"
+        # 읽기 실패는 이전본이 없어도 알린다. 권한만 고치면 내용이 그대로라 변경 감지로는 다시 색인되지 않는다
+        if rel in kept_paths or action == "skipped_unreadable":
+            report.problems.append(f"{rel}: {reason}")
+        report.skipped += 1
+        report.files.append(SyncFileResult(path=rel, action=action, reason=reason, **extra))
+
+    allowed_suffixes = MARKDOWN_SUFFIXES | (frozenset({".pdf"}) if include_pdf else frozenset())
+    candidates, unreadable_dirs = _scan_documents(root_path, allowed_suffixes)
+    if not candidates and existing_docs and not allow_mass_archive:
+        raise EmptySyncFolderError(
+            f"{root_key}에 문서 파일이 하나도 없는데 활성 문서 {len(existing_docs)}건이 있어 동기화를 멈췄습니다. "
+            "폴더 경로·마운트·권한을 확인하세요. 문서를 모두 정리한 것이 맞으면 이번 한 번만 "
+            "--allow-mass-archive를 붙여 실행하세요."
+        )
+    for rel_dir in unreadable_dirs:
+        under = sorted(p for p in existing_by_path if rel_dir == "." or p.startswith(f"{rel_dir}/"))
+        kept_paths.update(under)
+        reason = "폴더를 읽을 수 없음"
+        if under:
+            reason += f"; 이 폴더의 이전본 {len(under)}건은 보관하지 않고 유지"
+        report.problems.append(f"{rel_dir}/: {reason}")
+        report.skipped += 1
+        report.files.append(SyncFileResult(path=f"{rel_dir}/", action="skipped_unreadable", reason=reason))
 
     for file_path in candidates:
         rel_path = file_path.relative_to(root_path)
@@ -354,8 +429,9 @@ def sync_markdown_folder(
             continue
 
         try:
-            resolved_file = file_path.resolve(strict=True)
-            if not resolved_file.is_relative_to(root_path):
+            # 폴더 밖 링크인지 먼저 본다. 대상이 읽히지 않아도 밖을 가리키면 제외다.
+            if not file_path.resolve().is_relative_to(root_path):
+                excluded_paths.add(rel_posix)
                 report.skipped += 1
                 report.files.append(
                     SyncFileResult(
@@ -365,11 +441,9 @@ def sync_markdown_folder(
                     )
                 )
                 continue
-        except OSError:
-            report.skipped += 1
-            report.files.append(
-                SyncFileResult(path=rel_posix, action="skipped_outside_root", reason="Unreadable path")
-            )
+            resolved_file = file_path.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:  # 3.12 이하는 링크 순환을 RuntimeError로 알린다
+            _skip_broken(rel_posix, "skipped_unreadable", f"Unreadable path: {type(exc).__name__}")
             continue
 
         if file_path.suffix.lower() == ".pdf":
@@ -378,21 +452,27 @@ def sync_markdown_folder(
             try:
                 if resolved_file.stat().st_size > DEFAULT_MAX_PDF_BYTES:
                     raise ValueError(f"PDF payload exceeds limit ({DEFAULT_MAX_PDF_BYTES} bytes)")
-                parsed_pdf = extract_pdf_to_markdown(resolved_file.read_bytes())
+                raw_pdf = resolved_file.read_bytes()
+            except OSError as exc:
+                _skip_broken(rel_posix, "skipped_unreadable", f"Unreadable file: {type(exc).__name__}")
+                continue
+            except ValueError as exc:
+                _skip_broken(rel_posix, "skipped_invalid_pdf", f"Invalid PDF: {exc}")
+                continue
+            try:
+                parsed_pdf = extract_pdf_to_markdown(raw_pdf)
             except (ValueError, RuntimeError, OSError) as exc:
-                report.skipped += 1
-                report.files.append(
-                    SyncFileResult(
-                        path=rel_posix,
-                        action="skipped_ignored",
-                        reason=f"Invalid PDF: {exc}",
-                    )
-                )
+                _skip_broken(rel_posix, "skipped_invalid_pdf", f"Invalid PDF: {exc}")
                 continue
             raw_text = parsed_pdf.markdown
         else:
-            raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw_text = resolved_file.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                _skip_broken(rel_posix, "skipped_unreadable", f"Unreadable file: {type(exc).__name__}")
+                continue
         if _PRIVATE_KEY_RE.search(raw_text):
+            excluded_paths.add(rel_posix)
             report.skipped += 1
             report.files.append(
                 SyncFileResult(
@@ -406,14 +486,7 @@ def sync_markdown_folder(
         try:
             meta, body = parse_markdown_frontmatter(raw_text)
         except FrontmatterParseError as exc:
-            report.skipped += 1
-            report.files.append(
-                SyncFileResult(
-                    path=rel_posix,
-                    action="skipped_invalid_frontmatter",
-                    reason=str(exc),
-                )
-            )
+            _skip_broken(rel_posix, "skipped_invalid_frontmatter", str(exc))
             continue
 
         # 공유 GitHub 저장소 write-through 파일(mcp/...)은 frontmatter workspace가 일치할 때만 색인
@@ -431,6 +504,8 @@ def sync_markdown_folder(
                 continue
 
         if meta.get("knowgate_ignore") is True or not body.strip():
+            if meta.get("knowgate_ignore") is True:
+                excluded_paths.add(rel_posix)
             report.skipped += 1
             report.files.append(
                 SyncFileResult(
@@ -442,6 +517,7 @@ def sync_markdown_folder(
             continue
 
         title = _extract_title(meta, body, rel_path)
+        safe_title = _UNSTORABLE_RE.sub("?", title)  # 건너뛴 파일의 제목이 JSON 출력을 깨뜨리지 않게 한다
         tier = default_tier
         if allow_frontmatter_tier and isinstance(meta.get("tier"), str):
             try:
@@ -458,16 +534,7 @@ def sync_markdown_folder(
         try:
             scope_labels = _extract_scope_labels(meta, base_scope)
         except FrontmatterParseError as exc:
-            report.skipped += 1
-            report.files.append(
-                SyncFileResult(
-                    path=rel_posix,
-                    action="skipped_invalid_frontmatter",
-                    title=title,
-                    tier=tier.value,
-                    reason=str(exc),
-                )
-            )
+            _skip_broken(rel_posix, "skipped_invalid_frontmatter", str(exc), title=safe_title, tier=tier.value)
             continue
         doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
         tags = _extract_doc_tags(meta, rel_posix if auto_path_tags else "")
@@ -482,16 +549,22 @@ def sync_markdown_folder(
                 status = DocumentStatus.ACTIVE
 
         if status != DocumentStatus.ACTIVE:
+            excluded_paths.add(rel_posix)
             report.skipped += 1
             report.files.append(
                 SyncFileResult(
                     path=rel_posix,
                     action="skipped_ignored",
-                    title=title,
+                    title=safe_title,
                     tier=tier.value,
                     reason=f"frontmatter status={status.value}",
                 )
             )
+            continue
+
+        stored_text = [title, doc_version, body, *roles, *tags, *scope_labels.keys(), *scope_labels.values()]
+        if any(_UNSTORABLE_RE.search(text) for text in stored_text):
+            _skip_broken(rel_posix, "skipped_invalid_text", "저장할 수 없는 문자(NUL 또는 서로게이트)가 있음")
             continue
 
         seen_active_paths.add(rel_posix)
@@ -582,24 +655,139 @@ def sync_markdown_folder(
         )
 
     if prune:
-        for rel_posix, prev_docs in sorted(existing_by_path.items()):
-            if rel_posix in seen_active_paths:
-                continue
-            for old_doc in prev_docs:
+        targets = [
+            (rel_posix, old_doc)
+            for rel_posix, prev_docs in sorted(existing_by_path.items())
+            if rel_posix not in seen_active_paths and rel_posix not in kept_paths
+            for old_doc in prev_docs
+        ]
+        guarded = sum(1 for rel_posix, _ in targets if rel_posix not in excluded_paths)
+        blocked = (
+            not allow_mass_archive
+            and guarded > MASS_ARCHIVE_MIN_DOCS
+            and guarded > len(existing_docs) * MASS_ARCHIVE_MAX_RATIO
+        )
+        if blocked:
+            report.problems.append(
+                f"보관할 문서가 {guarded}건으로 활성 문서 {len(existing_docs)}건의 "
+                f"{MASS_ARCHIVE_MAX_RATIO:.0%}를 넘어 보관을 건너뛰었습니다. "
+                "정리한 것이 맞으면 이번 한 번만 --allow-mass-archive를 붙여 실행하세요."
+            )
+        for rel_posix, old_doc in targets:
+            if blocked and rel_posix not in excluded_paths:
+                report.archive_blocked += 1
+                action, reason = "archive_blocked", "Mass archive guard"
+            else:
                 if not dry_run:
                     knowledge_service.patch_document(
                         old_doc.id,
                         DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
                     )
                 report.archived += 1
-                report.files.append(
-                    SyncFileResult(
-                        path=rel_posix,
-                        action="archived",
-                        title=old_doc.title,
-                        tier=old_doc.tier.value,
-                        reason="Removed or ignored on disk (--prune)",
-                    )
+                action, reason = "archived", "Removed or ignored on disk (--prune)"
+            report.files.append(
+                SyncFileResult(
+                    path=rel_posix,
+                    action=action,
+                    title=old_doc.title,
+                    tier=old_doc.tier.value,
+                    reason=reason,
                 )
+            )
 
+    return report
+
+
+class RestoreItem(BaseModel):
+    path: str
+    action: str  # restored | skipped_active_exists | skipped_newer_archive | skipped_embedding_model | skipped_changed
+    title: str
+    archived_at: datetime
+
+
+class RestoreReport(BaseModel):
+    root_dir: str
+    tenant_id: str
+    workspace_id: str
+    since: datetime
+    until: datetime
+    dry_run: bool
+    restored: int = 0
+    skipped: int = 0
+    files: list[RestoreItem] = Field(default_factory=list)
+
+
+def restore_archived_folder(
+    knowledge_service: KnowledgeService,
+    root_dir: str | Path,
+    *,
+    since: datetime,
+    until: datetime,
+    tenant_id: str = "default",
+    workspace_id: str = "eng-ops",
+    dry_run: bool = True,
+) -> RestoreReport:
+    """폴더 동기화가 `since`~`until`에 보관한 문서를 다시 임베딩하지 않고 활성으로 되돌린다.
+
+    보관 시각은 `updated_at`이다. 경로마다 가장 최근 보관본 하나만 대상이며, 그 보관본이 범위 밖이면
+    더 오래된 내용을 되살리지 않도록 건너뛴다. 폴더가 디스크에 없어도 실행할 수 있다.
+    """
+    if since > until:
+        raise ValueError("시작 시각이 끝 시각보다 늦습니다")
+    root_key = str(Path(root_dir).expanduser().resolve())
+    all_docs = knowledge_service.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
+    folder_docs = [d for d in all_docs if d.source_type == "local_sync" and d.linked_repo == root_key]
+    active_paths = {d.source_filename for d in folder_docs if d.status == DocumentStatus.ACTIVE}
+    active_paths |= _active_mcp_memory_paths(all_docs, workspace_id)
+
+    archived_by_path: dict[str, list[DocumentRecord]] = {}
+    for d in folder_docs:
+        if d.status == DocumentStatus.ARCHIVED:
+            archived_by_path.setdefault(d.source_filename, []).append(d)
+
+    # (경로, 범위 안의 최신 보관본, 건너뛰는 이유)
+    picks: list[tuple[str, DocumentRecord, str | None]] = []
+    for path, docs in sorted(archived_by_path.items()):
+        # 보관본을 수정하면 updated_at이 바뀌므로 버전 순서는 created_at으로 정한다
+        docs.sort(key=lambda d: d.created_at, reverse=True)
+        in_range = [d for d in docs if since <= d.updated_at <= until]
+        if not in_range:
+            continue
+        reason = None
+        if path in active_paths:
+            reason = "skipped_active_exists"
+        elif in_range[0] is not docs[0]:
+            reason = "skipped_newer_archive"
+        picks.append((path, in_range[0], reason))
+
+    repo = knowledge_service.repo
+    wanted = [d.id for _, d, reason in picks if reason is None]
+    # 임베딩 모델이 다른 청크가 섞이면 검색 전체가 오류로 끝나므로 되살리지 않는다
+    model_id = knowledge_service.embedder.model_id
+    models = repo.document_embedding_models(wanted) if wanted else {}
+    mismatched = {doc_id for doc_id, found in models.items() if found != {model_id}}
+    wanted = [doc_id for doc_id in wanted if doc_id not in mismatched]
+    done = set(wanted) if dry_run or not wanted else set(
+        repo.restore_archived_documents(tenant_id, workspace_id, wanted)
+    )
+
+    report = RestoreReport(
+        root_dir=root_key,
+        tenant_id=tenant_id,
+        workspace_id=workspace_id,
+        since=since,
+        until=until,
+        dry_run=dry_run,
+    )
+    for path, doc, reason in picks:
+        if reason is None:
+            if doc.id in done:
+                reason = "restored"
+            else:
+                reason = "skipped_embedding_model" if doc.id in mismatched else "skipped_changed"
+        if reason == "restored":
+            report.restored += 1
+        else:
+            report.skipped += 1
+        report.files.append(RestoreItem(path=path, action=reason, title=doc.title, archived_at=doc.updated_at))
     return report
