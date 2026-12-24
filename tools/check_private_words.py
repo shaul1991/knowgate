@@ -33,16 +33,20 @@ def normalize(text):
 
 
 def git(*args):
-    result = subprocess.run(["git", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # A push sends the original objects, so do not read `git replace` substitutes.
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-c", "core.quotePath=off", *args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
     if result.returncode:
         raise CannotCheck(f"git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout
 
 
 def load_words():
-    path = Path(os.environ.get("KNOWGATE_PRIVATE_WORDS") or DEFAULT_LIST).expanduser()
+    path = os.environ.get("KNOWGATE_PRIVATE_WORDS") or DEFAULT_LIST
     try:
-        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        lines = Path(path).expanduser().read_text(encoding="utf-8-sig").splitlines()
     except (OSError, UnicodeError) as error:
         raise CannotCheck(f"cannot read the private word list {path}: {type(error).__name__}")
     words = [
@@ -56,23 +60,33 @@ def load_words():
 
 
 def added_lines(patch):
-    """Yield (path, line number, text) for each line a `git diff-tree -p` patch adds."""
-    path, columns, number = "", 0, 0
+    """Yield (path, line number, text) for each line a `git diff-tree -p -U0` patch adds."""
+    path, number, in_hunk = "", 0, False
     for line in patch.split(b"\n"):
-        hunk = re.match(rb"(@@+) .*?\+(\d+)(?:,\d+)? @@", line)
+        hunk = re.match(rb"@@ .*?\+(\d+)(?:,\d+)? @@", line)
         if hunk:
-            # A merge has one marker column per parent.
-            columns, number = len(hunk[1]) - 1, int(hunk[2])
+            in_hunk, number = True, int(hunk[1])
         elif line.startswith(b"diff "):
-            columns = 0
-        elif not columns:
+            in_hunk = False
+        elif not in_hunk:
             if line.startswith(b"+++ "):
                 path = line[4:].decode(errors="replace").rstrip("\t")
-        elif b"-" not in line[:columns] and not line.startswith(b"\\"):
-            # In a merge, a line missing from only some parents was already checked in its own commit.
-            if line[:columns] == b"+" * columns:
-                yield path, number, line[columns:].decode(errors="replace")
+        elif line.startswith(b"+"):
+            yield path, number, line[1:].decode(errors="replace")
             number += 1
+
+
+def additions(commit, parent):
+    """Return the (place, text) pairs that commit adds relative to parent (None for a root)."""
+    trees = [parent, commit] if parent else ["--root", "--no-commit-id", commit]
+    diff = ["diff-tree", "-r", "--no-renames", "--no-color"]
+    names = git(*diff, "--name-only", "--diff-filter=A", "-z", *trees)
+    patch = git(
+        *diff, "-p", "-U0", "--text", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=", "--dst-prefix=", *trees,
+    )
+    found = {("new file name", n) for n in names.decode(errors="replace").split("\0") if n}
+    return found | {(f"{path}:{number}", line) for path, number, line in added_lines(patch)}
 
 
 def commit_texts(commit):
@@ -80,32 +94,29 @@ def commit_texts(commit):
     message = git("show", "-s", "--no-show-signature", "--encoding=UTF-8", "--format=%B", commit)
     for number, line in enumerate(message.decode(errors="replace").splitlines(), 1):
         yield f"{short} commit message line {number}", line
-    diff = ["diff-tree", "--root", "--no-commit-id", "-r", "-c", "--no-renames", "--no-color"]
-    names = git(*diff, "--name-only", "--diff-filter=A", "-z", commit)
-    for name in filter(None, names.decode(errors="replace").split("\0")):
-        yield f"{short} new file name", name
-    patch = git(
-        *diff, "-p", "-U0", "--text", "--no-ext-diff", "--no-textconv",
-        "--src-prefix=", "--dst-prefix=", commit,
-    )
-    for path, number, line in added_lines(patch):
-        yield f"{short} {path}:{number}", line
+    parents = git("rev-list", "--parents", "-n1", commit).decode().split()[1:]
+    # What a merge takes from one parent was checked in that parent's own commits.
+    new = set.intersection(*(additions(commit, parent) for parent in parents or [None]))
+    for place, text in sorted(new):
+        yield f"{short} {place}", text
 
 
 def push_texts(remote, updates):
     seen = set()
     for update in updates:
-        local_ref, local_sha, remote_ref, remote_sha = update.split()
+        local_ref, local_sha, remote_ref, remote_sha = update.rsplit(" ", 3)
         if not local_sha.strip("0"):
             continue  # Deleting a remote ref publishes nothing.
         yield "ref name", remote_ref
         target = local_sha
-        while git("cat-file", "-t", target).strip() == b"tag":
-            tag = git("cat-file", "tag", target).decode(errors="replace")
-            header, _, message = tag.partition("\n\n")
-            for number, line in enumerate(message.splitlines(), 1):
-                yield f"tag message line {number}", line
-            target = header.split("\n", 1)[0].split()[1]
+        while (kind := git("cat-file", "-t", target).strip()) == b"tag":
+            lines = git("cat-file", "tag", target).decode(errors="replace").splitlines()
+            for number, line in enumerate(lines, 1):
+                if not line.startswith("tagger "):
+                    yield f"tag object line {number}", line
+            target = lines[0].split()[1]
+        if kind != b"commit":
+            raise CannotCheck("a pushed ref does not point to a commit")
         known = [f"--remotes={remote}"]
         if remote_sha.strip("0"):
             has_remote_sha = subprocess.run(
@@ -134,10 +145,10 @@ def file_texts(paths):
 
 def without_words(place, words):
     hidden = "(the location contains a listed word)"
-    for shown in (place, f"{place.split(' ')[0]} {hidden}"):
-        if not any(word in normalize(shown) for _, word in words):
-            return shown
-    return hidden
+    if not any(word in normalize(place) for _, word in words):
+        return place
+    commit = re.match(r"[0-9a-f]{10} ", place)
+    return (commit[0] if commit else "") + hidden
 
 
 def main():
@@ -155,7 +166,7 @@ def main():
         if args.text is not None:
             texts = file_texts(args.text)
         else:
-            texts = push_texts(args.remote, sys.stdin.read().splitlines())
+            texts = push_texts(args.remote, sys.stdin.buffer.read().decode().splitlines())
         found = False
         for place, text in texts:
             haystack = normalize(text)

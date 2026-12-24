@@ -107,6 +107,39 @@ def test_published_words_can_be_removed_and_merged(git):
     git("push", "origin", "--delete", "main", ok=False)
 
 
+def test_binary_merge_and_replaced_commit_stop(git):
+    commit(git, "b.bin", b"\0base\n")
+    git("push", "-q", "origin", "main")
+    git("checkout", "-q", "-b", "topic")
+    commit(git, "b.bin", b"\0topic\n")
+    git("checkout", "-q", "main")
+    commit(git, "b.bin", b"\0main\n")
+    git("merge", "topic", ok=False)
+    commit(git, "b.bin", b"\0" + WORD.encode() + b"\n", "merge")
+    assert_stopped(git("push", "origin", "main", ok=False))
+
+    git("checkout", "-q", "-b", "replaced", "origin/main")
+    commit(git, "c.txt", WORD)
+    git("replace", "HEAD", "HEAD~1")
+    assert_stopped(git("push", "origin", "replaced", ok=False))
+
+
+def test_unusual_refs(git):
+    git("push", "origin", "HEAD^{/chan}:refs/heads/clean")
+    commit(git, "b.txt", WORD)
+    result = git("push", "origin", "HEAD:b.txt:refs/tags/blob", "HEAD^{tree}:refs/tags/tree", ok=False)
+    assert result.returncode != 0
+    assert "could not run" in result.stderr
+
+
+def test_hangul_file_name_is_not_echoed(git):
+    commit(git, "가짜회사.txt", "가짜회사\n")
+    result = git("push", "origin", "main", ok=False)
+    assert result.returncode != 0
+    assert "가짜회사" not in result.stderr
+    assert "\\352" not in result.stderr
+
+
 def test_merge_checks_only_what_the_merge_itself_adds(git):
     git("checkout", "-q", "-b", "topic")
     commit(git, "a.txt", "topic\n")
@@ -144,3 +177,10 @@ def test_text_mode(env, text, status):
         [sys.executable, SCRIPT, "--text"], input=text, env=env, capture_output=True, text=True
     )
     assert result.returncode == status, result.stderr
+
+
+def test_missing_text_file_stops(env, tmp_path):
+    title = tmp_path / "title.txt"
+    title.write_text("clean")
+    command = [sys.executable, SCRIPT, "--text", title, tmp_path / "missing.md"]
+    assert subprocess.run(command, env=env, capture_output=True).returncode == 2
