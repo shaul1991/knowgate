@@ -505,6 +505,7 @@ def sync_markdown_folder(
             continue
 
         title = _extract_title(meta, body, rel_path)
+        safe_title = _UNSTORABLE_RE.sub("?", title)  # 건너뛴 파일의 제목이 JSON 출력을 깨뜨리지 않게 한다
         tier = default_tier
         if allow_frontmatter_tier and isinstance(meta.get("tier"), str):
             try:
@@ -521,7 +522,7 @@ def sync_markdown_folder(
         try:
             scope_labels = _extract_scope_labels(meta, base_scope)
         except FrontmatterParseError as exc:
-            _skip_broken(rel_posix, "skipped_invalid_frontmatter", str(exc), title=title, tier=tier.value)
+            _skip_broken(rel_posix, "skipped_invalid_frontmatter", str(exc), title=safe_title, tier=tier.value)
             continue
         doc_version = str(meta.get("doc_version") or "v1").strip() or "v1"
         tags = _extract_doc_tags(meta, rel_posix if auto_path_tags else "")
@@ -542,7 +543,7 @@ def sync_markdown_folder(
                 SyncFileResult(
                     path=rel_posix,
                     action="skipped_ignored",
-                    title=title,
+                    title=safe_title,
                     tier=tier.value,
                     reason=f"frontmatter status={status.value}",
                 )

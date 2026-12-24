@@ -789,7 +789,7 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
             names = ", ".join(sorted({".".join(map(str, e["loc"])) or "settings" for e in exc.errors()}))
             print(f"ERROR: 설정 값이 올바르지 않습니다: {names}", file=sys.stderr)
             return 2
-        except (OSError, ValueError) as exc:  # 읽을 수 없거나 형식이 틀린 설정 파일
+        except (OSError, RuntimeError, ValueError) as exc:  # 읽을 수 없거나 형식이 틀린 설정 파일
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
     parser = _build_parser(cfg)

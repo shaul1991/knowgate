@@ -240,6 +240,16 @@ def test_cli_sync_reports_kept_file_name_with_exit_1(
     assert json.loads(captured.out)["archived"] == 0
 
 
+@pytest.mark.parametrize("extra", ["status: archived", "scope_labels: 문자열"])
+def test_cli_sync_json_survives_unencodable_title(
+    cfg: Settings, tmp_path: Path, capsys: pytest.CaptureFixture[str], extra: str
+) -> None:
+    vault = _vault(tmp_path / "v", 0)
+    (vault / "a.md").write_text(f'---\ntitle: "\\ud83d\\ude00 hi"\n{extra}\n---\n본문\n', encoding="utf-8")
+    assert cli_main(["sync", str(vault), "--json"], settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["files"][0]["title"].endswith(" hi")
+
+
 # --- 영구 삭제 --------------------------------------------------------------
 
 
@@ -298,7 +308,7 @@ def test_rule_check_never_answers_on_or_off_when_lookup_breaks(
     assert capsys.readouterr().out == ""
 
 
-@pytest.mark.parametrize("kind", ["not-utf8", "unreadable"])
+@pytest.mark.parametrize("kind", ["not-utf8", "unreadable", "unknown-home"])
 def test_unusable_env_file_exits_2(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
 ) -> None:
@@ -308,7 +318,8 @@ def test_unusable_env_file_exits_2(
         if os.geteuid() == 0:
             pytest.skip("root는 권한과 상관없이 읽는다")
         env.chmod(0)
-    monkeypatch.setenv("KNOWGATE_ENV_FILE", str(env))
+    path = "~kg-no-such-user/x.env" if kind == "unknown-home" else str(env)
+    monkeypatch.setenv("KNOWGATE_ENV_FILE", path)
     assert cli_main(["rule-check", "ops-archive-purge"]) == 2
     assert capsys.readouterr().err.startswith("ERROR: ")
 
