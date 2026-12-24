@@ -285,7 +285,7 @@ class KnowGateMCPAdapter:
                         "Pass the device and agent that claimed the task: another holder's active lease is refused unless force=true. "
                         "Fails with the available statuses and keeps the lease if Jira cannot move the task to Done. "
                         "Safe to call again after a failure: an already done task only finishes the remaining steps, "
-                        "and follow-ups with the same title are returned in followups_existing instead of being created twice."
+                        "and earlier follow-ups are returned in followups_existing instead of being created twice."
                     ),
                     "inputSchema": CompleteTaskInput.model_json_schema(),
                 },

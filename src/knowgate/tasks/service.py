@@ -362,38 +362,58 @@ class TaskHubService:
 
     def _check_holder(
         self, principal: Principal, task_key: str, params: HandoffTaskInput | CompleteTaskInput,
-    ) -> str | None:
-        """Refuse to pass another holder's active lease; with force, describe the lease being overridden."""
+    ) -> tuple[tuple[str, str], str | None]:
+        """Refuse to pass another holder's active lease unless forced.
+
+        Returns the only holder whose lease may be released later, and a description of the lease being overridden.
+        """
+        own = (params.device, params.agent)
         state = self.state_store.get_state(principal.tenant_id, task_key)
         if state is None or state.lease_until is None or state.lease_until <= datetime.now(timezone.utc):
-            return None
-        if (state.claimed_by_device, state.claimed_by_agent) == (params.device, params.agent):
-            return None
-        holder = f"{state.claimed_by_device}/{state.claimed_by_agent} until {state.lease_until.isoformat()}"
+            return own, None
+        current = (state.claimed_by_device or "", state.claimed_by_agent or "")
+        if current == own:
+            return own, None
+        described = f"{current[0]}/{current[1]} until {state.lease_until.isoformat()}"
         if not params.force:
             raise TaskClaimConflict(
-                f"{task_key} is already claimed by {holder}. Nothing was changed. "
+                f"{task_key} is already claimed by {described}. Nothing was changed. "
                 "Pass the device and agent that claimed it, or force=true to override that lease."
             )
-        return holder
+        return current, described
 
     def _transition_or_fail(self, issue: TaskItem, target_names: tuple[str, ...]) -> str:
-        new_status = self.tracker.transition_issue(issue.key, target_names)
-        if new_status is not None:
-            return new_status
+        try:
+            new_status = self.tracker.transition_issue(issue.key, target_names)
+            if new_status is not None:
+                return new_status
+            reason = f"Jira offers no such transition from '{issue.status}'"
+            outcome = "Nothing was changed and any lease is kept."
+        except (JiraClientError, LookupError) as exc:
+            reason = str(exc)
+            outcome = "Any lease is kept. If the request timed out, check the current status before trying again."
         try:
             available = ", ".join(self.tracker.available_statuses(issue.key)) or "none"
         except (JiraClientError, LookupError):
             available = "could not be read"
         raise TaskNotFinished(
-            f"{issue.key} was not moved to {' / '.join(target_names)}: Jira offers no such transition from "
-            f"'{issue.status}'. Available statuses: {available}. Nothing was changed and any lease is kept."
+            f"{issue.key} was not confirmed as moved to {' / '.join(target_names)}: {reason}. "
+            f"Available statuses: {available}. {outcome}"
         )
+
+    @staticmethod
+    def _stopped(issue_key: str, status: str, step: str, exc: Exception, retry: str) -> TaskNotFinished:
+        logger.warning("Finishing %s stopped while %s: %s", issue_key, step, type(exc).__name__)
+        # 저장소 예외에는 접속 정보가 섞일 수 있어 Jira와 선점 오류의 문구만 전달한다.
+        reason = str(exc) if isinstance(exc, (JiraClientError, LookupError, TaskClaimConflict)) else "internal error"
+        if isinstance(exc, TaskClaimConflict):
+            retry = "That lease was left alone; coordinate with its holder instead of calling again."
+        return TaskNotFinished(f"{issue_key} is '{status}' in Jira, but the call stopped while {step}: {reason}. {retry}")
 
     def handoff_task(self, principal: Principal, params: HandoffTaskInput) -> dict[str, Any]:
         self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
-        overridden = self._check_holder(principal, issue.key, params)
+        holder, overridden = self._check_holder(principal, issue.key, params)
 
         new_status = None
         target = (params.target_status or "").strip()
@@ -414,17 +434,24 @@ class TaskHubService:
             lines.append(f"Blocked: {params.blocked_reason}")
         if overridden:
             lines.append(f"Forced over lease: {overridden}")
-        self.tracker.add_comment(issue.key, "\n".join(lines))
-        state = self.state_store.handoff(
-            tenant_id=principal.tenant_id,
-            task_key=issue.key,
-            summary=params.summary,
-            next_step=params.next_step,
-            git_ref=params.git_ref,
-            artifacts=params.artifacts,
-            blocked_reason=params.blocked_reason,
-            holder=None if params.force else (params.device, params.agent),
-        )
+        final_status = new_status or issue.status
+        step = "adding the handoff comment"
+        try:
+            self.tracker.add_comment(issue.key, "\n".join(lines))
+            step = "releasing the lease"
+            state = self.state_store.handoff(
+                tenant_id=principal.tenant_id,
+                task_key=issue.key,
+                summary=params.summary,
+                next_step=params.next_step,
+                git_ref=params.git_ref,
+                artifacts=params.artifacts,
+                blocked_reason=params.blocked_reason,
+                holder=holder,
+            )
+        except Exception as exc:
+            retry = "Call handoff_task again without target_status to finish the rest."
+            raise self._stopped(issue.key, final_status, step, exc, retry) from None
 
         return {
             "handed_off": True,
@@ -432,7 +459,7 @@ class TaskHubService:
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,
-            "status": new_status or issue.status,
+            "status": final_status,
             "hub_state": _format_lease(state),
         }
 
@@ -445,25 +472,27 @@ class TaskHubService:
     ) -> dict[str, Any]:
         self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
-        overridden = self._check_holder(principal, issue.key, params)
+        holder, overridden = self._check_holder(principal, issue.key, params)
         new_status = self._finish_issue(issue)
         final_status = new_status or issue.status
 
         parent_area = _extract_area(issue.labels) or "personal"
         created_followups: list[dict[str, Any]] = []
         existing_followups: list[dict[str, Any]] = []
+        creating = False
         step = "looking up earlier follow-ups"
         try:
             # 앞선 시도가 중간에 멈췄을 수 있으므로 같은 제목의 후속이 이미 있으면 다시 만들지 않는다.
-            earlier = self._find_followups(issue.key) if params.followups else []
+            earlier = self._find_followups(issue.key) if params.followups or new_status is None else []
+            existing_followups = [_issue_summary_dict(item, None) for item in earlier]
             for fu in params.followups:
-                step = f"creating follow-up '{fu.title}'"
                 match = next((item for item in earlier if _same_title(item.summary, fu.title)), None)
                 if match is not None:
                     earlier.remove(match)
-                    existing_followups.append(_issue_summary_dict(match, None))
                     continue
+                step, creating = f"creating follow-up '{fu.title}'", True
                 created_followups.append(self._create_followup(principal, issue, fu, parent_area))
+                creating = False
 
             step = "adding the completion comment"
             lines = ["[TaskHub Completed]"]
@@ -485,19 +514,15 @@ class TaskHubService:
                 task_key=issue.key,
                 summary=params.summary,
                 artifacts=params.artifacts,
-                holder=None if params.force else (params.device, params.agent),
+                holder=holder,
             )
         except Exception as exc:
-            logger.warning("Completion of %s stopped while %s: %s", issue.key, step, type(exc).__name__)
-            # 저장소 예외에는 접속 정보가 섞일 수 있어 Jira와 선점 오류의 문구만 전달한다.
-            reason = str(exc) if isinstance(exc, (JiraClientError, LookupError, TaskClaimConflict)) else "internal error"
-            keys = ", ".join(f["key"] for f in created_followups)
-            raise TaskNotFinished(
-                f"{issue.key} is '{final_status}' in Jira, but completion stopped while {step}: {reason}. "
-                f"Follow-ups created in this call: {keys or 'none'}. "
-                "Call complete_task again to finish the rest"
-                + (", leaving out those follow-ups because Jira search may not list them yet." if keys else ".")
-            ) from None
+            keys = ", ".join(f["key"] for f in existing_followups + created_followups)
+            retry = f"Follow-ups that already exist: {keys or 'none known'}. "
+            if creating:
+                retry += "The one being created may exist too, so check Jira first. "
+            retry += "Call complete_task again to finish the rest, leaving out follow-ups that exist: Jira search may not list new ones yet."
+            raise self._stopped(issue.key, final_status, step, exc, retry) from None
 
         knowledge_indexed = False
         knowledge_document_id: str | None = None
@@ -536,10 +561,24 @@ class TaskHubService:
         """Move the issue to Done. Returns None when Jira already counts it as finished."""
         if issue.status in _DONE_STATUSES:
             return None
-        if issue.status_category == "done":
-            # 'Closed'처럼 이름이 다른 종료 상태: 완료로 옮길 수 있으면 옮기고, 없으면 이미 끝난 것으로 본다.
-            return self.tracker.transition_issue(issue.key, _DONE_STATUSES)
-        return self._transition_or_fail(issue, _DONE_STATUSES)
+        if issue.status_category == "done" and not (
+            {name.lower() for name in _DONE_STATUSES}
+            & {name.strip().lower() for name in self.tracker.available_statuses(issue.key)}
+        ):
+            return None  # 'Closed'처럼 이름이 다른 종료 상태이고 완료로 옮길 수도 없다.
+        new_status = self._transition_or_fail(issue, _DONE_STATUSES)
+        if new_status not in _DONE_STATUSES:
+            # 전환 이름만 'Done'이고 도착 상태는 다를 수 있으므로 Jira가 끝난 상태로 보는지 확인한다.
+            try:
+                finished = self.tracker.get_issue(issue.key).status_category == "done"
+            except (JiraClientError, LookupError):
+                finished = False
+            if not finished:
+                raise TaskNotFinished(
+                    f"{issue.key} moved to '{new_status}', which Jira does not confirm as finished. Any lease is kept. "
+                    "Move it on from there and call complete_task again."
+                )
+        return new_status
 
     def _find_followups(self, source_key: str) -> list[TaskItem]:
         marker = f"Follow-up from {source_key}"

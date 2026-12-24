@@ -266,15 +266,12 @@ class JiraClient:
         transitions = self._list_transitions(issue_key)
         wanted = [name.strip().lower() for name in target_names if name.strip()]
         chosen: dict[str, Any] | None = None
-        for want in wanted:
-            for tr in transitions:
-                tr_name = str(tr.get("name") or "").strip().lower()
-                to_name = str((tr.get("to") or {}).get("name") or "").strip().lower()
-                if want in (tr_name, to_name):
-                    chosen = tr
-                    break
-            if chosen is not None:
-                break
+        # 전환 이름이 'Done'이어도 다른 상태로 갈 수 있으므로 도착 상태의 이름을 먼저 맞춘다.
+        by_target = [(str((tr.get("to") or {}).get("name") or ""), tr) for tr in transitions]
+        by_name = [(str(tr.get("name") or ""), tr) for tr in transitions]
+        for candidates in (by_target, by_name):
+            for want in wanted:
+                chosen = chosen or next((tr for name, tr in candidates if name.strip().lower() == want), None)
         if chosen is None:
             return None
         self._request(

@@ -33,6 +33,9 @@ class FakeJiraTracker:
         results = list(self.issues.values())
         if 'statusCategory != Done' in jql:
             results = [i for i in results if i.status not in ("Done", "완료")]
+        if ' AND description ~ "' in jql:
+            phrase = jql.split(' AND description ~ "\\"', 1)[1].split('\\""', 1)[0]
+            results = [i for i in results if phrase in i.description]
         for token in ("area:startup", "area:oss", "area:research", "area:infra", "area:personal", "area:work-meta"):
             if f'labels = "{token}"' in jql:
                 results = [i for i in results if token in i.labels]
@@ -603,7 +606,7 @@ def test_failed_completion_is_an_mcp_error_result() -> None:
         app.state.mcp_adapter, "complete_task",
         {"task_key": "HUB-1", "summary": "Done", "device": "m1", "agent": "claude"},
     )
-    assert err and "was not moved to Done" in text
+    assert err and "was not confirmed as moved to Done" in text
 
 
 def test_retry_after_partial_failure_creates_each_followup_once() -> None:
@@ -613,22 +616,26 @@ def test_retry_after_partial_failure_creates_each_followup_once() -> None:
     tracker.create_errors["Second"] = JiraClientError("Jira API 500 on POST /rest/api/3/issue")
     followups = [{"title": "First", "description": "Details"}, {"title": "Second"}]
 
-    with pytest.raises(TaskNotFinished, match="creating follow-up 'Second'.*created in this call: HUB-3"):
+    with pytest.raises(TaskNotFinished, match="creating follow-up 'Second'.*already exist: HUB-3.*check Jira first"):
         _complete(hub, followups=followups)
     assert tracker.issues["HUB-1"].status == "완료"
     assert _holder(hub) == ("m1", "claude")
 
     tracker.create_errors.clear()
     tracker.comment_error = JiraClientError("Jira network error")
-    with pytest.raises(TaskNotFinished, match="adding the completion comment.*created in this call: HUB-4"):
+    with pytest.raises(TaskNotFinished, match="adding the completion comment.*already exist: HUB-3, HUB-4"):
         _complete(hub, followups=followups)
+    assert tracker.last_jql == (
+        'project = "HUB" AND description ~ "\\"Follow-up from HUB-1\\"" ORDER BY created DESC'
+    )
     assert _holder(hub) == ("m1", "claude")
 
     tracker.comment_error = None
-    done = _complete(hub, followups=followups)
+    done = _complete(hub)  # leaving the existing ones out, as the message advises, still records them
     assert (done["transitioned_to"], done["status"]) == (None, "완료")
     assert done["followups_created"] == []
     assert [f["key"] for f in done["followups_existing"]] == ["HUB-3", "HUB-4"]
+    assert _complete(hub, followups=followups)["followups_created"] == []
     assert list(tracker.issues) == ["HUB-1", "HUB-2", "HUB-3", "HUB-4"]
     assert tracker.issues["HUB-1"].comments[-1].body.endswith("Follow-ups: HUB-3, HUB-4")
     assert _holder(hub) == (None, None)
@@ -684,8 +691,16 @@ def test_lease_taken_over_during_jira_calls_is_not_released(finish: Any, monkeyp
         )
 
     monkeypatch.setattr(tracker, "add_comment", comment_then_takeover)
-    with pytest.raises(ValueError, match="already claimed by m2/codex"):
+    with pytest.raises(TaskNotFinished, match="already claimed by m2/codex.*left alone"):
         finish(hub)
+    assert _holder(hub) == ("m2", "codex")
+
+    # force only covers the lease that was seen and recorded, here m2/codex
+    hub.state_store.claim(
+        tenant_id="personal", task_key="HUB-1", device="m3", agent="agy", user_id="u", lease_minutes=30, force=True,
+    )
+    with pytest.raises(TaskNotFinished, match="already claimed by m2/codex"):
+        finish(hub, force=True)
     assert _holder(hub) == ("m2", "codex")
 
 
@@ -726,3 +741,67 @@ def test_jira_client_available_statuses_and_status_category() -> None:
     )
     assert jira.available_statuses("HUB-1") == ["In Progress", "Review"]
     assert jira.get_issue("HUB-1").status_category == "done"
+
+
+@pytest.mark.parametrize(("finish", "extra"), [(_complete, {}), (_handoff, {"target_status": "완료"})])
+def test_transition_rejected_by_jira_returns_statuses_and_keeps_lease(
+    finish: Any, extra: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hub, tracker = _claimed_hub()
+
+    def rejected(issue_key: str, target_names: tuple[str, ...]) -> None:
+        raise JiraClientError("Jira API 400: Resolution is required")
+
+    monkeypatch.setattr(tracker, "transition_issue", rejected)
+    with pytest.raises(TaskNotFinished, match="Resolution is required.*Available statuses: 할 일, 진행 중, 완료"):
+        finish(hub, **extra)
+    assert _holder(hub) == ("m1", "claude")
+
+
+def test_handoff_stopped_after_transition_says_how_to_resume() -> None:
+    hub, tracker = _claimed_hub()
+    tracker.comment_error = JiraClientError("Jira network error")
+    with pytest.raises(TaskNotFinished, match="is '할 일' in Jira.*handoff comment.*without target_status"):
+        _handoff(hub, target_status="To Do")
+    assert _holder(hub) == ("m1", "claude")
+    tracker.comment_error = None
+    assert _handoff(hub)["status"] == "할 일"
+
+
+def _workflow_hub(transitions: list[tuple[str, str, str]]) -> tuple[TaskHubService, dict[str, str]]:
+    """Real JiraClient over a mocked workflow of (transition name, target status, target category)."""
+    current = {"name": "In Progress", "key": "indeterminate"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/transitions"):
+            if request.method == "GET":
+                return httpx.Response(200, json={"transitions": [
+                    {"id": str(n), "name": name, "to": {"name": to}} for n, (name, to, _) in enumerate(transitions)
+                ]})
+            _, current["name"], current["key"] = transitions[int(json.loads(request.content)["transition"]["id"])]
+            return httpx.Response(204)
+        if request.url.path.endswith("/comment"):
+            return httpx.Response(201, json={})
+        return httpx.Response(200, json={"key": "HUB-1", "fields": {
+            "summary": "S", "status": {"name": current["name"], "statusCategory": {"key": current["key"]}},
+        }})
+
+    jira = JiraClient(
+        "https://example.atlassian.net", "owner@example.com", "synthetic-token",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    return TaskHubService(tracker=jira, state_store=InMemoryTaskStateStore()), current
+
+
+def test_completion_checks_where_the_transition_leads() -> None:
+    review = ("Done", "In Review", "indeterminate")
+    hub, current = _workflow_hub([review, ("Finish", "Done", "done")])
+    assert _complete(hub)["transitioned_to"] == "Done"
+    assert current["name"] == "Done"
+
+    hub, _ = _workflow_hub([review])
+    with pytest.raises(TaskNotFinished, match="moved to 'In Review'"):
+        _complete(hub)
+
+    hub, _ = _workflow_hub([("Done", "Closed", "done")])
+    assert _complete(hub)["status"] == "Closed"
