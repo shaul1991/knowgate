@@ -2,7 +2,7 @@
 
 Open `/inbox/` directly or from the personal status console. Enter the exact approval recipient address and request a code. Enter the eight digits within five minutes in the same browser or installed app that requested them. After a reload or reopening that app, enter the existing code directly. Do not switch between Safari and an installed app during verification. Never share codes. The inbox does not use the status identity, account login, OAuth or API tokens. A login alone cannot display requests or decide them.
 
-During registration, create a passkey on the trusted device and compare its full fingerprint separately with the operator. Keep using the existing approval emails until cutover. After cutover, sign in again and open the inbox with that passkey. The list refreshes every four seconds for five minutes and on foregrounding. Each decision requires fresh user verification. Check the device label, host, mode and time left. Requester labels are untrusted. Deny unexpected requests. Use 로그아웃 to invalidate this browser session.
+During registration, create a passkey on the trusted device and compare its full fingerprint separately with the operator. Keep using the existing approval emails until cutover. After cutover, sign in again and open the inbox with that passkey. The list refreshes every four seconds for five minutes and on foregrounding. Each decision requires fresh user verification. Check the device label, host, mode and time left. Requester labels are untrusted. Deny unexpected requests. The login itself stays on the device (see [Staying signed in](#staying-signed-in)). Use 로그아웃 on a shared device.
 
 ## Recover the comparison display before cutover
 
@@ -18,7 +18,21 @@ Only the configured Resend recipient can receive a login code. The server never 
 
 All addresses share a request limit of ten per minute per client network bucket (IPv4 or IPv6 /64). The server uses the ASGI peer address. Configure trusted proxy forwarding and edge throttling so unrelated clients do not share a proxy quota. The encrypted rolling ledger retains the latest 256 admitted requests. The common limit returns 429 without changing cookies and applies only to requesting codes. Other requests for delivery receive the same 202 and signed browser cookie, even for unknown addresses, provider errors or exhausted mail quota. The response finishes before the provider call. A 202 does not confirm delivery. Unknown addresses never consume the actual send quota. The browser stores no login code.
 
-The 30-minute session is scoped to the exact HTTPS origin, tenant, user, recipient and passkey pin. The nonce and session use separate Secure, HttpOnly, SameSite=Strict host cookies. Keep the relay on a trusted origin. Same-origin JSON POSTs to `/inbox/action` require the browser header. No login code or session is placed in a URL. The inbox does not register account authentication routes or mint API/OAuth tokens. Keep generic email login and OIDC off on an inbox-only deployment. Do not change existing status or MCP OAuth permissions.
+The session is scoped to the exact HTTPS origin, tenant, user, recipient and passkey pin. The nonce and session use separate Secure, HttpOnly, SameSite=Strict host cookies. Keep the relay on a trusted origin. Same-origin JSON POSTs to `/inbox/action` require the browser header. No login code or session is placed in a URL. The inbox does not register account authentication routes or mint API/OAuth tokens. Keep generic email login and OIDC off on an inbox-only deployment. Do not change existing status or MCP OAuth permissions.
+
+## Staying signed in
+
+A login survives closing the app or browser. It ends 30 days after its last use, and 90 days after the emailed code in any case. Use extends it, recorded at most once an hour. Safari and an installed home-screen app keep separate cookies, so sign in once in each.
+
+A login opens only the locked inbox. Listing requests, deciding them and changing notifications still require the passkey, and an opened list still closes after five minutes.
+
+- **로그아웃** ends this device's login. **모든 기기에서 로그아웃** ends every login of this owner. It does not remove notification subscriptions. If a device is lost, sign in elsewhere and use the second button.
+- Signing in issues a new random value and ends the login that browser held before. The server stores only a hash of it.
+- Removing the stored passkey refuses every login immediately. Starting the server with a different recipient, passkey pin or origin deletes the logins made under the previous one. Turning the inbox off keeps them, so sign out of all devices first if they should not return when it is turned on again.
+- Restoring a database backup also restores logins that were ended after it was taken. Before opening the restored inbox to traffic, delete the rows of `public.approval_inbox` with `kind='view'` under the owner scope.
+- The previous version does not recognize these logins, nor this version the earlier 30-minute ones. After an upgrade or rollback sign in once more.
+- The previous version cannot end these logins either. After rolling back, or after returning to an earlier recipient, pin or origin, delete the same rows once the replaced server has stopped. Otherwise a login could work again after the next switch.
+- Starting a candidate with a different recipient, pin or origin signs the owner out of the running server too, even if the candidate is abandoned.
 
 ## Access transition
 

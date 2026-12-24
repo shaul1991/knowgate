@@ -22,7 +22,7 @@ from webauthn.helpers.structs import (
 )
 
 from .browser_push import BrowserPush, InboxStore, digest, encode, subscription
-from .inbox_login import SESSION, InboxLogin
+from .inbox_login import COOKIE, SESSION, InboxLogin
 from .notifiers import ExpoPushNotifier, ResendEmailNotifier
 from .store import (
     ApprovalConflictError,
@@ -126,6 +126,7 @@ def configure_inbox(app, cfg, relay, registry):
     relay.browser_push = BrowserPush(db, cfg)
     app.state.approval_inbox = True
     login = InboxLogin(db, mail[0], relay, origin, email, cfg.approval_passkey_pin)
+    login.revoke_other_scopes()
     register(app, relay, login, cfg, db, origin, parsed.hostname)
     return mobile
 
@@ -161,13 +162,23 @@ def register(app, relay, login, cfg, db, origin, rp):
         path = Path(__file__).with_name("inbox_assets") / (asset or "index.html")
         return Response(path.read_bytes(), media_type=ASSETS[asset], headers=HEADERS)
 
-    def execute(cookies, body, ip):
+    def dispatch(cookies, body, ip):
         action = body["action"]
-        kind = action["kind"]
-        if kind in ("request_code", "verify_code", "logout"):
+        if action["kind"] in ("request_code", "verify_code", "logout", "logout_all"):
             return login.handle(action, cookies, HEADERS, ip)
         cookie = cookies.get(SESSION)
-        require(login.authenticated(cookie))
+        max_age = login.authenticate(cookie)
+        require(max_age is not None)
+        response = JSONResponse(execute(cookie, body), headers=HEADERS)
+        # Not only on renewal: that response may have failed or been lost. Polling
+        # skips it, and an opened list always comes from an earlier "open".
+        if action["kind"] != "list":
+            response.set_cookie(SESSION, cookie, max_age=max_age, **COOKIE)
+        return response
+
+    def execute(cookie, body):
+        action = body["action"]
+        kind = action["kind"]
         scope = digest([cookie, login.scope])
         if "proof" in body:
             challenge = body["challenge"]
@@ -299,15 +310,12 @@ def register(app, relay, login, cfg, db, origin, rp):
             async for chunk in request.stream():
                 require(len(data) + len(chunk) <= 32768)
                 data.extend(chunk)
-            result = await run_in_threadpool(
-                execute,
+            return await run_in_threadpool(
+                dispatch,
                 request.cookies,
                 json.loads(data),
                 request.client.host if request.client else None,
             )
-            if isinstance(result, Response):
-                return result
-            return JSONResponse(result, headers=HEADERS)
         except ApprovalExpiredError:
             status = 410
         except ApprovalConflictError:
