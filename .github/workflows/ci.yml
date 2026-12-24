@@ -74,3 +74,15 @@ jobs:
 
       - name: Run 80-case eng_ops RAG benchmark gate
         run: uv run python -m knowgate.eval.runner --suite eng_ops
+
+  image:
+    name: Build Deployment Image (ARM64)
+    # The test job runs on x86; building here also catches ARM-only failures.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build the image without publishing it
+        run: docker build .
