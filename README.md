@@ -327,6 +327,8 @@ uv run knowgate restore-archived ~/notes --since 2026-01-31T09:00+09:00
 - **`sync` exit codes**: `0` ok, `1` synced but archiving was skipped or a previous version was kept, `2` a folder failed.
 
 > **Breaking change**: `purge-archived` no longer deletes without a period (exit code 2). Add `--older-than-days N` (1 or more) to scheduled jobs, or pass both `--all-ages --yes` to delete every archived document. Nothing is deleted when the `ops-archive-purge` operating rule is off (exit code 1) or cannot be read (exit code 2). If the rule was never registered, only the period is checked.
+>
+> `sync` used to exit `0` for an empty folder, a mass archive, or a malformed file with a previous version; it now exits non-zero. `rule-check` exits `2` instead of `0` when the rule cannot be read. Check any scripts that wrap these commands.
 
 ### 5. SaaS Knowledge Connectors (Notion · Confluence · Google Drive · Slack)
 

@@ -415,6 +415,8 @@ uv run knowgate restore-archived ~/notes --since 2026-01-31T09:00+09:00
 - **`sync` 종료 코드**: `0` 정상, `1` 동기화했지만 보관을 건너뛰었거나 이전본을 유지한 파일이 있음, `2` 실패한 폴더가 있음.
 
 > **변경 안내**: `purge-archived`는 이제 기간 없이 지우지 않습니다(종료 코드 2). 예약 작업에 `--older-than-days N`(1 이상)을 넣으세요. 기간과 상관없이 모두 지우려면 `--all-ages --yes`를 함께 씁니다. 운영 규칙 `ops-archive-purge`가 꺼져 있거나(종료 코드 1) 조회에 실패하면(종료 코드 2) 지우지 않습니다. 규칙을 등록하지 않았다면 기간만 확인합니다.
+>
+> 전에는 종료 코드 0이던 빈 폴더, 대량 보관, 이전본이 있는 형식 오류 파일에서 `sync`가 이제 0이 아닌 코드로 끝납니다. `rule-check`도 조회에 실패하면 0 대신 2로 답합니다. 이 명령을 감싸는 스크립트를 확인하세요.
 
 > Python API에서 PDF까지 함께 폴더 동기화하려면 `sync_markdown_folder(knowledge_service, Path("~/docs"), include_pdf=True)`를 사용합니다.
 

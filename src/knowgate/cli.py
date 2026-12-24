@@ -9,10 +9,8 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-import httpx
 import psycopg
 from pydantic import ValidationError
-from pydantic_settings import SettingsError
 
 from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
@@ -372,9 +370,11 @@ def _run_sync(
                 auto_path_tags=auto_path_tags,
                 allow_mass_archive=args.allow_mass_archive,
             )
-        except (OSError, RuntimeError, ValueError, httpx.HTTPError, psycopg.Error) as exc:
-            # 한 폴더의 실패가 나머지 폴더의 동기화를 막지 않게 한다
+        except Exception as exc:
+            # 어떤 오류든 한 폴더의 실패가 나머지 폴더의 동기화를 막지 않게 한다
             detail = " ".join(str(exc).split()) or type(exc).__name__
+            if not isinstance(exc, (OSError, RuntimeError, ValueError, psycopg.Error)):
+                detail = f"{type(exc).__name__}: {detail}"
             prefix = f"{directory}: " if len(args.directory) > 1 else ""
             print(f"ERROR: {prefix}{detail}", file=sys.stderr)
             exit_code = 2
@@ -444,7 +444,7 @@ def _run_restore_archived(args: argparse.Namespace, knowledge_svc: KnowledgeServ
             f"{verb} {report.restored}건 · 건너뜀 {report.skipped}건"
         )
         for item in report.files:
-            print(f"  - [{item.action}] {item.path} (보관 {item.archived_at.isoformat(timespec='seconds')})")
+            print(f"  - [{item.action}] {item.path} (보관 {item.archived_at.isoformat()})")
         if report.dry_run and report.restored:
             print("실제로 되살리려면 자동 동기화를 멈추고 --apply를 붙여 다시 실행하세요.")
     return 1 if any(f.action == "skipped_changed" for f in report.files) else 0
@@ -789,7 +789,7 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
             names = ", ".join(sorted({".".join(map(str, e["loc"])) or "settings" for e in exc.errors()}))
             print(f"ERROR: 설정 값이 올바르지 않습니다: {names}", file=sys.stderr)
             return 2
-        except SettingsError as exc:
+        except (OSError, ValueError) as exc:  # 읽을 수 없거나 형식이 틀린 설정 파일
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
     parser = _build_parser(cfg)

@@ -48,6 +48,8 @@ MAX_DOC_TAGS = 40
 # 한 번에 보관할 문서가 두 기준을 모두 넘으면 --prune 보관을 건너뛴다.
 MASS_ARCHIVE_MIN_DOCS = 10
 MASS_ARCHIVE_MAX_RATIO = 0.2
+# PostgreSQL이 저장하지 못하는 문자: NUL과 짝이 맞지 않게 이스케이프된 서로게이트
+_UNSTORABLE_RE = re.compile("[\x00\ud800-\udfff]")
 _KEPT_NOTE = "이전본은 보관하지 않고 유지"
 
 
@@ -55,6 +57,7 @@ class SyncFileResult(BaseModel):
     path: str
     # created | updated | unchanged | archived | archive_blocked | skipped_ignored | skipped_security
     # | skipped_outside_root | skipped_unreadable | skipped_invalid_frontmatter | skipped_invalid_pdf
+    # | skipped_invalid_text
     action: str
     title: str | None = None
     tier: str | None = None
@@ -105,8 +108,8 @@ def parse_markdown_frontmatter(raw_text: str) -> tuple[dict[str, Any], str]:
 
     try:
         loaded = yaml.safe_load(fm_block)
-    except (yaml.YAMLError, ValueError) as exc:  # 없는 날짜(2026-13-45)는 ValueError로 온다
-        raise FrontmatterParseError(f"Invalid YAML frontmatter: {exc}") from exc
+    except Exception as exc:  # PyYAML은 잘못된 값에 ValueError·KeyError·AttributeError·RecursionError도 낸다
+        raise FrontmatterParseError(f"Invalid YAML frontmatter: {type(exc).__name__}: {exc}") from exc
 
     if loaded is None:
         return {}, body
@@ -546,6 +549,11 @@ def sync_markdown_folder(
             )
             continue
 
+        stored_text = [title, doc_version, body, *roles, *tags, *scope_labels.keys(), *scope_labels.values()]
+        if any(_UNSTORABLE_RE.search(text) for text in stored_text):
+            _skip_broken(rel_posix, "skipped_invalid_text", "저장할 수 없는 문자(NUL 또는 서로게이트)가 있음")
+            continue
+
         seen_active_paths.add(rel_posix)
         sync_sha = _compute_sync_sha(
             embedding_model=embedding_model_id,
@@ -638,8 +646,7 @@ def sync_markdown_folder(
             (rel_posix, old_doc)
             for rel_posix, prev_docs in sorted(existing_by_path.items())
             if rel_posix not in seen_active_paths and rel_posix not in kept_paths
-            # 같은 경로의 활성본이 여럿이면 최신본을 마지막에 보관해, 되살릴 때 최신본이 뽑히게 한다
-            for old_doc in sorted(prev_docs, key=lambda d: d.created_at)
+            for old_doc in prev_docs
         ]
         guarded = sum(1 for rel_posix, _ in targets if rel_posix not in excluded_paths)
         blocked = (
@@ -728,7 +735,8 @@ def restore_archived_folder(
     # (경로, 범위 안의 최신 보관본, 건너뛰는 이유)
     picks: list[tuple[str, DocumentRecord, str | None]] = []
     for path, docs in sorted(archived_by_path.items()):
-        docs.sort(key=lambda d: (d.updated_at, d.created_at), reverse=True)
+        # 보관본을 수정하면 updated_at이 바뀌므로 버전 순서는 created_at으로 정한다
+        docs.sort(key=lambda d: d.created_at, reverse=True)
         in_range = [d for d in docs if since <= d.updated_at <= until]
         if not in_range:
             continue

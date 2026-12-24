@@ -17,7 +17,7 @@ from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.cli import main as cli_main
 from knowgate.config import Settings
-from knowgate.domain.models import DocumentStatus
+from knowgate.domain.models import DocumentPatchRequest, DocumentStatus
 from knowgate.services.folder_sync import (
     EmptySyncFolderError,
     FolderSyncReport,
@@ -137,6 +137,12 @@ def test_explicitly_excluded_files_are_archived_even_when_guard_blocks(svc: Know
         "---\ntags: [unclosed\n---\n본문\n",
         "---\ndate: 2026-13-45\n---\n본문\n",
         "---\ntitle: 끝이 없음\n본문\n",
+        "---\na: !!bool maybe\n---\n본문\n",
+        "---\na: !!timestamp abc\n---\n본문\n",
+        "---\na: !!int ''\n---\n본문\n",
+        "---\ntitle: \"\\ud83d\\ude00 hi\"\n---\n본문\n",
+        "---\na: " + "[" * 3000 + "]" * 3000 + "\n---\n본문\n",
+        "# 제목\n본문\x00\n",
         "---\nscope_labels: 문자열\n---\n본문\n",
     ],
 )
@@ -203,6 +209,22 @@ def test_cli_sync_continues_after_a_failed_folder(
     captured = capsys.readouterr()
     assert [Path(r["root_dir"]).name for r in json.loads(captured.out)] == ["b", "c"]
     assert captured.err.count("ERROR: ") == 2
+
+
+def test_cli_sync_continues_after_unexpected_error(
+    cfg: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    a, b = (_vault(tmp_path / name, 1) for name in "ab")
+
+    def _flaky(svc: KnowledgeService, root: str, **kwargs: Any) -> FolderSyncReport:
+        if root == str(a):
+            raise KeyError("boom")
+        return sync_markdown_folder(svc, root, **kwargs)
+
+    monkeypatch.setattr("knowgate.cli.sync_markdown_folder", _flaky)
+    assert cli_main(["sync", str(a), str(b)], settings=cfg) == 2
+    captured = capsys.readouterr()
+    assert "KeyError" in captured.err and "created=1" in captured.out
 
 
 def test_cli_sync_reports_kept_file_name_with_exit_1(
@@ -276,6 +298,21 @@ def test_rule_check_never_answers_on_or_off_when_lookup_breaks(
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.parametrize("kind", ["not-utf8", "unreadable"])
+def test_unusable_env_file_exits_2(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    env = tmp_path / "broken.env"
+    env.write_bytes(b"KNOWGATE_DEFAULT_USER=\xff\xfe\n")
+    if kind == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root는 권한과 상관없이 읽는다")
+        env.chmod(0)
+    monkeypatch.setenv("KNOWGATE_ENV_FILE", str(env))
+    assert cli_main(["rule-check", "ops-archive-purge"]) == 2
+    assert capsys.readouterr().err.startswith("ERROR: ")
+
+
 def test_invalid_settings_exit_2_without_leaking_values(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -335,6 +372,20 @@ def test_restore_range_does_not_revive_superseded_version(svc: KnowledgeService,
     assert restore_archived_folder(svc, vault, since=day2, until=day2, dry_run=False).restored == 1
 
 
+def test_restore_uses_version_order_even_if_old_archive_was_edited(svc: KnowledgeService, tmp_path: Path) -> None:
+    vault = _vault(tmp_path / "v", 2)
+    note = vault / "n000.md"
+    for version in ("v1", "v2"):
+        note.write_text(f"# {version}\n본문\n", encoding="utf-8")
+        _sync(svc, vault)
+    note.unlink()
+    _sync(svc, vault)
+    v1 = next(d for d in svc.list_documents() if d.title == "v1")
+    svc.patch_document(v1.id, DocumentPatchRequest(tags=["edited"]))
+    restore_archived_folder(svc, vault, since=EPOCH, until=FAR, dry_run=False)
+    assert {d.title for d in svc.list_documents() if d.status == DocumentStatus.ACTIVE} == {"v2", "노트 1"}
+
+
 def test_restore_skips_other_embedding_model(svc: KnowledgeService, tmp_path: Path) -> None:
     vault = _vault(tmp_path / "v", 2)
     _sync(svc, vault)
@@ -359,7 +410,13 @@ def test_cli_restore_requires_timezone_and_defaults_to_preview(
     assert "시간대" in capsys.readouterr().err
     command = ["restore-archived", str(vault), "--since", "2026-01-01T00:00+09:00"]
     assert cli_main(command, settings=cfg) == 0
-    assert "[DRY-RUN]" in capsys.readouterr().out and _active(svc) == set()
+    preview = capsys.readouterr().out
+    assert "[DRY-RUN]" in preview and _active(svc) == set()
+    # 미리 보기에 나온 보관 시각을 범위로 그대로 쓸 수 있다
+    shown = preview.split("(보관 ")[1].split(")")[0]
+    exact = ["restore-archived", str(vault), "--since", shown, "--until", shown, "--json"]
+    assert cli_main(exact, settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["restored"] == 1
     assert cli_main([*command, "--apply"], settings=cfg) == 0
     assert _active(svc) == {"n000.md"}
     assert cli_main([*command, "--until", "2025-01-01T00:00+09:00"], settings=cfg) == 2

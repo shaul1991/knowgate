@@ -324,13 +324,17 @@ cron 예시(`/etc/cron.d/knowgate-sync`, 매시 15분, 서버 사용자 `<배포
 
 `sudo install -d -o <배포-사용자> /var/log/knowgate`로 로그 디렉터리를 먼저 만듭니다.
 
-**잘못 보관된 문서 되살리기** — 원본 폴더를 먼저 복구합니다. 복구하지 않으면 다음 동기화가 다시 보관할 수 있습니다. cron과 같은 잠금 파일을 쓰면 되살리는 동안 자동 동기화가 돌지 않습니다.
+**잘못 보관된 문서 되살리기** — 원본 폴더를 고치기 전에 자동 동기화부터 멈춥니다. 원본만 복구된 상태에서 cron이 먼저 돌면 문서를 새로 임베딩해 비용이 듭니다. 원본을 복구하지 않으면 다음 동기화가 다시 보관할 수 있습니다.
 
 ```bash
-# 미리 보기. 폴더는 동기화할 때 쓴 컨테이너 안 경로, 시각은 시간대를 포함해 적는다
+# 1) cron과 같은 잠금을 쥔 셸을 연다. 이 셸을 닫을 때까지 자동 동기화가 돌지 않는다
+flock /tmp/knowgate-sync.lock bash
+# 2) 이 셸에서 원본 폴더를 복구한 뒤 미리 본다. 폴더는 동기화할 때 쓴 컨테이너 안 경로, 시각은 시간대를 포함해 적는다
 deploy/compose.sh run --rm --no-deps -T api knowgate restore-archived /docs --workspace <워크스페이스-ID> --since 2026-01-31T09:00+09:00 --until 2026-01-31T10:00+09:00
-# 목록을 확인한 뒤 실행
-flock /tmp/knowgate-sync.lock deploy/compose.sh run --rm --no-deps -T api knowgate restore-archived /docs --workspace <워크스페이스-ID> --since 2026-01-31T09:00+09:00 --until 2026-01-31T10:00+09:00 --apply
+# 3) 목록을 확인하고 같은 명령에 --apply를 붙여 실행한다
+deploy/compose.sh run --rm --no-deps -T api knowgate restore-archived /docs --workspace <워크스페이스-ID> --since 2026-01-31T09:00+09:00 --until 2026-01-31T10:00+09:00 --apply
+# 4) 잠금을 푼다
+exit
 ```
 
 경로마다 가장 최근 보관본 하나만 되살리고, 활성본이 있는 경로는 건너뜁니다. 일부러 제외한 문서도 범위에 들면 함께 돌아오므로 목록을 확인합니다. 영구 삭제한 문서는 백업으로만 되살릴 수 있습니다.
@@ -407,7 +411,7 @@ sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env psql -c "select pg_s
 0 19 * * 0 <배포-사용자> cd /opt/knowgate && deploy/compose.sh run --rm --no-deps -T api knowgate purge-archived --tenant <테넌트-ID> --workspace <워크스페이스-ID> --older-than-days 30 >>/var/log/knowgate/purge.log 2>&1
 ```
 
-- **변경 안내**: 실제 삭제에는 `--older-than-days N`(1 이상)이 필요합니다. 기간 없이 실행하던 예약 작업은 종료 코드 2로 끝나고 아무것도 지우지 않습니다. 전체 삭제는 `--all-ages --yes`를 함께 줄 때만 합니다.
+- **변경 안내**: 실제 삭제에는 `--older-than-days N`(1 이상)이 필요합니다. 기간 없이 실행하던 예약 작업은 종료 코드 2로 끝나고 아무것도 지우지 않습니다. `sync`와 `rule-check`도 전에 0이던 실패를 이제 0이 아닌 코드로 알리므로 감싸는 스크립트를 확인합니다. 전체 삭제는 `--all-ages --yes`를 함께 줄 때만 합니다.
 - `--workspace`를 생략하면 기본 워크스페이스(`KNOWGATE_DEFAULT_WORKSPACE`)만 정리합니다. 여러 워크스페이스는 각각 실행합니다.
 - 운영 규칙 `ops-archive-purge`가 꺼져 있으면(종료 코드 1) 또는 조회에 실패하면(종료 코드 2) 지우지 않습니다. 등록하지 않았다면 기간만 확인합니다. `knowgate rule-check <키>`는 켜짐·미등록 0, 꺼짐 1, 조회 실패 2로 답합니다.
 - 지운 공간은 PostgreSQL이 재사용하지만 DB 크기 수치가 바로 줄지는 않습니다. 줄여야 하면 사용이 적은 시간에 `VACUUM FULL document_chunks`(테이블 잠금)를 실행합니다.
