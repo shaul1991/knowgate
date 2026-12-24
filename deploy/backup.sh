@@ -6,6 +6,8 @@
 #   (팀 사용이 뜸한 휴가 기간 대비). 정지 판정 기준은 Supabase가 정하므로 정지 경고 메일도 확인한다.
 # - 로컬에 pg_dump가 없어도 되도록 도커 이미지를 쓴다. pg_dump는 서버와 같거나 새로운 메이저 버전이어야 하므로
 #   KNOWGATE_PG_CLIENT_IMAGE를 지정하지 않으면 서버 메이저 버전을 조회해 postgres:<메이저>-alpine을 쓴다.
+# - 백업과 같은 스냅샷에서 센 표별 행 수를 knowgate-<시각>.counts로 함께 저장한다. deploy/restore-check.sh가
+#   백업을 일회용 DB에 복원해 이 값과 비교한다.
 # - 백업 파일에는 회사 문서 본문이 들어 있다. 디렉터리·파일 권한은 소유자 전용(umask 077)으로 만든다.
 #
 # - KNOWGATE_BACKUP_GCS_BUCKET을 지정했는데 gcloud를 찾지 못하거나 업로드가 실패하면 0이 아닌 값으로 끝난다
@@ -25,7 +27,7 @@ usage() {
     cat <<'EOF'
 사용법: deploy/backup.sh [--env-file 파일] [-h|--help]
 
-관리자 접속으로 public 스키마를 pg_dump -Fc로 저장하고, 보관 기간이 지난 백업을 지운다.
+관리자 접속으로 public 스키마를 pg_dump -Fc로 저장하고(표별 행 수는 .counts 파일), 보관 기간이 지난 백업을 지운다.
 KNOWGATE_BACKUP_GCS_BUCKET이 있으면 GCS에도 올린다. 이때 gcloud를 찾지 못하거나 업로드가 실패하면
 0이 아닌 값으로 끝난다(로컬 백업은 남음).
 
@@ -79,20 +81,43 @@ umask 077
 mkdir -p "$backup_dir"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
 out="$backup_dir/knowgate-$stamp.dump"
+counts="${out%.dump}.counts"
 tmp="$out.partial"
-trap 'rm -f "$tmp"' EXIT
+counts_tmp="$counts.partial"
+trap 'rm -f "$tmp" "$counts_tmp"' EXIT
 
-kg_pg_docker "$image" pg_dump -Fc --schema=public --no-password </dev/null >"$tmp" ||
-    kg_die "pg_dump 실패"
+# 행 수를 센 트랜잭션의 스냅샷으로 pg_dump를 실행해, 그 사이 앱이 쓴 행 때문에 둘이 어긋나지 않게 한다.
+# 컨테이너의 표준출력은 "행 수 줄들, ---, 덤프" 순서다. \!는 실패를 알리지 않으므로 끝났다는 표시 파일로 확인한다.
+dump_script() {
+    cat <<'SQL'
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT pg_export_snapshot() AS snapshot \gset
+\setenv KG_SNAPSHOT :snapshot
+\o /tmp/kg-counts
+SQL
+    cat "$KG_DEPLOY_DIR/lib/table-counts.sql"
+    cat <<'SQL'
+\o
+\! cat /tmp/kg-counts && echo --- && pg_dump -Fc --schema=public --no-password --snapshot="$KG_SNAPSHOT" </dev/null && touch /tmp/kg-dumped
+SQL
+}
+dump_script |
+    kg_pg_docker "$image" sh -c 'psql -X -q -At --no-password -v ON_ERROR_STOP=1 && test -e /tmp/kg-dumped' |
+    {
+        while IFS= read -r line && [[ "$line" != "---" ]]; do printf '%s\n' "$line"; done >"$counts_tmp"
+        cat >"$tmp"
+    } || kg_die "pg_dump 실패"
+[[ -s "$counts_tmp" ]] || kg_die "표별 행 수가 비어 있습니다"
 [[ -s "$tmp" ]] || kg_die "백업 파일이 비어 있습니다"
 # 아카이브 목차를 읽어 손상 여부를 확인한다
 kg_pg_docker "$image" pg_restore --list <"$tmp" >/dev/null || kg_die "백업 파일 검증(pg_restore --list) 실패"
+mv "$counts_tmp" "$counts"
 mv "$tmp" "$out"
 trap - EXIT
 kg_log "백업 저장: $out ($(wc -c <"$out" | tr -d ' ') bytes)"
 
 # 로컬 보관 기간 정리 (이 스크립트가 만든 이름만 대상)
-find "$backup_dir" -maxdepth 1 -type f -name 'knowgate-*.dump' -mtime +"$retention_days" -print -delete |
+find "$backup_dir" -maxdepth 1 -type f \( -name 'knowgate-*.dump' -o -name 'knowgate-*.counts' \) -mtime +"$retention_days" -print -delete |
     while IFS= read -r old; do kg_log "보관 기간 경과 삭제: $old"; done
 
 # gcloud 실행 파일 찾기: KNOWGATE_GCLOUD → PATH → 흔한 설치 경로
@@ -129,7 +154,7 @@ if [[ -n "${KNOWGATE_BACKUP_GCS_BUCKET:-}" ]]; then
     fi
     dest="gs://${KNOWGATE_BACKUP_GCS_BUCKET#gs://}"
     dest="${dest%/}/"
-    "$gcloud_bin" storage cp --quiet "$out" "$dest" || kg_die "GCS 업로드 실패: $dest (로컬 백업은 저장됨: $out)"
+    "$gcloud_bin" storage cp --quiet "$out" "$counts" "$dest" || kg_die "GCS 업로드 실패: $dest (로컬 백업은 저장됨: $out)"
     kg_log "GCS 업로드 완료: $dest$(basename "$out")"
 fi
 
