@@ -721,6 +721,7 @@ def test_complete_accepts_other_finished_status_only_by_jira_category() -> None:
     tracker.issues["HUB-1"].status = "Closed"
     with pytest.raises(TaskNotFinished):
         _complete(hub)
+    tracker.no_transitions = False  # a finished ticket stays where it is even if Jira offers Done
     tracker.issues["HUB-1"].status_category = "done"
     done = _complete(hub)
     assert (done["transitioned_to"], done["status"]) == (None, "Closed")
@@ -819,15 +820,10 @@ def test_takeover_after_creating_followups_still_returns_their_keys(monkeypatch:
         _complete(hub, followups=[{"title": "Next"}])
 
 
-def test_finished_ticket_completes_even_if_jira_rejects_done_or_search(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_finished_ticket_without_followups_does_not_need_search() -> None:
     hub, tracker = _claimed_hub()
     tracker.issues["HUB-1"].status, tracker.issues["HUB-1"].status_category = "Closed", "done"
     tracker.search_error = JiraClientError("Jira API 503")
-
-    def rejected(issue_key: str, target_names: tuple[str, ...]) -> None:
-        raise JiraClientError("Jira API 400")
-
-    monkeypatch.setattr(tracker, "transition_issue", rejected)
     with pytest.raises(TaskNotFinished, match="looking up earlier follow-ups"):
         _complete(hub, followups=[{"title": "Next"}])
     assert _holder(hub) == ("m1", "claude")

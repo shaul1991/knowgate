@@ -490,9 +490,10 @@ class TaskHubService:
             if params.followups or new_status is None:
                 try:
                     earlier = self._find_followups(issue.key)
-                except (JiraClientError, LookupError):
+                except (JiraClientError, LookupError) as exc:
                     if params.followups:
                         raise  # 확인하지 못한 채 만들면 중복될 수 있다.
+                    logger.warning("Earlier follow-ups of %s could not be listed: %s", issue.key, type(exc).__name__)
             existing_followups = [_issue_summary_dict(item, None) for item in earlier]
             for fu in params.followups:
                 match = next((item for item in earlier if _same_title(item.summary, fu.title)), None)
@@ -568,18 +569,9 @@ class TaskHubService:
 
     def _finish_issue(self, issue: TaskItem) -> str | None:
         """Move the issue to Done. Returns None when Jira already counts it as finished."""
-        if issue.status in _DONE_STATUSES:
+        if issue.status in _DONE_STATUSES or issue.status_category == "done":
             return None
-        if issue.status_category == "done":
-            # 'Closed'처럼 이름이 다른 종료 상태: 완료로 옮겨 보되, 옮기지 못해도 이미 끝난 티켓이다.
-            try:
-                new_status = self.tracker.transition_issue(issue.key, _DONE_STATUSES)
-            except (JiraClientError, LookupError):
-                new_status = None
-            if new_status is None:
-                return None
-        else:
-            new_status = self._transition_or_fail(issue, _DONE_STATUSES)
+        new_status = self._transition_or_fail(issue, _DONE_STATUSES)
         if new_status not in _DONE_STATUSES:
             # 전환 이름만 'Done'이고 도착 상태는 다를 수 있으므로 Jira가 끝난 상태로 보는지 확인한다.
             try:
