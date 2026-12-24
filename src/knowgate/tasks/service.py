@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
-from typing import Any
+from typing import Any, get_args
 
 from knowgate.adapters.ai.failure import describe
 from knowgate.domain.models import (
@@ -19,6 +19,7 @@ from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.tasks.jira_client import JiraClientError, TaskTrackerPort
 from knowgate.tasks.models import (
+    AreaType,
     ClaimTaskInput,
     CompleteTaskInput,
     CreateTaskInput,
@@ -392,23 +393,25 @@ class TaskHubService:
         except (JiraClientError, LookupError) as exc:
             reason = str(exc)
             outcome = "Any lease is kept. If the request timed out, check the current status before trying again."
-        try:
-            available = ", ".join(self.tracker.available_statuses(issue.key)) or "none"
-        except (JiraClientError, LookupError):
-            available = "could not be read"
         raise TaskNotFinished(
             f"{issue.key} was not confirmed as moved to {' / '.join(target_names)}: {reason}. "
-            f"Available statuses: {available}. {outcome}"
+            f"Available statuses: {self._available(issue.key)}. {outcome}"
         )
 
+    def _available(self, issue_key: str) -> str:
+        try:
+            return ", ".join(self.tracker.available_statuses(issue_key)) or "none"
+        except (JiraClientError, LookupError):
+            return "could not be read"
+
     @staticmethod
-    def _stopped(issue_key: str, status: str, step: str, exc: Exception, retry: str) -> TaskNotFinished:
+    def _stopped(issue_key: str, status: str, step: str, exc: Exception, retry: str, done: str = "") -> TaskNotFinished:
         logger.warning("Finishing %s stopped while %s: %s", issue_key, step, type(exc).__name__)
         # 저장소 예외에는 접속 정보가 섞일 수 있어 Jira와 선점 오류의 문구만 전달한다.
         reason = str(exc) if isinstance(exc, (JiraClientError, LookupError, TaskClaimConflict)) else "internal error"
         if isinstance(exc, TaskClaimConflict):
             retry = "That lease was left alone; coordinate with its holder instead of calling again."
-        return TaskNotFinished(f"{issue_key} is '{status}' in Jira, but the call stopped while {step}: {reason}. {retry}")
+        return TaskNotFinished(f"{issue_key} is '{status}' in Jira, but the call stopped while {step}: {reason}. {done}{retry}")
 
     def handoff_task(self, principal: Principal, params: HandoffTaskInput) -> dict[str, Any]:
         self._authorize(principal)
@@ -483,7 +486,13 @@ class TaskHubService:
         step = "looking up earlier follow-ups"
         try:
             # 앞선 시도가 중간에 멈췄을 수 있으므로 같은 제목의 후속이 이미 있으면 다시 만들지 않는다.
-            earlier = self._find_followups(issue.key) if params.followups or new_status is None else []
+            earlier: list[TaskItem] = []
+            if params.followups or new_status is None:
+                try:
+                    earlier = self._find_followups(issue.key)
+                except (JiraClientError, LookupError):
+                    if params.followups:
+                        raise  # 확인하지 못한 채 만들면 중복될 수 있다.
             existing_followups = [_issue_summary_dict(item, None) for item in earlier]
             for fu in params.followups:
                 match = next((item for item in earlier if _same_title(item.summary, fu.title)), None)
@@ -518,11 +527,11 @@ class TaskHubService:
             )
         except Exception as exc:
             keys = ", ".join(f["key"] for f in existing_followups + created_followups)
-            retry = f"Follow-ups that already exist: {keys or 'none known'}. "
+            done = f"Follow-ups that already exist: {keys or 'none known'}. "
             if creating:
-                retry += "The one being created may exist too, so check Jira first. "
-            retry += "Call complete_task again to finish the rest, leaving out follow-ups that exist: Jira search may not list new ones yet."
-            raise self._stopped(issue.key, final_status, step, exc, retry) from None
+                done += "The one being created may exist too, so check Jira first. "
+            retry = "Call complete_task again to finish the rest, leaving out follow-ups that exist: Jira search may not list new ones yet."
+            raise self._stopped(issue.key, final_status, step, exc, retry, done) from None
 
         knowledge_indexed = False
         knowledge_document_id: str | None = None
@@ -561,12 +570,16 @@ class TaskHubService:
         """Move the issue to Done. Returns None when Jira already counts it as finished."""
         if issue.status in _DONE_STATUSES:
             return None
-        if issue.status_category == "done" and not (
-            {name.lower() for name in _DONE_STATUSES}
-            & {name.strip().lower() for name in self.tracker.available_statuses(issue.key)}
-        ):
-            return None  # 'Closed'처럼 이름이 다른 종료 상태이고 완료로 옮길 수도 없다.
-        new_status = self._transition_or_fail(issue, _DONE_STATUSES)
+        if issue.status_category == "done":
+            # 'Closed'처럼 이름이 다른 종료 상태: 완료로 옮겨 보되, 옮기지 못해도 이미 끝난 티켓이다.
+            try:
+                new_status = self.tracker.transition_issue(issue.key, _DONE_STATUSES)
+            except (JiraClientError, LookupError):
+                new_status = None
+            if new_status is None:
+                return None
+        else:
+            new_status = self._transition_or_fail(issue, _DONE_STATUSES)
         if new_status not in _DONE_STATUSES:
             # 전환 이름만 'Done'이고 도착 상태는 다를 수 있으므로 Jira가 끝난 상태로 보는지 확인한다.
             try:
@@ -576,6 +589,7 @@ class TaskHubService:
             if not finished:
                 raise TaskNotFinished(
                     f"{issue.key} moved to '{new_status}', which Jira does not confirm as finished. Any lease is kept. "
+                    f"Available statuses: {self._available(issue.key)}. "
                     "Move it on from there and call complete_task again."
                 )
         return new_status
@@ -593,13 +607,14 @@ class TaskHubService:
     def _create_followup(
         self, principal: Principal, issue: TaskItem, fu: FollowupSpec, parent_area: str,
     ) -> dict[str, Any]:
+        area = fu.area or (parent_area if parent_area in get_args(AreaType) else "personal")
         task = self.create_task(
             principal,
             CreateTaskInput(
                 title=fu.title,
                 description=(fu.description + "\n\n" if fu.description else "") + f"Follow-up from {issue.key}",
                 project_key=issue.key.split("-", 1)[0],
-                area=fu.area or parent_area,  # type: ignore[arg-type]
+                area=area,  # type: ignore[arg-type]
                 alm_track=fu.alm_track,
                 requires=fu.requires,
                 priority=fu.priority,

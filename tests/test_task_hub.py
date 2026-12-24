@@ -27,9 +27,12 @@ class FakeJiraTracker:
         self.no_transitions = False
         self.create_errors: dict[str, Exception] = {}
         self.comment_error: Exception | None = None
+        self.search_error: Exception | None = None
 
     def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
         self.last_jql = jql
+        if self.search_error is not None:
+            raise self.search_error
         results = list(self.issues.values())
         if 'statusCategory != Done' in jql:
             results = [i for i in results if i.status not in ("Done", "완료")]
@@ -800,8 +803,39 @@ def test_completion_checks_where_the_transition_leads() -> None:
     assert current["name"] == "Done"
 
     hub, _ = _workflow_hub([review])
-    with pytest.raises(TaskNotFinished, match="moved to 'In Review'"):
+    with pytest.raises(TaskNotFinished, match="moved to 'In Review'.*Available statuses: In Review"):
         _complete(hub)
 
     hub, _ = _workflow_hub([("Done", "Closed", "done")])
     assert _complete(hub)["status"] == "Closed"
+
+
+def test_takeover_after_creating_followups_still_returns_their_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    hub, tracker = _claimed_hub()
+    monkeypatch.setattr(tracker, "add_comment", lambda *_: hub.state_store.claim(
+        tenant_id="personal", task_key="HUB-1", device="m2", agent="codex", user_id="u", lease_minutes=30, force=True,
+    ))
+    with pytest.raises(TaskNotFinished, match="already exist: HUB-2.*left alone"):
+        _complete(hub, followups=[{"title": "Next"}])
+
+
+def test_finished_ticket_completes_even_if_jira_rejects_done_or_search(monkeypatch: pytest.MonkeyPatch) -> None:
+    hub, tracker = _claimed_hub()
+    tracker.issues["HUB-1"].status, tracker.issues["HUB-1"].status_category = "Closed", "done"
+    tracker.search_error = JiraClientError("Jira API 503")
+
+    def rejected(issue_key: str, target_names: tuple[str, ...]) -> None:
+        raise JiraClientError("Jira API 400")
+
+    monkeypatch.setattr(tracker, "transition_issue", rejected)
+    with pytest.raises(TaskNotFinished, match="looking up earlier follow-ups"):
+        _complete(hub, followups=[{"title": "Next"}])
+    assert _holder(hub) == ("m1", "claude")
+    assert _complete(hub)["status"] == "Closed"
+    assert _holder(hub) == (None, None)
+
+
+def test_followup_of_a_task_with_custom_area_falls_back_to_personal() -> None:
+    hub, tracker = _claimed_hub()
+    tracker.issues["HUB-1"].labels = ["area:custom"]
+    assert _complete(hub, followups=[{"title": "Next"}])["followups_created"][0]["area"] == "personal"
