@@ -15,7 +15,25 @@ Channel-neutral approval relay hosted inside KnowGate (`/approvals`) paired with
 4. **Prefetcher-Safe Email Links**: `GET /approvals/{id}?token=...` is strictly read-only and never mutates state. Decisions require explicit `POST /approvals/{id}/decide`.
 5. **One-Time Action Tokens**: 256-bit CSPRNG token stored only as HMAC-SHA256 / SHA-256 hash, compared in constant time (`hmac.compare_digest`), consumed atomically (`409` on replay, `410` on expiry).
 6. **Forced RLS**: PostgreSQL tables `public.approval_requests` and `public.approval_devices` (`db/migrations/025_approval_relay.sql`) enforce Forced RLS (`NULLIF(current_setting('app.tenant_id', true), '')`) for `knowgate_app` with `PUBLIC` and Supabase API roles revoked.
-7. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, fetches secrets/TOTP strictly *after* human approval (or pre-use `auto` audit notice), enforces mode-scoped `(mode, item_name, target)` 10m permission caching, enforces `allowed_collection_ids` / `allowed_folder_ids` and HTTPS-only browser fill (loopback `http://` exempt), supports macOS Keychain `BW_SESSION` storage (`bw-broker unlock` / `bw-broker lock`) via `/usr/bin/security -i` stdin with zero plaintext files or argv secrets, injects `BW_SESSION` strictly into the `bw` subprocess, strips broker env vars from both `exec` and `ego-browser` subprocesses, scrubs raw + Basic Auth `base64(user:pass)` + URL/JSON-encoded secrets from child output, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
+7. **Local Blind Fill**: `bw-broker` keeps Bitwarden credentials in memory only, fetches secrets/TOTP strictly *after* human approval (or pre-use `auto` audit notice), reuses a mode-scoped `(mode, item_name, target)` 10m permission only while the relay's own record confirms it, enforces `allowed_collection_ids` / `allowed_folder_ids` and HTTPS-only browser fill (loopback `http://` exempt), supports macOS Keychain `BW_SESSION` storage (`bw-broker unlock` / `bw-broker lock`) via `/usr/bin/security -i` stdin with zero plaintext files or argv secrets, injects `BW_SESSION` strictly into the `bw` subprocess, strips broker env vars from both `exec` and `ego-browser` subprocesses, scrubs raw + Basic Auth `base64(user:pass)` + URL/JSON-encoded secrets from child output, and pipes browser fill scripts to `ego-browser nodejs` via `stdin`.
+
+### What the broker does and does not protect against
+
+`bw-broker` prevents mistakes by cooperating agents. It does not stop malicious software running under the same OS account, which can reach the unlocked vault, the policy file and the relay token without going through the broker.
+
+| Situation | Result |
+| --- | --- |
+| Item set to `auto`, and at least one channel accepts the notice | Runs without asking |
+| Item set to `auto`, but every channel fails or none is configured | Stops before reading the secret |
+| Item set to `ask`, with a 10m grant confirmed by the relay | Runs without asking again |
+| Item set to `ask`, with a 10m grant the relay does not confirm | Requests a new approval |
+| Relay unreachable or returning an error | Stops before reading the secret |
+| `exec` on an item with a registered address under a `deny` domain | Stops before asking or notifying |
+| `default_policy: auto` | Policy file is rejected and every use stops |
+
+- Automatic-use notices go out by email and Expo push, not Web Push. With no registered mobile app, an email outage alone stops every `auto` item. Acceptance by a channel does not prove that the notice was delivered or read.
+- For `exec`, `deny` domains are compared with the addresses registered on the Bitwarden item, by exact host or `*.` wildcard. While any `deny` domain is configured, an address that is not a plain host or URL, such as a regular expression, also stops `exec`. `ask` domain rules apply only to `fill-browser`. An item with no registered address has nothing to compare and follows its item rule.
+- `--target` is a free-text label for approval and audit and is not used for that check. The broker cannot limit which hosts the command actually contacts.
 
 ---
 
@@ -31,7 +49,7 @@ Auth header (all endpoints except email-link `GET /approvals/{id}` and form `POS
 | --- | --- | --- | --- |
 | `GET` | `/approvals/requester` | Bearer | Verify broker access without returning any approvals. |
 | `POST` | `/approvals` | Bearer | Create pending approval (default TTL `120s`, range `15..600s`) and dispatch enabled notifiers. Returns `201`. |
-| `POST` | `/approvals/notice` | Bearer | Record & dispatch post-use audit notification for `auto`-policy items (no block). Returns `201`. |
+| `POST` | `/approvals/notice` | Bearer | Record & dispatch the audit notification for `auto`-policy items. The relay returns `201` with per-channel results; `bw-broker` sends it before use and stops if no channel accepted it. |
 | `GET` | `/approvals/{id}/wait?timeout=30` | Bearer | Long-poll until decided/expired or timeout slice (`1..90s`, safe under Caddy `120s` timeout). Fail-closed on expiry. |
 | `GET` | `/approvals/{id}?token=<tok>` | One-time token | Mobile-friendly read-only HTML approval page (strict CSP, escaped metadata, 3 POST buttons). Never mutates state. |
 | `POST` | `/approvals/{id}/decide` | Form token OR Mobile owner Bearer JSON | Atomically decide once or deny. Ten minutes and form tokens remain available until passkey cutover. Returns `200`, `409` (replay), `410` (expired), `403` (bad token). |
@@ -182,7 +200,7 @@ Before invoking `POST /approvals/{id}/decide` for `approved_once` or `approved_1
    cp tools/bw-broker/policy.example.yaml ~/.config/bw-broker/policy.yaml
    chmod 600 ~/.config/bw-broker/policy.yaml
    ```
-   Fill in `relay_url`, `allowed_collection_ids` (from `bw list collections`), and per-item `ask`/`auto`/`deny` rules.
+   Fill in `relay_url`, `allowed_collection_ids` (from `bw list collections`), and per-item `ask`/`auto`/`deny` rules. When upgrading, first change an existing `default_policy: auto` to `ask` and list the items that should stay automatic under `items`.
 5. Export the KnowGate API Bearer token (`export BW_BROKER_RELAY_TOKEN="<token>"` or configure a `0600` `relay_token_file`) and run dry-run checks:
    ```bash
    bw-broker status

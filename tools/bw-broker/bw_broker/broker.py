@@ -72,6 +72,41 @@ def _parse_iso_dt(raw: Any) -> datetime | None:
         return None
 
 
+def _delivery(response: Any) -> tuple[bool, str]:
+    """Return whether any notification channel accepted the message, plus per-channel details."""
+    raw = response.get("notifications") if isinstance(response, dict) else None
+    results = [n for n in raw if isinstance(n, dict)] if isinstance(raw, list) else []
+    details = ", ".join(f"{n.get('channel', '?')}:{n.get('detail', 'failed')}" for n in results)
+    return any(n.get("sent") is True for n in results), details or "no channel reported"
+
+
+def _relay_confirms_grant(
+    record: Any,
+    *,
+    approval_id: str,
+    item_name: str,
+    requester: str,
+    target: str,
+    mode: str,
+    now: datetime,
+) -> bool:
+    """Check a locally cached 10m grant against the relay's own record of that approval."""
+    if not isinstance(record, dict) or record.get("status") != "approved_10m":
+        return False
+    expected = {
+        "id": approval_id,
+        "item_name": item_name,
+        "requester": requester,
+        "target": target,
+        "mode": mode,
+    }
+    # The relay collapses whitespace in metadata before storing it.
+    if any(record.get(key) != " ".join(val.split()) for key, val in expected.items()):
+        return False
+    grant_exp = _parse_iso_dt(record.get("grant_expires_at"))
+    return grant_exp is not None and grant_exp > now
+
+
 def _authorize_action(
     *,
     policy: BrokerPolicy,
@@ -84,26 +119,44 @@ def _authorize_action(
     domain: str | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> str:
-    """Enforce policy (`deny`|`auto`|`ask`), mode-scoped 10m cache, and fail-closed auditability."""
-    now = now_fn() if now_fn is not None else datetime.now(timezone.utc)
+    """Enforce policy (`deny`|`auto`|`ask`), relay-confirmed 10m grants, and fail-closed auditability."""
+    clock = now_fn if now_fn is not None else (lambda: datetime.now(timezone.utc))
+    now = clock()
     decision_policy = policy.evaluate(item_name=item_name, domain=domain)
     if decision_policy == "deny":
         raise BrokerError(f"Policy denied credential use for item '{item_name}' (target '{target}')")
 
     if decision_policy == "auto":
-        # Send audit notice BEFORE credential injection so relay outages fail closed.
-        relay.send_notice(
+        # Notify BEFORE reading secrets so relay and notification outages both fail closed.
+        notice = relay.send_notice(
             item_name=item_name,
             requester=policy.requester,
             target=target,
             mode=mode,
             reason=reason,
         )
+        delivered, details = _delivery(notice)
+        if not delivered:
+            raise BrokerError(
+                f"Automatic use stopped: no notification channel accepted the notice ({details}). "
+                "The credential was not used."
+            )
         return "auto"
 
     cached = cache.has_valid_grant(mode=mode, item_name=item_name, target=target, now=now)
     if cached is not None:
-        return "cached_10m"
+        cached_id = str(cached.get("approval_id") or "")
+        record = relay.fetch_approval(cached_id)
+        if _relay_confirms_grant(
+            record,
+            approval_id=cached_id,
+            item_name=item_name,
+            requester=policy.requester,
+            target=target,
+            mode=mode,
+            now=clock(),
+        ):
+            return "cached_10m"
 
     created = relay.create_approval(
         item_name=item_name,
@@ -117,15 +170,8 @@ def _authorize_action(
     if not approval_id:
         raise BrokerError("Approval Relay returned invalid approval ID")
 
-    notifications = created.get("notifications")
-    if isinstance(notifications, list) and notifications and not any(
-        isinstance(n, dict) and n.get("sent") is True for n in notifications
-    ):
-        details = ", ".join(
-            f"{n.get('channel', '?')}:{n.get('detail', 'failed')}"
-            for n in notifications
-            if isinstance(n, dict)
-        )
+    delivered, details = _delivery(created)
+    if created.get("notifications") and not delivered:
         print(
             f"bw-broker warning: no approval notification channel delivered ({details})",
             file=sys.stderr,
@@ -157,6 +203,15 @@ def _validate_item_scope(policy: BrokerPolicy, item: VaultItem) -> None:
     if not policy.is_item_in_scope(collection_ids=list(item.collection_ids), folder_id=item.folder_id):
         raise BrokerError(
             f"Bitwarden item '{item.name}' is outside allowed_collection_ids/allowed_folder_ids scope"
+        )
+
+
+def _validate_exec_domains(policy: BrokerPolicy, item: VaultItem) -> None:
+    """Refuse `exec` when an address registered on the vault item is covered by a `deny` domain rule."""
+    host = policy.denied_vault_host(list(item.uris), has_regex_uri=item.has_regex_uri)
+    if host is not None:
+        raise BrokerError(
+            f"Policy denied credential use for item '{item.name}' (registered address '{host}')"
         )
 
 
@@ -199,10 +254,12 @@ def run_exec_with_credentials(
     if policy.evaluate(item_name=item_name) == "deny":
         raise BrokerError(f"Policy denied credential use for item '{item_name}'")
 
-    # 1. Preflight existence & scope WITHOUT reading TOTP or keeping secrets prior to approval.
-    _preflight_item_meta(policy=policy, vault=vault, item_name=item_name)
+    # 1. Preflight existence, scope & denied domains WITHOUT reading TOTP or keeping secrets.
+    # `target` is free text chosen by the caller, so it is never used for the domain check.
+    meta = _preflight_item_meta(policy=policy, vault=vault, item_name=item_name)
+    _validate_exec_domains(policy, meta)
 
-    # 2. Enforce approval / 10m mode-scoped cache / pre-use auto notice.
+    # 2. Enforce approval / relay-confirmed 10m grant / pre-use auto notice.
     _authorize_action(
         policy=policy,
         cache=cache,
@@ -217,6 +274,7 @@ def run_exec_with_credentials(
     # 3. Fetch fresh credentials (including fresh 30s TOTP) AFTER approval succeeds.
     item = vault.get_item(item_name, include_totp=bool(env_totp))
     _validate_item_scope(policy, item)
+    _validate_exec_domains(policy, item)
 
     child_env = _sanitized_child_env()
     if env_user:
@@ -354,7 +412,7 @@ def fill_browser_with_credentials(
             f"Domain '{norm_domain}' is not allowed for Bitwarden item '{item_name}'"
         )
 
-    # 2. Enforce approval / mode-scoped 10m cache / pre-use auto notice.
+    # 2. Enforce approval / relay-confirmed 10m grant / pre-use auto notice.
     auth_mode = _authorize_action(
         policy=policy,
         cache=cache,

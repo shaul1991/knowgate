@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,6 +30,10 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset(
 )
 _ALLOWED_ITEM_KEYS = frozenset({"policy", "allowed_domains"})
 _ALLOWED_DOMAIN_KEYS = frozenset({"policy"})
+# Regular expression syntax, or several addresses in one field.
+_NOT_ONE_ADDRESS_RE = re.compile(r"[\s\\|]|,\w+://")
+# Optional user info, then a plain host name or bracketed IPv6 address, then an optional port.
+_PLAIN_AUTHORITY_RE = re.compile(r"(?:[^@\s]*@)?(?:[\w.-]+|\[[0-9a-fA-F.]*:[0-9a-fA-F:.]*\])(?::\d+)?")
 
 DEFAULT_POLICY_PATH = Path.home() / ".config" / "bw-broker" / "policy.yaml"
 
@@ -59,6 +64,20 @@ def domain_matches(candidate: str, pattern: str) -> bool:
         suffix = pat[1:]  # ".example.com"
         return cand.endswith(suffix) and len(cand) > len(suffix)
     return cand == normalize_domain(pat)
+
+
+def _registered_host(uri: str) -> str:
+    """Return the host of an address registered on a vault item, or "" if it is not a plain address."""
+    uri = uri.strip()
+    if _NOT_ONE_ADDRESS_RE.search(uri):
+        return ""
+    authority = re.split(r"[/?#]", uri.split("://", 1)[-1], maxsplit=1)[0]
+    if not _PLAIN_AUTHORITY_RE.fullmatch(authority):
+        return ""
+    try:
+        return normalize_domain(uri)
+    except ValueError:
+        return ""
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -269,6 +288,13 @@ class BrokerPolicy:
     items: dict[str, ItemRule] = field(default_factory=dict)
     domains: dict[str, PolicyAction] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.default_policy == "auto":
+            raise PolicyError(
+                "default_policy must be ask or deny. "
+                "Set it to ask and list each item that may be used automatically under items."
+            )
+
     def evaluate(self, *, item_name: str, domain: str | None = None) -> PolicyAction:
         """Return effective policy (fail-closed; stricter of item vs domain wins)."""
         item_rule = self.items.get(item_name)
@@ -292,6 +318,22 @@ class BrokerPolicy:
         if domain_policy is None:
             return item_policy
         return domain_policy if _STRICTNESS[domain_policy] >= _STRICTNESS[item_policy] else item_policy
+
+    def denied_vault_host(self, vault_uris: list[str], *, has_regex_uri: bool = False) -> str | None:
+        """Return the first registered address covered by a `deny` domain rule, if any."""
+        denied = [pat for pat, pol in self.domains.items() if pol == "deny"]
+        if not denied:
+            return None
+        if has_regex_uri:
+            return "(regular expression)"
+        for uri in vault_uris:
+            host = _registered_host(uri)
+            if not host:
+                # Cannot be compared (for example a regular expression), so fail closed.
+                return "(unreadable address)"
+            if any(domain_matches(host, pat) for pat in denied):
+                return host
+        return None
 
     def is_item_in_scope(self, *, collection_ids: list[str], folder_id: str | None) -> bool:
         """Enforce allowed_collection_ids / allowed_folder_ids when configured."""

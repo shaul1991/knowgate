@@ -10,7 +10,8 @@
 
 relay_url: https://knowgate.example.com
 requester: mac-agent
-default_policy: ask # ask | auto | deny
+# For items not listed below: ask | deny. `auto` is rejected; allow it per item instead.
+default_policy: ask
 approval_ttl_seconds: 120
 
 # Optional: restrict Bitwarden access strictly to dedicated shared collections or folders.
@@ -32,7 +33,9 @@ items:
   "prod-root-account":
     policy: deny
 
-# Per-domain policy overrides (stricter of item vs domain wins: deny > ask > auto)
+# Per-domain policy overrides (stricter of item vs domain wins: deny > ask > auto).
+# fill-browser applies every rule to the page's domain. exec applies only `deny` rules, to the
+# addresses registered on the Bitwarden item. It cannot limit where the command connects.
 domains:
   "prod.example.com":
     policy: deny

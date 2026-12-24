@@ -19,6 +19,7 @@ from bw_broker.keychain import (
 )
 
 _UNSET_SESSION = object()
+_URI_MATCH_REGEX = 4  # Bitwarden UriMatchType.RegularExpression
 
 
 class VaultError(RuntimeError):
@@ -50,6 +51,7 @@ class VaultItem:
     folder_id: str | None
     uris: tuple[str, ...]
     credentials: CredentialBundle
+    has_regex_uri: bool = False
 
 
 class BitwardenVault:
@@ -250,6 +252,12 @@ class BitwardenVault:
         folder_id = str(item.get("folderId")).strip() if item.get("folderId") else None
         return item_id, collection_ids, folder_id, uris
 
+    @staticmethod
+    def _has_regex_uri(item: dict[str, Any]) -> bool:
+        login = item.get("login") if isinstance(item.get("login"), dict) else {}
+        raw_uris = login.get("uris") if isinstance(login.get("uris"), list) else []
+        return any(isinstance(u, dict) and u.get("match") == _URI_MATCH_REGEX for u in raw_uris)
+
     def get_item_metadata(self, item_name: str) -> VaultItem:
         """Read non-secret scope & URI metadata without retaining passwords or fetching TOTP."""
         item = self._lookup_raw_item(item_name)
@@ -261,6 +269,7 @@ class BitwardenVault:
             folder_id=folder_id,
             uris=uris,
             credentials=CredentialBundle(item_name=item_name),
+            has_regex_uri=self._has_regex_uri(item),
         )
 
     def get_item(self, item_name: str, *, include_totp: bool = False) -> VaultItem:
@@ -282,4 +291,5 @@ class BitwardenVault:
                 password=password,
                 totp=totp,
             ),
+            has_regex_uri=self._has_regex_uri(item),
         )

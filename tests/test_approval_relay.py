@@ -804,3 +804,70 @@ def test_inbox_rejects_legacy_decisions_and_requester_without_consuming_request(
     assert client.post(url, headers=MOBILE_HEADERS, json={"decision": "approved_10m"}).status_code == 403
     result = client.post(url, headers=MOBILE_HEADERS, json={"decision": "approved_once"})
     assert result.status_code == 200 and result.json()["grant_expires_at"] is None
+
+
+def test_broker_reuses_a_grant_only_while_the_real_relay_confirms_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools" / "bw-broker"))
+    from bw_broker.broker import _authorize_action
+    from bw_broker.cache import ApprovalPermissionCache
+    from bw_broker.policy import BrokerPolicy, ItemRule
+    from bw_broker.relay import ApprovalRelayClient, RelayError
+
+    http, service, clk = _make_app(clock=MutableClock(datetime.now(timezone.utc)))
+    created: list[str] = []
+    decision = "approved_10m"
+
+    class InProcessRelay(ApprovalRelayClient):
+        def _request_json(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+            resp = http.request(method, path, json=kwargs.get("body"), headers=OWNER_HEADERS)
+            if resp.status_code >= 400:
+                raise RelayError(f"HTTP {resp.status_code}", http_status=resp.status_code)
+            return resp.json()
+
+        def wait_for_approval(self, approval_id: str, **kwargs: Any) -> dict[str, Any]:
+            created.append(approval_id)
+            http.post(
+                f"/approvals/{approval_id}/decide",
+                json={"decision": decision, "channel": "api"},
+                headers=MOBILE_HEADERS,
+            )
+            return super().wait_for_approval(approval_id, **kwargs)
+
+    relay = InProcessRelay(base_url="https://knowgate.example.com", bearer_token="unused")
+    cache = ApprovalPermissionCache(tmp_path / "cache.json")
+
+    def authorize(item: str = "deploy  bot", target: str = "staging  api") -> str:
+        return _authorize_action(
+            policy=BrokerPolicy(requester="test  agent", items={"auto-bot": ItemRule(policy="auto")}),
+            cache=cache,
+            relay=relay,
+            item_name=item,
+            target=target,
+            mode="cli",
+            reason="",
+            now_fn=clk,
+        )
+
+    assert authorize() == "approved_10m"
+    assert authorize() == "cached_10m"
+    assert len(created) == 1
+
+    # A grant the relay never issued, or issued for something else, leads to a new approval.
+    decision = "approved_once"
+    for approval_id in (str(uuid4()), "not-a-uuid", created[0]):
+        cache.record_grant(
+            approval_id=approval_id,
+            mode="cli",
+            item_name="other bot",
+            target="staging api",
+            expires_at=clk() + timedelta(minutes=9),
+            now=clk(),
+        )
+        assert authorize("other bot", "staging api") == "approved_once"
+    assert len(created) == 4
+
+    clk.advance(601)
+    assert authorize() == "approved_once"
+    assert authorize("auto-bot") == "auto"
