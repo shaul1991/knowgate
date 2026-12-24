@@ -367,6 +367,10 @@ codex mcp add knowgate --url https://<domain>/mcp --bearer-token-env-var KNOWGAT
 agy mcp add --type http --header "Authorization: Bearer $KNOWGATE_TOKEN" knowgate https://<domain>/mcp
 ```
 
+> **Breaking change (Task Hub)**: some `complete_task` and `handoff_task` calls that used to succeed now fail. Both tools fail when Jira cannot make the requested transition. While a task is claimed, they also fail unless you pass the same `device` and `agent` that claimed it, even if you hold the claim yourself. The error lists the available statuses or the current holder, and the lease stays. Unclaimed tasks and expired leases work without them.
+>
+> `transitioned_to` is `null` when no transition was needed, for example because the ticket was already finished. Read the new `status` field for the current Jira status. To override someone else's active lease, pass the new `force=true` input. Reconnect your MCP clients first so they load the new tool schema.
+
 #### Opt-In Remote MCP OAuth 2.1 (Gemini · Claude · ChatGPT)
 
 For remote web/mobile AI clients that connect via **MCP Authorization (OAuth 2.1 + RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707)**, enable MCP OAuth alongside existing static Bearer tokens (disabled by default — all OAuth endpoints return HTTP `404` fail-closed when unconfigured):

@@ -1103,6 +1103,29 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
         assert recent_tasks[0].task_key == "HUB-26"
         assert task_store.list_recent_states("other-tenant", limit=5) == []
 
+        # 완료·인계의 선점 해제는 다른 사람의 유효한 선점을 지우지 않는다.
+        from knowgate.tasks.store import TaskClaimConflict
+
+        releases = (
+            (task_store.complete, {"summary": "done"}),
+            (task_store.handoff, {"summary": "paused", "next_step": "resume"}),
+        )
+        for release, fields in releases:
+            ids = {"tenant_id": "personal", "task_key": "HUB-1"}
+            lease = {**ids, "device": "laptop-a", "agent": "agy", "user_id": "owner", "lease_minutes": 30}
+            task_store.claim(**lease)
+            for other in (("laptop-b", "agy"), ("laptop-a", "claude"), ("", "")):
+                with pytest.raises(TaskClaimConflict, match="laptop-a/agy"):
+                    release(**ids, **fields, holder=other)
+            held = task_store.get_state("personal", "HUB-1")
+            assert held is not None and held.claimed_by_device == "laptop-a"
+            assert release(**ids, **fields, holder=("laptop-a", "agy")).lease_until is None
+            assert release(**ids, **fields, holder=("", "")).lease_until is None
+            task_store.claim(**{**lease, "lease_minutes": 1}, now=datetime.now(timezone.utc) - timedelta(minutes=5))
+            assert release(**ids, **fields, holder=("laptop-b", "agy")).lease_until is None
+            task_store.claim(**lease)
+            assert release(**ids, **fields).lease_until is None
+
         status_svc.activity_store = act_store
         status_svc.tools_hash = "curhash12345"
         rep_with_act = status_svc.collect(live=False)

@@ -35,6 +35,8 @@ class TaskTrackerPort(Protocol):
 
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None: ...
 
+    def available_statuses(self, issue_key: str) -> list[str]: ...
+
     def link_issues(self, source_key: str, target_key: str, link_type: str) -> None: ...
 
 
@@ -165,6 +167,7 @@ class JiraClient:
             summary=str(fields.get("summary") or ""),
             description=adf_to_text(fields.get("description")),
             status=str(status_obj.get("name") or ""),
+            status_category=str((status_obj.get("statusCategory") or {}).get("key") or ""),
             priority=str(priority_obj.get("name")) if priority_obj.get("name") else None,
             issue_type=str(issuetype_obj.get("name") or "Task"),
             labels=[str(lb) for lb in (fields.get("labels") or [])],
@@ -251,20 +254,24 @@ class JiraClient:
             },
         )
 
+    def _list_transitions(self, issue_key: str) -> list[dict[str, Any]]:
+        return self._request("GET", f"/rest/api/3/issue/{issue_key}/transitions").get("transitions") or []
+
+    def available_statuses(self, issue_key: str) -> list[str]:
+        """Names of the statuses the issue can move to from its current status."""
+        names = [str((tr.get("to") or {}).get("name") or tr.get("name") or "") for tr in self._list_transitions(issue_key)]
+        return list(dict.fromkeys(name for name in names if name))
+
     def transition_issue(self, issue_key: str, target_names: tuple[str, ...]) -> str | None:
-        data = self._request("GET", f"/rest/api/3/issue/{issue_key}/transitions")
-        transitions = data.get("transitions") or []
+        transitions = self._list_transitions(issue_key)
         wanted = [name.strip().lower() for name in target_names if name.strip()]
         chosen: dict[str, Any] | None = None
-        for want in wanted:
-            for tr in transitions:
-                tr_name = str(tr.get("name") or "").strip().lower()
-                to_name = str((tr.get("to") or {}).get("name") or "").strip().lower()
-                if want in (tr_name, to_name):
-                    chosen = tr
-                    break
-            if chosen is not None:
-                break
+        # 전환 이름이 'Done'이어도 다른 상태로 갈 수 있으므로 도착 상태의 이름을 먼저 맞춘다.
+        by_target = [(str((tr.get("to") or {}).get("name") or ""), tr) for tr in transitions]
+        by_name = [(str(tr.get("name") or ""), tr) for tr in transitions]
+        for candidates in (by_target, by_name):
+            for want in wanted:
+                chosen = chosen or next((tr for name, tr in candidates if name.strip().lower() == want), None)
         if chosen is None:
             return None
         self._request(

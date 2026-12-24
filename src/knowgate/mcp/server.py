@@ -272,14 +272,20 @@ class KnowGateMCPAdapter:
                     "name": "handoff_task",
                     "description": (
                         "Release a task lease and record a structured handoff snapshot (summary, next_step, git_ref, artifacts) "
-                        "so another device or AI agent can resume seamlessly."
+                        "so another device or AI agent can resume seamlessly. "
+                        "Pass the device and agent that claimed the task: another holder's active lease is refused unless force=true. "
+                        "If target_status cannot be reached, the call fails with the available statuses and keeps the lease."
                     ),
                     "inputSchema": HandoffTaskInput.model_json_schema(),
                 },
                 {
                     "name": "complete_task",
                     "description": (
-                        "Complete a task in Jira, record final summary and artifacts, and optionally create follow-up tasks."
+                        "Complete a task in Jira, record final summary and artifacts, and optionally create follow-up tasks. "
+                        "Pass the device and agent that claimed the task: another holder's active lease is refused unless force=true. "
+                        "Fails with the available statuses and keeps the lease if Jira cannot move the task to Done. "
+                        "Safe to call again after a failure: an already done task only finishes the remaining steps, "
+                        "and earlier follow-ups are returned in followups_existing instead of being created twice."
                     ),
                     "inputSchema": CompleteTaskInput.model_json_schema(),
                 },

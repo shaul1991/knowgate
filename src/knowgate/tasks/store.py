@@ -16,6 +16,12 @@ class TaskClaimConflict(ValueError):
 
 
 class TaskStateStore(Protocol):
+    """Lease and snapshot storage.
+
+    ``handoff`` and ``complete`` release the lease. With ``holder=(device, agent)`` they raise
+    TaskClaimConflict instead of releasing an active lease owned by anyone else.
+    """
+
     def get_state(self, tenant_id: str, task_key: str) -> TaskState | None: ...
 
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]: ...
@@ -45,6 +51,7 @@ class TaskStateStore(Protocol):
         git_ref: str | None = None,
         artifacts: list[str] | None = None,
         blocked_reason: str | None = None,
+        holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState: ...
 
@@ -55,8 +62,25 @@ class TaskStateStore(Protocol):
         task_key: str,
         summary: str,
         artifacts: list[str] | None = None,
+        holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState: ...
+
+
+def _held_by_other(state: TaskState | None, holder: tuple[str, str], now: datetime) -> bool:
+    return (
+        state is not None
+        and state.lease_until is not None
+        and state.lease_until > now
+        and (state.claimed_by_device, state.claimed_by_agent) != holder
+    )
+
+
+def _claim_conflict(state: TaskState) -> TaskClaimConflict:
+    return TaskClaimConflict(
+        f"{state.task_key} is already claimed by {state.claimed_by_device}/{state.claimed_by_agent} "
+        f"until {state.lease_until.isoformat() if state.lease_until else None}"
+    )
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -123,17 +147,8 @@ class InMemoryTaskStateStore:
         lease_until = ts + timedelta(minutes=lease_minutes)
         with self._lock:
             existing = self._rows.get((tenant_id, task_key))
-            if (
-                existing is not None
-                and not force
-                and existing.lease_until is not None
-                and existing.lease_until > ts
-                and (existing.claimed_by_device != device or existing.claimed_by_agent != agent)
-            ):
-                raise TaskClaimConflict(
-                    f"{task_key} is already claimed by {existing.claimed_by_device}/{existing.claimed_by_agent} "
-                    f"until {existing.lease_until.isoformat()}"
-                )
+            if existing is not None and not force and _held_by_other(existing, (device, agent), ts):
+                raise _claim_conflict(existing)
             updated = TaskState(
                 task_key=task_key,
                 claimed_by_device=device,
@@ -160,10 +175,14 @@ class InMemoryTaskStateStore:
         git_ref: str | None = None,
         artifacts: list[str] | None = None,
         blocked_reason: str | None = None,
+        holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
         with self._lock:
+            existing = self._rows.get((tenant_id, task_key))
+            if existing is not None and holder is not None and _held_by_other(existing, holder, ts):
+                raise _claim_conflict(existing)
             updated = TaskState(
                 task_key=task_key,
                 claimed_by_device=None,
@@ -187,10 +206,14 @@ class InMemoryTaskStateStore:
         task_key: str,
         summary: str,
         artifacts: list[str] | None = None,
+        holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
         with self._lock:
+            existing = self._rows.get((tenant_id, task_key))
+            if existing is not None and holder is not None and _held_by_other(existing, holder, ts):
+                raise _claim_conflict(existing)
             updated = TaskState(
                 task_key=task_key,
                 claimed_by_device=None,
@@ -242,6 +265,18 @@ class PostgresTaskStateStore:
             blocked_reason=row.get("blocked_reason"),
             updated_at=row.get("updated_at"),
         )
+
+    @staticmethod
+    def _conflict(cur: Any, tenant_id: str, task_key: str) -> TaskClaimConflict:
+        cur.execute(
+            """
+            SELECT claimed_by_device, claimed_by_agent, lease_until
+            FROM public.task_hub_state
+            WHERE tenant_id = %s AND task_key = %s
+            """,
+            (tenant_id, task_key),
+        )
+        return _claim_conflict(TaskState(task_key=task_key, **(cur.fetchone() or {})))
 
     def get_state(self, tenant_id: str, task_key: str) -> TaskState | None:
         with self._cursor(tenant_id) as cur:
@@ -335,19 +370,7 @@ class PostgresTaskStateStore:
             )
             row = cur.fetchone()
             if row is None:
-                cur.execute(
-                    """
-                    SELECT claimed_by_device, claimed_by_agent, lease_until
-                    FROM public.task_hub_state
-                    WHERE tenant_id = %s AND task_key = %s
-                    """,
-                    (tenant_id, task_key),
-                )
-                holder = cur.fetchone() or {}
-                raise TaskClaimConflict(
-                    f"{task_key} is already claimed by {holder.get('claimed_by_device')}/{holder.get('claimed_by_agent')} "
-                    f"until {holder.get('lease_until')}"
-                )
+                raise self._conflict(cur, tenant_id, task_key)
             return self._row_to_state(row)
 
     def handoff(
@@ -360,6 +383,7 @@ class PostgresTaskStateStore:
         git_ref: str | None = None,
         artifacts: list[str] | None = None,
         blocked_reason: str | None = None,
+        holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
@@ -384,13 +408,23 @@ class PostgresTaskStateStore:
                     artifacts = EXCLUDED.artifacts,
                     blocked_reason = EXCLUDED.blocked_reason,
                     updated_at = EXCLUDED.updated_at
+                WHERE %s
+                   OR public.task_hub_state.lease_until IS NULL
+                   OR public.task_hub_state.lease_until <= %s
+                   OR (
+                       public.task_hub_state.claimed_by_device = %s
+                       AND public.task_hub_state.claimed_by_agent = %s
+                   )
                 RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
                           lease_until, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
-                (tenant_id, task_key, summary, next_step, git_ref, artifacts_json, blocked_reason, ts),
+                (tenant_id, task_key, summary, next_step, git_ref, artifacts_json, blocked_reason, ts, holder is None, ts, *(holder or ("", ""))),
             )
-            return self._row_to_state(cur.fetchone())
+            row = cur.fetchone()
+            if row is None:
+                raise self._conflict(cur, tenant_id, task_key)
+            return self._row_to_state(row)
 
     def complete(
         self,
@@ -399,6 +433,7 @@ class PostgresTaskStateStore:
         task_key: str,
         summary: str,
         artifacts: list[str] | None = None,
+        holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
@@ -423,10 +458,20 @@ class PostgresTaskStateStore:
                     artifacts = EXCLUDED.artifacts,
                     blocked_reason = NULL,
                     updated_at = EXCLUDED.updated_at
+                WHERE %s
+                   OR public.task_hub_state.lease_until IS NULL
+                   OR public.task_hub_state.lease_until <= %s
+                   OR (
+                       public.task_hub_state.claimed_by_device = %s
+                       AND public.task_hub_state.claimed_by_agent = %s
+                   )
                 RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
                           lease_until, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
-                (tenant_id, task_key, summary, artifacts_json, ts),
+                (tenant_id, task_key, summary, artifacts_json, ts, holder is None, ts, *(holder or ("", ""))),
             )
-            return self._row_to_state(cur.fetchone())
+            row = cur.fetchone()
+            if row is None:
+                raise self._conflict(cur, tenant_id, task_key)
+            return self._row_to_state(row)
