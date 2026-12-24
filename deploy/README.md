@@ -310,7 +310,9 @@ deploy/compose.sh run --rm --no-deps -T -v /srv/knowgate/docs:/docs:ro api \
 ```
 
 - `--tier` 기본값은 `personal`(Fail-Closed)입니다. 팀 전체 공개 문서는 `company`, 역할 제한 문서는 `--tier group --roles <역할>`로 따로 동기화합니다.
-- `--prune`은 같은 출처 경로(컨테이너 안 경로, 위 예시는 `/docs`)로 올린 문서만 보관 처리합니다. **같은 폴더는 항상 같은 마운트 경로로** 동기화하고, 폴더가 여러 개면 `/sources/<이름>`처럼 서로 다른 경로에 마운트합니다.
+- `--prune`은 같은 출처 경로(컨테이너 안 경로, 위 예시는 `/docs`)로 올린 문서만 보관 처리합니다. **같은 폴더는 항상 같은 마운트 경로로** 동기화하고, 폴더가 여러 개면 `/sources/<이름>`처럼 서로 다른 경로에 마운트합니다. `knowgate sync /sources/a /sources/b`처럼 한 번에 적으면 한 폴더가 실패해도 나머지는 이어서 동기화합니다.
+- 폴더가 비었거나 사라진 문서가 10건과 20%를 모두 넘으면 보관하지 않고 0이 아닌 코드로 끝납니다. 직접 확인한 정리만 `--allow-mass-archive`를 붙여 한 번 실행하고, cron에는 넣지 않습니다.
+- 형식 오류나 읽기 실패로 건너뛴 파일은 이전본을 유지하고 로그의 `ERROR` 줄에 파일 이름을 남깁니다(종료 코드 1).
 - 바뀐 문서만 다시 임베딩하므로(Gemini 비용) 주기를 너무 짧게 잡을 필요는 없습니다.
 - api 컨테이너는 권한 없는 사용자(uid 10001)로 실행되므로 문서 파일·폴더를 다른 사용자도 읽을 수 있어야 합니다(기본 `git clone`이면 문제없음).
 
@@ -321,6 +323,17 @@ cron 예시(`/etc/cron.d/knowgate-sync`, 매시 15분, 서버 사용자 `<배포
 ```
 
 `sudo install -d -o <배포-사용자> /var/log/knowgate`로 로그 디렉터리를 먼저 만듭니다.
+
+**잘못 보관된 문서 되살리기** — 원본 폴더를 먼저 복구합니다. 복구하지 않으면 다음 동기화가 다시 보관할 수 있습니다. cron과 같은 잠금 파일을 쓰면 되살리는 동안 자동 동기화가 돌지 않습니다.
+
+```bash
+# 미리 보기. 폴더는 동기화할 때 쓴 컨테이너 안 경로, 시각은 시간대를 포함해 적는다
+deploy/compose.sh run --rm --no-deps -T api knowgate restore-archived /docs --workspace <워크스페이스-ID> --since 2026-01-31T09:00+09:00 --until 2026-01-31T10:00+09:00
+# 목록을 확인한 뒤 실행
+flock /tmp/knowgate-sync.lock deploy/compose.sh run --rm --no-deps -T api knowgate restore-archived /docs --workspace <워크스페이스-ID> --since 2026-01-31T09:00+09:00 --until 2026-01-31T10:00+09:00 --apply
+```
+
+경로마다 가장 최근 보관본 하나만 되살리고, 활성본이 있는 경로는 건너뜁니다. 일부러 제외한 문서도 범위에 들면 함께 돌아오므로 목록을 확인합니다. 영구 삭제한 문서는 백업으로만 되살릴 수 있습니다.
 
 ## 10. 백업 (매일)
 
@@ -394,6 +407,9 @@ sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env psql -c "select pg_s
 0 19 * * 0 <배포-사용자> cd /opt/knowgate && deploy/compose.sh run --rm --no-deps -T api knowgate purge-archived --tenant <테넌트-ID> --workspace <워크스페이스-ID> --older-than-days 30 >>/var/log/knowgate/purge.log 2>&1
 ```
 
+- **변경 안내**: 실제 삭제에는 `--older-than-days N`(1 이상)이 필요합니다. 기간 없이 실행하던 예약 작업은 종료 코드 2로 끝나고 아무것도 지우지 않습니다. 전체 삭제는 `--all-ages --yes`를 함께 줄 때만 합니다.
+- `--workspace`를 생략하면 기본 워크스페이스(`KNOWGATE_DEFAULT_WORKSPACE`)만 정리합니다. 여러 워크스페이스는 각각 실행합니다.
+- 운영 규칙 `ops-archive-purge`가 꺼져 있으면(종료 코드 1) 또는 조회에 실패하면(종료 코드 2) 지우지 않습니다. 등록하지 않았다면 기간만 확인합니다. `knowgate rule-check <키>`는 켜짐·미등록 0, 꺼짐 1, 조회 실패 2로 답합니다.
 - 지운 공간은 PostgreSQL이 재사용하지만 DB 크기 수치가 바로 줄지는 않습니다. 줄여야 하면 사용이 적은 시간에 `VACUUM FULL document_chunks`(테이블 잠금)를 실행합니다.
 - 400MB를 넘거나 정식 백업·정지 없는 운영이 필요해지면 Supabase Pro 전환을 검토합니다.
 

@@ -109,6 +109,10 @@ class KnowledgeRepositoryPort(Protocol):
 
     def patch_document(self, doc_id: UUID, patch: DocumentPatchRequest) -> DocumentRecord | None: ...
 
+    def document_embedding_models(self, doc_ids: list[UUID]) -> dict[UUID, set[str]]: ...
+
+    def restore_archived_documents(self, tenant_id: str, workspace_id: str, doc_ids: list[UUID]) -> list[UUID]: ...
+
     def mark_drift(
         self,
         doc_id: UUID,

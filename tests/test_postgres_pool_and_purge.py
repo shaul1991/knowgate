@@ -750,6 +750,7 @@ def test_cli_purge_archived_dry_run_json_then_purge(
         "workspace_id": "main",
         "older_than_days": None,
         "dry_run": True,
+        "rule_state": "unregistered",
         "documents": 1,
         "chunks": n_chunks,
     }
@@ -806,10 +807,10 @@ class _FailingRepo(_ClosingRepo):
 @pytest.mark.parametrize(
     ("error", "command", "on_open"),
     [
-        (psycopg.errors.NumericValueOutOfRange("integer out of range"), ["purge-archived"], False),
+        (psycopg.errors.NumericValueOutOfRange("integer out of range"), ["purge-archived", "--older-than-days", "7"], False),
         (pg_mod.PoolTimeout("couldn't get a connection after 10.00 sec"), ["status"], False),
         (psycopg.OperationalError("server closed the connection unexpectedly\n\tThis probably means..."), ["status"], False),
-        (RuntimeError("보관 문서 청크 1건을 지우지 못해 정리를 중단했습니다(롤백)."), ["purge-archived"], False),
+        (RuntimeError("보관 문서 청크 1건을 지우지 못해 정리를 중단했습니다(롤백)."), ["purge-archived", "--all-ages", "--yes"], False),
         (RuntimeError("접속 롤 postgres(SUPERUSER)"), ["status"], True),
     ],
 )

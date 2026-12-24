@@ -169,6 +169,30 @@ class InMemoryKnowledgeRepository:
                 )
         return updated
 
+    def document_embedding_models(self, doc_ids: list[UUID]) -> dict[UUID, set[str]]:
+        wanted = set(doc_ids)
+        out: dict[UUID, set[str]] = {}
+        for ch in self._chunks.values():
+            if ch.document_id in wanted:
+                out.setdefault(ch.document_id, set()).add(ch.embedding_model)
+        return out
+
+    def restore_archived_documents(self, tenant_id: str, workspace_id: str, doc_ids: list[UUID]) -> list[UUID]:
+        """PostgreSQL 저장소와 같은 규칙으로 보관본을 활성으로 되돌리고 실제로 되돌린 ID를 돌려준다."""
+
+        def _key(d: DocumentRecord) -> tuple[str, str | None, str]:
+            return d.source_type, d.linked_repo, d.source_filename
+
+        docs = [d for d in self._docs.values() if d.tenant_id == tenant_id and d.workspace_id == workspace_id]
+        active = {_key(d) for d in docs if d.status == DocumentStatus.ACTIVE}
+        wanted = set(doc_ids)
+        restored = [
+            d.id for d in docs if d.id in wanted and d.status == DocumentStatus.ARCHIVED and _key(d) not in active
+        ]
+        for doc_id in restored:
+            self.patch_document(doc_id, DocumentPatchRequest(status=DocumentStatus.ACTIVE))
+        return restored
+
     def mark_drift(
         self,
         doc_id: UUID,

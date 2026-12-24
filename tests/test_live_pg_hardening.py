@@ -12,7 +12,7 @@ service_role, BYPASSRLS 확인용 롤과 그 멤버 롤)을 만들고, 끝나면
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import secrets
@@ -625,11 +625,184 @@ def test_purge_removes_only_archived_documents(live: LiveEnv, capsys: pytest.Cap
     )
     assert cli_main(["purge-archived", "--dry-run", "--json"], settings=cfg) == 0
     assert json.loads(capsys.readouterr().out)["chunks"] == n_dep
-    assert cli_main(["purge-archived", "--json"], settings=cfg) == 0
+    # 기간이 없으면 지우지 않는다
+    assert cli_main(["purge-archived", "--json"], settings=cfg) == 2
+    assert "--older-than-days" in capsys.readouterr().err
+    assert _chunk_count(admin, deprecated) == n_dep
+    assert cli_main(["purge-archived", "--all-ages", "--yes", "--json"], settings=cfg) == 0
     out = json.loads(capsys.readouterr().out)
     assert (out["documents"], out["chunks"], out["dry_run"]) == (1, n_dep, False)
     assert _chunk_count(admin, deprecated) == 0
     assert _chunk_count(admin, active) > 0
+
+
+def _live_cfg(live: LiveEnv, ws: str, tenant: str = "default") -> Settings:
+    return Settings(
+        _env_file=None,
+        knowgate_storage_backend="postgres",
+        knowgate_database_url=live.app_url(live.plain_db),
+        knowgate_embed_provider="deterministic",
+        knowgate_chat_provider="deterministic",
+        knowgate_default_tenant=tenant,
+        knowgate_default_workspace=ws,
+        knowgate_default_user="alice",
+    )
+
+
+def test_live_sync_guards_and_batch_restore(
+    live: LiveEnv, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws = f"ws-guard-{uuid4().hex[:8]}"
+    cfg = _live_cfg(live, ws)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    for i in range(20):
+        (vault / f"note{i:02}.md").write_text(f"# 노트 {i}\n대량보관 시험 본문 {i}\n", encoding="utf-8")
+    sync = ["sync", str(vault), "--prune", "--json"]
+    assert cli_main(sync, settings=cfg) == 0
+    capsys.readouterr()
+
+    def statuses() -> dict[str, int]:
+        with _admin(live.plain_db) as c:
+            rows = c.execute(
+                "SELECT status, count(*) AS n FROM documents WHERE workspace_id = %s GROUP BY status", (ws,)
+            ).fetchall()
+        return {r["status"]: r["n"] for r in rows}
+
+    def hits(query: str) -> set[str]:
+        with PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1) as repo:
+            embedder = DeterministicEmbeddingAdapter()
+            found = repo.hybrid_search(
+                Principal(user_id="alice", roles=[], workspace_id=ws),
+                query,
+                embedder.embed(query),
+                embedding_model=embedder.model_id,
+                top_k=50,
+            )
+        return {h.document.source_filename for h in found}
+
+    # 머리말이 깨진 파일: 이전본이 검색에 남고 실패로 알린다
+    originals = {p: p.read_text(encoding="utf-8") for p in vault.iterdir()}
+    (vault / "note03.md").write_text("---\ntags: [unclosed\n---\n# 깨짐\n본문\n", encoding="utf-8")
+    assert cli_main(sync, settings=cfg) == 1
+    captured = capsys.readouterr()
+    assert "note03.md" in captured.err
+    assert json.loads(captured.out)["archived"] == 0
+    assert "note03.md" in hits("노트 3")
+
+    # 빈 폴더: 보관 0건에 실패
+    for p in originals:
+        p.unlink()
+    assert cli_main(sync, settings=cfg) == 2
+    assert "하나도 없는데" in capsys.readouterr().err
+    assert statuses() == {"active": 20}
+
+    # 직접 확인한 정리는 한 번만 넘긴다. 그 뒤 명령 한 번으로 20건이 모두 돌아온다
+    since = datetime.now(timezone.utc) - timedelta(minutes=1)
+    assert cli_main([*sync, "--allow-mass-archive"], settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["archived"] == 20
+    assert statuses() == {"archived": 20}
+    assert hits("대량보관 시험 본문") == set()
+
+    restore = ["restore-archived", str(vault), "--since", since.isoformat(), "--json"]
+    assert cli_main(restore, settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["restored"] == 20
+    assert statuses() == {"archived": 20}  # 미리 보기는 바꾸지 않는다
+    assert cli_main([*restore, "--apply"], settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["restored"] == 20
+    assert statuses() == {"active": 20}
+    assert hits("대량보관 시험 본문")
+
+    # 원본도 복구하면 다시 임베딩하지 않는다
+    for p, text in originals.items():
+        p.write_text(text, encoding="utf-8")
+    assert cli_main(sync, settings=cfg) == 0
+    assert json.loads(capsys.readouterr().out)["unchanged"] == 20
+
+
+def test_live_restore_skips_active_and_changed_rows(live: LiveEnv) -> None:
+    ws = f"ws-restore-{uuid4().hex[:8]}"
+    with PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1) as repo:
+        svc = _svc(repo)
+        archived = _ingest(svc, "same", "이전", workspace=ws)
+        svc.patch_document(archived, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+        current = _ingest(svc, "same", "현재", workspace=ws)
+        assert repo.get_document(archived).source_filename == repo.get_document(current).source_filename
+        assert repo.restore_archived_documents("default", ws, [archived]) == []
+        svc.patch_document(current, DocumentPatchRequest(status=DocumentStatus.DEPRECATED))
+        assert repo.restore_archived_documents("default", "other-ws", [archived]) == []
+        assert repo.restore_archived_documents("other", ws, [archived]) == []
+        assert repo.document_embedding_models([archived]) == {archived: {DeterministicEmbeddingAdapter().model_id}}
+        assert repo.restore_archived_documents("default", ws, [archived, current]) == [archived]
+        assert repo.get_document(current).status == DocumentStatus.DEPRECATED
+
+
+def test_live_purge_obeys_rule_and_lookup_failure(live: LiveEnv, capsys: pytest.CaptureFixture[str]) -> None:
+    from knowgate.status.rules import PostgresOperatingRulesStore
+
+    ws = f"ws-rule-{uuid4().hex[:8]}"
+    tenant = f"t-rule-{uuid4().hex[:8]}"
+    cfg = _live_cfg(live, ws, tenant)
+    purge = ["purge-archived", "--older-than-days", "7", "--json"]
+    check = ["rule-check", "ops-archive-purge", "--json"]
+
+    with PostgresKnowledgeRepository(live.app_url(live.plain_db), pool_max_size=1) as repo:
+        svc = _svc(repo)
+
+        def stale() -> UUID:
+            doc, _ = svc.ingest_document(
+                DocumentCreateRequest(
+                    title="old", content="# old\n본문", tier=KnowledgeTier.COMPANY, owner_id="alice",
+                    source_filename="old.md", tenant_id=tenant, workspace_id=ws,
+                )
+            )
+            svc.patch_document(doc.id, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+            with _admin(live.plain_db) as c:
+                c.execute("UPDATE documents SET updated_at = now() - interval '10 days' WHERE id = %s", (doc.id,))
+            return doc.id
+
+        # 미등록: 기간만 확인하고 지운다
+        gone = stale()
+        assert cli_main(check, settings=cfg) == 0
+        assert json.loads(capsys.readouterr().out)["state"] == "unregistered"
+        assert cli_main(purge, settings=cfg) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert (out["documents"], out["workspace_id"], out["rule_state"]) == (1, ws, "unregistered")
+        assert repo.get_document(gone) is None
+
+        # 꺼짐: 지우지 않는다
+        kept = stale()
+        rules = PostgresOperatingRulesStore(repo)
+        rule = rules.create_rule(tenant_id=tenant, rule_key="ops-archive-purge", title="정리", enabled=False)
+        assert cli_main(check, settings=cfg) == 1
+        capsys.readouterr()
+        assert cli_main(purge, settings=cfg) == 1
+        out = json.loads(capsys.readouterr().out)
+        assert (out["documents"], out["rule_state"]) == (0, "disabled")
+        assert cli_main(["purge-archived", "--all-ages", "--yes"], settings=cfg) == 1
+        capsys.readouterr()
+        assert repo.get_document(kept) is not None
+
+        # 조회 실패: 켜짐(0)도 꺼짐(1)도 아닌 2로 답하고 지우지 않는다
+        rules.update_rule(tenant_id=tenant, rule_id=rule.id, enabled=True)
+        with _admin(live.plain_db) as c:
+            c.execute("REVOKE SELECT ON public.operating_rules FROM knowgate_app")
+            try:
+                assert cli_main(check, settings=cfg) == 2
+                assert cli_main(purge, settings=cfg) == 2
+                assert "지우지 않았습니다" in capsys.readouterr().err
+                assert cli_main([*purge, "--dry-run"], settings=cfg) == 0
+                assert json.loads(capsys.readouterr().out)["rule_state"] == "unknown"
+            finally:
+                c.execute("GRANT SELECT ON public.operating_rules TO knowgate_app")
+        assert repo.get_document(kept) is not None
+
+        # 켜짐
+        assert cli_main(check, settings=cfg) == 0
+        capsys.readouterr()
+        assert cli_main(purge, settings=cfg) == 0
+        assert json.loads(capsys.readouterr().out)["documents"] == 1
+        assert repo.get_document(kept) is None
 
 
 # ---------------------------------------------------------------------------

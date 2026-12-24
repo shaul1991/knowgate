@@ -122,7 +122,7 @@ KNOWGATE_MEMORY_GITHUB_REPOS='{"main":"your-user/knowledge"}'
 
 ### Operational Hygiene Best Practices (Recommended `/status` Rules)
 
-1. **Archive Purge Schedule**: Periodically run `knowgate purge-archived --older-than-days 14 --yes` + `VACUUM ANALYZE document_chunks` so stale archived chunks do not bloat vector/FTS retrieval latency.
+1. **Archive Purge Schedule**: Periodically run `knowgate purge-archived --older-than-days 14` + `VACUUM ANALYZE document_chunks` so stale archived chunks do not bloat vector/FTS retrieval latency.
 2. **Read Before Writing**: Query `ask_knowgate` before starting non-trivial tasks, and persist durable decisions via `save_memory`.
 3. **Fast Incremental Sync**: Run lightweight Git HEAD change detection (e.g., every 5 minutes) and invoke `knowgate sync --prune` only when commits change.
 4. **Monitor Citation Abstentions**: Track `UNSUPPORTED_CLAIM` rates in `query_traces` and `/status` to keep prompt/citation quality high.

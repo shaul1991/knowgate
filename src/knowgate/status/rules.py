@@ -364,6 +364,7 @@ class OperatingRulesStore(Protocol):
         expected_updated_at: datetime | None = None,
     ) -> OperatingRule | None: ...
     def delete_rule(self, *, tenant_id: str, rule_id: UUID) -> bool: ...
+    def lookup_rule_enabled(self, tenant_id: str, rule_key: str) -> bool | None: ...
     def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool: ...
     def match_rules(
         self,
@@ -561,12 +562,16 @@ class InMemoryOperatingRulesStore:
                 self._record(rule, None)
             return rule is not None
 
-    def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool:
+    def lookup_rule_enabled(self, tenant_id: str, rule_key: str) -> bool | None:
         with self._lock:
             for (tid, _), r in self._rules.items():
                 if tid == tenant_id and r.rule_key == rule_key:
                     return r.enabled
-        return default
+        return None
+
+    def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool:
+        found = self.lookup_rule_enabled(tenant_id, rule_key)
+        return default if found is None else found
 
     def match_rules(
         self,
@@ -944,7 +949,19 @@ class PostgresOperatingRulesStore:
             self._invalidate_tenant_cache(tenant_id)
         return deleted
 
+    def lookup_rule_enabled(self, tenant_id: str, rule_key: str) -> bool | None:
+        """캐시 없이 규칙을 읽는다. 미등록이면 None이고, 조회 실패는 예외로 알린다."""
+        with self._repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            cur.execute(
+                "SELECT enabled FROM public.operating_rules WHERE tenant_id = %s AND rule_key = %s LIMIT 1",
+                (tenant_id, rule_key),
+            )
+            row = cur.fetchone()
+        return bool(row["enabled"]) if row is not None else None
+
     def is_rule_enabled(self, tenant_id: str, rule_key: str, *, default: bool = True) -> bool:
+        """미등록과 조회 실패를 모두 default로 답한다. 삭제처럼 되돌릴 수 없는 일에는 lookup_rule_enabled를 쓴다."""
         now = time.monotonic()
         ck = (tenant_id, rule_key)
         if self._flag_cache_ttl > 0:
@@ -953,14 +970,8 @@ class PostgresOperatingRulesStore:
                 if cached and (now - cached[0]) <= self._flag_cache_ttl:
                     return cached[1]
         try:
-            with self._repo._connect() as conn, conn.cursor() as cur:
-                cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
-                cur.execute(
-                    "SELECT enabled FROM public.operating_rules WHERE tenant_id = %s AND rule_key = %s LIMIT 1",
-                    (tenant_id, rule_key),
-                )
-                row = cur.fetchone()
-            val = bool(row["enabled"]) if row is not None else default
+            found = self.lookup_rule_enabled(tenant_id, rule_key)
+            val = default if found is None else found
         except Exception:
             # 마이그레이션 전/일시 오류 시 기본 동작(default)을 유지
             return default

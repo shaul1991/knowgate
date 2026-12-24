@@ -310,13 +310,23 @@ Once a maintainer reviews and updates the doc, call `POST /api/v1/documents/{id}
 # Preview incremental changes (extracts YAML frontmatter tags, dates, aliases)
 uv run knowgate sync ~/notes --workspace main --dry-run
 
-# Sync + archive deleted local files
+# Sync + archive deleted local files (accepts several folders)
 uv run knowgate sync ~/notes --workspace main --prune
 
 # Inspect repository status & purge archived documents
 uv run knowgate status
-uv run knowgate purge-archived --yes
+uv run knowgate purge-archived --dry-run
+uv run knowgate purge-archived --older-than-days 30
+
+# Bring back documents a folder sync archived by mistake (preview unless --apply; no re-embedding)
+uv run knowgate restore-archived ~/notes --since 2026-01-31T09:00+09:00
 ```
+
+- **Mass-archive guard**: sync stops when the folder has no document files but active documents exist. With `--prune`, archiving is skipped when more than 10 documents and more than 20% would disappear. For a cleanup you have checked, add `--allow-mass-archive` to that one run.
+- **Malformed or unreadable files**: the previous version stays active and searchable, and the file name is reported as an error until you fix it.
+- **`sync` exit codes**: `0` ok, `1` synced but archiving was skipped or a previous version was kept, `2` a folder failed.
+
+> **Breaking change**: `purge-archived` no longer deletes without a period (exit code 2). Add `--older-than-days N` (1 or more) to scheduled jobs, or pass both `--all-ages --yes` to delete every archived document. Nothing is deleted when the `ops-archive-purge` operating rule is off (exit code 1) or cannot be read (exit code 2). If the rule was never registered, only the period is checked.
 
 ### 5. SaaS Knowledge Connectors (Notion · Confluence · Google Drive · Slack)
 
