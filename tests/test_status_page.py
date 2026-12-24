@@ -583,7 +583,7 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
         "sk_live_LEAK1234567890abcdef 결제",
         "키ASIAIOSFODNN7EXAMPLE를 확인",
         "glpat-Ab12Cd34Ef56Gh78Ij90 GitLab 토큰 만료 확인",
-        "kg_H3bNnAuzDFCBR0zPa5QwGbUAyDeNcwQ9XTSm9fVC7js 토큰이 왜 401인가요",
+        "kg_FAKE0FAKE0FAKE0FAKE0FAKE0FAKE0FAKE0FAKE0FAK 토큰이 왜 401인가요",
     ):
         redacted = sanitize_summary(sample)
         assert "AbCdEf" not in redacted
@@ -592,7 +592,7 @@ def test_mcp_activity_tracking_client_header_redaction_and_fail_open() -> None:
         assert "LEAK" not in redacted
         assert "ASIAIOSFODNN7EXAMPLE" not in redacted
         assert "glpat-Ab12" not in redacted
-        assert "H3bNnAuz" not in redacted
+        assert "FAKE0" not in redacted
 
     # ReDoS 방어: 비정상 장문 입력에서도 50ms 이내 완료
     t_redos = time.perf_counter()
