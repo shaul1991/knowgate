@@ -528,6 +528,10 @@ printf 'Authorization: Bearer %s\n' "$KNOWGATE_TOKEN" | curl -sS -X POST https:/
 - 403: 브라우저 기반 클라이언트처럼 `Origin` 헤더를 보내는 경우 서버의 `KNOWGATE_MCP_ALLOWED_ORIGINS`에 등록되어 있어야 합니다. CLI 클라이언트는 해당 없음.
 - 워크스페이스가 여러 개인 서버에서는 질문할 때 `workspace_id`를 지정해야 원하는 범위에서 검색합니다.
 
+> **변경 안내(Task Hub)**: 전에는 성공하던 `complete_task`와 `handoff_task` 호출 일부가 이제 실패합니다. Jira가 요청한 상태로 옮기지 못하면 실패합니다. 선점 중인 작업은 선점할 때 쓴 `device`와 `agent`를 똑같이 넣지 않으면 선점한 본인이어도 거부됩니다. 오류에 가능한 상태나 현재 선점자가 나오고 선점은 유지됩니다. 선점이 없거나 만료된 작업은 둘을 빼도 됩니다.
+>
+> 이미 끝난 티켓처럼 전환이 필요 없었으면 `transitioned_to`가 `null`입니다. 현재 Jira 상태는 새 응답 값 `status`로 확인하세요. 다른 사람의 유효한 선점을 넘으려면 새 입력 `force=true`를 씁니다. 먼저 MCP 클라이언트를 다시 연결해야 새 도구 형식을 읽습니다.
+
 ### 옵트인 MCP OAuth 2.1 (Gemini · Claude · ChatGPT 원격 웹 클라이언트)
 
 웹/모바일 AI 클라이언트처럼 **MCP Authorization(OAuth 2.1 + RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707)** 으로 연결해야 할 때는 `KNOWGATE_MCP_OAUTH_ENABLED=true`를 켭니다(기본 꺼짐: 미설정·설정 오류 시 모든 OAuth 경로는 HTTP `404` Fail-Closed).
