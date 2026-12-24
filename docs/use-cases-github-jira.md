@@ -52,6 +52,7 @@ flowchart TB
 | **Zero-Cost Code–Doc Drift** | `POST /api/v1/signals/git-sync` + `verify_knowgate_document` | GitHub Actions sends changed file paths on push; matching docs flip to `stale_suspected` with warning banners until verified ($0 LLM cost) |
 | **GitHub Write-Through Memory** | `KNOWGATE_MEMORY_WRITE_ENABLED=true`, `KNOWGATE_MEMORY_GITHUB_TOKEN`, `KNOWGATE_MEMORY_GITHUB_REPOS` | MCP `save_memory` indexes immediately into PostgreSQL AND commits Markdown back to your GitHub repo (works even in read-only containers) |
 | **Jira Cloud Task Hub MCP** | `KNOWGATE_TASK_HUB_ENABLED=true`, `KNOWGATE_JIRA_*` | Exposes `list_tasks`, `get_task_context`, `create_task`, `claim_task` (device/agent lease), `handoff_task`, and `complete_task` over `/mcp` |
+| **Verified Completion & Handoff** | `complete_task`, `handoff_task` | Succeed only after Jira makes the requested transition; otherwise the call fails with the available statuses and the lease stays. While a task is claimed, pass the same `device` and `agent` that claimed it: leaving them out is refused even for the holder, and another holder's lease needs `force=true`. Calling `complete_task` again finishes the remaining steps without duplicating follow-ups. See the [compatibility note](../README.md#6-connect-ai-coding-agents-via-remote-mcp-mcp) |
 | **Linked Follow-Up Issues** | `KNOWGATE_JIRA_FOLLOWUP_LINK_TYPE` (default `Relates`) | Follow-ups created by `complete_task` are linked to the source issue in Jira. The source shows the link type's outward text and the follow-up its inward text, so a custom type can tell them apart. Leave empty to skip linking; if linking fails, the task still completes and `linked_to_source` is `false` |
 | **Completed Worklog Auto-RAG** | `KNOWGATE_TASK_HUB_RECORD_TO_KNOWLEDGE=true` | Every `complete_task` summary & artifact link is automatically indexed into RAG so completed tickets become searchable institutional memory |
 | **Path-Aware Auto-Tagging** | `knowgate sync <dir> --prune` | Extracts YAML frontmatter tags + relative directory slugs (`devices/macbook/setup.md` → `devices`, `macbook`) and `YYYY-MM-DD` dates automatically |
@@ -87,7 +88,7 @@ flowchart TB
 ### Solo Multi-AI & Multi-Device Developers (Personal Second Brain)
 
 7. **Cross-AI / Cross-Device Relay Handoffs**
-   - Start a design in Claude Code on a laptop (`claim_task`), hand off via `handoff_task(summary, next_step, git_ref)`, and resume seamlessly in Codex CLI or Gemini CLI on another machine via `get_task_context`.
+   - Start a design in Claude Code on a laptop (`claim_task(task_key, device, agent)`), hand off via `handoff_task(task_key, device, agent, summary, next_step, git_ref)` with the same `device` and `agent`, and resume seamlessly in Codex CLI or Gemini CLI on another machine via `get_task_context`.
 
 8. **Vendor-Lock-Free Obsidian / GitHub Second Brain**
    - Mount your notes via `KNOWGATE_NOTES_DIR` or sync from a private GitHub repo; use `save_memory` so new decisions are indexed immediately in PostgreSQL AND committed to GitHub Markdown.

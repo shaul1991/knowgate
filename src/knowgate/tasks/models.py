@@ -71,6 +71,7 @@ class TaskItem(BaseModel):
     summary: str
     description: str = ""
     status: str = ""
+    status_category: str = ""
     priority: str | None = None
     issue_type: str = "Task"
     labels: list[str] = Field(default_factory=list)
@@ -181,6 +182,7 @@ class HandoffTaskInput(BaseModel):
     artifacts: list[str] = Field(default_factory=list, description="Links or paths to outputs (PR URL, knowledge/*.md, etc.)")
     blocked_reason: str | None = Field(default=None, max_length=1000)
     target_status: str | None = Field(default=None, max_length=64, description="Optional Jira status to transition to")
+    force: bool = Field(default=False, description="Force handoff over an active lease held by another device/agent")
 
     @field_validator("task_key")
     @classmethod
@@ -217,6 +219,7 @@ class CompleteTaskInput(BaseModel):
         max_length=10,
         description="Optional follow-up tasks to create automatically in Jira",
     )
+    force: bool = Field(default=False, description="Force completion over an active lease held by another device/agent")
 
     @field_validator("task_key")
     @classmethod
