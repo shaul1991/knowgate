@@ -24,6 +24,8 @@ KNOWGATE_LIVE_PG_ADMIN_URL="postgresql://postgres:kgtest_ephemeral@127.0.0.1:554
   uv run pytest -q
 ```
 
+This suite also backs up and restores a disposable database with `deploy/backup.sh` and `deploy/restore-check.sh`, which needs Docker. It starts and removes its own containers.
+
 ### 3. 80-Case RAG Quality Benchmark
 ```bash
 uv run python -m knowgate.eval.runner --suite eng_ops
@@ -34,6 +36,23 @@ uv run python -m knowgate.eval.runner --suite eng_ops
 - Keep changes focused and include deterministic unit tests (and live PostgreSQL tests when touching SQL migrations, RLS policies, or storage repositories).
 - Never commit real credentials, tokens, private emails, or internal URLs. Use synthetic fixtures (`example.com`, `httpx.MockTransport`, ephemeral RSA keys).
 - Preserve backward compatibility for existing migrations (`db/migrations/*.sql` are append-only and immutable once merged).
+
+## Migrations Must Keep the Previous Version Working
+
+Deployments apply new migrations and never undo them, so going back to the previous image only works if that version still runs on the new schema. On a pull request, CI runs `tools/check_new_migrations.py` on the migration files it adds and fails on statements such as dropping or renaming a table or column, changing a column type, adding a required column without a default, or adding a constraint. Tables created in the same pull request are exempt. Run it locally on your committed changes with:
+
+```bash
+tools/check_new_migrations.py origin/main
+```
+
+Prefer two releases: stop using the column first, drop it later. If a statement cannot wait, give the reason in a comment right before it. CI then passes with a warning, and the owner must confirm the statement right before merging:
+
+```sql
+-- breaks-previous-version: the column has been unused since the last release
+ALTER TABLE documents DROP COLUMN old_name;
+```
+
+The check reads statements without running them. It looks inside `DO` blocks, where it can miss SQL assembled from variables, but not inside function bodies. It does not judge changed policies, triggers, revoked privileges, the `CHECK` of a new column, or edits to existing files.
 
 ## Optional: Stop a Push That Contains Private Words
 

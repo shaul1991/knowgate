@@ -324,7 +324,7 @@ cron 예시(`/etc/cron.d/knowgate-sync`, 매시 15분, 서버 사용자 `<배포
 
 ## 10. 백업 (매일)
 
-Supabase 무료 플랜에는 자동 백업·PITR이 없습니다. `deploy/backup.sh`가 public 스키마를 `pg_dump -Fc`로 `/var/backups/knowgate/knowgate-<UTC시각>.dump`에 저장하고(소유자 전용 권한), 목차를 읽어 파일을 검증한 뒤, 기본 14일이 지난 파일을 지웁니다. 매일 DB에 접속하므로 무료 플랜의 1주 비활성 일시 정지를 막는 역할도 합니다(정지 경고 메일은 계속 확인).
+Supabase 무료 플랜에는 자동 백업·PITR이 없습니다. `deploy/backup.sh`가 public 스키마를 `pg_dump -Fc`로 `/var/backups/knowgate/knowgate-<UTC시각>.dump`에 저장하고(소유자 전용 권한), 목차를 읽어 파일을 검증하고 같은 순간의 표별 행 수를 `knowgate-<UTC시각>.counts`에 적은 뒤, 기본 14일이 지난 파일을 지웁니다. 매일 DB에 접속하므로 무료 플랜의 1주 비활성 일시 정지를 막는 역할도 합니다(정지 경고 메일은 계속 확인).
 
 ```bash
 sudo deploy/backup.sh --env-file /etc/knowgate/admin.env    # 수동 1회 실행으로 확인
@@ -348,30 +348,43 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
   ```
 - 실패 알림: 위 cron 예시는 출력을 로그 파일로 보내므로 cron 메일은 가지 않고, 실패(0이 아닌 종료코드)는 로그의 `ERROR` 줄로만 남습니다. 알림이 필요하면 cron 줄 끝에 `|| logger -t knowgate-backup -p user.err "backup failed"`를 붙여 시스템 로그(journal)에서 감시하거나, 쓰고 있는 모니터링·헬스체크 서비스에 성공 신호를 보내게 합니다. 수동 확인은 `sudo find /var/backups/knowgate -name 'knowgate-*.dump' -mtime -1`(최근 하루 안의 파일이 있어야 함)과 `sudo grep ERROR /var/log/knowgate-backup.log`로 합니다.
 
-**복원 리허설(최소 1회)** — 스키마는 마이그레이션으로 만들고 데이터만 복원합니다. 외래 키 때문에 `documents`를 먼저 넣습니다. 복원 대상은 새 Supabase 프로젝트나 임시 DB의 관리자 URL을 `/etc/knowgate/restore.env`(`KNOWGATE_ADMIN_DATABASE_URL=...`)에 따로 적어 씁니다. **운영 DB를 대상으로 하지 않습니다.** 스크립트는 확인 질문 없이 바로 실행하므로, 먼저 읽기 전용 조회로 대상이 맞는지 확인합니다(각 스크립트가 처음에 출력하는 `대상: host=... db=...`도 함께 확인). `--env-file` 값이 셸의 환경변수보다 우선하므로 셸에 운영 URL이 export되어 있어도 restore.env의 대상으로 접속합니다.
+**복원 점검(최소 1회, 그 뒤 정기적으로)** — `deploy/restore-check.sh`가 백업을 일회용 PostgreSQL 컨테이너에 통째로 복원하고, `.counts` 파일과 표별 행 수를 비교하고, 앱 계정으로 표를 읽어 본 뒤 컨테이너를 지웁니다. 운영 DB에는 접속하지 않으며, DB 주소를 인자나 환경변수로 주면 멈춥니다.
 
-백업 파일·디렉터리와 `/etc/knowgate`는 root 전용 권한이라 `<"$DUMP"` 리디렉션도 root가 해야 하므로, 아래 명령은 root 셸(`sudo -i`)에서 실행합니다.
+```bash
+sudo deploy/restore-check.sh                                                  # 가장 최근 백업
+sudo deploy/restore-check.sh /var/backups/knowgate/knowgate-<UTC시각>.dump     # 특정 백업
+sudo deploy/restore-check.sh --hold                                           # 확인 뒤 DB를 잠시 열어 둔다
+```
+
+- 하나라도 어긋나면 0이 아닌 값으로 끝나고 다른 표를 출력합니다. 백업하는 동안 표를 비우거나 구조를 바꿨다면 백업이 온전해도 다르다고 나올 수 있으니 다음 백업으로 다시 확인합니다. 걸린 시간도 출력하므로 적어 두면 실제 복구에 걸릴 시간을 가늠할 수 있습니다.
+- 백업은 마이그레이션이 도는 시간을 피해 실행합니다. 표를 다시 쓰는 변경이 끝나기 전에 백업을 시작하면 `pg_dump`의 특성 때문에 그 표가 백업과 행 수 양쪽에서 비어 보일 수 있고, 이때는 점검도 통과합니다.
+- 행 수가 맞아도 서비스가 뜬다는 뜻은 아닙니다. 첫 점검 때는 `--hold`로 실행하고, 출력된 `KNOWGATE_DATABASE_URL`로 KnowGate를 띄워 검색을 한 번 해 봅니다. Enter를 누르면 DB를 지웁니다.
+- `.counts`가 없는 백업(이 기능 이전의 백업, 다른 스크립트로 만든 백업)은 `--without-counts`로 복원만 확인합니다. 이때는 백업에서 표나 행이 빠졌어도 알 수 없습니다. 다른 스크립트로 백업한다면 `pg_dump`와 같은 스냅샷에서 `deploy/lib/table-counts.sql`을 실행한 결과를 같은 이름의 `.counts`로 저장합니다.
+- 복원본에는 원래 자료가 그대로 들어 있습니다. `kill -9`나 서버 재시작으로 스크립트가 정리하지 못했다면 `docker ps -a --filter name=knowgate-restore-check`로 찾아 `docker rm -f -v <이름>`으로 지웁니다.
+- 백업한 서버와 같은 메이저 버전의 `pgvector/pgvector:pg<N>` 이미지를 씁니다. 다른 이미지는 `KNOWGATE_RESTORE_IMAGE`로 지정합니다.
+
+**실제 복구** — 운영 DB를 잃었을 때 새로 만든 빈 DB에 전체를 되살리는 절차입니다. 새 DB의 관리자 URL을 `/etc/knowgate/restore.env`(`KNOWGATE_ADMIN_DATABASE_URL=...`)에 따로 적습니다. 스크립트는 확인 질문 없이 바로 실행하므로 첫 명령의 출력으로 대상이 새 DB인지 확인합니다. `--env-file` 값이 셸의 환경변수보다 우선합니다. 백업과 `/etc/knowgate`는 root 전용 권한이라 root 셸에서 실행합니다.
 
 ```bash
 sudo -i
 cd /opt/knowgate
 DUMP=/var/backups/knowgate/knowgate-<UTC시각>.dump
 RESTORE_DB=<restore.env-URL의-DB이름>   # URL 끝의 /<DB이름>. Supabase는 보통 postgres
-deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c "select current_database(), version()"   # 대상 확인(운영이 아니어야 함)
-# 스키마만 만든다. 리허설에는 앱 비밀번호가 필요 없으므로 --skip-app-password(대상을 잘못 골라도 앱 비밀번호가 바뀌지 않음)
-deploy/apply-migrations.sh --env-file /etc/knowgate/restore.env --skip-app-password
-deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" -t documents <"$DUMP"
-deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore --data-only --no-owner --exit-on-error -d "$RESTORE_DB" \
-  -t document_chunks -t query_traces -t eval_runs -t auth_api_tokens -t user_tags <"$DUMP"
-deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c \
-  "select (select count(*) from documents) docs, (select count(*) from document_chunks) chunks"
+deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -c "select current_database(), version()" -c '\dt public.*'   # 새 DB이고 표가 없어야 함
+# 백업에 들어 있지 않은 확장 기능과 앱 롤을 먼저 만든다
+deploy/pg-client.sh --env-file /etc/knowgate/restore.env psql -v ON_ERROR_STOP=1 \
+  -c "CREATE EXTENSION IF NOT EXISTS vector" -c "CREATE EXTENSION IF NOT EXISTS pgcrypto" -c "CREATE EXTENSION IF NOT EXISTS pg_trgm" \
+  -c "CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+# 표, 자료, 색인, RLS 정책을 모두 복원한다. -n public은 이미 있는 public 스키마를 다시 만들지 않게 한다
+deploy/pg-client.sh --env-file /etc/knowgate/restore.env pg_restore -n public --no-owner --no-privileges --exit-on-error -d "$RESTORE_DB" <"$DUMP"
+# 앱 롤의 권한과 비밀번호를 설정한다. 이 단계 전에는 앱 계정이 표를 읽지 못한다
+deploy/apply-migrations.sh --env-file /etc/knowgate/restore.env
 exit
 ```
 
-- 발급 토큰(`auth_api_tokens`)도 복원하므로 팀원은 다시 로그인하지 않아도 됩니다. 로그인 코드(`auth_login_codes`)와 횟수 제한 기록(`auth_rate_events`)은 잠깐 쓰는 값이라 복원하지 않습니다. 복원한 DB에 붙는 서버의 pepper(`KNOWGATE_AUTH_PEPPER`)가 원래 서버와 같아야 토큰이 유효합니다.
+- 확장 기능은 원래 DB와 같은 스키마에 있어야 합니다. 백업이 `extensions.vector`를 가리키면(`pg-client.sh … pg_restore --schema-only -f - <"$DUMP" | grep -m1 'extensions\.'`) `CREATE EXTENSION … SCHEMA extensions`로 만듭니다.
+- 발급 토큰(`auth_api_tokens`)도 복원되므로 팀원은 다시 로그인하지 않아도 됩니다. 새 서버의 pepper(`KNOWGATE_AUTH_PEPPER`)가 원래 서버와 같아야 토큰이 유효합니다.
 - `pg-client.sh`로 `pg_restore`를 DB에 복원할 때는 `-d <DB이름>`을 반드시 주어야 하고, 그 값이 `--env-file` URL의 DB 이름과 다르면 접속하기 전에 거부합니다. `-d`를 빠뜨린 명령이 URL의 DB를 바로 바꾸거나, URL과 다른 DB(예: 옛 문서의 `-d postgres`)에 복원하는 실수를 막기 위해서입니다. 내용만 보려면 `-l`(목차)이나 `-f -`(SQL 출력)를 씁니다.
-- 실제 복구로 복원한 DB를 운영에 쓸 때는 `--skip-app-password` 없이 `apply-migrations.sh`를 다시 실행해 앱 비밀번호를 설정합니다.
-
 - `pg-client.sh`는 `pg_dump`·`pg_restore` 이미지를 접속 대상 서버의 메이저 버전(`postgres:<N>-alpine`)으로 고릅니다. 새 버전 `pg_restore`는 옛 서버에 없는 설정(예: 17의 `transaction_timeout`)을 보내 `--exit-on-error`에서 바로 실패하기 때문입니다.
 - 백업한 서버보다 낮은 메이저 버전의 DB에는 복원하지 않습니다(옛 `pg_restore`가 새 아카이브 형식을 읽지 못할 수 있음). 복원 대상은 운영과 같은 메이저 버전으로 만듭니다.
 
