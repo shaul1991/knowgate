@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,10 @@ _USER_AGENT = "bw-broker/1.0"
 
 class RelayError(RuntimeError):
     """Raised when the Approval Relay is unreachable, misconfigured, or rejects a request."""
+
+    def __init__(self, message: str, *, http_status: int | None = None) -> None:
+        super().__init__(message)
+        self.http_status = http_status
 
 
 def resolve_relay_token(token_file: str = "") -> str:
@@ -93,7 +98,9 @@ class ApprovalRelayClient:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:
-            raise RelayError(f"Approval Relay HTTP {exc.code} on {method} {path}") from None
+            raise RelayError(
+                f"Approval Relay HTTP {exc.code} on {method} {path}", http_status=exc.code
+            ) from None
         except urllib.error.URLError as exc:
             raise RelayError(f"Approval Relay unreachable: {exc.reason}") from None
         except (TimeoutError, OSError, json.JSONDecodeError) as exc:
@@ -156,6 +163,19 @@ class ApprovalRelayClient:
                 return resp
             if time.monotonic() >= deadline:
                 return {**last_payload, "status": "expired", "approved": False}
+
+    def fetch_approval(self, approval_id: str) -> dict[str, Any] | None:
+        """Return the relay's current record of an approval, or None if it has no such record."""
+        try:
+            canonical_id = str(uuid.UUID(approval_id))
+        except ValueError:
+            return None
+        try:
+            return self._request_json("GET", f"/approvals/{canonical_id}/wait?timeout=1")
+        except RelayError as exc:
+            if exc.http_status == 404:
+                return None
+            raise
 
     def send_notice(
         self,

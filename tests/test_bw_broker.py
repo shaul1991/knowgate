@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -88,13 +89,22 @@ class FakeRelay:
         grant_minutes: int = 10,
         raise_on_create: Exception | None = None,
         raise_on_notice: Exception | None = None,
+        raise_on_fetch: Exception | None = None,
         notifications: list[dict[str, Any]] | None = None,
+        notice_response: dict[str, Any] | None = None,
         events: list[str] | None = None,
     ) -> None:
         self.decision_status = decision_status
         self.grant_minutes = grant_minutes
         self.raise_on_create = raise_on_create
         self.raise_on_notice = raise_on_notice
+        self.raise_on_fetch = raise_on_fetch
+        self.notice_response = (
+            notice_response
+            if notice_response is not None
+            else {"notifications": [{"channel": "resend_email", "sent": True}]}
+        )
+        self.records: dict[str, dict[str, Any]] = {}
         self.notifications = notifications
         self.events = events if events is not None else []
         self.created: list[dict[str, Any]] = []
@@ -118,19 +128,28 @@ class FakeRelay:
             if self.decision_status == "approved_10m"
             else None
         )
-        return {
+        request = self.created[int(approval_id.removeprefix("apr-")) - 1]
+        self.records[approval_id] = {
+            **request,
             "id": approval_id,
             "status": self.decision_status,
             "approved": self.decision_status in ("approved_once", "approved_10m"),
             "grant_expires_at": grant_exp,
         }
+        return self.records[approval_id]
+
+    def fetch_approval(self, approval_id: str) -> dict[str, Any] | None:
+        self.events.append(f"fetch:{approval_id}")
+        if self.raise_on_fetch is not None:
+            raise self.raise_on_fetch
+        return self.records.get(approval_id)
 
     def send_notice(self, **kwargs: Any) -> dict[str, Any]:
         self.events.append(f"notice:{kwargs.get('mode')}")
         if self.raise_on_notice is not None:
             raise self.raise_on_notice
         self.notices.append(kwargs)
-        return {"id": f"notice-{len(self.notices)}", "status": "auto_notified"}
+        return {"id": f"notice-{len(self.notices)}", "status": "auto_notified", **self.notice_response}
 
 
 def _write_0600(path: Path, text: str) -> Path:
@@ -416,7 +435,7 @@ def test_exec_fetches_totp_after_approval_and_auto_notice_runs_before_exec(tmp_p
     marker = tmp_path / "ran.txt"
     policy_auto = BrokerPolicy(
         relay_url="https://knowgate.example.com",
-        default_policy="auto",
+        items={"github-bot": ItemRule(policy="auto")},
         allowed_collection_ids=("col-allowed",),
     )
     relay_down = FakeRelay(raise_on_notice=RelayError("Approval Relay unreachable"))
@@ -612,7 +631,7 @@ def test_exec_blind_fill_scrubs_stdout_stderr_and_strips_broker_env(
     assert "[REDACTED]" in err
     assert len(relay.created) == 1
 
-    # Second call within 10m uses cached approval without calling relay again
+    # Second call within 10m uses cached approval without requesting a new one
     rc2, _, _ = run_exec_with_credentials(
         policy=policy,
         cache=cache,
@@ -627,7 +646,7 @@ def test_exec_blind_fill_scrubs_stdout_stderr_and_strips_broker_env(
     assert len(relay.created) == 1  # Cache hit!
 
 
-def test_exec_auto_policy_sends_post_use_notice(tmp_path: Path) -> None:
+def test_exec_auto_policy_sends_notice(tmp_path: Path) -> None:
     policy = BrokerPolicy(
         relay_url="https://knowgate.example.com",
         default_policy="ask",
@@ -1119,3 +1138,280 @@ def test_keychain_session_injected_only_into_bw_and_never_exec_or_ego_browser(
     assert "BW_SESSION" not in ego_seen_env
     assert "BW_SESSION" not in os.environ
     assert all(s == kc_secret for s in bw_seen_sessions)
+
+
+_GRANT_POLICY = BrokerPolicy(
+    requester="agent",
+    allowed_collection_ids=("col-allowed",),
+    items={"github-bot": ItemRule(policy="ask", allowed_domains=("github.com",))},
+)
+
+
+def _use_credential(mode: str, **kwargs: Any) -> None:
+    """Run either entry point with a harmless child process."""
+    if mode == "cli":
+        run_exec_with_credentials(
+            item_name="github-bot",
+            target="github.com",
+            command=[sys.executable, "-c", "pass"],
+            env_pass="P",
+            **kwargs,
+        )
+        return
+    fill_browser_with_credentials(
+        item_name="github-bot",
+        domain="github.com",
+        ego_bin="/usr/local/bin/ego-browser",
+        runner=lambda args, **kw: subprocess.CompletedProcess(args, 0, stdout="", stderr=""),
+        **kwargs,
+    )
+
+
+def _cached_grant(tmp_path: Path, mode: str) -> tuple[ApprovalPermissionCache, dict[str, Any]]:
+    """Cache a grant locally and return the relay record that would confirm it."""
+    cache = ApprovalPermissionCache(tmp_path / "cache.json")
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=9)
+    cache.record_grant(
+        approval_id="apr-cached",
+        mode=mode,
+        item_name="github-bot",
+        target="github.com",
+        expires_at=expires_at,
+    )
+    return cache, {
+        "id": "apr-cached",
+        "status": "approved_10m",
+        "item_name": "github-bot",
+        "requester": "agent",
+        "target": "github.com",
+        "mode": mode,
+        "grant_expires_at": expires_at.isoformat(),
+    }
+
+
+@pytest.mark.parametrize("mode", ["cli", "browser"])
+def test_cached_grant_confirmed_by_relay_is_reused(tmp_path: Path, mode: str) -> None:
+    cache, record = _cached_grant(tmp_path, mode)
+    relay = FakeRelay()
+    relay.records["apr-cached"] = record
+    vault = FakeVault({"github-bot": _sample_item()})
+    vault.events = relay.events
+    _use_credential(mode, policy=_GRANT_POLICY, cache=cache, relay=relay, vault=vault)
+    assert relay.events == ["meta:github-bot", "fetch:apr-cached", "get:github-bot:totp=False"]
+
+
+@pytest.mark.parametrize("mode", ["cli", "browser"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        {"id": "apr-other"},
+        {"status": "approved_once"},
+        {"status": "denied"},
+        {"status": "pending"},
+        {"item_name": "other-bot"},
+        {"requester": "other-agent"},
+        {"target": "other.example.com"},
+        {"mode": "other"},
+        {"grant_expires_at": None},
+        {"grant_expires_at": "2020-01-01T00:00:00+00:00"},
+    ],
+)
+def test_cached_grant_not_confirmed_by_relay_needs_new_approval(
+    tmp_path: Path, mode: str, change: dict[str, Any] | None
+) -> None:
+    cache, record = _cached_grant(tmp_path, mode)
+    relay = FakeRelay(decision_status="denied")
+    if change is not None:
+        relay.records["apr-cached"] = {**record, **change}
+    vault = FakeVault({"github-bot": _sample_item()})
+    vault.events = relay.events
+    with pytest.raises(BrokerError, match="status=denied"):
+        _use_credential(mode, policy=_GRANT_POLICY, cache=cache, relay=relay, vault=vault)
+    assert relay.events == ["meta:github-bot", "fetch:apr-cached", f"create:{mode}", "wait:apr-1"]
+
+
+def test_cached_grant_stops_when_relay_cannot_be_asked(tmp_path: Path) -> None:
+    cache, _ = _cached_grant(tmp_path, "cli")
+    relay = FakeRelay(raise_on_fetch=RelayError("Approval Relay unreachable"))
+    vault = FakeVault({"github-bot": _sample_item()})
+    with pytest.raises(RelayError, match="unreachable"):
+        _use_credential("cli", policy=_GRANT_POLICY, cache=cache, relay=relay, vault=vault)
+    assert vault.events == ["meta:github-bot"]
+
+
+@pytest.mark.parametrize("mode", ["cli", "browser"])
+@pytest.mark.parametrize(
+    ("response", "runs"),
+    [
+        ({"notifications": [{"channel": "a", "sent": False}, {"channel": "b", "sent": False}]}, False),
+        ({"notifications": []}, False),
+        ({}, False),
+        ({"notifications": [{"channel": "a", "sent": "true"}]}, False),
+        ({"notifications": [{"channel": "a", "sent": False}, {"channel": "b", "sent": True}]}, True),
+    ],
+)
+def test_auto_use_needs_one_accepted_notice(
+    tmp_path: Path, mode: str, response: dict[str, Any], runs: bool
+) -> None:
+    policy = BrokerPolicy(items={"github-bot": ItemRule(policy="auto")})
+    relay = FakeRelay(notice_response=response)
+    vault = FakeVault({"github-bot": _sample_item()})
+    use = {
+        "policy": policy,
+        "cache": ApprovalPermissionCache(tmp_path / "cache.json"),
+        "relay": relay,
+        "vault": vault,
+    }
+    if runs:
+        _use_credential(mode, **use)
+        assert vault.events == ["meta:github-bot", "get:github-bot:totp=False"]
+        return
+    with pytest.raises(BrokerError, match="Automatic use stopped"):
+        _use_credential(mode, **use)
+    assert vault.events == ["meta:github-bot"]
+
+
+@pytest.mark.parametrize("item_policy", ["auto", "ask"])
+@pytest.mark.parametrize(
+    ("uris", "blocked"),
+    [
+        (("https://prod.example.com/login",), True),
+        (("https://ok.example.org", "PROD.example.com:8443"), True),
+        (("https://db.internal.example.com",), True),
+        (("http://[broken",), True),
+        (("^https://.*$",), True),
+        ((r".*\.example\.com",), True),
+        ((r"https://[a-z]+\.internal\.example\.com",), True),
+        ((r"[a-z]+\.internal\.example\.com",), True),
+        ((r"https://prod[0-9]\.example\.com",), True),
+        (("https:/prod.example.com",), True),
+        (("https:\\\\prod.example.com",), True),
+        (("https://ok.example.org, https://prod.example.com",), True),
+        ((r"https://apis?\.example\.com",), True),
+        (("https://ok.example.org/.*|https://prod.example.com/.*",), True),
+        (("https://ok.example.org/, https://prod.example.com/",), True),
+        (("https://ok.example.org/,https://prod.example.com/",), True),
+        (("https://user@prod.example.com./?a=1",), True),
+        (("https://[::1]:80/", "https://ok.example.org/?a[]=1", "localhost:3000", "androidapp://org.example"), False),
+        (("https://ok.example.org",), False),
+        ((), False),
+    ],
+)
+def test_exec_applies_denied_domains_to_registered_addresses(
+    tmp_path: Path, item_policy: Any, uris: tuple[str, ...], blocked: bool
+) -> None:
+    relay = FakeRelay()
+    vault = FakeVault({"github-bot": _sample_item(uris=uris)})
+    use = {
+        "policy": BrokerPolicy(
+            items={"github-bot": ItemRule(policy=item_policy)},
+            domains={"prod.example.com": "deny", "*.internal.example.com": "deny"},
+        ),
+        "cache": ApprovalPermissionCache(tmp_path / "cache.json"),
+        "relay": relay,
+        "vault": vault,
+    }
+    if not blocked:
+        _use_credential("cli", **use)
+        assert vault.events[-1] == "get:github-bot:totp=False"
+        return
+    with pytest.raises(BrokerError, match="registered address"):
+        _use_credential("cli", **use)
+    assert vault.events == ["meta:github-bot"]
+    assert relay.events == []
+
+
+def test_exec_ignores_ask_domains_and_unreadable_addresses_without_deny_rules(tmp_path: Path) -> None:
+    vault = FakeVault({"github-bot": _sample_item(uris=("https://prod.example.com", "^https://.*$"))})
+    _use_credential(
+        "cli",
+        policy=BrokerPolicy(
+            items={"github-bot": ItemRule(policy="auto")}, domains={"prod.example.com": "ask"}
+        ),
+        cache=ApprovalPermissionCache(tmp_path / "cache.json"),
+        relay=FakeRelay(),
+        vault=vault,
+    )
+    assert vault.events[-1] == "get:github-bot:totp=False"
+
+
+def test_exec_stops_on_vault_uri_marked_as_regular_expression(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("BW_SESSION", "env-test-session")
+    match: int | None = 4
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if cmd[0] != "/usr/local/bin/bw":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[1] == "status":
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"unlocked"}', stderr="")
+        uris = [{"uri": "https://ok.example.org", "match": match}]
+        item = {"id": "1", "name": "github-bot", "login": {"username": "u", "password": "p", "uris": uris}}
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps([item]), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    relay = FakeRelay()
+
+    def use() -> None:
+        _use_credential(
+            "cli",
+            policy=BrokerPolicy(
+                items={"github-bot": ItemRule(policy="auto")}, domains={"prod.example.com": "deny"}
+            ),
+            cache=ApprovalPermissionCache(tmp_path / "cache.json"),
+            relay=relay,
+            vault=BitwardenVault(bw_bin="/usr/local/bin/bw"),
+        )
+
+    with pytest.raises(BrokerError, match="regular expression"):
+        use()
+    assert relay.events == []
+    for match in (None, 0, 1, 3):
+        use()
+
+
+def test_exec_checks_denied_domains_again_after_approval(tmp_path: Path) -> None:
+    items = {"github-bot": _sample_item(uris=())}
+
+    class EditedDuringApproval(FakeRelay):
+        def wait_for_approval(self, approval_id: str, *, total_timeout_seconds: int = 120) -> dict[str, Any]:
+            items["github-bot"] = _sample_item(uris=("https://prod.example.com",))
+            return super().wait_for_approval(approval_id, total_timeout_seconds=total_timeout_seconds)
+
+    marker = tmp_path / "ran.txt"
+    with pytest.raises(BrokerError, match="registered address"):
+        run_exec_with_credentials(
+            policy=BrokerPolicy(domains={"prod.example.com": "deny"}),
+            cache=ApprovalPermissionCache(tmp_path / "cache.json"),
+            relay=EditedDuringApproval(),  # type: ignore[arg-type]
+            vault=FakeVault(items),  # type: ignore[arg-type]
+            item_name="github-bot",
+            target="t",
+            command=[sys.executable, "-c", f"open({str(marker)!r}, 'w')"],
+        )
+    assert not marker.exists()
+
+
+def test_fetch_approval_treats_only_http_404_as_no_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    status = 404
+
+    def fake_urlopen(req: urllib.request.Request, timeout: float | None = None) -> Any:
+        raise urllib.error.HTTPError(req.full_url, status, "", {}, None)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    client = ApprovalRelayClient(base_url="https://knowgate.example.com", bearer_token="test-token")
+    approval_id = "550e8400-e29b-41d4-a716-446655440000"
+    assert client.fetch_approval(approval_id) is None
+    for status in (401, 403, 500):
+        with pytest.raises(RelayError, match=str(status)):
+            client.fetch_approval(approval_id)
+
+
+def test_default_policy_auto_is_rejected(tmp_path: Path) -> None:
+    path = _write_0600(tmp_path / "policy.yaml", "default_policy: auto\n")
+    with pytest.raises(PolicyError, match="must be ask or deny"):
+        load_policy(path)
+    _write_0600(path, 'default_policy: ask\nitems:\n  "a": auto\n  "b": {}\n')
+    policy = load_policy(path)
+    assert [policy.evaluate(item_name=n) for n in ("a", "b", "unlisted")] == ["auto", "ask", "ask"]
