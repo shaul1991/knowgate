@@ -112,7 +112,8 @@ def push_texts(remote, updates):
         while (kind := git("cat-file", "-t", target).strip()) == b"tag":
             lines = git("cat-file", "tag", target).decode(errors="replace").splitlines()
             for number, line in enumerate(lines, 1):
-                if not line.startswith("tagger "):
+                # Only the header line 4 names the tagger; the message may start a line the same way.
+                if number != 4 or not line.startswith("tagger "):
                     yield f"tag object line {number}", line
             target = lines[0].split()[1]
         if kind != b"commit":

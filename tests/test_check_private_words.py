@@ -95,7 +95,7 @@ def test_message_file_name_binary_and_decomposed_hangul_stop(git, name, content,
 
 def test_branch_and_tag_names_and_tag_message_stop(git):
     assert_stopped(git("push", "origin", "main:refs/heads/가짜회사", ok=False))
-    git("tag", "-a", "v1", "-m", WORD)
+    git("tag", "-a", "v1", "-m", f"subject\n\ntagger {WORD}")
     assert_stopped(git("push", "origin", "v1", ok=False))
 
 
