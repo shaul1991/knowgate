@@ -26,6 +26,7 @@ from knowgate.domain.models import KnowledgeTier
 from knowgate.services.folder_sync import FolderSyncReport, restore_archived_folder, sync_markdown_folder
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import PersonalMemoryWriter, build_github_sink
 from knowgate.user_tags import normalize_tag, normalize_tags
 
 if TYPE_CHECKING:
@@ -264,6 +265,20 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_rchk.add_argument("rule_key", help="확인할 운영 규칙 키 (예: sync-5min-change-detect, ops-archive-purge)")
     p_rchk.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
     p_rchk.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    p_mpub = sub.add_parser(
+        "memory-publish",
+        help="save_memory가 GitHub 커밋을 미룬 글 조회 (기본: 미리 보기, --apply로 커밋)",
+    )
+    p_mpub.add_argument(
+        "--id",
+        type=_uuid_arg,
+        action="append",
+        dest="document_ids",
+        help="이 문서만 처리하고 본문도 출력 (반복 가능). 분류기 판정을 받지 못한 글은 읽어 본 뒤 --id로 지정해야 커밋한다",
+    )
+    p_mpub.add_argument("--apply", action="store_true", help="GitHub에 실제로 커밋")
+    p_mpub.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_tokens = sub.add_parser(
         "tokens",
@@ -570,6 +585,40 @@ class _CliError(RuntimeError):
     """사용자에게 한 줄로 알리고 종료 코드 2로 끝낼 오류."""
 
 
+_PUBLISH_LABELS = {
+    "ready": "올릴 수 있음",
+    "published": "올림",
+    "needs_review": "확인 필요(분류기 판정 없음, --id로 읽고 지정)",
+    "github_changed": "올리지 않음(GitHub 본문이 다름, save_memory로 다시 저장)",
+    "github_check_failed": "GitHub 조회 실패",
+    "github_write_failed": "GitHub 쓰기 실패",
+    "no_repository": "연결된 저장소 없음",
+}
+
+
+def _run_memory_publish(args: argparse.Namespace, cfg: Settings, knowledge_svc: KnowledgeService) -> int:
+    sink = build_github_sink(cfg)
+    if sink is None:
+        raise RuntimeError("KNOWGATE_MEMORY_GITHUB_TOKEN과 KNOWGATE_MEMORY_GITHUB_REPOS가 필요합니다.")
+    writer = PersonalMemoryWriter(knowledge_svc, allowed_workspaces=list(sink.workspace_repos), sink=sink)
+    ids = set(args.document_ids) if args.document_ids else None
+    results = writer.publish_deferred(cfg.knowgate_default_tenant, document_ids=ids, apply=args.apply)
+    missing = sorted(str(i) for i in (ids or set()) if str(i) not in {r["document_id"] for r in results})
+    if args.as_json:
+        print(json.dumps({"applied": args.apply, "documents": results, "not_found": missing}, ensure_ascii=False, indent=2))
+    else:
+        print(f"[{'APPLY' if args.apply else 'DRY-RUN'}] GitHub 커밋을 미룬 글 {len(results)}건")
+        for r in results:
+            print(f"- {r['document_id']} {r['workspace_id']}/{r['source_filename']} | {r['title']} | {_PUBLISH_LABELS[r['result']]}")
+            if r["content"] is not None and not args.apply:
+                print(r["content"])
+        for i in missing:
+            print(f"- {i} 미룬 글이 아니거나 없음")
+    if missing or (args.apply and any(r["result"] not in ("published", "needs_review") for r in results)):
+        return 1
+    return 0
+
+
 def _build_auth_store(cfg: Settings, *, command: str = "tokens") -> PostgresAuthStore:
     """운영 CLI용 auth 저장소와 풀. 영속 저장이 필요한 명령이므로 memory 백엔드는 거부한다."""
     if str(cfg.knowgate_storage_backend).strip().lower() != "postgres":
@@ -831,6 +880,8 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
             return _run_rule_check(args, knowledge_svc)
         if args.command == "restore-archived":
             return _run_restore_archived(args, knowledge_svc)
+        if args.command == "memory-publish":
+            return _run_memory_publish(args, cfg, knowledge_svc)
         return 1
     except (RuntimeError, psycopg.Error) as exc:
         print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)

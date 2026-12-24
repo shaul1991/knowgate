@@ -301,7 +301,7 @@ class PostgresKnowledgeRepository:
         owner_id: str,
         source_filename: str,
         archive_previous: bool,
-        builder: Callable[[str | None, list[str]], tuple[DocumentRecord, list[ChunkRecord]]],
+        builder: Callable[[str | None, list[str], str | None], tuple[DocumentRecord, list[ChunkRecord]]],
     ) -> tuple[DocumentRecord, int, int]:
         """단일 연결·단일 트랜잭션 + pg_advisory_xact_lock으로 동시 append/upsert 유실을 원천 차단한다."""
         lock_key = f"mcp_memory:{tenant_id}:{workspace_id}:{owner_id}:{source_filename}"
@@ -311,7 +311,7 @@ class PostgresKnowledgeRepository:
                 cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
                 cur.execute(
                     """
-                    SELECT id, raw_content, tags
+                    SELECT id, raw_content, tags, latest_code_sha
                     FROM documents
                     WHERE tenant_id = %s
                       AND workspace_id = %s
@@ -328,7 +328,8 @@ class PostgresKnowledgeRepository:
                 prev_raw = str(prev_rows[0]["raw_content"]) if prev_rows and prev_rows[0].get("raw_content") else None
                 prev_tags = list(prev_rows[0].get("tags") or []) if prev_rows else []
 
-                new_doc, new_chunks = builder(prev_raw, prev_tags)
+                prev_sync = prev_rows[0]["latest_code_sha"] if prev_rows else None
+                new_doc, new_chunks = builder(prev_raw, prev_tags, prev_sync)
 
                 cur.execute(
                     """
