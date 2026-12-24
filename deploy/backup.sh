@@ -87,17 +87,25 @@ counts_tmp="$counts.partial"
 trap 'rm -f "$tmp" "$counts_tmp"' EXIT
 
 # 행 수를 센 트랜잭션의 스냅샷으로 pg_dump를 실행해, 그 사이 앱이 쓴 행 때문에 둘이 어긋나지 않게 한다.
+# 센 뒤에는 SAVEPOINT로 되돌려 표 잠금을 푼다. 잠금을 쥔 채 pg_dump를 기다리면, 그 사이 들어온 ALTER TABLE이
+# 이 세션을 기다리고 pg_dump는 ALTER TABLE을 기다려 셋 다 끝나지 않는다(교착 검사도 찾지 못한다).
 # 컨테이너의 표준출력은 "행 수 줄들, ---, 덤프" 순서다. \!는 실패를 알리지 않으므로 끝났다는 표시 파일로 확인한다.
 dump_script() {
     cat <<'SQL'
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT pg_export_snapshot() AS snapshot \gset
 \setenv KG_SNAPSHOT :snapshot
+DO $$ BEGIN
+    PERFORM set_config(name, '0', false) FROM pg_settings
+    WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout');
+END $$;
+SAVEPOINT counts;
 \o /tmp/kg-counts
 SQL
     cat "$KG_DEPLOY_DIR/lib/table-counts.sql"
     cat <<'SQL'
 \o
+ROLLBACK TO SAVEPOINT counts;
 \! cat /tmp/kg-counts && echo --- && pg_dump -Fc --schema=public --no-password --snapshot="$KG_SNAPSHOT" </dev/null && touch /tmp/kg-dumped
 SQL
 }

@@ -10,6 +10,7 @@ import secrets
 import signal
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg
@@ -65,6 +66,7 @@ CREATE SCHEMA extensions;
 CREATE EXTENSION vector SCHEMA extensions;
 CREATE ROLE anon NOLOGIN; CREATE ROLE authenticated NOLOGIN; CREATE ROLE service_role NOLOGIN BYPASSRLS;
 CREATE ROLE "odd-admin" NOLOGIN;
+CREATE ROLE policy_only NOLOGIN;
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 ALTER DEFAULT PRIVILEGES FOR ROLE "odd-admin" IN SCHEMA public GRANT ALL ON TABLES TO service_role;
 SET search_path = "$user", public, extensions;
@@ -137,6 +139,8 @@ def source(request, tmp_path_factory):
                 connection.execute(SUPABASE_LIKE)
             for path in sorted((ROOT / "db" / "migrations").glob("*.sql")):
                 connection.execute(path.read_text(encoding="utf-8"))
+            if request.param == "supabase_like":
+                connection.execute("CREATE POLICY extra ON public.documents FOR SELECT TO policy_only, anon USING (true)")
             connection.execute(FAKE_ROWS)
             connection.execute(f"ALTER ROLE knowgate_app PASSWORD '{password}'")
             source.tables = {row[0] for row in connection.execute(
@@ -241,3 +245,43 @@ def test_failed_dump_leaves_no_backup(source, tmp_path):
     })
     assert status != 0
     assert not list(tmp_path.iterdir())
+
+
+def test_schema_change_during_the_count_does_not_block_the_backup(source, tmp_path):
+    def waiting(connection, table):
+        for _ in range(300):
+            if connection.execute("SELECT 1 FROM pg_locks WHERE NOT granted AND relation = %s::regclass",
+                                  (table,)).fetchone():
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"nothing waits for {table}")
+
+    with psycopg.connect(source.url, autocommit=True) as watch, psycopg.connect(source.url) as last_table, \
+            psycopg.connect(source.url) as change:
+        change.execute("SET lock_timeout = 0")
+        change.commit()
+        # The count goes by name, so it already holds `documents` when it stops at the last table.
+        last_table.execute("LOCK TABLE weekly_reports IN ACCESS EXCLUSIVE MODE")
+        watch.execute("ALTER ROLE postgres SET lock_timeout = '1s'")
+        process = None
+        try:
+            process = start("backup.sh", KNOWGATE_BACKUP_DIR=str(tmp_path), **source.client_env)
+            waiting(watch, "weekly_reports")
+            with ThreadPoolExecutor(1) as pool:
+                altered = pool.submit(change.execute, "LOCK TABLE documents IN ACCESS EXCLUSIVE MODE")
+                try:
+                    waiting(watch, "documents")
+                    time.sleep(1.5)  # longer than the role's lock_timeout
+                    last_table.rollback()
+                    altered.result(timeout=20)
+                    change.rollback()
+                    output, _ = process.communicate("", timeout=60)
+                finally:
+                    watch.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                  "WHERE state = 'idle in transaction' AND pid <> pg_backend_pid()")
+        finally:
+            watch.execute("ALTER ROLE postgres RESET lock_timeout")
+            if process and process.poll() is None:
+                process.kill()
+    assert process.returncode == 0, output
+    assert len(list(tmp_path.iterdir())) == 2

@@ -52,7 +52,7 @@ Prefer two releases: stop using the column first, drop it later. If a statement 
 ALTER TABLE documents DROP COLUMN old_name;
 ```
 
-The check reads statements without running them. It looks inside `DO` blocks but not function bodies, and does not judge changed policies, triggers or revoked privileges, or edits to existing files.
+The check reads statements without running them. It looks inside `DO` blocks, where it can miss SQL assembled from variables, but not inside function bodies. It does not judge changed policies, triggers, revoked privileges, the `CHECK` of a new column, or edits to existing files.
 
 ## Optional: Stop a Push That Contains Private Words
 

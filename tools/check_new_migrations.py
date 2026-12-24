@@ -14,8 +14,9 @@ A statement that really is needed passes with a reason in a comment right before
 It is still listed, and the owner has to confirm it before the merge.
 
 This reads statements, it does not run them. It looks inside DO blocks and the SQL text they
-execute, but not inside function bodies, and it does not judge changed policies, triggers,
-revoked privileges, or edits to files that already exist.
+execute as far as it can be read, but not inside function bodies. It does not judge changed
+policies, triggers, revoked privileges, the CHECK of a new column, or edits to files that
+already exist.
 
 Exit status: 0 nothing unexplained, 1 a risky statement was found, 2 the check could not run.
 """
@@ -43,6 +44,8 @@ ANYWHERE = [(re.compile(pattern, re.I), reason) for pattern, reason in (
     (r"\bDROP (?:(?:MATERIALIZED )?VIEW|SCHEMA|TYPE|DOMAIN|SEQUENCE|FUNCTION|PROCEDURE|ROUTINE|AGGREGATE"
      r"|EXTENSION|OWNED|ROLE|USER)\b", "drops an object the previous version may use"),
     (r"\bDROP INDEX\b", "drops an index that ON CONFLICT may need"),
+    (r"\bALTER DOMAIN [\w.%]+ (?:ADD|SET NOT NULL)\b", "adds a constraint"),
+    (r"\bALTER TYPE [\w.%]+ (?:DROP|ALTER) ATTRIBUTE\b", "drops or changes an attribute of a type"),
     (r"\bTRUNCATE (?!ON\b|OR\b)\w|\bDELETE FROM\b", "deletes rows"),
     (r"\bALTER (?!TABLE\b|INDEX\b|POLICY\b|TRIGGER\b)(?:\w+ ){1,2}[\w.%]+[^;]*? (?:RENAME|SET SCHEMA)\b",
      "renames or moves an object"),
@@ -51,21 +54,34 @@ ACTIONS = [(re.compile(pattern, re.I), reason) for pattern, reason in (
     (r"DROP CONSTRAINT\b", "drops a constraint that ON CONFLICT may need"),
     (r"DROP\b", "drops a column"),
     (r"RENAME\b|SET SCHEMA\b", "renames or moves a table, column or constraint"),
-    (r"ALTER (?:COLUMN )?\w+ (?:SET DATA )?TYPE\b", "changes a column type"),
-    (r"ALTER (?:COLUMN )?\w+ SET NOT NULL\b", "makes a column required"),
-    (r"ALTER (?:COLUMN )?\w+ DROP (?:DEFAULT|IDENTITY|EXPRESSION)\b", "drops a column default"),
+    (r"ALTER (?:COLUMN )?[\w%]+ (?:SET DATA )?TYPE\b", "changes a column type"),
+    (r"ALTER (?:COLUMN )?[\w%]+ SET NOT NULL\b", "makes a column required"),
+    (r"ALTER (?:COLUMN )?[\w%]+ (?:SET|ADD) GENERATED ALWAYS\b", "rejects values the previous version may write"),
+    (r"ALTER (?:COLUMN )?[\w%]+ DROP (?:DEFAULT|IDENTITY|EXPRESSION)\b", "drops a column default"),
     (r"ADD (?:CONSTRAINT|CHECK|UNIQUE|PRIMARY KEY|FOREIGN KEY|EXCLUDE)\b", "adds a constraint"),
 )]
+ADD_COLUMN = re.compile(r"ADD (?:COLUMN )?(?:IF NOT EXISTS )?[\w%]+ (.*)", re.I)
+HAS_DEFAULT = re.compile(r"^(?:small|big)?serial\d?\b|(?<!SET )\bDEFAULT\b(?! NULL\b)|\bGENERATED\b", re.I)
+ROW_SECURITY = re.compile(r"(?:ENABLE|FORCE) ROW LEVEL SECURITY\b", re.I)
 
 
 class CannotCheck(Exception):
     pass
 
 
+def plain(text):
+    """Put a statement on one line and reduce the ways to write the same name or value to one."""
+    text = re.sub(r"%\d+\$", "%", text)
+    # 'ALTER TABLE ' || quote_ident(name) || ' DROP ...': a call becomes an unknown name
+    text = re.sub(r"\|\|\s*\w+\s*\([^()]*\)", " %I ", text).replace("||", " ")
+    text = re.sub(r"\s*\.\s*", ".", " ".join(text.split()))
+    return re.sub(r"\bDEFAULT ?\( ?NULL ?\)", "DEFAULT NULL", text, flags=re.I)
+
+
 def split(sql, first_line=1, inside_do=False):
     """Yield (line, text, comments, DO body or None) for each statement, on one line of plain words."""
     text, comments, body, start = [], [], None, None
-    position = 0
+    position, ended_on = 0, None
     while position < len(sql):
         char, line = sql[position], first_line + sql.count("\n", 0, position)
         begins_word = position == 0 or not re.match(r"[\w$]", sql[position - 1])
@@ -73,7 +89,8 @@ def split(sql, first_line=1, inside_do=False):
         if sql.startswith("--", position):
             end = sql.find("\n", position)
             end = len(sql) if end < 0 else end
-            comments.append(sql[position:end])
+            if start or line != ended_on:  # a comment behind a finished statement is not about the next one
+                comments.append(sql[position + 2:end])
             piece = " "
         elif sql.startswith("/*", position):
             depth, end = 1, position + 2
@@ -83,7 +100,8 @@ def split(sql, first_line=1, inside_do=False):
                     raise CannotCheck(f"line {line}: unclosed comment")
                 depth += 1 if mark.group() == "/*" else -1
                 end = mark.end()
-            comments.append(sql[position:end])
+            if start or line != ended_on:
+                comments.append(sql[position + 2:end - 2])
             piece = " "
         elif char == "$" and begins_word and (tag := DOLLAR.match(sql, position)):
             close = sql.find(tag.group(), tag.end())
@@ -100,6 +118,8 @@ def split(sql, first_line=1, inside_do=False):
             if not match:
                 raise CannotCheck(f"line {line}: unclosed string")
             end = match.end()
+            if not inside_do and re.fullmatch(r"\s*DO(?:\s+LANGUAGE\s+\w+)?\s*", "".join(text), re.I):
+                body = (match.group()[match.group().index("'") + 1:-1].replace("''", "'"), line)
             piece = " " + re.sub(r"^[eE]?'|'", " ", match.group()) + " " if inside_do else " STR "
         elif char == '"':
             match = IDENTIFIER.match(sql, position)
@@ -108,7 +128,8 @@ def split(sql, first_line=1, inside_do=False):
             end, piece = match.end(), re.sub(r"[^\w%]", "_", match.group(1))
         elif char == ";":
             if start:
-                yield start, " ".join("".join(text).split()), comments, body
+                yield start, plain("".join(text)), comments, body
+            ended_on = line
             text, comments, body, start = [], [], None, None
             position = end
             continue
@@ -117,7 +138,7 @@ def split(sql, first_line=1, inside_do=False):
         text.append(piece)
         position = end
     if start:
-        yield start, " ".join("".join(text).split()), comments, body
+        yield start, plain("".join(text)), comments, body
 
 
 def statements(sql):
@@ -134,7 +155,8 @@ def table_name(name):
 
 
 def created_tables(sql):
-    return {table_name(match.group(1)) for _, text, _ in statements(sql) for match in CREATE_TABLE.finditer(text)}
+    names = {table_name(match.group(1)) for _, text, _ in statements(sql) for match in CREATE_TABLE.finditer(text)}
+    return {name for name in names if "%" not in name}
 
 
 def actions(text):
@@ -158,9 +180,13 @@ def action_problem(action):
     for pattern, reason in ACTIONS:
         if pattern.match(action):
             return reason
-    if re.match(r"ADD\b", action, re.I) and re.search(r"\b(?:NOT NULL|PRIMARY KEY)\b", action, re.I):
-        if not re.search(r"(?<!SET )\bDEFAULT\b(?! NULL\b)|\bGENERATED\b|\b(?:small|big)?serial\b", action, re.I):
+    if match := ADD_COLUMN.match(action):
+        definition = match.group(1)
+        has_default = HAS_DEFAULT.search(definition)
+        if not has_default and re.search(r"\b(?:NOT NULL|PRIMARY KEY)\b", definition, re.I):
             return "adds a required column without a default"
+        if re.search(r"\bDEFAULT\b", definition, re.I) and re.search(r"\bUNIQUE\b", definition, re.I):
+            return "adds a unique column that gets the same default in every row"
     return None
 
 
@@ -177,6 +203,9 @@ def problems(text, new_tables):
     for match in ALTER_TABLE.finditer(text):
         if table_name(match.group(1)) not in new_tables:
             yield from filter(None, map(action_problem, actions(match.group(2))))
+            # A loop over new tables is the usual reason for a placeholder here.
+            if ROW_SECURITY.match(match.group(2)) and "%" not in match.group(1):
+                yield "hides rows from the previous version"
 
 
 def git(*args):

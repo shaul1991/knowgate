@@ -120,11 +120,12 @@ CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
 ALTER ROLE knowgate_app SET search_path = public, extensions;
 GRANT USAGE ON SCHEMA extensions TO knowgate_app;
 SQL
-# 권한도 백업 그대로 복원하도록, 권한 문장에 나오는 다른 롤(Supabase의 anon 등)을 로그인할 수 없게 만든다
+# 권한과 RLS 정책도 백업 그대로 복원하도록, 그 문장에 나오는 다른 롤(Supabase의 anon 등)을 로그인할 수 없게 만든다
 role_name='("[^"]+"|[^" ;]+)'
 {
     sed -nE "s/^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES) .* (TO|FROM) $role_name( WITH GRANT OPTION)?;\$/\\3/p" "$work/schema.sql"
     sed -nE "s/^ALTER DEFAULT PRIVILEGES FOR ROLE $role_name .*/\\1/p" "$work/schema.sql"
+    sed -nE 's/^CREATE POLICY .* TO ([^()]+) (USING|WITH CHECK) \(.*/\1/p' "$work/schema.sql" | sed 's/, */,/g' | tr ',' '\n'
     sed -nE "s/^SET SESSION AUTHORIZATION $role_name;\$/\\1/p" "$work/schema.sql"
 } | tr -d '"' | sort -u >"$work/roles"
 while IFS= read -r role; do
@@ -164,6 +165,8 @@ SQL
 total="$(wc -l <"$work/counts" | tr -d ' ')"
 if ((without_counts)); then summary="행 수 비교 안 함"; else summary="행 수 일치"; fi
 kg_log "확인 완료 (${SECONDS}초): 표 ${total}개, $summary, 앱 계정이 읽은 표 ${readable}개"
+unread="$(sed -n 's/|[0-9]*|f$//p' "$work/counts" | tr '\n' ' ')"
+[[ -z "$unread" ]] || kg_log "앱 계정에 읽기 권한이 없는 표: $unread"
 
 if ((hold)); then
     app_password="$(random_password)"
