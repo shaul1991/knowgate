@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 import httpx
 import pytest
@@ -22,7 +23,7 @@ from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.config import Settings
-from knowgate.domain.models import DocumentRecord, DocumentStatus, Principal
+from knowgate.domain.models import DocumentCreateRequest, DocumentRecord, DocumentStatus, KnowledgeTier, Principal
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.memory_writer import GitHubContentsMemorySink, PersonalMemoryWriter, SaveMemoryInput
@@ -38,6 +39,7 @@ class FakeGitHub:
         self.fail_reads = False
         self.fail_writes = False
         self.before_put: Callable[[], None] | None = None
+        self.after_get: Callable[[], None] | None = None
 
     @staticmethod
     def sha(text: str) -> str:
@@ -51,6 +53,9 @@ class FakeGitHub:
             if path not in self.files:
                 return httpx.Response(404)
             text = self.files[path]
+            if self.after_get is not None:
+                hook, self.after_get = self.after_get, None
+                hook()
             encoded = base64.encodebytes(text.encode()).decode()
             return httpx.Response(200, json={"sha": self.sha(text), "encoding": "base64", "content": encoded})
         if self.before_put is not None:
@@ -71,7 +76,7 @@ class FakeGitHub:
 class StubJev(JevSystemOneClient):
     def __init__(self) -> None:
         super().__init__(api_key="stub-key")
-        self.result = self.verdict("safe")
+        self.result: JevDecisionResult | None = self.verdict("safe")
 
     @staticmethod
     def verdict(sensitivity: str | None) -> JevDecisionResult:
@@ -84,6 +89,8 @@ class StubJev(JevSystemOneClient):
         return JevDecisionResult(ok=True, answers=answers)
 
     def decide(self, state: str, questions: dict[str, Any]) -> JevDecisionResult:
+        if self.result is None:
+            raise RuntimeError("classifier crashed")
         return self.result
 
 
@@ -244,7 +251,7 @@ def test_edit_during_an_outage_is_still_a_conflict(env: Env) -> None:
     env.github.fail_writes = False
     env.edit("첫 본문", "고친 본문")
     refused = env.save("셋째", mode="append")
-    assert refused["saved"] is False and "never reached GitHub" in refused["next_step"]
+    assert refused["saved"] is False and "missing on GitHub" in refused["next_step"]
     [listed] = env.writer.publish_deferred("personal", apply=True)
     assert listed["result"] == "github_changed" and len(env.github.commits) == 1
 
@@ -269,18 +276,53 @@ def test_overlapping_saves_keep_the_newest_version(env: Env) -> None:
 @pytest.mark.parametrize(
     ("result", "synced"),
     [
+        (None, False),
         (JevDecisionResult(ok=False, reason="invalid_response"), False),
         (StubJev.verdict(None), False),
         (JevDecisionResult(ok=False, reason="no_api_key"), True),
     ],
 )
 def test_commit_waits_only_when_a_configured_classifier_gave_no_verdict(
-    env: Env, result: JevDecisionResult, synced: bool
+    env: Env, result: JevDecisionResult | None, synced: bool
 ) -> None:
     env.jev.result = result
     saved = env.save("본문")
     assert saved["saved"] is True and saved["github_synced"] is synced
     assert len(env.github.commits) == int(synced)
+
+
+def test_save_that_finishes_after_the_first_check_is_not_a_conflict(env: Env) -> None:
+    env.save("첫 본문")
+    env.github.after_get = lambda: env.save("다른 저장", mode="append")
+    assert env.save("이 저장", mode="append")["github_synced"] is True
+    assert all(text in env.github.files[PATH] for text in ("첫 본문", "다른 저장", "이 저장"))
+
+
+def test_body_restored_by_folder_sync_counts_as_the_last_saved_version(env: Env) -> None:
+    env.github.files[PATH] = "---\ntitle: 노트\n---\n\n복구한 본문\n"
+    env.svc.ingest_document(
+        DocumentCreateRequest(
+            tenant_id="personal", workspace_id="main", title="노트", tier=KnowledgeTier.PERSONAL, owner_id=OWNER.user_id,
+            source_type="local_sync", source_filename=PATH, content="복구한 본문",
+        )
+    )
+    assert env.save("새 내용", mode="append")["github_synced"] is True
+    assert "복구한 본문" in env.github.files[PATH]
+
+
+def test_verifying_a_document_does_not_release_a_held_note(env: Env) -> None:
+    env.jev.result = None
+    held = env.save("판정 못 받은 내용")
+    env.svc.verify_document(UUID(held["document_id"]), "abc1234")
+    env.jev.result = StubJev.verdict("safe")
+    assert env.save("안전한 내용", mode="append")["github_deferred"]["reason"] == "classifier_failed"
+    assert env.github.commits == []
+
+
+def test_multiline_title_does_not_break_the_comparison(env: Env) -> None:
+    for text in ("첫 본문", "둘째 본문"):
+        params = SaveMemoryInput(title="a\n---\nb", content=text, workspace_id="main", memory_type="ssot", memory_key="note")
+        assert env.writer.save_memory(OWNER, params)["github_synced"] is True
 
 
 def test_cli_previews_by_default_and_commits_only_with_apply(

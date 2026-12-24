@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from knowgate.adapters.ai.jev_client import _contains_secret
 from knowgate.config import Settings
 from knowgate.domain.models import (
+    GITHUB_PENDING_PREFIX,
     ChunkRecord,
     DocumentCreateRequest,
     DocumentPatchRequest,
@@ -42,7 +43,6 @@ _MEMORY_TYPES = ("ssot", "event_log", "career_note", "research")
 
 # GitHub에 아직 올리지 못한 mcp_memory 문서는 latest_code_sha에 이 표시를 둔다(올리면 본문 해시로 돌아간다).
 # 형식: github-pending:<classifier|->:<GitHub에 남아 있을 수 있는 저장본의 본문 해시, 쉼표 구분>
-_PENDING_PREFIX = "github-pending:"
 
 
 @dataclass(frozen=True)
@@ -59,10 +59,9 @@ class GitHubFileChanged(RuntimeError):
 
 
 class _MemoryConflict(Exception):
-    def __init__(self, remote: RemoteMemoryFile, *, unpublished_previous: bool) -> None:
+    def __init__(self, remote: RemoteMemoryFile) -> None:
         super().__init__("GitHub body differs from the last saved version")
         self.remote = remote
-        self.unpublished_previous = unpublished_previous
 
 
 def _normalize_body(text: str) -> str:
@@ -79,13 +78,13 @@ def _remote_body(text: str) -> str:
 
 
 def _pending_marker(known: set[str], *, held_by_classifier: bool) -> str:
-    return f"{_PENDING_PREFIX}{'classifier' if held_by_classifier else '-'}:{','.join(sorted(known))}"
+    return f"{GITHUB_PENDING_PREFIX}{'classifier' if held_by_classifier else '-'}:{','.join(sorted(known))}"
 
 
 def _parse_pending(marker: str | None) -> tuple[bool, set[str]] | None:
-    if not marker or not marker.startswith(_PENDING_PREFIX):
+    if not marker or not marker.startswith(GITHUB_PENDING_PREFIX):
         return None
-    holder, _, hashes = marker[len(_PENDING_PREFIX):].partition(":")
+    holder, _, hashes = marker[len(GITHUB_PENDING_PREFIX):].partition(":")
     return holder == "classifier", {h for h in hashes.split(",") if h}
 
 
@@ -344,7 +343,7 @@ def _render_markdown(
     agent_line = f"\nsource_agent: {source_agent}" if source_agent else ""
     return (
         "---\n"
-        f'title: "{title.replace(chr(34), chr(39))}"\n'
+        f'title: "{" ".join(title.split()).replace(chr(34), chr(39))}"\n'
         f"workspace: {workspace_id}\n"
         f"type: {memory_type}\n"
         f"updated: {eff_date.isoformat()}\n"
@@ -354,10 +353,22 @@ def _render_markdown(
     )
 
 
-_DEFERRED_NEXT_STEP = (
+_RETRY_STEP = (
     "Saved in the database, but not committed to GitHub. Tell the owner: `knowgate memory-publish` lists deferred "
     "notes, and adding --apply commits them."
 )
+_DEFERRED_NEXT_STEPS = {
+    "github_check_failed": _RETRY_STEP,
+    "github_write_failed": _RETRY_STEP,
+    "classifier_failed": (
+        "Saved in the database, but not committed to GitHub because the classifier gave no verdict. Tell the owner: "
+        "`knowgate memory-publish --id <document_id>` prints the note, and adding --apply commits it after review."
+    ),
+    "github_changed": (
+        "Saved in the database, but the GitHub file changed during this save, so it was left as it is. If a newer save "
+        "changed it, nothing is needed. Otherwise the next save_memory for this note explains how to resolve it."
+    ),
+}
 
 
 class PersonalMemoryWriter:
@@ -568,7 +579,7 @@ class PersonalMemoryWriter:
                         logger.warning("GitHub re-check failed for %s", canonical)
                 if _differs(remote):
                     if not params.accept_github_sha or params.accept_github_sha.strip() != remote.sha:
-                        raise _MemoryConflict(remote, unpublished_previous=pending is not None)
+                        raise _MemoryConflict(remote)
                     accepted_body = _remote_body(remote.text)
                     known_hashes.add(_body_hash(accepted_body))
             if params.mode == "append" and accepted_body is None and pending is not None and pending[0]:
@@ -633,15 +644,13 @@ class PersonalMemoryWriter:
 
         def _conflict_response(conflict: _MemoryConflict) -> dict[str, Any]:
             next_step = (
-                "Nothing was saved. The file on GitHub was edited outside save_memory. Tell the owner and review the file "
+                "Nothing was saved. The file on GitHub differs from the last saved version: it was edited elsewhere, "
+                "or an earlier save never reached GitHub. Tell the owner and review the file "
                 "at github_url. Then call save_memory again with the same arguments plus retry_with: mode='append' keeps "
                 "the GitHub body and adds the new entry; mode='upsert' replaces it, so merge the edits to keep into "
-                "content first."
+                "content first. In both modes, also include anything still needed from the last saved version that is "
+                "missing on GitHub."
             )
-            if conflict.unpublished_previous:
-                next_step += (
-                    " The previous saved version never reached GitHub, so also include anything still needed from it."
-                )
             return {
                 "saved": False,
                 "conflict": "github_changed",
@@ -749,7 +758,7 @@ class PersonalMemoryWriter:
             "github_synced": github_url is not None,
             "github_url": github_url,
             "github_deferred": (
-                {"reason": deferred_reason, "next_step": _DEFERRED_NEXT_STEP} if deferred_reason is not None else None
+                {"reason": deferred_reason, "next_step": _DEFERRED_NEXT_STEPS[deferred_reason]} if deferred_reason is not None else None
             ),
             "classification": jev_cls.model_dump(mode="json") if jev_cls is not None else None,
         }

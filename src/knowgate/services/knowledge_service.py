@@ -3,6 +3,7 @@ from __future__ import annotations
 from uuid import UUID
 
 from knowgate.domain.models import (
+    GITHUB_PENDING_PREFIX,
     DocumentCreateRequest,
     DocumentPatchRequest,
     DocumentRecord,
@@ -101,6 +102,9 @@ class KnowledgeService:
         return updated
 
     def verify_document(self, doc_id: UUID, commit_sha: str | None = None) -> DocumentRecord | None:
+        doc = self.repo.get_document(doc_id)
+        if doc is not None and (doc.latest_code_sha or "").startswith(GITHUB_PENDING_PREFIX):
+            commit_sha = None  # GitHub 커밋을 미룬 표시를 덮어쓰지 않는다
         return self.repo.verify_document(doc_id, commit_sha=commit_sha)
 
     def purge_archived_documents(
