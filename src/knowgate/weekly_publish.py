@@ -78,7 +78,7 @@ def _send(cfg: Publisher, body: bytes) -> int:
         return response.status_code
 
 
-def main() -> int:
+def main(*, expected_source: str | None = None) -> int:
     args = sys.argv[1:]
     if args == ["--help"]:
         print(
@@ -87,6 +87,8 @@ def main() -> int:
         return 0
     try:
         cfg = _configuration()
+        if expected_source is not None and cfg.source != expected_source:
+            raise ValueError
     except (OSError, ValueError, KeyError, RuntimeError):
         print("발행 비활성 또는 보호 설정 오류", file=sys.stderr)
         return 2

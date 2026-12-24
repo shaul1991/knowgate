@@ -1,0 +1,11 @@
+FROM python:3.12-slim
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends sudo >/dev/null && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+RUN python -m venv /opt/knowgate && /opt/knowgate/bin/pip install --disable-pip-version-check --no-cache-dir -q .
+COPY deploy/weekly/ /fixture/
+RUN install -o root -g root -m 0755 /fixture/publish-weekly /opt/knowgate/bin/publish-weekly \
+ && install -o root -g root -m 0440 /fixture/knowgate-weekly.sudoers /etc/sudoers.d/knowgate-weekly \
+ && visudo -cf /etc/sudoers
+ENTRYPOINT ["python", "-IB", "/fixture/test_isolation.py"]

@@ -1,0 +1,5 @@
+# Install as /etc/sudoers.d/knowgate-weekly (root:root 0440) on the isolated Linux runner.
+# No arguments, no shell, no generic Python interpreter, no root target.
+Defaults!/opt/knowgate/bin/publish-weekly env_reset, !setenv, secure_path=/usr/bin:/bin
+kg-bot-personal ALL = (kg-publish-personal) NOPASSWD: NOSETENV: /opt/knowgate/bin/publish-weekly ""
+kg-bot-family   ALL = (kg-publish-family)   NOPASSWD: NOSETENV: /opt/knowgate/bin/publish-weekly ""

@@ -1,0 +1,31 @@
+#!/opt/knowgate/bin/python -I
+"""Fixed sudoers entry point. Only the target UID selects a writer."""
+
+import os
+import pwd
+import sys
+
+from knowgate.weekly_publish import main
+
+source = {
+    "kg-publish-personal": "personal",
+    "kg-publish-family": "family",
+    "kgpubpersonal": "personal",
+    "kgpubfamily": "family",
+}.get(pwd.getpwuid(os.getuid()).pw_name)
+if source is None or len(sys.argv) != 1:
+    sys.exit(2)
+
+line = sys.stdin.buffer.read(129)
+if (
+    len(line) > 128
+    or not line.endswith(b"\n")
+    or line.count(b"\n") != 1
+    or not line.isascii()
+):
+    sys.exit(2)
+values = line[:-1].decode("ascii").split(" ")
+if len(values) != (4 if source == "personal" else 2):
+    sys.exit(2)
+sys.argv[1:] = values
+sys.exit(main(expected_source=source))
