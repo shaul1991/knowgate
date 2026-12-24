@@ -125,7 +125,7 @@ role_name='("[^"]+"|[^" ;]+)'
 {
     sed -nE "s/^(GRANT|REVOKE|ALTER DEFAULT PRIVILEGES) .* (TO|FROM) $role_name( WITH GRANT OPTION)?;\$/\\3/p" "$work/schema.sql"
     sed -nE "s/^ALTER DEFAULT PRIVILEGES FOR ROLE $role_name .*/\\1/p" "$work/schema.sql"
-    sed -nE 's/^CREATE POLICY .* TO ([^()]+) (USING|WITH CHECK) \(.*/\1/p' "$work/schema.sql" | sed 's/, */,/g' | tr ',' '\n'
+    sed -nE 's/^CREATE POLICY .* TO ([^()]+)( (USING|WITH CHECK) \(.*|;)$/\1/p' "$work/schema.sql" | sed 's/, */,/g' | tr ',' '\n'
     sed -nE "s/^SET SESSION AUTHORIZATION $role_name;\$/\\1/p" "$work/schema.sql"
 } | tr -d '"' | sort -u >"$work/roles"
 while IFS= read -r role; do

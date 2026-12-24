@@ -7,6 +7,7 @@ backup.sh needs a server its own containers can reach, so each run starts one an
 
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import time
@@ -141,6 +142,7 @@ def source(request, tmp_path_factory):
                 connection.execute(path.read_text(encoding="utf-8"))
             if request.param == "supabase_like":
                 connection.execute("CREATE POLICY extra ON public.documents FOR SELECT TO policy_only, anon USING (true)")
+                connection.execute("CREATE ROLE bare_policy; CREATE POLICY bare ON public.documents FOR SELECT TO bare_policy")
             connection.execute(FAKE_ROWS)
             connection.execute(f"ALTER ROLE knowgate_app PASSWORD '{password}'")
             source.tables = {row[0] for row in connection.execute(
@@ -247,7 +249,7 @@ def test_failed_dump_leaves_no_backup(source, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-def test_schema_change_during_the_count_does_not_block_the_backup(source, tmp_path):
+def test_schema_change_during_the_backup_does_not_block_the_backup(source, tmp_path):
     def waiting(connection, table):
         for _ in range(300):
             if connection.execute("SELECT 1 FROM pg_locks WHERE NOT granted AND relation = %s::regclass",
@@ -260,7 +262,7 @@ def test_schema_change_during_the_count_does_not_block_the_backup(source, tmp_pa
             psycopg.connect(source.url) as change:
         change.execute("SET lock_timeout = 0")
         change.commit()
-        # The count goes by name, so it already holds `documents` when it stops at the last table.
+        # The backup stops at this table while it already holds `documents`.
         last_table.execute("LOCK TABLE weekly_reports IN ACCESS EXCLUSIVE MODE")
         watch.execute("ALTER ROLE postgres SET lock_timeout = '1s'")
         process = None
@@ -271,9 +273,9 @@ def test_schema_change_during_the_count_does_not_block_the_backup(source, tmp_pa
                 altered = pool.submit(change.execute, "LOCK TABLE documents IN ACCESS EXCLUSIVE MODE")
                 try:
                     waiting(watch, "documents")
-                    time.sleep(1.5)  # longer than the role's lock_timeout
                     last_table.rollback()
-                    altered.result(timeout=20)
+                    altered.result(timeout=20)  # the dump is finished; now the count waits for this lock
+                    time.sleep(1.5)  # longer than the role's lock_timeout
                     change.rollback()
                     output, _ = process.communicate("", timeout=60)
                 finally:
@@ -285,3 +287,16 @@ def test_schema_change_during_the_count_does_not_block_the_backup(source, tmp_pa
                 process.kill()
     assert process.returncode == 0, output
     assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_backup_is_kept_when_only_the_count_fails(source, tmp_path):
+    scripts = tmp_path / "deploy"
+    shutil.copytree(ROOT / "deploy", scripts)
+    (tmp_path / "db").symlink_to(ROOT / "db")
+    (scripts / "lib" / "table-counts.sql").write_text("SELECT 1 / 0;\n")
+    backups = tmp_path / "backups"
+    status, output = script(scripts / "backup.sh", KNOWGATE_BACKUP_DIR=str(backups), **source.client_env)
+    assert status == 1 and "행 수를 적지 못했습니다" in output
+    (dump,) = backups.iterdir()
+    status, output = script("restore-check.sh", "--without-counts", dump)
+    assert status == 0, output

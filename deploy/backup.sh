@@ -86,41 +86,44 @@ tmp="$out.partial"
 counts_tmp="$counts.partial"
 trap 'rm -f "$tmp" "$counts_tmp"' EXIT
 
-# 행 수를 센 트랜잭션의 스냅샷으로 pg_dump를 실행해, 그 사이 앱이 쓴 행 때문에 둘이 어긋나지 않게 한다.
-# 센 뒤에는 SAVEPOINT로 되돌려 표 잠금을 푼다. 잠금을 쥔 채 pg_dump를 기다리면, 그 사이 들어온 ALTER TABLE이
-# 이 세션을 기다리고 pg_dump는 ALTER TABLE을 기다려 셋 다 끝나지 않는다(교착 검사도 찾지 못한다).
-# 컨테이너의 표준출력은 "행 수 줄들, ---, 덤프" 순서다. \!는 실패를 알리지 않으므로 끝났다는 표시 파일로 확인한다.
+# 스냅샷 하나로 pg_dump를 먼저 실행하고, 이어서 같은 스냅샷에서 행 수를 센다. 이 순서여야 백업이 안전하다.
+# - 먼저 세면 그 사이 들어온 TRUNCATE나 표를 다시 쓰는 ALTER TABLE 때문에 그 표가 빈 채로 백업될 수 있고,
+#   센 잠금을 쥔 채 기다리면 ALTER TABLE과 서로 기다리며 멈춘다.
+# - 나중에 세면 그런 변경이 행 수에만 영향을 준다. 백업은 온전하고 restore-check.sh가 다르다고 알린다.
+# 덤프는 표준출력으로, 행 수는 "kg-count:"를 붙여 표준오류로 받는다. 행 수를 못 세어도 덤프가 끝났으면 성공으로 끝낸다.
 dump_script() {
     cat <<'SQL'
-BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
-SELECT pg_export_snapshot() AS snapshot \gset
-\setenv KG_SNAPSHOT :snapshot
 DO $$ BEGIN
     PERFORM set_config(name, '0', false) FROM pg_settings
     WHERE name IN ('idle_in_transaction_session_timeout', 'transaction_timeout');
 END $$;
-SAVEPOINT counts;
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+SELECT pg_export_snapshot() AS snapshot \gset
+\setenv KG_SNAPSHOT :snapshot
+\! pg_dump -Fc --schema=public --no-password --snapshot="$KG_SNAPSHOT" </dev/null && touch /tmp/kg-dumped
 \o /tmp/kg-counts
 SQL
     cat "$KG_DEPLOY_DIR/lib/table-counts.sql"
     cat <<'SQL'
 \o
-ROLLBACK TO SAVEPOINT counts;
-\! cat /tmp/kg-counts && echo --- && pg_dump -Fc --schema=public --no-password --snapshot="$KG_SNAPSHOT" </dev/null && touch /tmp/kg-dumped
+\! sed 's/^/kg-count:/' /tmp/kg-counts >&2
 SQL
 }
 dump_script |
-    kg_pg_docker "$image" sh -c 'psql -X -q -At --no-password -v ON_ERROR_STOP=1 && test -e /tmp/kg-dumped' |
-    {
-        while IFS= read -r line && [[ "$line" != "---" ]]; do printf '%s\n' "$line"; done >"$counts_tmp"
-        cat >"$tmp"
-    } || kg_die "pg_dump 실패"
-[[ -s "$counts_tmp" ]] || kg_die "표별 행 수가 비어 있습니다"
+    kg_pg_docker "$image" sh -c 'psql -X -q -At --no-password -v ON_ERROR_STOP=1; test -e /tmp/kg-dumped' 2>&1 >"$tmp" |
+    while IFS= read -r line; do
+        if [[ "$line" == kg-count:* ]]; then printf '%s\n' "${line#kg-count:}" >&3; else printf '%s\n' "$line" >&2; fi
+    done 3>"$counts_tmp" || kg_die "pg_dump 실패"
 [[ -s "$tmp" ]] || kg_die "백업 파일이 비어 있습니다"
 # 아카이브 목차를 읽어 손상 여부를 확인한다
 kg_pg_docker "$image" pg_restore --list <"$tmp" >/dev/null || kg_die "백업 파일 검증(pg_restore --list) 실패"
-mv "$counts_tmp" "$counts"
+files=("$out")
+if [[ -s "$counts_tmp" ]]; then
+    mv "$counts_tmp" "$counts"
+    files+=("$counts")
+fi
 mv "$tmp" "$out"
+rm -f "$counts_tmp"
 trap - EXIT
 kg_log "백업 저장: $out ($(wc -c <"$out" | tr -d ' ') bytes)"
 
@@ -162,8 +165,9 @@ if [[ -n "${KNOWGATE_BACKUP_GCS_BUCKET:-}" ]]; then
     fi
     dest="gs://${KNOWGATE_BACKUP_GCS_BUCKET#gs://}"
     dest="${dest%/}/"
-    "$gcloud_bin" storage cp --quiet "$out" "$counts" "$dest" || kg_die "GCS 업로드 실패: $dest (로컬 백업은 저장됨: $out)"
+    "$gcloud_bin" storage cp --quiet "${files[@]}" "$dest" || kg_die "GCS 업로드 실패: $dest (로컬 백업은 저장됨: $out)"
     kg_log "GCS 업로드 완료: $dest$(basename "$out")"
 fi
 
+[[ ${#files[@]} -eq 2 ]] || kg_die "백업은 저장했지만 표별 행 수를 적지 못했습니다: $out (복원 점검은 --without-counts로만 할 수 있음)"
 kg_log "백업 완료"

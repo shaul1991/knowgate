@@ -72,8 +72,8 @@ class CannotCheck(Exception):
 def plain(text):
     """Put a statement on one line and reduce the ways to write the same name or value to one."""
     text = re.sub(r"%\d+\$", "%", text)
-    # 'ALTER TABLE ' || quote_ident(name) || ' DROP ...': a call becomes an unknown name
-    text = re.sub(r"\|\|\s*\w+\s*\([^()]*\)", " %I ", text).replace("||", " ")
+    # 'ALTER TABLE ' || quote_ident(name) || ' DROP ...': a call or variable becomes an unknown name
+    text = re.sub(r"\|\|\s*(?:\w+\s*\([^()]*\)|\w+(?=\s*\|\|))", " %I ", text).replace("||", " ")
     text = re.sub(r"\s*\.\s*", ".", " ".join(text.split()))
     return re.sub(r"\bDEFAULT ?\( ?NULL ?\)", "DEFAULT NULL", text, flags=re.I)
 
@@ -185,7 +185,8 @@ def action_problem(action):
         has_default = HAS_DEFAULT.search(definition)
         if not has_default and re.search(r"\b(?:NOT NULL|PRIMARY KEY)\b", definition, re.I):
             return "adds a required column without a default"
-        if re.search(r"\bDEFAULT\b", definition, re.I) and re.search(r"\bUNIQUE\b", definition, re.I):
+        constant = re.search(r"(?<!SET )\bDEFAULT (?:STR\b|[-+]?\d|true\b|false\b)", definition, re.I)
+        if constant and re.search(r"\bUNIQUE\b", definition, re.I):
             return "adds a unique column that gets the same default in every row"
     return None
 
@@ -204,7 +205,7 @@ def problems(text, new_tables):
         if table_name(match.group(1)) not in new_tables:
             yield from filter(None, map(action_problem, actions(match.group(2))))
             # A loop over new tables is the usual reason for a placeholder here.
-            if ROW_SECURITY.match(match.group(2)) and "%" not in match.group(1):
+            if "%" not in match.group(1) and any(map(ROW_SECURITY.match, actions(match.group(2)))):
                 yield "hides rows from the previous version"
 
 
