@@ -725,14 +725,21 @@
         </div>
       </section>
 
-      <section>
+      <section id="task-sessions-section">
         <h2>Task Hub Sessions &amp; Leases</h2>
         <div class="card">
+          <div class="actions" id="sessions-oversight-filter" role="group" aria-label="승인 수준 필터" style="margin-bottom: 10px;">
+            <button type="button" class="action-btn primary" data-oversight="all" aria-pressed="true">전체</button>
+            <button type="button" class="action-btn" data-oversight="hitl" aria-pressed="false">HITL</button>
+            <button type="button" class="action-btn" data-oversight="hotl" aria-pressed="false">HOTL</button>
+            <button type="button" class="action-btn" data-oversight="hootl" aria-pressed="false">HOOTL</button>
+          </div>
           <div class="table-wrap" style="margin-top: 0;">
             <table>
               <thead>
                 <tr>
                   <th>Ticket</th>
+                  <th>Oversight</th>
                   <th>Lease</th>
                   <th>Device</th>
                   <th>Agent</th>
@@ -1408,40 +1415,8 @@
           }
         }
 
-        const sessions = act.task_sessions || [];
-        const sBody = document.getElementById("sessions-body");
-        sBody.textContent = "";
-        if (!sessions.length) {
-          renderEmptyRow(sBody, 6, "기록된 Task Hub 세션/선점 이력이 없습니다.");
-        } else {
-          for (const s of sessions) {
-            const row = document.createElement("tr");
-            const tdKey = document.createElement("td");
-            tdKey.className = "mono nowrap";
-            tdKey.textContent = s.task_key || "-";
-            row.appendChild(tdKey);
-
-            const tdLease = document.createElement("td");
-            tdLease.appendChild(makePill(s.active_lease ? "ok" : "off"));
-            row.appendChild(tdLease);
-
-            for (const val of [
-              s.device || "-",
-              s.agent || "-",
-              shortTs(s.active_lease ? s.lease_until : s.updated_at),
-            ]) {
-              const td = document.createElement("td");
-              td.className = "mono nowrap";
-              td.textContent = val;
-              row.appendChild(td);
-            }
-            const tdSum = document.createElement("td");
-            tdSum.className = "summary-cell";
-            tdSum.textContent = s.summary_preview || "-";
-            row.appendChild(tdSum);
-            sBody.appendChild(row);
-          }
-        }
+        latestTaskSessions = act.task_sessions || [];
+        renderTaskSessions();
 
         const events = act.recent_events || [];
         document.getElementById("badge-activity").textContent = String(events.length);
@@ -3080,6 +3055,81 @@
         if (request === usageRequest) message.textContent = "사용량 조회 실패. 새로고침으로 다시 시도하세요.";
       }
     }
+
+    const OVERSIGHT_PILLS = {
+      hitl: { tone: "warn", label: "HITL" },
+      hotl: { tone: "configured", label: "HOTL" },
+      hootl: { tone: "ok", label: "HOOTL" },
+    };
+    let latestTaskSessions = [];
+    let sessionOversightFilter = "all";
+
+    function renderTaskSessions() {
+      const sBody = document.getElementById("sessions-body");
+      if (!sBody) return;
+      sBody.textContent = "";
+      const filtered = sessionOversightFilter === "all"
+        ? latestTaskSessions
+        : latestTaskSessions.filter((s) => s.oversight === sessionOversightFilter);
+      if (!filtered.length) {
+        renderEmptyRow(
+          sBody,
+          7,
+          latestTaskSessions.length
+            ? "선택한 승인 수준에 해당하는 Task Hub 세션이 없습니다."
+            : "기록된 Task Hub 세션/선점 이력이 없습니다."
+        );
+        return;
+      }
+      for (const s of filtered) {
+        const row = document.createElement("tr");
+        const tdKey = document.createElement("td");
+        tdKey.className = "mono nowrap";
+        tdKey.textContent = s.task_key || "-";
+        row.appendChild(tdKey);
+
+        const tdOversight = document.createElement("td");
+        const meta = OVERSIGHT_PILLS[s.oversight];
+        if (meta) {
+          tdOversight.appendChild(makePill(meta.tone, meta.label));
+        } else {
+          tdOversight.className = "meta";
+          tdOversight.textContent = "—";
+        }
+        row.appendChild(tdOversight);
+
+        const tdLease = document.createElement("td");
+        tdLease.appendChild(makePill(s.active_lease ? "ok" : "off"));
+        row.appendChild(tdLease);
+
+        for (const val of [
+          s.device || "-",
+          s.agent || "-",
+          shortTs(s.active_lease ? s.lease_until : s.updated_at),
+        ]) {
+          const td = document.createElement("td");
+          td.className = "mono nowrap";
+          td.textContent = val;
+          row.appendChild(td);
+        }
+        const tdSum = document.createElement("td");
+        tdSum.className = "summary-cell";
+        tdSum.textContent = s.summary_preview || "-";
+        row.appendChild(tdSum);
+        sBody.appendChild(row);
+      }
+    }
+
+    const oversightButtons = document.querySelectorAll("#sessions-oversight-filter button");
+    for (const button of oversightButtons) button.addEventListener("click", () => {
+      sessionOversightFilter = button.dataset.oversight || "all";
+      for (const b of oversightButtons) {
+        const active = b === button;
+        b.setAttribute("aria-pressed", String(active));
+        b.classList.toggle("primary", active);
+      }
+      renderTaskSessions();
+    });
 
     const usageButtons = document.querySelectorAll("#usage-window button");
     for (const button of usageButtons) button.addEventListener("click", () => {

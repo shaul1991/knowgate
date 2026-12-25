@@ -89,6 +89,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "027_approval_inbox.sql",
         "028_approval_mobile_binding.sql",
         "029_weekly_owner_confirmation.sql",
+        "030_task_hub_oversight.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -1097,18 +1098,20 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
             agent="agy",
             user_id="shaul",
             lease_minutes=30,
+            oversight="hitl",
         )
         recent_tasks = task_store.list_recent_states("personal", limit=5)
         assert len(recent_tasks) == 1
         assert recent_tasks[0].task_key == "HUB-26"
+        assert recent_tasks[0].oversight == "hitl"
         assert task_store.list_recent_states("other-tenant", limit=5) == []
 
         # 완료·인계의 선점 해제는 다른 사람의 유효한 선점을 지우지 않는다.
         from knowgate.tasks.store import TaskClaimConflict
 
         releases = (
-            (task_store.complete, {"summary": "done"}),
-            (task_store.handoff, {"summary": "paused", "next_step": "resume"}),
+            (task_store.complete, {"summary": "done", "oversight": "hotl"}),
+            (task_store.handoff, {"summary": "paused", "next_step": "resume", "oversight": "hootl"}),
         )
         for release, fields in releases:
             ids = {"tenant_id": "personal", "task_key": "HUB-1"}
@@ -1119,7 +1122,10 @@ def test_status_service_postgres_check(live: LiveEnv) -> None:
                     release(**ids, **fields, holder=other)
             held = task_store.get_state("personal", "HUB-1")
             assert held is not None and held.claimed_by_device == "laptop-a"
-            assert release(**ids, **fields, holder=("laptop-a", "agy")).lease_until is None
+            assert held.oversight is None
+            released = release(**ids, **fields, holder=("laptop-a", "agy"))
+            assert released.lease_until is None
+            assert released.oversight == fields["oversight"]
             assert release(**ids, **fields, holder=("", "")).lease_until is None
             task_store.claim(**{**lease, "lease_minutes": 1}, now=datetime.now(timezone.utc) - timedelta(minutes=5))
             assert release(**ids, **fields, holder=("laptop-b", "agy")).lease_until is None

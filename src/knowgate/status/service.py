@@ -31,7 +31,7 @@ from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.status.activity import McpActivityStore, sanitize_client_label, sanitize_summary
 from knowgate.status.rules import OperatingRulesStore, summarize_skill_taxonomy
 from knowgate.status.skill_catalog import SkillCatalogStore
-from knowgate.tasks.service import TaskHubService
+from knowgate.tasks.service import TaskHubService, extract_oversight
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ class StatusService:
                 fut_jev = ex.submit(self._check_jev, True)
                 fut_jira = ex.submit(self._check_jira, True)
                 ai_checks = [fut_emb.result(), fut_chat.result(), fut_rerank.result(), fut_jev.result()]
-                jira_check = fut_jira.result()
+                jira_check, live_oversight = fut_jira.result()
         else:
             ai_checks = [
                 self._check_embedding(False),
@@ -139,7 +139,7 @@ class StatusService:
                 self._check_reranker(False),
                 self._check_jev(False),
             ]
-            jira_check = self._check_jira(False)
+            jira_check, live_oversight = self._check_jira(False)
 
         integrations = [
             jira_check,
@@ -157,7 +157,7 @@ class StatusService:
         ]
 
         overall = self._rollup_status(db_section["status"], ai_checks, integrations)
-        activity_section = self._collect_activity()
+        activity_section = self._collect_activity(live_oversight=live_oversight)
         rules_summary = (
             self.rules_store.summary(self.cfg.knowgate_default_tenant)
             if self.rules_store is not None
@@ -654,16 +654,16 @@ class StatusService:
                 "detail": _safe_error(exc),
             }
 
-    def _check_jira(self, live: bool) -> dict[str, Any]:
+    def _check_jira(self, live: bool) -> tuple[dict[str, Any], dict[str, str | None]]:
         info: dict[str, Any] = {
             "id": "jira_task_hub",
             "name": "Jira Task Hub",
             "project": self.cfg.knowgate_jira_default_project,
         }
         if self.task_hub is None:
-            return {**info, "status": "off", "detail": "Task Hub disabled"}
+            return {**info, "status": "off", "detail": "Task Hub disabled"}, {}
         if not live:
-            return {**info, "status": "configured", "detail": f"Project {self.task_hub.default_project} enabled"}
+            return {**info, "status": "configured", "detail": f"Project {self.task_hub.default_project} enabled"}, {}
         t0 = time.perf_counter()
         try:
             jql = f'project = "{self.task_hub.default_project}" AND statusCategory != Done ORDER BY updated DESC'
@@ -676,19 +676,20 @@ class StatusService:
                 1 for s in states.values() if s.lease_until is not None and s.lease_until > now
             )
             ms = round((time.perf_counter() - t0) * 1000, 1)
+            live_oversight = {i.key: extract_oversight(i.labels) for i in issues}
             return {
                 **info,
                 "status": "ok",
                 "latency_ms": ms,
                 "detail": f"open_tasks={len(issues)}, active_leases={active_leases}",
-            }
+            }, live_oversight
         except Exception as exc:
             return {
                 **info,
                 "status": "fail",
                 "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
                 "detail": _safe_error(exc),
-            }
+            }, {}
 
     def _annotate_client_versions(self, clients: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         latest_by_agent: dict[str, tuple[tuple[int, ...], str]] = {}
@@ -751,7 +752,7 @@ class StatusService:
         }
         return enriched, summary
 
-    def _collect_activity(self) -> dict[str, Any]:
+    def _collect_activity(self, *, live_oversight: dict[str, str | None] | None = None) -> dict[str, Any]:
         tenant_id = self.cfg.knowgate_default_tenant
         clients_7d: list[dict[str, Any]] = []
         recent_events: list[dict[str, Any]] = []
@@ -772,10 +773,16 @@ class StatusService:
                     if lease is not None and lease.tzinfo is None:
                         lease = lease.replace(tzinfo=timezone.utc)
                     active_lease = bool(lease is not None and lease > now)
+                    oversight = (
+                        live_oversight[st.task_key]
+                        if live_oversight is not None and st.task_key in live_oversight
+                        else st.oversight
+                    )
                     task_sessions.append(
                         {
                             "task_key": st.task_key,
                             "active_lease": active_lease,
+                            "oversight": oversight,
                             "device": sanitize_client_label(st.claimed_by_device),
                             "agent": sanitize_client_label(st.claimed_by_agent),
                             "lease_until": lease.isoformat() if lease is not None else None,

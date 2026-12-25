@@ -1,7 +1,17 @@
+import { useMemo, useState } from "react";
 import type { ViewportMode } from "../hooks/useViewportMode";
-import type { StatusApiResponse } from "../types/status";
+import type { OversightLevel, StatusApiResponse } from "../types/status";
 import { formatCount, formatDateTime, formatRelativeAge, shortCommit } from "../utils/format";
 import { StatusPill } from "../components/StatusPill";
+
+type OversightFilter = "all" | OversightLevel;
+
+const OVERSIGHT_FILTER_OPTIONS: ReadonlyArray<readonly [OversightFilter, string]> = [
+  ["all", "전체"],
+  ["hitl", "HITL"],
+  ["hotl", "HOTL"],
+  ["hootl", "HOOTL"],
+];
 
 export function ClientsTab({
   status,
@@ -11,7 +21,26 @@ export function ClientsTab({
   layout: ViewportMode;
 }) {
   const { clients_7d, version_summary, task_sessions } = status.activity;
+  const [oversightFilter, setOversightFilter] = useState<OversightFilter>("all");
   const isMobile = layout === "mobile";
+
+  const oversightCounts = useMemo(
+    () => ({
+      all: task_sessions.length,
+      hitl: task_sessions.filter((s) => s.oversight === "hitl").length,
+      hotl: task_sessions.filter((s) => s.oversight === "hotl").length,
+      hootl: task_sessions.filter((s) => s.oversight === "hootl").length,
+    }),
+    [task_sessions],
+  );
+
+  const filteredSessions = useMemo(
+    () =>
+      oversightFilter === "all"
+        ? task_sessions
+        : task_sessions.filter((s) => s.oversight === oversightFilter),
+    [task_sessions, oversightFilter],
+  );
 
   return (
     <div id="panel-clients" role="tabpanel" aria-labelledby="tab-clients" className="tab-panel">
@@ -136,27 +165,50 @@ export function ClientsTab({
         )}
       </section>
 
-      <section className="section-block">
+      <section className="section-block" id="task-sessions-section">
         <div className="section-header">
           <h2>Task Hub Sessions &amp; Leases</h2>
           <span className="section-meta">
-            최근 {task_sessions.length}건 · 활성 선점{" "}
+            표시 {filteredSessions.length} / {task_sessions.length}건 · 활성 선점{" "}
             {task_sessions.filter((s) => s.active_lease).length}건
           </span>
         </div>
 
-        {task_sessions.length === 0 ? (
-          <div className="empty-state">기록된 Task Hub 세션이 없습니다.</div>
+        <div className="toolbar" role="region" aria-label="승인 수준 필터">
+          <div className="seg-group" role="group" aria-label="승인 수준">
+            {OVERSIGHT_FILTER_OPTIONS.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className="seg-btn"
+                aria-pressed={oversightFilter === key}
+                onClick={() => setOversightFilter(key)}
+              >
+                {label} ({oversightCounts[key]})
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {filteredSessions.length === 0 ? (
+          <div className="empty-state">
+            {task_sessions.length === 0
+              ? "기록된 Task Hub 세션이 없습니다."
+              : "선택한 승인 수준에 해당하는 Task Hub 세션이 없습니다."}
+          </div>
         ) : isMobile ? (
           <div className="mobile-card-feed" data-view="mobile-cards">
-            {task_sessions.map((s) => (
+            {filteredSessions.map((s) => (
               <article key={s.task_key} className="surface-card">
                 <div className="card-head">
                   <h3 className="card-title mono">{s.task_key}</h3>
-                  <StatusPill
-                    status={s.active_lease ? "active" : "off"}
-                    label={s.active_lease ? "선점 중" : "해제됨"}
-                  />
+                  <div className="chip-list">
+                    {s.oversight && <StatusPill status={s.oversight} />}
+                    <StatusPill
+                      status={s.active_lease ? "active" : "off"}
+                      label={s.active_lease ? "선점 중" : "해제됨"}
+                    />
+                  </div>
                 </div>
                 <div className="card-meta-row mono">
                   <span>{[s.device, s.agent].filter(Boolean).join(" / ") || "—"}</span>
@@ -172,6 +224,7 @@ export function ClientsTab({
               <thead>
                 <tr>
                   <th>Task Key</th>
+                  <th>승인 수준</th>
                   <th>Lease</th>
                   <th>Device / Agent</th>
                   <th>Lease 만료</th>
@@ -180,9 +233,16 @@ export function ClientsTab({
                 </tr>
               </thead>
               <tbody>
-                {task_sessions.map((s) => (
+                {filteredSessions.map((s) => (
                   <tr key={s.task_key}>
                     <td className="mono">{s.task_key}</td>
+                    <td>
+                      {s.oversight ? (
+                        <StatusPill status={s.oversight} />
+                      ) : (
+                        <span className="section-meta">—</span>
+                      )}
+                    </td>
                     <td>
                       <StatusPill
                         status={s.active_lease ? "active" : "off"}

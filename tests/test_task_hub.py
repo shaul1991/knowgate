@@ -39,7 +39,10 @@ class FakeJiraTracker:
         if ' AND description ~ "' in jql:
             phrase = jql.split(' AND description ~ "\\"', 1)[1].split('\\""', 1)[0]
             results = [i for i in results if phrase in i.description]
-        for token in ("area:startup", "area:oss", "area:research", "area:infra", "area:personal", "area:work-meta"):
+        for token in (
+            "area:startup", "area:oss", "area:research", "area:infra", "area:personal", "area:work-meta",
+            "oversight:hitl", "oversight:hotl", "oversight:hootl",
+        ):
             if f'labels = "{token}"' in jql:
                 results = [i for i in results if token in i.labels]
         return results[:max_results]
@@ -835,3 +838,148 @@ def test_followup_of_a_task_with_custom_area_falls_back_to_personal() -> None:
     hub, tracker = _claimed_hub()
     tracker.issues["HUB-1"].labels = ["area:custom"]
     assert _complete(hub, followups=[{"title": "Next"}])["followups_created"][0]["area"] == "personal"
+
+
+@pytest.mark.parametrize(
+    ("labels", "expected"),
+    [
+        ([], None),
+        (["area:oss", "req:any"], None),
+        (["oversight:unknown"], None),
+        (["oversight:hitl"], "hitl"),
+        (["oversight:hotl"], "hotl"),
+        (["oversight:hootl"], "hootl"),
+        (["oversight:HOTL"], "hotl"),
+        (["oversight:hootl", "oversight:hitl"], "hitl"),
+        (["oversight:hootl", "oversight:hotl"], "hotl"),
+    ],
+)
+def test_extract_oversight_label_parsing_and_strictest_precedence(
+    labels: list[str], expected: str | None
+) -> None:
+    from knowgate.tasks.service import extract_oversight
+
+    assert extract_oversight(labels) == expected
+
+
+def test_mcp_task_hub_oversight_lifecycle_filtering_and_backward_compat() -> None:
+    cfg = Settings(
+        knowgate_storage_backend="memory",
+        knowgate_auth_mode="demo",
+        knowgate_auto_seed=False,
+        knowgate_default_tenant="personal",
+        knowgate_default_workspace="main",
+        knowgate_default_user="owner_demo",
+        knowgate_default_roles="",
+    )
+    tracker = FakeJiraTracker()
+    store = InMemoryTaskStateStore()
+    app = create_app(
+        cfg,
+        task_hub=TaskHubService(tracker=tracker, state_store=store, default_project="HUB"),
+        serve_http=False,
+    )
+    adapter = app.state.mcp_adapter
+
+    # Schema exposes oversight on list_tasks, create_task, and complete_task followups
+    tools_resp = adapter.handle_jsonrpc({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tools_by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
+    assert "oversight" in tools_by_name["list_tasks"]["inputSchema"]["properties"]
+    assert "oversight" in tools_by_name["create_task"]["inputSchema"]["properties"]
+    followup_schema = tools_by_name["complete_task"]["inputSchema"]["$defs"]["FollowupSpec"]
+    assert "oversight" in followup_schema["properties"]
+
+    # Create HITL (uppercase normalized), HOTL, HOOTL, and legacy (omitted -> None)
+    err, t_hitl = _mcp_call(adapter, "create_task", {
+        "title": "Approve release deploy",
+        "area": "infra",
+        "oversight": "HITL",
+    })
+    assert not err
+    assert t_hitl["task"]["oversight"] == "hitl"
+    assert "oversight:hitl" in t_hitl["task"]["labels"]
+
+    err, t_hotl = _mcp_call(adapter, "create_task", {
+        "title": "Update docs and report",
+        "area": "oss",
+        "oversight": "hotl",
+    })
+    assert not err
+    assert t_hotl["task"]["oversight"] == "hotl"
+    assert "oversight:hotl" in t_hotl["task"]["labels"]
+
+    err, t_hootl = _mcp_call(adapter, "create_task", {
+        "title": "Run read-only audit",
+        "area": "research",
+        "oversight": "hootl",
+    })
+    assert not err
+    assert t_hootl["task"]["oversight"] == "hootl"
+    assert "oversight:hootl" in t_hootl["task"]["labels"]
+
+    err, t_legacy = _mcp_call(adapter, "create_task", {
+        "title": "Legacy task without oversight",
+        "area": "personal",
+    })
+    assert not err
+    assert t_legacy["task"]["oversight"] is None
+    assert not any(lb.startswith("oversight:") for lb in t_legacy["task"]["labels"])
+
+    # Invalid oversight value rejected fail-closed
+    err, bad = _mcp_call(adapter, "create_task", {
+        "title": "Invalid oversight",
+        "area": "oss",
+        "oversight": "auto",
+    })
+    assert err and "oversight" in bad.lower()
+
+    # list_tasks without oversight returns all tasks with parsed oversight (including None)
+    err, listed_all = _mcp_call(adapter, "list_tasks", {})
+    assert not err
+    by_key = {t["key"]: t["oversight"] for t in listed_all["tasks"]}
+    assert by_key == {"HUB-1": "hitl", "HUB-2": "hotl", "HUB-3": "hootl", "HUB-4": None}
+
+    # list_tasks filtered by oversight builds exact JQL and returns matching subset
+    err, listed_hitl = _mcp_call(adapter, "list_tasks", {"oversight": "hitl"})
+    assert not err
+    assert 'labels = "oversight:hitl"' in tracker.last_jql
+    assert [t["key"] for t in listed_hitl["tasks"]] == ["HUB-1"]
+    assert listed_hitl["tasks"][0]["oversight"] == "hitl"
+
+    # claim / get_task_context / handoff / complete persist oversight in state store
+    err, claimed = _mcp_call(adapter, "claim_task", {
+        "task_key": "HUB-1", "device": "m4", "agent": "agy",
+    })
+    assert not err
+    assert claimed["oversight"] == "hitl"
+    assert claimed["hub_state"]["oversight"] == "hitl"
+
+    err, ctx = _mcp_call(adapter, "get_task_context", {"task_key": "HUB-1", "include_knowledge": False})
+    assert not err
+    assert ctx["task"]["oversight"] == "hitl"
+    assert ctx["task"]["hub_state"]["oversight"] == "hitl"
+
+    err, handed = _mcp_call(adapter, "handoff_task", {
+        "task_key": "HUB-1", "device": "m4", "agent": "agy",
+        "summary": "Ready for review", "next_step": "Confirm merge",
+    })
+    assert not err
+    assert handed["oversight"] == "hitl"
+    assert handed["hub_state"]["oversight"] == "hitl"
+
+    err, _ = _mcp_call(adapter, "claim_task", {"task_key": "HUB-1", "device": "m4", "agent": "agy"})
+    assert not err
+    err, done = _mcp_call(adapter, "complete_task", {
+        "task_key": "HUB-1", "device": "m4", "agent": "agy",
+        "summary": "Deployed",
+        "followups": [
+            {"title": "Post-deploy check", "oversight": "hootl"},
+            {"title": "Unclassified followup"},
+        ],
+    })
+    assert not err
+    assert done["oversight"] == "hitl"
+    assert done["hub_state"]["oversight"] == "hitl"
+    assert [f["oversight"] for f in done["followups_created"]] == ["hootl", None]
+    assert "oversight:hootl" in done["followups_created"][0]["labels"]
+    assert not any(lb.startswith("oversight:") for lb in done["followups_created"][1]["labels"])

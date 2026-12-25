@@ -240,7 +240,8 @@ class KnowGateMCPAdapter:
                     "name": "list_tasks",
                     "description": (
                         "List tasks from the central Jira Task Hub (defaults to HUB). "
-                        "Filter by area (startup/oss/research/infra/personal/work-meta), status, or device capabilities, "
+                        "Filter by area (startup/oss/research/infra/personal/work-meta), alm_track, "
+                        "oversight (hitl/hotl/hootl), status, or device capabilities, "
                         "and see active claim leases and handoff snapshots."
                     ),
                     "inputSchema": ListTasksInput.model_json_schema(),
@@ -256,7 +257,7 @@ class KnowGateMCPAdapter:
                 {
                     "name": "create_task",
                     "description": (
-                        "Create a new task in the central Jira Task Hub (defaults to HUB) with area:* and req:* labels."
+                        "Create a new task in the central Jira Task Hub (defaults to HUB) with area:*, req:*, and optional alm:*/oversight:* labels."
                     ),
                     "inputSchema": CreateTaskInput.model_json_schema(),
                 },

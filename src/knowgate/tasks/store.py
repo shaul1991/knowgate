@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.tasks.models import TaskState
+from knowgate.tasks.models import OversightType, TaskState
 
 
 class TaskClaimConflict(ValueError):
@@ -37,6 +37,7 @@ class TaskStateStore(Protocol):
         agent: str,
         user_id: str,
         lease_minutes: int,
+        oversight: OversightType | None = None,
         force: bool = False,
         now: datetime | None = None,
     ) -> TaskState: ...
@@ -51,6 +52,7 @@ class TaskStateStore(Protocol):
         git_ref: str | None = None,
         artifacts: list[str] | None = None,
         blocked_reason: str | None = None,
+        oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState: ...
@@ -62,6 +64,7 @@ class TaskStateStore(Protocol):
         task_key: str,
         summary: str,
         artifacts: list[str] | None = None,
+        oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState: ...
@@ -140,6 +143,7 @@ class InMemoryTaskStateStore:
         agent: str,
         user_id: str,
         lease_minutes: int,
+        oversight: OversightType | None = None,
         force: bool = False,
         now: datetime | None = None,
     ) -> TaskState:
@@ -155,6 +159,7 @@ class InMemoryTaskStateStore:
                 claimed_by_agent=agent,
                 claimed_by_user=user_id,
                 lease_until=lease_until,
+                oversight=oversight,
                 handoff_summary=existing.handoff_summary if existing else None,
                 next_step=existing.next_step if existing else None,
                 git_ref=existing.git_ref if existing else None,
@@ -175,6 +180,7 @@ class InMemoryTaskStateStore:
         git_ref: str | None = None,
         artifacts: list[str] | None = None,
         blocked_reason: str | None = None,
+        oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
@@ -189,6 +195,7 @@ class InMemoryTaskStateStore:
                 claimed_by_agent=None,
                 claimed_by_user=None,
                 lease_until=None,
+                oversight=oversight,
                 handoff_summary=summary,
                 next_step=next_step,
                 git_ref=git_ref,
@@ -206,6 +213,7 @@ class InMemoryTaskStateStore:
         task_key: str,
         summary: str,
         artifacts: list[str] | None = None,
+        oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
@@ -220,6 +228,7 @@ class InMemoryTaskStateStore:
                 claimed_by_agent=None,
                 claimed_by_user=None,
                 lease_until=None,
+                oversight=oversight,
                 handoff_summary=summary,
                 next_step=None,
                 git_ref=None,
@@ -252,12 +261,15 @@ class PostgresTaskStateStore:
             artifacts = [str(a) for a in raw_artifacts]
         else:
             artifacts = []
+        raw_oversight = row.get("oversight")
+        oversight: OversightType | None = raw_oversight if raw_oversight in ("hitl", "hotl", "hootl") else None
         return TaskState(
             task_key=str(row["task_key"]),
             claimed_by_device=row.get("claimed_by_device"),
             claimed_by_agent=row.get("claimed_by_agent"),
             claimed_by_user=row.get("claimed_by_user"),
             lease_until=row.get("lease_until"),
+            oversight=oversight,
             handoff_summary=row.get("handoff_summary"),
             next_step=row.get("next_step"),
             git_ref=row.get("git_ref"),
@@ -283,7 +295,7 @@ class PostgresTaskStateStore:
             cur.execute(
                 """
                 SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
-                       lease_until, handoff_summary, next_step, git_ref, artifacts,
+                       lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, updated_at
                 FROM public.task_hub_state
                 WHERE tenant_id = %s AND task_key = %s
@@ -300,7 +312,7 @@ class PostgresTaskStateStore:
             cur.execute(
                 """
                 SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
-                       lease_until, handoff_summary, next_step, git_ref, artifacts,
+                       lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, updated_at
                 FROM public.task_hub_state
                 WHERE tenant_id = %s AND task_key = ANY(%s)
@@ -314,7 +326,7 @@ class PostgresTaskStateStore:
             cur.execute(
                 """
                 SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
-                       lease_until, handoff_summary, next_step, git_ref, artifacts,
+                       lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, updated_at
                 FROM public.task_hub_state
                 WHERE tenant_id = %s
@@ -336,6 +348,7 @@ class PostgresTaskStateStore:
         agent: str,
         user_id: str,
         lease_minutes: int,
+        oversight: OversightType | None = None,
         force: bool = False,
         now: datetime | None = None,
     ) -> TaskState:
@@ -346,14 +359,15 @@ class PostgresTaskStateStore:
                 """
                 INSERT INTO public.task_hub_state (
                     tenant_id, task_key, claimed_by_device, claimed_by_agent,
-                    claimed_by_user, lease_until, updated_at
+                    claimed_by_user, lease_until, oversight, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (tenant_id, task_key) DO UPDATE SET
                     claimed_by_device = EXCLUDED.claimed_by_device,
                     claimed_by_agent = EXCLUDED.claimed_by_agent,
                     claimed_by_user = EXCLUDED.claimed_by_user,
                     lease_until = EXCLUDED.lease_until,
+                    oversight = EXCLUDED.oversight,
                     updated_at = EXCLUDED.updated_at
                 WHERE %s
                    OR public.task_hub_state.lease_until IS NULL
@@ -363,10 +377,10 @@ class PostgresTaskStateStore:
                        AND public.task_hub_state.claimed_by_agent = EXCLUDED.claimed_by_agent
                    )
                 RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
-                          lease_until, handoff_summary, next_step, git_ref, artifacts,
+                          lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
-                (tenant_id, task_key, device, agent, user_id, lease_until, ts, force, ts),
+                (tenant_id, task_key, device, agent, user_id, lease_until, oversight, ts, force, ts),
             )
             row = cur.fetchone()
             if row is None:
@@ -383,6 +397,7 @@ class PostgresTaskStateStore:
         git_ref: str | None = None,
         artifacts: list[str] | None = None,
         blocked_reason: str | None = None,
+        oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
@@ -393,15 +408,16 @@ class PostgresTaskStateStore:
                 """
                 INSERT INTO public.task_hub_state (
                     tenant_id, task_key, claimed_by_device, claimed_by_agent,
-                    claimed_by_user, lease_until, handoff_summary, next_step,
+                    claimed_by_user, lease_until, oversight, handoff_summary, next_step,
                     git_ref, artifacts, blocked_reason, updated_at
                 )
-                VALUES (%s, %s, NULL, NULL, NULL, NULL, %s, %s, %s, %s::jsonb, %s, %s)
+                VALUES (%s, %s, NULL, NULL, NULL, NULL, %s, %s, %s, %s, %s::jsonb, %s, %s)
                 ON CONFLICT (tenant_id, task_key) DO UPDATE SET
                     claimed_by_device = NULL,
                     claimed_by_agent = NULL,
                     claimed_by_user = NULL,
                     lease_until = NULL,
+                    oversight = EXCLUDED.oversight,
                     handoff_summary = EXCLUDED.handoff_summary,
                     next_step = EXCLUDED.next_step,
                     git_ref = EXCLUDED.git_ref,
@@ -416,10 +432,10 @@ class PostgresTaskStateStore:
                        AND public.task_hub_state.claimed_by_agent = %s
                    )
                 RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
-                          lease_until, handoff_summary, next_step, git_ref, artifacts,
+                          lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
-                (tenant_id, task_key, summary, next_step, git_ref, artifacts_json, blocked_reason, ts, holder is None, ts, *(holder or ("", ""))),
+                (tenant_id, task_key, oversight, summary, next_step, git_ref, artifacts_json, blocked_reason, ts, holder is None, ts, *(holder or ("", ""))),
             )
             row = cur.fetchone()
             if row is None:
@@ -433,6 +449,7 @@ class PostgresTaskStateStore:
         task_key: str,
         summary: str,
         artifacts: list[str] | None = None,
+        oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
         now: datetime | None = None,
     ) -> TaskState:
@@ -443,15 +460,16 @@ class PostgresTaskStateStore:
                 """
                 INSERT INTO public.task_hub_state (
                     tenant_id, task_key, claimed_by_device, claimed_by_agent,
-                    claimed_by_user, lease_until, handoff_summary, next_step,
+                    claimed_by_user, lease_until, oversight, handoff_summary, next_step,
                     git_ref, artifacts, blocked_reason, updated_at
                 )
-                VALUES (%s, %s, NULL, NULL, NULL, NULL, %s, NULL, NULL, %s::jsonb, NULL, %s)
+                VALUES (%s, %s, NULL, NULL, NULL, NULL, %s, %s, NULL, NULL, %s::jsonb, NULL, %s)
                 ON CONFLICT (tenant_id, task_key) DO UPDATE SET
                     claimed_by_device = NULL,
                     claimed_by_agent = NULL,
                     claimed_by_user = NULL,
                     lease_until = NULL,
+                    oversight = EXCLUDED.oversight,
                     handoff_summary = EXCLUDED.handoff_summary,
                     next_step = NULL,
                     git_ref = NULL,
@@ -466,10 +484,10 @@ class PostgresTaskStateStore:
                        AND public.task_hub_state.claimed_by_agent = %s
                    )
                 RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
-                          lease_until, handoff_summary, next_step, git_ref, artifacts,
+                          lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
-                (tenant_id, task_key, summary, artifacts_json, ts, holder is None, ts, *(holder or ("", ""))),
+                (tenant_id, task_key, oversight, summary, artifacts_json, ts, holder is None, ts, *(holder or ("", ""))),
             )
             row = cur.fetchone()
             if row is None:

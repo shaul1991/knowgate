@@ -189,6 +189,9 @@ def register_status_routes(
         identity = await run_in_threadpool(_authenticate, request)
         raw_live = (request.query_params.get("live") or "false").strip().lower()
         live = raw_live in ("1", "true", "yes")
+        raw_oversight = (request.query_params.get("oversight") or "").strip().lower() or None
+        if raw_oversight is not None and raw_oversight not in ("hitl", "hotl", "hootl"):
+            raise HTTPException(status_code=400, detail="oversight must be hitl, hotl, or hootl")
         data = await run_in_threadpool(status_service.collect, live=live)
         if usage_store.incidents:
             data = dict(data)  # 캐시된 원본은 변경하지 않는다.
@@ -201,6 +204,13 @@ def register_status_routes(
                 item["status"] == "fail" for item in state["items"]
             )):
                 data["overall"] = "degraded"
+        if raw_oversight is not None:
+            data = dict(data)
+            activity = dict(data.get("activity") or {})
+            activity["task_sessions"] = [
+                s for s in activity.get("task_sessions", []) if s.get("oversight") == raw_oversight
+            ]
+            data["activity"] = activity
         payload = {**data, "viewer": {"email": identity.email, "issuer": identity.issuer}}
         return JSONResponse(content=payload, headers=_SECURITY_HEADERS)
 
