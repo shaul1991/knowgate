@@ -189,6 +189,7 @@ async function setup() {
   el("login").hidden = true;
   el("code").value = "";
   el("logout").hidden = true;
+  el("logout-all").hidden = true;
   el("notifications").hidden = true;
   let data;
   try {
@@ -202,6 +203,7 @@ async function setup() {
     return;
   }
   el("logout").hidden = false;
+  el("logout-all").hidden = false;
   if (!window.PublicKeyCredential) {
     message("패스키를 지원하는 브라우저로 접속하세요.");
     return;
@@ -298,13 +300,22 @@ el("confirm").addEventListener("click", () =>
     await setup();
   }),
 );
-el("logout").addEventListener("click", () =>
-  run(async () => {
-    lock();
-    await api({ kind: "logout" });
-    location.reload();
-  }),
-);
+for (const [id, kind] of [
+  ["logout", "logout"],
+  ["logout-all", "logout_all"],
+])
+  el(id).addEventListener("click", () => {
+    if (
+      id === "logout-all" &&
+      !confirm("모든 기기에서 로그아웃할까요? 다시 쓰려면 메일 코드가 필요합니다.")
+    )
+      return;
+    void run(async () => {
+      lock();
+      await api({ kind });
+      location.reload();
+    });
+  });
 el("enable").addEventListener("click", () =>
   run(async () => {
     if ((await Notification.requestPermission()) !== "granted") {

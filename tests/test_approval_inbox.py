@@ -21,6 +21,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from test_live_pg_hardening import ADMIN_URL, live  # noqa: F401
+from webauthn import verify_registration_response
+from webauthn.helpers import base64url_to_bytes
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.approvals import (
@@ -37,7 +39,13 @@ from knowgate.approvals.browser_push import (
     subscription,
 )
 from knowgate.approvals.inbox import configure_inbox
-from knowgate.approvals.inbox_login import PENDING, SESSION, InboxLogin
+from knowgate.approvals.inbox_login import (
+    ABSOLUTE,
+    IDLE,
+    PENDING,
+    SESSION,
+    InboxLogin,
+)
 from knowgate.approvals.models import ApprovalCreateRequest, NotificationResult
 from knowgate.approvals.notifiers import ResendEmailNotifier
 from knowgate.auth.web import BROWSER_SESSION_COOKIE
@@ -381,7 +389,12 @@ def test_inbox(live):  # noqa: F811
         other = setup()
         second_cookie = secrets.token_urlsafe()
         second_login = InboxLogin(db, mail, relay, ORIGIN, owner.email, "")
-        db.put("view", second_login._session_key(second_cookie), True, 300)
+        db.put(
+            "view",
+            second_login._session_key(second_cookie),
+            {"created": time.time()},
+            300,
+        )
         other.cookies.set(SESSION, second_cookie, domain="example.org", path="/")
         assert (
             other.post("/inbox/action", json={"action": recheck, **proof}).status_code
@@ -793,6 +806,275 @@ def test_private_login_limits_and_isolation(live, caplog):  # noqa: F811
         cfg.approval_owner_email = "different@example.org"
         with pytest.raises(RuntimeError, match="Invalid approval inbox"):
             create_app(cfg, approval_relay=relay)
+
+
+@pytest.mark.skipif(not ADMIN_URL, reason="Isolated PG16 required")
+def test_login_stays_on_device(live):  # noqa: F811
+    from test_live_pg_hardening import _admin, _apply_all_twice
+
+    with _admin(live.supa_db) as c:
+        c.execute("SET search_path = public,extensions")
+        _apply_all_twice(c)
+    codes = []
+
+    def provider(request):
+        text = json.loads(request.content)["text"]
+        codes.append(re.search(r"[0-9]{8}", text)[0])
+        return httpx.Response(200)
+
+    def config(user="keep", **changed):
+        values = {
+            "approval_inbox_enabled": True,
+            "approval_owner_tenant": "keep",
+            "approval_owner_user": user,
+            "approval_owner_email": "keep@example.org",
+            "approval_to_email": "keep@example.org",
+            "approval_enrollment": False,
+            "approval_passkey_pin": pin,
+        } | changed
+        return Settings(_env_file=None, knowgate_auth_mode="token", **values)
+
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db)) as repo:
+        pepper = secrets.token_urlsafe()
+        store = PostgresApprovalStore(repo)
+        seed = Authenticator().proof(encode(secrets.token_bytes(32)), enroll=True)
+        verified = verify_registration_response(
+            credential=seed["proof"],
+            expected_challenge=base64url_to_bytes(seed["challenge"]),
+            expected_rp_id="example.org",
+            expected_origin=ORIGIN,
+        )
+        public = {
+            "id": encode(verified.credential_id),
+            "key": encode(verified.credential_public_key),
+        }
+        pin = digest(public)
+        for user in ("keep", "neighbour"):
+            assert InboxStore(store, "keep", user, pepper).register_first(public)
+        db = InboxStore(store, "keep", "keep", pepper)
+
+        def serve(cfg):
+            mail = ResendEmailNotifier(
+                api_key="synthetic",
+                from_email="test@example.org",
+                to_email=cfg.approval_to_email,
+                public_base_url=ORIGIN,
+                transport=httpx.MockTransport(provider),
+            )
+            relay = ApprovalRelayService(
+                store=store,
+                notifiers=[mail],
+                public_base_url=ORIGIN,
+                token_pepper=pepper,
+            )
+            app = FastAPI()
+            configure_inbox(app, cfg, relay, {})
+            return app
+
+        def browser(app, cookie=None):
+            client = TestClient(
+                app,
+                base_url=ORIGIN,
+                headers={"Origin": ORIGIN, "X-KnowGate-Browser": "1"},
+            )
+            if cookie:
+                client.cookies.set(SESSION, cookie, domain="example.org", path="/")
+            return client
+
+        def call(client, kind, **data):
+            return client.post("/inbox/action", json={"action": {"kind": kind, **data}})
+
+        def login(client, email="keep@example.org"):
+            # Each synthetic sign-in starts with unused quotas.
+            for user in ("keep", "neighbour"):
+                with InboxStore(store, "keep", user, pepper).cursor() as cur:
+                    cur.execute(
+                        "DELETE FROM approval_inbox WHERE digest ~ '^(login|requests):'"
+                    )
+            assert call(client, "request_code", email=email).status_code == 202
+            reply = call(client, "verify_code", code=codes[-1])
+            assert reply.status_code == 200
+            return client.cookies[SESSION], reply
+
+        def alive(app, cookie):
+            return call(browser(app, cookie), "status").status_code == 200
+
+        def rows():
+            with db.cursor() as cur:
+                cur.execute(
+                    """SELECT digest, payload,
+                       extract(epoch FROM expires_at-clock_timestamp())::float8 AS ttl
+                       FROM approval_inbox WHERE starts_with(digest,'session:')"""
+                )
+                return cur.fetchall()
+
+        def travel(seconds):
+            # Move the only login into the past instead of waiting.
+            (row,) = rows()
+            data = json.loads(db.cipher.decrypt(row["payload"]))
+            data["created"] -= seconds
+            with db.cursor() as cur:
+                cur.execute(
+                    """UPDATE approval_inbox SET payload=%s,
+                       expires_at=expires_at-%s*interval '1 second' WHERE digest=%s""",
+                    (
+                        db.cipher.encrypt(json.dumps(data).encode()).decode(),
+                        seconds,
+                        row["digest"],
+                    ),
+                )
+
+        app = serve(config())
+        cookie, reply = login(browser(app))
+        issued = next(
+            v
+            for v in reply.headers.get_list("set-cookie")
+            if v.startswith(SESSION + "=")
+        )
+        for part in ("Secure", "HttpOnly", "SameSite=strict", "Path=/"):
+            assert part in issued
+        assert f"Max-Age={IDLE};" in issued and "Domain" not in issued
+        (row,) = rows()
+        assert cookie not in row["digest"]
+        assert cookie not in db.cipher.decrypt(row["payload"]).decode()
+
+        # Reopening the app, also after a server restart, keeps the login.
+        app = serve(config())
+        fresh = call(browser(app, cookie), "status")
+        assert fresh.status_code == 200 and fresh.cookies[SESSION] == cookie
+
+        # It never lists or decides without the passkey.
+        signed_in = browser(app, cookie)
+        record = store.create_request(
+            tenant_id="keep",
+            user_id="keep",
+            item_name="t",
+            requester="t",
+            target="example.org",
+            mode="browser",
+            reason="",
+            ttl_seconds=60,
+            action_token_hash=secrets.token_hex(32),
+        )
+        assert call(signed_in, "list").status_code == 403
+        for kind in ("approved_once", "denied"):
+            action = {"kind": kind, "id": str(record.id)}
+            challenge = call(signed_in, **action).json()["challenge"]
+            forged = Authenticator()
+            forged.raw = base64url_to_bytes(public["id"])
+            for body in (
+                {"action": action, "challenge": challenge, "proof": {}},
+                {"action": action, **forged.proof(challenge)},
+            ):
+                reply = signed_in.post("/inbox/action", json=body)
+                assert reply.status_code == 403
+        saved = store.get_for_owner(
+            tenant_id="keep", user_id="keep", approval_id=record.id
+        )
+        assert saved.status == "pending"
+
+        # Use extends both sides to 30 days. Day 90 is final.
+        for day in (29, 58, 87):
+            travel(29 * 86400)
+            renewed = call(browser(app, cookie), "status")
+            left = min(IDLE, ABSOLUTE - day * 86400)
+            age = int(re.search(r"Max-Age=(\d+)", renewed.headers["set-cookie"])[1])
+            assert renewed.status_code == 200 and left - 60 < age <= left
+            assert renewed.cookies[SESSION] == cookie
+            for part in ("Secure", "HttpOnly", "SameSite=strict", "Path=/"):
+                assert part in renewed.headers["set-cookie"]
+            assert left - 60 < rows()[0]["ttl"] <= left
+        travel(3 * 86400)
+        assert not alive(app, cookie)
+        # The deadline holds even if the stored expiry were later.
+        with db.cursor() as cur:
+            cur.execute(
+                """UPDATE approval_inbox SET expires_at=now()+interval '1 day'
+                   WHERE starts_with(digest,'session:')"""
+            )
+        assert not alive(app, cookie)
+        db.get("view", rows()[0]["digest"], consume=True)
+
+        # A refused first request must not use up the cookie's renewal.
+        cookie, _ = login(browser(app))
+        travel(86400)
+        client = browser(app, cookie)
+        assert call(client, "list").status_code == 403
+        assert rows()[0]["ttl"] > IDLE - 60
+        reply = call(client, "status")
+        age = int(re.search(r"Max-Age=(\d+)", reply.headers["set-cookie"])[1])
+        assert IDLE - 60 < age <= IDLE
+        assert call(client, "logout").status_code == 200
+
+        # A renewal running next to a logout never brings the login back.
+        for _ in range(5):
+            cookie, _ = login(browser(app))
+            travel(86400)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                jobs = [pool.submit(alive, app, cookie) for _ in range(3)]
+                done = pool.submit(call, browser(app, cookie), "logout")
+                assert done.result().status_code == 200
+                assert all(job.result() in (True, False) for job in jobs)
+            assert not alive(app, cookie) and not rows()
+
+        # Thirty unused days end it.
+        cookie, _ = login(browser(app))
+        travel(IDLE)
+        assert not alive(app, cookie)
+
+        # Signing in again replaces the value. The old one stays dead.
+        client = browser(app)
+        first, _ = login(client)
+        second, _ = login(client)
+        assert first != second
+        assert not alive(app, first) and alive(app, second)
+
+        # Logging out affects one device, or all of this owner's.
+        neighbour_app = serve(config("neighbour"))
+        neighbour, _ = login(browser(neighbour_app))
+        assert not alive(app, neighbour) and not alive(neighbour_app, second)
+        phone, _ = login(browser(app))
+        assert call(client, "logout").status_code == 200
+        assert not client.cookies.get(SESSION)
+        assert not alive(app, second) and alive(app, phone)
+        laptop, _ = login(browser(app))
+        assert call(browser(app), "logout_all").status_code == 403
+        assert call(browser(app, second), "logout_all").status_code == 403
+        assert alive(app, phone) and alive(app, laptop)
+        db.put("push", "synthetic", device(), 60)
+        assert call(browser(app, laptop), "logout_all").status_code == 200
+        assert len(db.devices()) == 1
+        assert not alive(app, phone) and not alive(app, laptop)
+        assert alive(neighbour_app, neighbour)
+
+        # Losing the passkey refuses the login at once.
+        cookie, _ = login(browser(app))
+        with db.cursor() as cur:
+            cur.execute(
+                """UPDATE approval_inbox SET expires_at=expires_at-interval '9999 days'
+                   WHERE kind='credential'"""
+            )
+        assert not alive(app, cookie)
+        with db.cursor() as cur:
+            cur.execute(
+                """UPDATE approval_inbox SET expires_at=expires_at+interval '9999 days'
+                   WHERE kind='credential'"""
+            )
+
+        # Another recipient or pin ends logins, and switching back does not revive them.
+        for changed in (
+            {
+                "approval_owner_email": "new@example.org",
+                "approval_to_email": "new@example.org",
+            },
+            {"approval_enrollment": True, "approval_passkey_pin": ""},
+        ):
+            cookie, _ = login(browser(app))
+            other = serve(config(**changed))
+            assert not alive(other, cookie)
+            app = serve(config())
+            assert not alive(app, cookie)
+        assert alive(neighbour_app, neighbour)
 
 
 def test_retry_binding_rejects_forgery_and_scope_changes():
