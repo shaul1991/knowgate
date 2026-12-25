@@ -422,7 +422,7 @@ class KnowGateJevClassifier:
         if mem_conf is None or mem_conf < INTENT_CONFIDENCE_THRESHOLD:
             chosen_mem = PersonalMemoryType.EVENT_LOG
 
-        raw_sens = (sens_ans.choice or "").strip().lower() if sens_ans else "safe"
+        raw_sens = (sens_ans.choice or "").strip().lower() if sens_ans else ""
         sens_conf = sens_ans.confidence if sens_ans else None
         if raw_sens == "work_meta_only" and (sens_conf is None or sens_conf >= 0.60):
             sensitivity: Literal["safe", "work_meta_only"] = "work_meta_only"
@@ -445,5 +445,5 @@ class KnowGateJevClassifier:
             workspace_confidence=ws_conf,
             memory_type_confidence=mem_conf,
             suggested_tags=suggested_tags,
-            source="jev",
+            source="jev" if raw_sens in ("safe", "work_meta_only") else "fallback:missing_sensitivity",
         )

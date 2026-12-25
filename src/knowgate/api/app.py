@@ -68,7 +68,7 @@ from knowgate.services.jev_classifier import (
     QueryIntentResult,
 )
 from knowgate.services.knowledge_service import KnowledgeService
-from knowgate.services.memory_writer import GitHubContentsMemorySink, PersonalMemoryWriter
+from knowgate.services.memory_writer import PersonalMemoryWriter, build_github_sink
 from knowgate.services.seed_loader import load_seed_pack
 from knowgate.services.trace_service import TraceService
 from knowgate.skills.models import SkillContext
@@ -380,29 +380,13 @@ def create_app(
 
     memory_writer_svc: PersonalMemoryWriter | None = None
     if cfg.knowgate_memory_write_enabled:
-        gh_sink: GitHubContentsMemorySink | None = None
-        gh_token = cfg.knowgate_memory_github_token.get_secret_value().strip()
-        if gh_token:
-            try:
-                parsed_repos = json.loads((cfg.knowgate_memory_github_repos or "").strip() or "{}")
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("KNOWGATE_MEMORY_GITHUB_REPOS must be a valid JSON object") from exc
-            if not isinstance(parsed_repos, dict):
-                raise RuntimeError("KNOWGATE_MEMORY_GITHUB_REPOS must be a JSON object mapping workspace_id to owner/repo")
-            if parsed_repos:
-                gh_sink = GitHubContentsMemorySink(
-                    token=gh_token,
-                    workspace_repos={str(k): str(v) for k, v in parsed_repos.items()},
-                    branch=cfg.knowgate_memory_github_branch,
-                    timeout=cfg.knowgate_memory_github_timeout,
-                )
         memory_writer_svc = PersonalMemoryWriter(
             knowledge_service=knowledge_svc,
             jev_classifier=jev_classifier if cfg.knowgate_jev_profile == "personal" else None,
             allowed_tenant=default_tenant,
             allowed_workspaces=personal_workspaces,
             default_workspace=default_workspace,
-            sink=gh_sink,
+            sink=build_github_sink(cfg),
         )
 
     deployed_commit = _read_deployed_commit(cfg)

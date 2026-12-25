@@ -58,6 +58,8 @@ flowchart TB
 | **Path-Aware Auto-Tagging** | `knowgate sync <dir> --prune` | Extracts YAML frontmatter tags + relative directory slugs (`devices/macbook/setup.md` → `devices`, `macbook`) and `YYYY-MM-DD` dates automatically |
 | **`/status` Operating Rules UI** | `KNOWGATE_STATUS_PAGE_ENABLED=true` + `/status/api/rules` | Manage, toggle ON/OFF, edit, and delete operational rules directly in the Cloudflare-Access-protected `/status` dashboard |
 
+`save_memory` compares the body of the GitHub file with the last saved version before it writes. If the body was edited elsewhere, nothing is saved, and the response (`"saved": false, "conflict": "github_changed"`) explains how to accept the edit and retry. When GitHub is unreachable or a configured classifier gives no verdict, the note is saved in PostgreSQL only and the response sets `github_deferred`. List such notes with `knowgate memory-publish` and commit them with `--apply`. Notes without a classifier verdict must be read and named first: `--id <document-id>` prints the text, and adding `--apply` commits it. Front matter is regenerated on every save, and a file deleted on GitHub is created again.
+
 ---
 
 ## 3. Ten Concrete Use Cases

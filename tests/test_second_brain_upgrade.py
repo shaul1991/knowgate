@@ -49,6 +49,7 @@ from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.memory_writer import (
     GitHubContentsMemorySink,
     PersonalMemoryWriter,
+    RemoteMemoryFile,
     SaveMemoryInput,
 )
 from knowgate.tasks.models import CompleteTaskInput, TaskItem
@@ -539,7 +540,19 @@ def test_personal_memory_writer_jev_routing_upsert_append_and_guards() -> None:
     written_sink: list[tuple[str, str, str]] = []
 
     class _FakeSink:
-        def write_markdown(self, *, workspace_id: str, rel_path: str, markdown_text: str, commit_message: str) -> str:
+        def read_markdown(self, *, workspace_id: str, rel_path: str) -> RemoteMemoryFile:
+            text = next((t for ws, path, t in reversed(written_sink) if (ws, path) == (workspace_id, rel_path)), None)
+            return RemoteMemoryFile(text=text, sha=None if text is None else "sha", url="https://github.com/example-org/x")
+
+        def write_markdown(
+            self,
+            *,
+            workspace_id: str,
+            rel_path: str,
+            markdown_text: str,
+            commit_message: str,
+            expected_sha: str | None = None,
+        ) -> str:
             written_sink.append((workspace_id, rel_path, markdown_text))
             return f"https://github.com/example-org/family-assistant/blob/main/{rel_path}"
 

@@ -8,6 +8,10 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, field_validator
 
 
+# save_memory 문서의 latest_code_sha가 이 접두사로 시작하면 GitHub 커밋을 미룬 상태다.
+GITHUB_PENDING_PREFIX = "github-pending:"
+
+
 def _normalize_tags_list(values: list[str] | None) -> list[str] | None:
     if values is None:
         return None

@@ -295,7 +295,9 @@ class KnowGateMCPAdapter:
                 "name": "save_memory",
                 "description": (
                     "Record a curated note, decision, career log, or family/personal event into the personal second brain. "
-                    "Applies secret guard, optional Jev workspace/type classification, immediate RAG indexing, and optional GitHub SSoT write-through."
+                    "Applies secret guard, optional Jev workspace/type classification, immediate RAG indexing, and optional GitHub SSoT write-through. "
+                    "If the GitHub file was edited elsewhere, nothing is saved: the result has saved=false and conflict, with next_step to follow. "
+                    "If github_deferred is set, the note is saved but not yet committed to GitHub."
                 ),
                 "inputSchema": SaveMemoryInput.model_json_schema(),
             })
