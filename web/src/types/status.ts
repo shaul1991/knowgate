@@ -135,9 +135,12 @@ export interface RecentMcpEvent {
   summary: string;
 }
 
+export type OversightLevel = "hitl" | "hotl" | "hootl";
+
 export interface TaskSession {
   task_key: string;
   active_lease: boolean;
+  oversight?: OversightLevel | null;
   device: string;
   agent: string;
   lease_until: string | null;

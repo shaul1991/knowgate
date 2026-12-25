@@ -144,11 +144,42 @@ const MOCK_STATUS: StatusApiResponse = {
       {
         task_key: "HUB-376",
         active_lease: true,
+        oversight: "hitl",
         device: "m4",
         agent: "agy",
         lease_until: "2026-12-21T09:00:00Z",
         updated_at: "2026-12-21T07:59:00Z",
         summary_preview: "Building KnowGate Status Console",
+      },
+      {
+        task_key: "HUB-377",
+        active_lease: false,
+        oversight: "hotl",
+        device: "m4",
+        agent: "codex",
+        lease_until: null,
+        updated_at: "2026-12-21T07:45:00Z",
+        summary_preview: "Updated status docs",
+      },
+      {
+        task_key: "HUB-378",
+        active_lease: false,
+        oversight: "hootl",
+        device: "m1",
+        agent: "claude",
+        lease_until: null,
+        updated_at: "2026-12-21T07:30:00Z",
+        summary_preview: "Automated audit completed",
+      },
+      {
+        task_key: "HUB-379",
+        active_lease: false,
+        oversight: null,
+        device: "m1",
+        agent: "agy",
+        lease_until: null,
+        updated_at: "2026-12-21T07:15:00Z",
+        summary_preview: "Legacy task without oversight",
       },
     ],
     recent_queries: [
@@ -566,6 +597,50 @@ describe("KnowGate StatusConsole", () => {
     expect(window.localStorage.getItem("knowgate.status.themePreference")).toBe("system");
     fireEvent.keyDown(window, { key: "T" });
     expect(document.documentElement.dataset.theme).toBe("light");
+    expect(document.querySelectorAll("[style]")).toHaveLength(0);
+  });
+
+  it("renders HITL/HOTL/HOOTL badges and filters Task Hub sessions without inline styles", async () => {
+    const user = userEvent.setup();
+    render(<StatusConsole orchestrationEnabled={false} instructionsEnabled={false} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/인증됨: owner@example.com/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole("tab", { name: /기기·세션/ }));
+
+    const section = document.getElementById("task-sessions-section");
+    expect(section).not.toBeNull();
+    const scoped = within(section as HTMLElement);
+
+    // Default "전체" shows all 4 sessions and badges for HITL / HOTL / HOOTL
+    expect(scoped.getByText("HUB-376")).toBeInTheDocument();
+    expect(scoped.getByText("HUB-377")).toBeInTheDocument();
+    expect(scoped.getByText("HUB-378")).toBeInTheDocument();
+    expect(scoped.getByText("HUB-379")).toBeInTheDocument();
+    expect(scoped.getByText("HITL")).toBeInTheDocument();
+    expect(scoped.getByText("HOTL")).toBeInTheDocument();
+    expect(scoped.getByText("HOOTL")).toBeInTheDocument();
+
+    const filterGroup = scoped.getByRole("group", { name: "승인 수준" });
+    await user.click(within(filterGroup).getByRole("button", { name: "HITL (1)" }));
+    expect(scoped.getByText("HUB-376")).toBeInTheDocument();
+    expect(scoped.queryByText("HUB-377")).not.toBeInTheDocument();
+    expect(scoped.queryByText("HUB-378")).not.toBeInTheDocument();
+    expect(scoped.queryByText("HUB-379")).not.toBeInTheDocument();
+
+    await user.click(within(filterGroup).getByRole("button", { name: "HOTL (1)" }));
+    expect(scoped.getByText("HUB-377")).toBeInTheDocument();
+    expect(scoped.queryByText("HUB-376")).not.toBeInTheDocument();
+
+    await user.click(within(filterGroup).getByRole("button", { name: "HOOTL (1)" }));
+    expect(scoped.getByText("HUB-378")).toBeInTheDocument();
+    expect(scoped.queryByText("HUB-377")).not.toBeInTheDocument();
+
+    await user.click(within(filterGroup).getByRole("button", { name: "전체 (4)" }));
+    expect(scoped.getByText("HUB-376")).toBeInTheDocument();
+    expect(scoped.getByText("HUB-379")).toBeInTheDocument();
     expect(document.querySelectorAll("[style]")).toHaveLength(0);
   });
 });

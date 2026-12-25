@@ -1598,3 +1598,101 @@ def test_status_react_console_strict_csp_and_authenticated_assets(tmp_path: Path
     assert legacy.status_code == 200
     assert 'id="tab-overview"' in legacy.text
 
+
+def test_status_api_and_legacy_page_expose_and_filter_task_oversight() -> None:
+    from knowgate.domain.models import Principal
+    from knowgate.tasks.models import ClaimTaskInput
+
+    priv, jwk = _make_rsa_keypair("oversight-kid")
+    verifier = CloudflareAccessVerifier(
+        team_domain="example.cloudflareaccess.com",
+        aud="test-aud-123",
+        allowed_emails=frozenset({"owner@example.com"}),
+        jwks_fetcher=lambda _url: {"keys": [jwk]},
+    )
+
+    class _Tracker:
+        def __init__(self) -> None:
+            self.issues: dict[str, TaskItem] = {
+                "HUB-10": TaskItem(key="HUB-10", summary="Deploy prod", labels=["area:infra", "oversight:hitl"]),
+                "HUB-11": TaskItem(key="HUB-11", summary="Update docs", labels=["area:oss", "oversight:hotl"]),
+                "HUB-12": TaskItem(key="HUB-12", summary="Audit logs", labels=["area:research", "oversight:hootl"]),
+                "HUB-13": TaskItem(key="HUB-13", summary="Legacy task", labels=["area:personal"]),
+            }
+
+        def search_issues(self, jql: str, *, max_results: int = 20) -> list[TaskItem]:
+            return list(self.issues.values())[:max_results]
+
+        def get_issue(self, key: str) -> TaskItem:
+            return self.issues[key]
+
+        def create_issue(self, **kwargs: Any) -> TaskItem:
+            return TaskItem(key="HUB-99", summary=kwargs["summary"])
+
+        def transition_issue(self, key: str, target_names: tuple[str, ...]) -> str | None:
+            return target_names[0]
+
+        def add_comment(self, key: str, body: str) -> None:
+            return None
+
+        def available_statuses(self, key: str) -> list[str]:
+            return ["In Progress", "Done"]
+
+        def link_issues(self, source_key: str, target_key: str, link_type: str) -> None:
+            return None
+
+    tracker = _Tracker()
+    store = InMemoryTaskStateStore()
+    hub = TaskHubService(tracker=tracker, state_store=store, allowed_tenant="personal")
+    principal = Principal(user_id="owner_demo", roles=["owner"], tenant_id="personal")
+    for key in ("HUB-10", "HUB-11", "HUB-12", "HUB-13"):
+        hub.claim_task(principal, ClaimTaskInput(task_key=key, device="laptop-a", agent="agy"))
+
+    app = create_app(
+        _base_settings(knowgate_status_page_enabled=True),
+        task_hub=hub,
+        status_verifier=verifier,
+    )
+    client = TestClient(app)
+    hdrs = {"Cf-Access-Jwt-Assertion": _sign_cf_jwt(priv, kid="oversight-kid", email="owner@example.com")}
+
+    # 1) Passive /status/api exposes oversight for all sessions (including None for legacy)
+    resp_all = client.get("/status/api", headers=hdrs)
+    assert resp_all.status_code == 200
+    sessions_all = {s["task_key"]: s["oversight"] for s in resp_all.json()["activity"]["task_sessions"]}
+    assert sessions_all == {"HUB-10": "hitl", "HUB-11": "hotl", "HUB-12": "hootl", "HUB-13": None}
+
+    # 2) Query filter ?oversight=hitl|hotl|hootl returns only matching sessions; invalid returns 400
+    for level, expected_key in (("hitl", "HUB-10"), ("hotl", "HUB-11"), ("hootl", "HUB-12")):
+        r_flt = client.get(f"/status/api?oversight={level}", headers=hdrs)
+        assert r_flt.status_code == 200
+        assert [s["task_key"] for s in r_flt.json()["activity"]["task_sessions"]] == [expected_key]
+    assert client.get("/status/api?oversight=invalid", headers=hdrs).status_code == 400
+
+    # 3) Live probe refreshes oversight from Jira labels without mutating cached full list on filtered queries
+    tracker.issues["HUB-13"].labels = ["area:personal", "oversight:hitl"]
+    r_live_hitl = client.get("/status/api?live=true&oversight=hitl", headers=hdrs)
+    assert r_live_hitl.status_code == 200
+    assert {s["task_key"] for s in r_live_hitl.json()["activity"]["task_sessions"]} == {"HUB-10", "HUB-13"}
+
+    # Cached live response still retains all sessions when queried without oversight filter
+    r_live_all = client.get("/status/api?live=true", headers=hdrs)
+    assert r_live_all.status_code == 200
+    assert r_live_all.json()["cached"] is True
+    assert {s["task_key"]: s["oversight"] for s in r_live_all.json()["activity"]["task_sessions"]} == {
+        "HUB-10": "hitl",
+        "HUB-11": "hotl",
+        "HUB-12": "hootl",
+        "HUB-13": "hitl",
+    }
+
+    # 4) Legacy HTML includes oversight filter controls and obeys strict CSP
+    legacy_html = client.get("/status/legacy", headers=hdrs).text
+    assert 'id="sessions-oversight-filter"' in legacy_html
+    assert 'data-oversight="hitl"' in legacy_html
+    assert 'data-oversight="hotl"' in legacy_html
+    assert 'data-oversight="hootl"' in legacy_html
+    assert "innerHTML" not in legacy_html
+    assert "onclick=" not in legacy_html
+
+

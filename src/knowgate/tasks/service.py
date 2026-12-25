@@ -27,6 +27,7 @@ from knowgate.tasks.models import (
     GetTaskContextInput,
     HandoffTaskInput,
     ListTasksInput,
+    OversightType,
     TaskItem,
     TaskState,
 )
@@ -75,6 +76,21 @@ def _extract_alm_track(labels: list[str]) -> str | None:
     return None
 
 
+def extract_oversight(labels: list[str]) -> OversightType | None:
+    found: set[str] = set()
+    for lb in labels:
+        norm = lb.strip().lower()
+        if norm.startswith("oversight:"):
+            val = norm.split(":", 1)[1].strip()
+            if val in ("hitl", "hotl", "hootl"):
+                found.add(val)
+    # Multiple oversight labels on one ticket resolve to the strictest level.
+    for strict in ("hitl", "hotl", "hootl"):
+        if strict in found:
+            return strict  # type: ignore[return-value]
+    return None
+
+
 def _usage_mode(labels: list[str]) -> str:
     # 여러 영역이 섞였거나 영역을 확정할 수 없으면 최소 항목만 허용한다.
     areas = {label for label in labels if label.startswith("area:")}
@@ -105,6 +121,7 @@ def _format_lease(state: TaskState | None) -> dict[str, Any] | None:
         "claimed_by_device": state.claimed_by_device if active else None,
         "claimed_by_agent": state.claimed_by_agent if active else None,
         "lease_until": state.lease_until.isoformat() if active and state.lease_until else None,
+        "oversight": state.oversight,
         "handoff_summary": state.handoff_summary,
         "next_step": state.next_step,
         "git_ref": state.git_ref,
@@ -124,6 +141,7 @@ def _issue_summary_dict(item: TaskItem, state: TaskState | None) -> dict[str, An
         "issue_type": item.issue_type,
         "area": _extract_area(item.labels),
         "alm_track": _extract_alm_track(item.labels),
+        "oversight": extract_oversight(item.labels),
         "requires": _extract_requires(item.labels),
         "labels": item.labels,
         "parent_key": item.parent_key,
@@ -230,6 +248,8 @@ class TaskHubService:
             clauses.append(f'labels = "area:{_escape_jql_str(params.area)}"')
         if params.alm_track:
             clauses.append(f'labels = "alm:{_escape_jql_str(params.alm_track)}"')
+        if params.oversight:
+            clauses.append(f'labels = "oversight:{_escape_jql_str(params.oversight)}"')
         if params.status:
             clauses.append(f'status = "{_escape_jql_str(params.status)}"')
         elif not params.include_done:
@@ -308,6 +328,8 @@ class TaskHubService:
         labels: list[str] = [f"area:{params.area}"]
         if params.alm_track:
             labels.append(f"alm:{params.alm_track}")
+        if params.oversight:
+            labels.append(f"oversight:{params.oversight}")
         for req in params.requires or ["any"]:
             tag = req if req.startswith("req:") else f"req:{req}"
             if tag not in labels:
@@ -338,6 +360,7 @@ class TaskHubService:
         self._authorize(principal)
         # Verify task exists before claiming so typos do not create orphan lease rows.
         issue = self.tracker.get_issue(params.task_key)
+        oversight = extract_oversight(issue.labels)
         state = self.state_store.claim(
             tenant_id=principal.tenant_id,
             task_key=issue.key,
@@ -345,6 +368,7 @@ class TaskHubService:
             agent=params.agent,
             user_id=principal.user_id,
             lease_minutes=params.lease_minutes,
+            oversight=oversight,
             force=params.force,
         )
         new_status = self.tracker.transition_issue(issue.key, _IN_PROGRESS_STATUSES)
@@ -355,6 +379,7 @@ class TaskHubService:
         return {
             "claimed": True,
             "usage_mode": _usage_mode(issue.labels),
+            "oversight": oversight,
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,
@@ -438,6 +463,7 @@ class TaskHubService:
         if overridden:
             lines.append(f"Forced over lease: {overridden}")
         final_status = new_status or issue.status
+        oversight = extract_oversight(issue.labels)
         step = "adding the handoff comment"
         try:
             self.tracker.add_comment(issue.key, "\n".join(lines))
@@ -450,6 +476,7 @@ class TaskHubService:
                 git_ref=params.git_ref,
                 artifacts=params.artifacts,
                 blocked_reason=params.blocked_reason,
+                oversight=oversight,
                 holder=holder,
             )
         except Exception as exc:
@@ -459,6 +486,7 @@ class TaskHubService:
         return {
             "handed_off": True,
             "usage_mode": _usage_mode(issue.labels),
+            "oversight": oversight,
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,
@@ -480,6 +508,7 @@ class TaskHubService:
         final_status = new_status or issue.status
 
         parent_area = _extract_area(issue.labels) or "personal"
+        oversight = extract_oversight(issue.labels)
         created_followups: list[dict[str, Any]] = []
         existing_followups: list[dict[str, Any]] = []
         creating = False
@@ -524,6 +553,7 @@ class TaskHubService:
                 task_key=issue.key,
                 summary=params.summary,
                 artifacts=params.artifacts,
+                oversight=oversight,
                 holder=holder,
             )
         except Exception as exc:
@@ -555,6 +585,7 @@ class TaskHubService:
         return {
             "completed": True,
             "usage_mode": _usage_mode(issue.labels),
+            "oversight": oversight,
             "task_key": issue.key,
             "url": issue.url,
             "transitioned_to": new_status,
@@ -608,6 +639,7 @@ class TaskHubService:
                 project_key=issue.key.split("-", 1)[0],
                 area=area,  # type: ignore[arg-type]
                 alm_track=fu.alm_track,
+                oversight=fu.oversight,
                 requires=fu.requires,
                 priority=fu.priority,
                 parent_key=issue.parent_key,

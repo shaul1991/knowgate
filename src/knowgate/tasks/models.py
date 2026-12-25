@@ -12,8 +12,13 @@ TAG_RE = re.compile(r"^[a-z0-9][a-z0-9:._/-]{0,63}$")
 
 AreaType = Literal["startup", "oss", "research", "infra", "personal", "work-meta"]
 AlmTrackType = Literal["new", "enhance", "maint", "retire"]
+OversightType = Literal["hitl", "hotl", "hootl"]
 PriorityType = Literal["Highest", "High", "Medium", "Low", "Lowest"]
 IssueTypeName = Literal["Task", "Epic", "Story", "Bug"]
+
+
+def _normalize_oversight(value: object) -> object:
+    return value.strip().lower() if isinstance(value, str) else value
 
 
 def _validate_task_key(value: str) -> str:
@@ -51,6 +56,7 @@ class TaskState(BaseModel):
     claimed_by_agent: str | None = None
     claimed_by_user: str | None = None
     lease_until: datetime | None = None
+    oversight: OversightType | None = None
     handoff_summary: str | None = None
     next_step: str | None = None
     git_ref: str | None = None
@@ -87,6 +93,7 @@ class ListTasksInput(BaseModel):
     project_key: str | None = Field(default=None, description="Jira project key (defaults to HUB)")
     area: AreaType | None = Field(default=None, description="Filter by area:* label")
     alm_track: AlmTrackType | None = Field(default=None, description="Filter by alm:* track label (new|enhance|maint|retire)")
+    oversight: OversightType | None = Field(default=None, description="Filter by oversight:* label (hitl|hotl|hootl)")
     status: str | None = Field(default=None, max_length=64, description="Optional exact Jira status name")
     capabilities: list[str] = Field(
         default_factory=list,
@@ -99,6 +106,11 @@ class ListTasksInput(BaseModel):
     @classmethod
     def check_project_key(cls, v: str | None) -> str | None:
         return None if v is None else _validate_project_key(v)
+
+    @field_validator("oversight", mode="before")
+    @classmethod
+    def check_oversight(cls, v: object) -> object:
+        return _normalize_oversight(v)
 
     @field_validator("capabilities")
     @classmethod
@@ -130,6 +142,7 @@ class CreateTaskInput(BaseModel):
     project_key: str | None = Field(default=None, description="Jira project key (defaults to HUB)")
     area: AreaType = Field(default="personal", description="Work area label (area:<area>)")
     alm_track: AlmTrackType | None = Field(default=None, description="Optional AI-Native ALM track label (alm:new|enhance|maint|retire)")
+    oversight: OversightType | None = Field(default=None, description="Optional oversight level label (oversight:hitl|hotl|hootl)")
     requires: list[str] = Field(
         default_factory=lambda: ["any"],
         description="Device capability tags (req:<tag>), e.g. ['any'] or ['macos', 'ego-browser']",
@@ -148,6 +161,11 @@ class CreateTaskInput(BaseModel):
     @classmethod
     def check_parent_key(cls, v: str | None) -> str | None:
         return None if v is None else _validate_task_key(v)
+
+    @field_validator("oversight", mode="before")
+    @classmethod
+    def check_oversight(cls, v: object) -> object:
+        return _normalize_oversight(v)
 
     @field_validator("requires", "labels")
     @classmethod
@@ -197,8 +215,14 @@ class FollowupSpec(BaseModel):
     description: str = Field(default="", max_length=4000)
     area: AreaType | None = None
     alm_track: AlmTrackType | None = None
+    oversight: OversightType | None = None
     requires: list[str] = Field(default_factory=lambda: ["any"])
     priority: PriorityType | None = None
+
+    @field_validator("oversight", mode="before")
+    @classmethod
+    def check_oversight(cls, v: object) -> object:
+        return _normalize_oversight(v)
 
     @field_validator("requires")
     @classmethod
