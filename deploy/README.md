@@ -21,6 +21,7 @@
 | `compose.sh` | `docker compose --env-file deploy/.env.server -f deploy/docker-compose.server.yml` 래퍼 |
 | `Caddyfile` | `{$KNOWGATE_DOMAIN}` 자동 TLS, `reverse_proxy api:8000`, 타임아웃·보안 헤더 |
 | `env.server.example` | 서버 환경 변수 예시. `deploy/.env.server`로 복사해 채운다(git 무시) |
+| `docker-compose.selfhost.yml`, `env.selfhost.example` | 자체 호스팅용 compose(KnowGate와 PostgreSQL을 한 서버에)와 환경 변수 예시. 실행 방법은 compose 파일 머리말, 복구는 [자체 호스팅 복구](#자체-호스팅-복구) |
 | `apply-migrations.sh` | `db/migrations/*.sql` 적용 + `knowgate_app` 비밀번호 설정 + 앱 롤 확인 |
 | `backup.sh` | `pg_dump -Fc` 일일 백업, 보관 기간 정리, 선택적 GCS 업로드 |
 | `pg-client.sh` | 관리자 접속으로 psql·pg_dump·pg_restore 실행(점검·복원용) |
@@ -400,7 +401,7 @@ sudo deploy/restore-check.sh --hold                                           # 
 - 복원본에는 원래 자료가 그대로 들어 있습니다. `kill -9`나 서버 재시작으로 스크립트가 정리하지 못했다면 `docker ps -a --filter name=knowgate-restore-check`로 찾아 `docker rm -f -v <이름>`으로 지웁니다.
 - 백업한 서버와 같은 메이저 버전의 `pgvector/pgvector:pg<N>` 이미지를 씁니다. 다른 이미지는 `KNOWGATE_RESTORE_IMAGE`로 지정합니다.
 
-**실제 복구** — 운영 DB를 잃었을 때 새로 만든 빈 DB에 전체를 되살리는 절차입니다. 새 DB의 관리자 URL을 `/etc/knowgate/restore.env`(`KNOWGATE_ADMIN_DATABASE_URL=...`)에 따로 적습니다. 스크립트는 확인 질문 없이 바로 실행하므로 첫 명령의 출력으로 대상이 새 DB인지 확인합니다. `--env-file` 값이 셸의 환경변수보다 우선합니다. 백업과 `/etc/knowgate`는 root 전용 권한이라 root 셸에서 실행합니다.
+**실제 복구** — 외부 PostgreSQL(Supabase 등)을 잃었을 때 새로 만든 빈 DB에 전체를 되살리는 절차입니다. `docker-compose.selfhost.yml`을 쓴다면 이 절 대신 [자체 호스팅 복구](#자체-호스팅-복구)를 따릅니다. 새 DB의 관리자 URL을 `/etc/knowgate/restore.env`(`KNOWGATE_ADMIN_DATABASE_URL=...`)에 따로 적습니다. 스크립트는 확인 질문 없이 바로 실행하므로 첫 명령의 출력으로 대상이 새 DB인지 확인합니다. `--env-file` 값이 셸의 환경변수보다 우선합니다. 백업과 `/etc/knowgate`는 root 전용 권한이라 root 셸에서 실행합니다.
 
 ```bash
 sudo -i
@@ -424,6 +425,189 @@ exit
 - `pg-client.sh`로 `pg_restore`를 DB에 복원할 때는 `-d <DB이름>`을 반드시 주어야 하고, 그 값이 `--env-file` URL의 DB 이름과 다르면 접속하기 전에 거부합니다. `-d`를 빠뜨린 명령이 URL의 DB를 바로 바꾸거나, URL과 다른 DB(예: 옛 문서의 `-d postgres`)에 복원하는 실수를 막기 위해서입니다. 내용만 보려면 `-l`(목차)이나 `-f -`(SQL 출력)를 씁니다.
 - `pg-client.sh`는 `pg_dump`·`pg_restore` 이미지를 접속 대상 서버의 메이저 버전(`postgres:<N>-alpine`)으로 고릅니다. 새 버전 `pg_restore`는 옛 서버에 없는 설정(예: 17의 `transaction_timeout`)을 보내 `--exit-on-error`에서 바로 실패하기 때문입니다.
 - 백업한 서버보다 낮은 메이저 버전의 DB에는 복원하지 않습니다(옛 `pg_restore`가 새 아카이브 형식을 읽지 못할 수 있음). 복원 대상은 운영과 같은 메이저 버전으로 만듭니다.
+
+### 자체 호스팅 복구
+
+`docker-compose.selfhost.yml`로 띄운 서버를 잃었을 때 백업, 이 저장소, 환경 파일로 새 서버에 되살리는 절차입니다. 위에서 아래로 한 셸에서 이어서 실행합니다. 원래 서버가 아직 돌고 있으면 먼저 멈춥니다. 둘이 함께 돌면 알림이 겹치고 자료가 갈라집니다.
+
+**DB만 먼저 띄우고 복원한 뒤 전체를 띄웁니다.** 전체를 먼저 띄우면 `migrate`가 빈 표를 만들어 복원이 `ERROR: … already exists`로 실패합니다.
+
+#### 1) 준비물
+
+- Docker와 compose, `git`, `python3`, `openssl`이 있는 서버(설치는 [4장](#4-서버-준비-docker-저장소-envserver-인증서)의 첫 부분). `docker` 명령을 쓸 수 있는 사용자로 진행합니다.
+- 백업 `.dump`와 같은 이름의 `.counts`. DB 백업에는 환경 파일의 값이 들어 있지 않습니다.
+- 원래 `deploy/.env.selfhost`. 없으면 아래 표를 보고 다시 만듭니다.
+
+| 값 | 원래 값이 없으면 |
+| --- | --- |
+| `POSTGRES_PASSWORD`, `KNOWGATE_APP_DB_PASSWORD` | 새로 만든다(`openssl rand -hex 24`) |
+| `KNOWGATE_API_TOKENS`의 토큰 | 새로 만든다. 모든 클라이언트의 토큰도 바꾼다 |
+| `KNOWGATE_DEFAULT_TENANT`, `KNOWGATE_DEFAULT_WORKSPACE`, `KNOWGATE_DEFAULT_USER`와 토큰의 `user_id`, `tenant_id` | **원래와 같아야 문서가 보인다.** 5)에서 DB를 조회해 맞춘다 |
+| `KNOWGATE_EMBED_PROVIDER`, `GEMINI_EMBED_MODEL`, `GEMINI_EMBED_DIM`, `GEMINI_EMBED_TASK_TYPES` | **원래와 같아야 검색된다.** 5)에서 확인한다. `GEMINI_API_KEY`는 새 키여도 되고 `GEMINI_CHAT_MODEL`은 지금 쓸 수 있는 모델이면 된다 |
+| `KNOWGATE_AUTH_PEPPER` | 새로 만든다. 이메일 로그인으로 발급한 토큰이 모두 무효가 되어 다시 로그인한다 |
+| `APPROVAL_TOKEN_PEPPER`(비어 있었으면 `KNOWGATE_AUTH_PEPPER`), `APPROVAL_PASSKEY_PIN` | 승인함을 쓸 때만 필요하다. 6)을 따른다 |
+
+pepper는 DB 백업에 없고 다시 계산할 수도 없습니다. 켜 두었던 선택 기능과 그 설정도 백업에 없습니다. 평소에 환경 파일의 사본을 서버 밖의 비밀번호 관리자에, 백업 파일과 따로 보관합니다.
+
+#### 2) 코드와 환경 파일
+
+```bash
+sudo install -d -o "$USER" -g "$(id -gn)" /opt/knowgate
+git clone <knowgate-저장소-URL> /opt/knowgate
+cd /opt/knowgate    # 기본 브랜치의 최신 커밋을 쓴다. 원래 서버의 커밋보다 옛 것은 쓰지 않는다
+install -m 600 deploy/env.selfhost.example deploy/.env.selfhost    # 원래 파일이 있으면 예시 대신 그 파일
+"${EDITOR:-vi}" deploy/.env.selfhost
+```
+
+예시 파일의 **기동 필수** 절을 채웁니다. 나머지는 복구가 끝난 뒤에 켜도 됩니다.
+
+- 원래 테넌트, 워크스페이스, 사용자 ID를 모르면 `<...>`를 그대로 두고 5)에서 채웁니다. DB만 띄우는 4)까지는 쓰이지 않습니다. 비밀번호 두 개, API 토큰, 프록시 네트워크 이름은 지금 채웁니다.
+- Gemini 키가 아직 없으면 `KNOWGATE_EMBED_PROVIDER`와 `KNOWGATE_CHAT_PROVIDER`를 `deterministic`으로 두고 `GEMINI_API_KEY`와 `GEMINI_CHAT_MODEL`은 비웁니다. 문서 목록은 보이지만 기존 문서의 검색은 되지 않습니다. 키를 받으면 두 공급자를 `gemini`로 되돌립니다. 그 전에는 문서를 동기화하거나 저장하지 않습니다(다른 임베딩으로 색인됩니다).
+- `KNOWGATE_PROXY_NETWORK`의 도커 네트워크는 미리 있어야 합니다. 리버스 프록시를 아직 띄우지 않았다면 `docker network create <이름>`으로 먼저 만듭니다.
+
+#### 3) 백업 옮기기
+
+새 서버에서 받을 폴더를 만듭니다.
+
+```bash
+install -d -m 700 ~/knowgate-restore
+```
+
+백업이 있는 컴퓨터에서 보냅니다. 백업이 이미 새 서버에 있으면 `cp`로 그 폴더에 옮깁니다.
+
+```bash
+scp <백업-폴더>/<백업-이름>.dump <백업-폴더>/<백업-이름>.counts <새-서버>:knowgate-restore/
+```
+
+양쪽에서 `sha256sum <파일>`(macOS는 `shasum -a 256 <파일>`)을 실행해 값이 같은지 봅니다. 그다음 새 서버에서 백업이 온전한지 [복원 점검](#10-백업-매일)을 합니다. `.counts`가 없는 백업이면 `--without-counts`를 붙입니다. `행 수 일치`가 나오고 종료 코드가 0이면 통과입니다. `앱 계정에 읽기 권한이 없는 표`가 함께 나와도 백업할 때와 같은 상태라 정상입니다.
+
+```bash
+DUMP=~/knowgate-restore/<백업-이름>.dump
+deploy/restore-check.sh "$DUMP"
+```
+
+#### 4) DB만 띄우고 복원
+
+```bash
+compose() { docker compose --env-file deploy/.env.selfhost -f deploy/docker-compose.selfhost.yml "$@"; }
+pg() { deploy/pg-client.sh --env-file deploy/.env.restore "$@"; }
+value() { sed -n "s/^$1=//p" deploy/.env.selfhost; }
+
+compose up -d --wait postgres
+
+# DB는 호스트 포트를 열지 않으므로 스크립트를 DB와 같은 도커 네트워크에 붙인다(보통 knowgate-selfhost_internal)
+network=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(compose ps -q postgres)")
+install -m 600 /dev/null deploy/.env.restore
+cat >deploy/.env.restore <<EOF
+KNOWGATE_ADMIN_DATABASE_URL=postgresql://knowgate:$(value POSTGRES_PASSWORD)@postgres:5432/knowgate
+KNOWGATE_APP_DB_PASSWORD=$(value KNOWGATE_APP_DB_PASSWORD)
+KNOWGATE_PG_DOCKER_NETWORK=$network
+EOF
+
+pg psql -c '\dt public.*'
+```
+
+`Did not find any relation`으로 시작하는 줄이 나와야 합니다. **표가 보이면 다음 명령을 실행하지 않습니다.** 전체를 먼저 띄운 것이라면, 이 서버에 새로 쌓인 자료가 없는지 확인한 뒤 `compose down -v`로 **DB 볼륨을 지우고** 4)를 처음부터 다시 합니다.
+
+```bash
+# 백업에 없는 확장 기능과 앱 롤
+pg psql -v ON_ERROR_STOP=1 \
+  -c "CREATE EXTENSION IF NOT EXISTS vector" -c "CREATE EXTENSION IF NOT EXISTS pgcrypto" -c "CREATE EXTENSION IF NOT EXISTS pg_trgm" \
+  -c "CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"
+# 표, 자료, 색인, RLS 정책
+pg pg_restore -n public --no-owner --no-privileges --exit-on-error -d knowgate <"$DUMP"
+# 마이그레이션, 앱 롤 권한과 비밀번호
+deploy/apply-migrations.sh --env-file deploy/.env.restore
+```
+
+`pg-client.sh`의 `-d` 검사와 이미지 버전은 [위의 설명](#10-백업-매일)과 같습니다. `apply-migrations.sh`가 출력하는 `NOTICE: … already exists, skipping`은 정상이고, 마지막 줄이 `완료`면 성공입니다.
+
+#### 5) 앱을 띄우기 전에 확인
+
+```bash
+# 백업할 때와 표별 행 수, 앱 읽기 권한이 같은지 비교한다. '같음'이 나와야 한다
+pg psql -X -q -At --single-transaction -f - <deploy/lib/table-counts.sql | diff "${DUMP%.dump}.counts" - && echo 같음
+# 환경 파일의 신원과 임베딩 설정을 맞출 값
+pg psql -c "SELECT tenant_id, workspace_id, owner_id, count(*) AS total, count(*) FILTER (WHERE status = 'active') AS active FROM documents GROUP BY 1, 2, 3 ORDER BY 4 DESC" \
+  -c "SELECT embedding_model, vector_dims(embedding) AS dim, count(*) FROM document_chunks GROUP BY 1, 2"
+```
+
+- 원래 서버보다 새 커밋을 받았다면 새로 생긴 표가 `>` 줄로 더 나올 수 있습니다. `<` 줄이 있으면 복원이 덜 된 것이니 진행하지 않습니다.
+- `tenant_id`, `workspace_id`, `owner_id`를 `KNOWGATE_DEFAULT_TENANT`, `KNOWGATE_DEFAULT_WORKSPACE`, `KNOWGATE_DEFAULT_USER`와 토큰의 `tenant_id`, `user_id`에 맞춥니다. 여러 줄이 나오면 기본으로 쓰던 워크스페이스를 고르고, 기억나지 않으면 `total`이 가장 큰 줄을 씁니다. 기본 워크스페이스는 요청에 `workspace_id`가 없을 때의 대상일 뿐이라 나중에 바꿔도 문서는 그대로입니다. `total`은 7)에서 비교하므로 적어 둡니다.
+- `embedding_model`에서 끝의 `+retrieval-task`를 뺀 이름이 `GEMINI_EMBED_MODEL`입니다. `+retrieval-task`가 붙어 있으면 `GEMINI_EMBED_TASK_TYPES=true`, 없으면 `false`입니다. `dim`은 `GEMINI_EMBED_DIM`입니다. 다르면 검색이 `Embedding space mismatch`로 실패합니다.
+
+#### 6) 승인함의 예전 로그인 지우기
+
+백업 뒤에 로그아웃한 로그인도 함께 되살아나므로 앱을 띄우기 전에 지웁니다. 승인함을 쓰지 않으면 0건이고 해가 없습니다.
+
+```bash
+pg psql -v ON_ERROR_STOP=1 -c "DELETE FROM public.approval_inbox WHERE kind = 'view'"
+```
+
+승인함을 쓰지 않으면 7)로 갑니다. 쓴다면 환경 파일의 '승인 중계와 승인함' 절에서 필요한 줄의 맨 앞 `# `를 지우고 채웁니다. 웹 푸시와 모바일 앱의 값만 나중에 넣어도 되고 나머지는 모두 필요합니다. `APPROVAL_OWNER_TENANT`와 `APPROVAL_OWNER_USER`는 원래 값이어야 하고, 모르면 아래에서 찾습니다. 승인함은 복구가 끝난 뒤에 켜도 되지만, 그때도 켜기 전에 아래의 해당하는 경우를 먼저 따릅니다.
+
+```bash
+pg psql -c "SELECT tenant_id, user_id, kind, count(*) FROM public.approval_inbox GROUP BY 1, 2, 3"
+```
+
+pepper와 핀은 남아 있는 값에 따라 나뉩니다.
+
+- **pepper와 핀이 모두 있다**: 원래 값을 그대로 넣습니다.
+- **핀만 없다**: 표를 더 지우지 않습니다. [지문을 다시 확인하는 절차](../docs/approval-inbox.md#recover-the-comparison-display-before-cutover)로 핀을 찾습니다.
+- **pepper가 없다**: 저장된 패스키와 알림 구독을 풀 수 없습니다. 원래 핀으로는 앱 전체가 뜨지 않고, 예전 행을 둔 채 등록 모드로 띄우면 로그인 뒤 넘어가지 않습니다. 아래 명령으로 승인함의 행을 모두 지우고, 새 pepper를 넣고, `APPROVAL_PASSKEY_PIN=`처럼 핀은 빈 값으로 두고 `APPROVAL_ENROLLMENT=true`로 둡니다. 등록에는 공개 HTTPS 주소가 필요하므로 8)의 1번까지 마친 뒤 [Deployment and recovery의 4번](../docs/approval-inbox.md#deployment-and-recovery)대로 패스키를 새로 등록하고 핀을 고정합니다. 알림 구독과 모바일 앱도 다시 등록합니다.
+
+```bash
+# pepper를 잃었고 승인함을 다시 쓸 때만 실행한다. 되돌리려면 백업에서 다시 복원해야 한다
+pg psql -v ON_ERROR_STOP=1 -c "DELETE FROM public.approval_inbox"
+```
+
+#### 7) 전체 기동과 확인
+
+```bash
+compose up -d --build
+sleep 40; compose ps -a    # migrate는 Exited (0), api는 healthy
+compose exec -T api knowgate status    # total이 5)에서 적은 기본 워크스페이스의 total과 같아야 한다
+# 환경 파일의 첫 토큰으로 기본 워크스페이스의 문서 목록을 읽는다. 소유자의 토큰이면 위와 같은 수다. 0이면 토큰의 user_id와 tenant_id를 확인한다
+compose exec -T api python - <<'PY'
+import json, os
+from urllib.request import Request, urlopen
+token = next(iter(json.loads(os.environ["KNOWGATE_API_TOKENS"])))
+call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_knowgate_documents", "arguments": {}}}
+headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json", "Accept": "application/json"}
+with urlopen(Request("http://127.0.0.1:8000/mcp", json.dumps(call).encode(), headers), timeout=30) as response:
+    result = json.load(response)["result"]
+print("문서", len(json.loads(result["content"][0]["text"])["documents"]))
+PY
+```
+
+api가 뜨지 않으면 `compose logs api`의 마지막 오류를 봅니다.
+
+| 오류 | 할 일 |
+| --- | --- |
+| `GEMINI_API_KEY is required` | 키를 넣거나, 2)의 방법으로 키 없이 먼저 띄운다 |
+| `Task Hub 활성화 시 ... 필요합니다` | Jira 값 3개를 넣거나 `KNOWGATE_TASK_HUB_ENABLED=false`로 둔다 |
+| `InvalidToken` 또는 `Pinned inbox credential unavailable` | 승인함의 pepper나 핀이 원래와 다르다. 6)을 다시 본다 |
+
+환경 파일을 고친 뒤에는 `compose up -d`로 다시 띄웁니다(`restart`는 새 값을 읽지 않습니다).
+
+#### 8) 연결과 정리
+
+1. 리버스 프록시를 `KNOWGATE_PROXY_NETWORK`에 붙이고 `knowgate-api:8000`으로 넘깁니다(compose 파일 머리말). DNS를 새 서버로 바꾸고 [6장](#6-기동과-확인)의 `curl`로 `/health`와 토큰 없는 `/mcp`의 401을 확인합니다. 이메일 로그인이나 승인함을 쓰면 환경 파일의 `FORWARDED_ALLOW_IPS`도 채웁니다. 없으면 모든 접속이 프록시 주소 하나로 보여 요청 한도를 함께 씁니다.
+2. 매일 백업([10장](#10-백업-매일))을 다시 예약합니다. [4장](#4-서버-준비-docker-저장소-envserver-인증서)처럼 `/etc/knowgate/admin.env`를 만들고 `deploy/.env.restore`의 `KNOWGATE_ADMIN_DATABASE_URL`과 `KNOWGATE_PG_DOCKER_NETWORK` 두 줄을 넣습니다.
+3. 문서 동기화를 썼다면 **임베딩 공급자가 원래 값으로 돌아온 뒤에** 원본 폴더를 갖추고 아래처럼 미리 봅니다. [9장](#9-문서-동기화)의 `deploy/compose.sh`는 다른 구성용이라 여기서는 `compose`를 씁니다. 마운트 경로, `--workspace`, `--tier`는 원래 쓰던 값과 같아야 합니다. 경로가 다르면 문서가 새로 색인되어 비용이 들고 중복됩니다. 모르면 첫 명령으로 찾습니다(`source_type`이 `local_sync`인 줄의 `linked_repo`가 원래의 컨테이너 안 경로). 줄이 여러 개면 폴더마다 실행합니다. 출력 앞쪽의 합계에서 대부분이 `unchanged`면 `--dry-run`을 빼고 실행하고 같은 명령을 예약합니다. 종료 코드 1과 `archive_blocked`는 원본 폴더나 경로가 원래와 다르다는 뜻이니 실행하지 않습니다.
+
+```bash
+pg psql -c "SELECT workspace_id, source_type, linked_repo, tier, count(*) FROM documents WHERE status = 'active' GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC"
+compose run --rm --no-deps -T -v <원본-폴더>:<컨테이너-안-경로>:ro api \
+  knowgate sync <컨테이너-안-경로> --tier <tier> --workspace <워크스페이스-ID> --prune --dry-run
+```
+
+4. 미뤄 둔 일을 끝냅니다. Gemini 키 없이 띄웠다면 키를 넣고 두 공급자를 되돌린 뒤 `compose up -d`를 하고 검색을 한 번 해 봅니다. 승인함을 등록 모드로 띄웠다면 6)의 패스키 등록과 핀 고정까지 마칩니다. 새 셸을 열었다면 4)의 `compose`와 `pg` 함수를 다시 정의합니다.
+5. 1~4번을 모두 마친 뒤 옮긴 백업과 비밀번호가 든 임시 파일을 지웁니다.
+
+```bash
+rm -r ~/knowgate-restore deploy/.env.restore
+```
 
 ## 11. 보관 청크 정리와 용량 관리
 

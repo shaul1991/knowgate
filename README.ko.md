@@ -603,7 +603,7 @@ KNOWGATE_MCP_OAUTH_SCOPES="mcp:read mcp:write"
 | 서버 + 관리형 DB | `deploy/docker-compose.server.yml`, `deploy/env.server.example` | 팀 중앙 서버. 외부 PostgreSQL(예: Supabase) + 내장 Caddy 자동 TLS. 이메일 로그인 또는 고정 토큰 |
 | 자체 호스팅 | `deploy/docker-compose.selfhost.yml`, `deploy/env.selfhost.example` | 서버 1대에 KnowGate + PostgreSQL을 함께 올리고 이미 있는 리버스 프록시 네트워크에 연결. 개인·소규모용 |
 
-중앙 서버 절차(마이그레이션 적용·백업·토큰 발급·문서 동기화)는 [deploy/README.md](deploy/README.md)에 있습니다. 자체 호스팅은 compose 파일 머리말의 실행 방법을 따르며, `migrate` 서비스가 기동할 때마다 `db/migrations/*.sql`을 적용합니다.
+중앙 서버 절차(마이그레이션 적용·백업·토큰 발급·문서 동기화)는 [deploy/README.md](deploy/README.md)에 있습니다. 자체 호스팅은 compose 파일 머리말의 실행 방법을 따르며, `migrate` 서비스가 기동할 때마다 `db/migrations/*.sql`을 적용합니다. 서버를 잃었을 때는 [자체 호스팅 복구](deploy/README.md#자체-호스팅-복구)를 따릅니다.
 
 ### 인스턴스 프로필 (개인용·회사용 분리)
 
