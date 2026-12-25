@@ -18,7 +18,7 @@
 | 파일 | 용도 |
 | --- | --- |
 | `docker-compose.server.yml` | 서버용 compose. `api`(Dockerfile 빌드)와 `caddy`(공식 `caddy:2`) |
-| `compose.sh` | `docker compose --env-file deploy/.env.server -f deploy/docker-compose.server.yml` 래퍼 |
+| `compose.sh` | `docker compose`에 `--env-file`과 `-f`를 붙이는 래퍼. `deploy/.env.server`가 있으면 `docker-compose.server.yml`, 없고 `deploy/.env.selfhost`가 있으면 `docker-compose.selfhost.yml`을 쓴다. 그래서 이 문서의 `deploy/compose.sh` 명령은 두 구성에서 같다(`caddy`는 서버용에만 있다) |
 | `Caddyfile` | `{$KNOWGATE_DOMAIN}` 자동 TLS, `reverse_proxy api:8000`, 타임아웃·보안 헤더 |
 | `env.server.example` | 서버 환경 변수 예시. `deploy/.env.server`로 복사해 채운다(git 무시) |
 | `docker-compose.selfhost.yml`, `env.selfhost.example` | 자체 호스팅용 compose(KnowGate와 PostgreSQL을 한 서버에)와 환경 변수 예시. 실행 방법은 compose 파일 머리말, 복구는 [자체 호스팅 복구](#자체-호스팅-복구) |
@@ -422,7 +422,7 @@ exit
 
 - 확장 기능은 원래 DB와 같은 스키마에 있어야 합니다. 백업이 `extensions.vector`를 가리키면(`pg-client.sh … pg_restore --schema-only -f - <"$DUMP" | grep -m1 'extensions\.'`) `CREATE EXTENSION … SCHEMA extensions`로 만듭니다.
 - 발급 토큰(`auth_api_tokens`)도 복원되므로 팀원은 다시 로그인하지 않아도 됩니다. 새 서버의 pepper(`KNOWGATE_AUTH_PEPPER`)가 원래 서버와 같아야 토큰이 유효합니다.
-- `pg-client.sh`로 `pg_restore`를 DB에 복원할 때는 `-d <DB이름>`을 반드시 주어야 하고, 그 값이 `--env-file` URL의 DB 이름과 다르면 접속하기 전에 거부합니다. `-d`를 빠뜨린 명령이 URL의 DB를 바로 바꾸거나, URL과 다른 DB(예: 옛 문서의 `-d postgres`)에 복원하는 실수를 막기 위해서입니다. 내용만 보려면 `-l`(목차)이나 `-f -`(SQL 출력)를 씁니다.
+- `pg-client.sh`로 `pg_restore`를 DB에 복원할 때는 `-d <DB이름>`을 반드시 주어야 하고, 그 값이 `--env-file` URL의 DB 이름과 다르면 접속하기 전에 거부합니다. `-d`를 빠뜨린 명령이 URL의 DB를 바로 바꾸거나, URL과 다른 DB(예: 옛 문서의 `-d postgres`)에 복원하는 실수를 막기 위해서입니다. 내용만 보려면 `-l`(목차)이나 `-f -`(SQL 출력)를 씁니다. 백업 전체를 복원할 때 대상 DB에 표가 있으면 시작하기 전에 멈춥니다. `--data-only`, `-t`처럼 일부만 고르거나 `--clean`을 주면 이 검사를 하지 않습니다.
 - `pg-client.sh`는 `pg_dump`·`pg_restore` 이미지를 접속 대상 서버의 메이저 버전(`postgres:<N>-alpine`)으로 고릅니다. 새 버전 `pg_restore`는 옛 서버에 없는 설정(예: 17의 `transaction_timeout`)을 보내 `--exit-on-error`에서 바로 실패하기 때문입니다.
 - 백업한 서버보다 낮은 메이저 버전의 DB에는 복원하지 않습니다(옛 `pg_restore`가 새 아카이브 형식을 읽지 못할 수 있음). 복원 대상은 운영과 같은 메이저 버전으로 만듭니다.
 
@@ -430,7 +430,7 @@ exit
 
 `docker-compose.selfhost.yml`로 띄운 서버를 잃었을 때 백업, 이 저장소, 환경 파일로 새 서버에 되살리는 절차입니다. 위에서 아래로 한 셸에서 이어서 실행합니다. 원래 서버가 아직 돌고 있으면 먼저 멈춥니다. 둘이 함께 돌면 알림이 겹치고 자료가 갈라집니다.
 
-**DB만 먼저 띄우고 복원한 뒤 전체를 띄웁니다.** 전체를 먼저 띄우면 `migrate`가 빈 표를 만들어 복원이 `ERROR: … already exists`로 실패합니다.
+**DB만 먼저 띄우고 복원한 뒤 전체를 띄웁니다.** 전체를 먼저 띄우면 `migrate`가 빈 표를 만듭니다. 표가 있는 DB에는 `pg-client.sh`가 복원을 시작하지 않고 멈춥니다.
 
 #### 1) 준비물
 
@@ -461,7 +461,7 @@ install -m 600 deploy/env.selfhost.example deploy/.env.selfhost    # 원래 파�
 
 예시 파일의 **기동 필수** 절을 채웁니다. 나머지는 복구가 끝난 뒤에 켜도 됩니다.
 
-- 원래 테넌트, 워크스페이스, 사용자 ID를 모르면 `<...>`를 그대로 두고 5)에서 채웁니다. DB만 띄우는 4)까지는 쓰이지 않습니다. 비밀번호 두 개, API 토큰, 프록시 네트워크 이름은 지금 채웁니다.
+- 원래 테넌트, 워크스페이스, 사용자 ID를 모르면 `<...>`를 그대로 두고 5)에서 채웁니다. 누가 임시로 채워 둔 값이 있어도 5)에서 다시 맞춥니다. DB만 띄우는 4)까지는 쓰이지 않습니다. 비밀번호 두 개, API 토큰, 프록시 네트워크 이름은 지금 채웁니다.
 - Gemini 키가 아직 없으면 `KNOWGATE_EMBED_PROVIDER`와 `KNOWGATE_CHAT_PROVIDER`를 `deterministic`으로 두고 `GEMINI_API_KEY`와 `GEMINI_CHAT_MODEL`은 비웁니다. 문서 목록은 보이지만 기존 문서의 검색은 되지 않습니다. 키를 받으면 두 공급자를 `gemini`로 되돌립니다. 그 전에는 문서를 동기화하거나 저장하지 않습니다(다른 임베딩으로 색인됩니다).
 - `KNOWGATE_PROXY_NETWORK`의 도커 네트워크는 미리 있어야 합니다. 리버스 프록시를 아직 띄우지 않았다면 `docker network create <이름>`으로 먼저 만듭니다.
 
@@ -489,14 +489,13 @@ deploy/restore-check.sh "$DUMP"
 #### 4) DB만 띄우고 복원
 
 ```bash
-compose() { docker compose --env-file deploy/.env.selfhost -f deploy/docker-compose.selfhost.yml "$@"; }
 pg() { deploy/pg-client.sh --env-file deploy/.env.restore "$@"; }
 value() { sed -n "s/^$1=//p" deploy/.env.selfhost; }
 
-compose up -d --wait postgres
+deploy/compose.sh up -d --wait postgres
 
 # DB는 호스트 포트를 열지 않으므로 스크립트를 DB와 같은 도커 네트워크에 붙인다(보통 knowgate-selfhost_internal)
-network=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(compose ps -q postgres)")
+network=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(deploy/compose.sh ps -q postgres)")
 install -m 600 /dev/null deploy/.env.restore
 cat >deploy/.env.restore <<EOF
 KNOWGATE_ADMIN_DATABASE_URL=postgresql://knowgate:$(value POSTGRES_PASSWORD)@postgres:5432/knowgate
@@ -507,7 +506,7 @@ EOF
 pg psql -c '\dt public.*'
 ```
 
-`Did not find any relation`으로 시작하는 줄이 나와야 합니다. **표가 보이면 다음 명령을 실행하지 않습니다.** 전체를 먼저 띄운 것이라면, 이 서버에 새로 쌓인 자료가 없는지 확인한 뒤 `compose down -v`로 **DB 볼륨을 지우고** 4)를 처음부터 다시 합니다.
+`Did not find any relation`으로 시작하는 줄이 나와야 합니다. 표가 보이면 다음 묶음을 건너뛰고 아래의 '표가 이미 있을 때'로 갑니다.
 
 ```bash
 # 백업에 없는 확장 기능과 앱 롤
@@ -520,7 +519,16 @@ pg pg_restore -n public --no-owner --no-privileges --exit-on-error -d knowgate <
 deploy/apply-migrations.sh --env-file deploy/.env.restore
 ```
 
-`pg-client.sh`의 `-d` 검사와 이미지 버전은 [위의 설명](#10-백업-매일)과 같습니다. `apply-migrations.sh`가 출력하는 `NOTICE: … already exists, skipping`은 정상이고, 마지막 줄이 `완료`면 성공입니다.
+`pg-client.sh`의 `-d` 검사와 이미지 버전은 [위의 설명](#10-백업-매일)과 같습니다. `psql`은 서버와 버전이 달라도 되므로 `postgres:17-alpine`으로 표시됩니다. `apply-migrations.sh`가 출력하는 `NOTICE: … already exists, skipping`은 정상이고, 마지막 줄이 `완료`면 성공입니다.
+
+**표가 이미 있을 때** — 그대로 진행했더라도 `CREATE ROLE`이 `already exists`로 실패하고 `pg_restore`가 `복원을 시작하지 않았습니다`로 멈추므로 자료는 그대로입니다. 어떤 자료가 있는지 먼저 봅니다. 행이 있는 표만 나옵니다.
+
+```bash
+pg psql -X -q -At --single-transaction -f - <deploy/lib/table-counts.sql | awk -F'|' '$2 > 0 { print $1, $2 }'
+```
+
+- `대상:`과 `이미지:` 줄만 나오면 전체를 먼저 띄워 생긴 빈 표입니다. `deploy/compose.sh down -v`로 **DB 볼륨을 지우고** 4)를 처음부터 다시 합니다.
+- 행이 있으면 지우지 않습니다. 쓰던 DB이거나 복원이 이미 된 DB일 수 있습니다. 어디서 온 자료인지 확인하고, 필요한 자료면 먼저 백업합니다. 없어도 된다고 확인한 뒤에만 위와 같이 볼륨을 지웁니다.
 
 #### 5) 앱을 띄우기 전에 확인
 
@@ -538,13 +546,13 @@ pg psql -c "SELECT tenant_id, workspace_id, owner_id, count(*) AS total, count(*
 
 #### 6) 승인함의 예전 로그인 지우기
 
-백업 뒤에 로그아웃한 로그인도 함께 되살아나므로 앱을 띄우기 전에 지웁니다. 승인함을 쓰지 않으면 0건이고 해가 없습니다.
+백업 뒤에 로그아웃한 로그인도 함께 되살아나므로 앱을 띄우기 전에 지웁니다. 앞으로 승인함을 쓰지 않더라도 실행합니다. 쓴 적이 없으면 0건입니다.
 
 ```bash
 pg psql -v ON_ERROR_STOP=1 -c "DELETE FROM public.approval_inbox WHERE kind = 'view'"
 ```
 
-승인함을 쓰지 않으면 7)로 갑니다. 쓴다면 환경 파일의 '승인 중계와 승인함' 절에서 필요한 줄의 맨 앞 `# `를 지우고 채웁니다. 웹 푸시와 모바일 앱의 값만 나중에 넣어도 되고 나머지는 모두 필요합니다. `APPROVAL_OWNER_TENANT`와 `APPROVAL_OWNER_USER`는 원래 값이어야 하고, 모르면 아래에서 찾습니다. 승인함은 복구가 끝난 뒤에 켜도 되지만, 그때도 켜기 전에 아래의 해당하는 경우를 먼저 따릅니다.
+승인함을 쓰지 않으면 7)로 갑니다. 쓴다면 환경 파일의 '승인 중계와 승인함' 절에서 필요한 줄의 맨 앞 `# `를 지우고 채웁니다. 웹 푸시와 모바일 앱의 값만 나중에 넣어도 되고 나머지는 모두 필요합니다. `FORWARDED_ALLOW_IPS`도 채웁니다(8)의 1번). `APPROVAL_OWNER_TENANT`와 `APPROVAL_OWNER_USER`는 원래 값이어야 하고, 모르면 아래에서 찾습니다. 승인함은 복구가 끝난 뒤에 켜도 되지만, 그때도 켜기 전에 아래의 해당하는 경우를 먼저 따릅니다.
 
 ```bash
 pg psql -c "SELECT tenant_id, user_id, kind, count(*) FROM public.approval_inbox GROUP BY 1, 2, 3"
@@ -552,9 +560,9 @@ pg psql -c "SELECT tenant_id, user_id, kind, count(*) FROM public.approval_inbox
 
 pepper와 핀은 남아 있는 값에 따라 나뉩니다.
 
-- **pepper와 핀이 모두 있다**: 원래 값을 그대로 넣습니다.
+- **pepper와 핀이 모두 있다**: 원래 값을 그대로 넣습니다. 맞는지는 7)에서 띄울 때 확인됩니다. 틀리면 승인함만 닫히고 로그에 나오며, 원래 pepper를 찾을 수 없으면 아래의 'pepper가 없다'를 따릅니다. 이미 띄운 상태에서 해도 되고, 환경 파일을 고친 뒤 `deploy/compose.sh up -d`를 합니다.
 - **핀만 없다**: 표를 더 지우지 않습니다. [지문을 다시 확인하는 절차](../docs/approval-inbox.md#recover-the-comparison-display-before-cutover)로 핀을 찾습니다.
-- **pepper가 없다**: 저장된 패스키와 알림 구독을 풀 수 없습니다. 원래 핀으로는 앱 전체가 뜨지 않고, 예전 행을 둔 채 등록 모드로 띄우면 로그인 뒤 넘어가지 않습니다. 아래 명령으로 승인함의 행을 모두 지우고, 새 pepper를 넣고, `APPROVAL_PASSKEY_PIN=`처럼 핀은 빈 값으로 두고 `APPROVAL_ENROLLMENT=true`로 둡니다. 등록에는 공개 HTTPS 주소가 필요하므로 8)의 1번까지 마친 뒤 [Deployment and recovery의 4번](../docs/approval-inbox.md#deployment-and-recovery)대로 패스키를 새로 등록하고 핀을 고정합니다. 알림 구독과 모바일 앱도 다시 등록합니다.
+- **pepper가 없다**: 저장된 패스키와 알림 구독을 풀 수 없습니다. 원래 핀으로 띄우든 등록 모드로 띄우든, 예전 행이 있는 동안 승인함과 승인 중계는 닫혀 있습니다. 나머지 기능은 뜨므로 승인함은 나중에 고쳐도 됩니다. 아래 명령으로 승인함의 행을 모두 지우고, 새 pepper를 넣고, `APPROVAL_PASSKEY_PIN=`처럼 핀은 빈 값으로 두고 `APPROVAL_ENROLLMENT=true`로 둡니다. 등록에는 공개 HTTPS 주소가 필요하므로 8)의 1번까지 마친 뒤 [Deployment and recovery의 4번](../docs/approval-inbox.md#deployment-and-recovery)대로 패스키를 새로 등록하고 핀을 고정합니다. 알림 구독과 모바일 앱도 다시 등록합니다.
 
 ```bash
 # pepper를 잃었고 승인함을 다시 쓸 때만 실행한다. 되돌리려면 백업에서 다시 복원해야 한다
@@ -564,11 +572,12 @@ pg psql -v ON_ERROR_STOP=1 -c "DELETE FROM public.approval_inbox"
 #### 7) 전체 기동과 확인
 
 ```bash
-compose up -d --build
-sleep 40; compose ps -a    # migrate는 Exited (0), api는 healthy
-compose exec -T api knowgate status    # total이 5)에서 적은 기본 워크스페이스의 total과 같아야 한다
+deploy/compose.sh up -d --build
+sleep 40; deploy/compose.sh ps -a    # migrate는 Exited (0), api는 healthy
+deploy/compose.sh logs api | grep -E 'ERROR|승인|Approval' || echo '오류 없음'
+deploy/compose.sh exec -T api knowgate status    # total이 5)에서 적은 기본 워크스페이스의 total과 같아야 한다
 # 환경 파일의 첫 토큰으로 기본 워크스페이스의 문서 목록을 읽는다. 소유자의 토큰이면 위와 같은 수다. 0이면 토큰의 user_id와 tenant_id를 확인한다
-compose exec -T api python - <<'PY'
+deploy/compose.sh exec -T api python - <<'PY'
 import json, os
 from urllib.request import Request, urlopen
 token = next(iter(json.loads(os.environ["KNOWGATE_API_TOKENS"])))
@@ -580,29 +589,29 @@ print("문서", len(json.loads(result["content"][0]["text"])["documents"]))
 PY
 ```
 
-api가 뜨지 않으면 `compose logs api`의 마지막 오류를 봅니다.
+api가 `healthy`가 아니면 `deploy/compose.sh logs api`의 오류를 봅니다.
 
 | 오류 | 할 일 |
 | --- | --- |
 | `GEMINI_API_KEY is required` | 키를 넣거나, 2)의 방법으로 키 없이 먼저 띄운다 |
 | `Task Hub 활성화 시 ... 필요합니다` | Jira 값 3개를 넣거나 `KNOWGATE_TASK_HUB_ENABLED=false`로 둔다 |
-| `InvalidToken` 또는 `Pinned inbox credential unavailable` | 승인함의 pepper나 핀이 원래와 다르다. 6)을 다시 본다 |
+| `승인함 설정이 맞지 않아 승인함과 승인 중계를 닫습니다` 또는 `Approval Relay가 활성화되었으나 설정이 미비` | pepper가 없거나 짧다, 또는 pepper나 핀이 원래와 다르다. 이어지는 문장에 볼 설정의 이름이 나온다. 문서 조회 같은 나머지 기능은 쓸 수 있고, 고칠 때까지 api는 2분쯤 뒤 `unhealthy`로 표시된다. 6)을 다시 본다 |
 
-환경 파일을 고친 뒤에는 `compose up -d`로 다시 띄웁니다(`restart`는 새 값을 읽지 않습니다).
+환경 파일을 고친 뒤에는 `deploy/compose.sh up -d`로 다시 띄웁니다(`restart`는 새 값을 읽지 않습니다).
 
 #### 8) 연결과 정리
 
 1. 리버스 프록시를 `KNOWGATE_PROXY_NETWORK`에 붙이고 `knowgate-api:8000`으로 넘깁니다(compose 파일 머리말). DNS를 새 서버로 바꾸고 [6장](#6-기동과-확인)의 `curl`로 `/health`와 토큰 없는 `/mcp`의 401을 확인합니다. 이메일 로그인이나 승인함을 쓰면 환경 파일의 `FORWARDED_ALLOW_IPS`도 채웁니다. 없으면 모든 접속이 프록시 주소 하나로 보여 요청 한도를 함께 씁니다.
 2. 매일 백업([10장](#10-백업-매일))을 다시 예약합니다. [4장](#4-서버-준비-docker-저장소-envserver-인증서)처럼 `/etc/knowgate/admin.env`를 만들고 `deploy/.env.restore`의 `KNOWGATE_ADMIN_DATABASE_URL`과 `KNOWGATE_PG_DOCKER_NETWORK` 두 줄을 넣습니다.
-3. 문서 동기화를 썼다면 **임베딩 공급자가 원래 값으로 돌아온 뒤에** 원본 폴더를 갖추고 아래처럼 미리 봅니다. [9장](#9-문서-동기화)의 `deploy/compose.sh`는 다른 구성용이라 여기서는 `compose`를 씁니다. 마운트 경로, `--workspace`, `--tier`는 원래 쓰던 값과 같아야 합니다. 경로가 다르면 문서가 새로 색인되어 비용이 들고 중복됩니다. 모르면 첫 명령으로 찾습니다(`source_type`이 `local_sync`인 줄의 `linked_repo`가 원래의 컨테이너 안 경로). 줄이 여러 개면 폴더마다 실행합니다. 출력 앞쪽의 합계에서 대부분이 `unchanged`면 `--dry-run`을 빼고 실행하고 같은 명령을 예약합니다. 종료 코드 1과 `archive_blocked`는 원본 폴더나 경로가 원래와 다르다는 뜻이니 실행하지 않습니다.
+3. 문서 동기화를 썼다면 **임베딩 공급자가 원래 값으로 돌아온 뒤에** 원본 폴더를 갖추고 아래처럼 미리 봅니다. 마운트 경로, `--workspace`, `--tier`는 원래 쓰던 값과 같아야 합니다. 경로가 다르면 문서가 새로 색인되어 비용이 들고 중복됩니다. 모르면 첫 명령으로 찾습니다(`source_type`이 `local_sync`인 줄의 `linked_repo`가 원래의 컨테이너 안 경로). 줄이 여러 개면 폴더마다 실행합니다. 출력 앞쪽의 합계에서 대부분이 `unchanged`면 `--dry-run`을 빼고 실행하고 같은 명령을 예약합니다. 종료 코드 1과 `archive_blocked`는 원본 폴더나 경로가 원래와 다르다는 뜻이니 실행하지 않습니다.
 
 ```bash
 pg psql -c "SELECT workspace_id, source_type, linked_repo, tier, count(*) FROM documents WHERE status = 'active' GROUP BY 1, 2, 3, 4 ORDER BY 5 DESC"
-compose run --rm --no-deps -T -v <원본-폴더>:<컨테이너-안-경로>:ro api \
+deploy/compose.sh run --rm --no-deps -T -v <원본-폴더>:<컨테이너-안-경로>:ro api \
   knowgate sync <컨테이너-안-경로> --tier <tier> --workspace <워크스페이스-ID> --prune --dry-run
 ```
 
-4. 미뤄 둔 일을 끝냅니다. Gemini 키 없이 띄웠다면 키를 넣고 두 공급자를 되돌린 뒤 `compose up -d`를 하고 검색을 한 번 해 봅니다. 승인함을 등록 모드로 띄웠다면 6)의 패스키 등록과 핀 고정까지 마칩니다. 새 셸을 열었다면 4)의 `compose`와 `pg` 함수를 다시 정의합니다.
+4. 미뤄 둔 일을 끝냅니다. Gemini 키 없이 띄웠다면 키를 넣고 두 공급자를 되돌린 뒤 `deploy/compose.sh up -d`를 하고 검색을 한 번 해 봅니다. 승인함을 등록 모드로 띄웠다면 6)의 패스키 등록과 핀 고정까지 마칩니다. 새 셸을 열었다면 4)의 `pg` 함수를 다시 정의합니다.
 5. 1~4번을 모두 마친 뒤 옮긴 백업과 비밀번호가 든 임시 파일을 지웁니다.
 
 ```bash
@@ -642,6 +651,7 @@ sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env psql -c "select pg_s
 | `required variable KNOWGATE_DOMAIN is missing` | `docker compose`를 직접 부르지 말고 `deploy/compose.sh`를 쓴다(`--env-file`이 필요) |
 | 인증서 발급 실패(caddy 로그) | DNS A 레코드 전파(`dig`), 방화벽 80·443, Cloudflare 프록시 끄기. 실패를 반복하면 Let's Encrypt 요청 제한에 걸리므로 원인을 고친 뒤 재시도 |
 | api가 `unhealthy`·재시작 반복 | `deploy/compose.sh logs api`. 서버 모드에서 안전하지 않은 설정(약한 sslmode, superuser·BYPASSRLS 롤, demo 인증 등)이면 기동을 거부한다. `KNOWGATE_API_TOKENS` JSON 오류도 여기서 보인다 |
+| api가 `unhealthy`인데 문서 조회는 된다 | 승인함의 pepper나 핀이 저장된 패스키와 다르다. `deploy/compose.sh logs api`에 볼 설정의 이름이 나온다. [승인함 문서](../docs/approval-inbox.md#mismatched-pepper-or-pin) |
 | `password authentication failed for user "knowgate_app"` | `.env.server` URL의 비밀번호와 5장에서 설정한 값이 같은지. 특수문자는 URL 인코딩. 바꾸려면 5장을 다시 실행 |
 | `Tenant or user not found` | 풀러 사용자명에 `.<project-ref>`가 붙었는지(`knowgate_app.<ref>`), 호스트의 `aws-<N>` 리전 접두가 대시보드 값과 같은지 |
 | `root certificate file ... does not exist` 또는 인증서 검증 실패 | URL의 `sslrootcert=/certs/supabase-ca.crt`와 마운트 경로, 내려받은 CA가 해당 프로젝트 것인지 |

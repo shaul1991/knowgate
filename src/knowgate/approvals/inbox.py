@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import webauthn
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from psycopg import Error as DatabaseError
@@ -46,6 +47,13 @@ ASSETS = {
     "icon.svg": "image/svg+xml",
 }
 UV = UserVerificationRequirement.REQUIRED
+
+
+class InboxMismatch(RuntimeError):
+    """The pepper or passkey pin does not match. Approvals stay closed, nothing else does.
+
+    The message reaches the log and the owner's status page: name settings, never values.
+    """
 
 
 def require(condition):
@@ -97,21 +105,35 @@ def configure_inbox(app, cfg, relay, registry):
             or origin == cfg.knowgate_public_base_url.rstrip("/")
         )
         and isinstance(relay.store, PostgresApprovalStore)
-        and len(relay._pepper) >= 32
-        and (
-            (
-                not cfg.approval_enrollment
-                and re.fullmatch("[0-9a-f]{64}", cfg.approval_passkey_pin)
-            )
-            or (not cfg.approval_passkey_pin and cfg.approval_enrollment)
-        )
     ):
         raise RuntimeError("Invalid approval inbox configuration")
+    pin = cfg.approval_passkey_pin
+    if len(relay._pepper) < 32:
+        raise InboxMismatch(
+            "APPROVAL_TOKEN_PEPPER (or KNOWGATE_AUTH_PEPPER) must be at least 32 characters"
+        )
+    if cfg.approval_enrollment and pin:
+        raise InboxMismatch(
+            "APPROVAL_PASSKEY_PIN must be empty while APPROVAL_ENROLLMENT is on"
+        )
+    if not cfg.approval_enrollment and not re.fullmatch("[0-9a-f]{64}", pin):
+        raise InboxMismatch(
+            "APPROVAL_PASSKEY_PIN must be the 64-character fingerprint of the registered passkey"
+        )
     db = InboxStore(relay.store, tenant, user, relay._pepper)
-    if cfg.approval_passkey_pin:
-        registered = db.get("credential", cfg.approval_passkey_pin)
-        if not registered or digest(registered) != cfg.approval_passkey_pin:
-            raise RuntimeError("Pinned inbox credential unavailable")
+    try:
+        # Only a mismatch is caught. A database failure must still stop startup.
+        registered = db.get("credential", pin) if pin else db.registration()
+    except InvalidToken:
+        raise InboxMismatch(
+            "The stored passkey cannot be decrypted: APPROVAL_TOKEN_PEPPER "
+            "(or KNOWGATE_AUTH_PEPPER) is not the one it was registered with"
+        ) from None
+    if pin and (not registered or digest(registered) != pin):
+        raise InboxMismatch(
+            "Pinned passkey not found: no live record of APPROVAL_OWNER_TENANT and "
+            "APPROVAL_OWNER_USER matches APPROVAL_PASSKEY_PIN"
+        )
     mobile_hash = cfg.approval_mobile_sha256.get_secret_value()
     relay.store.mobile_binding = (
         relay.hash_token("expo:" + mobile_hash)
