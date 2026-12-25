@@ -64,7 +64,7 @@ If the pepper cannot decrypt the stored passkey, or `APPROVAL_PASSKEY_PIN` does 
 
 - **Cause**: the server log and the owner's `/status` page name the setting to check, never a value.
 - **Deployments still fail**: `/health` returns 503 to requests made inside the container, so the Docker health check reports `unhealthy`, `docker compose up --wait` fails and a rollout that checks the candidate this way rolls back. Requests from other addresses, or with a forwarding header, get the normal answer, so anonymous visitors learn nothing. If a reverse proxy reaches the server over loopback on the same host, have it send `X-Forwarded-For`.
-- **Recover**: restore the original values and recreate the container. Checks run only at startup.
+- **Recover**: restore the original values and recreate the container. Checks run only at startup. If the pepper is lost, follow [Losing the relay pepper](#losing-the-relay-pepper).
 
 ## Access transition
 

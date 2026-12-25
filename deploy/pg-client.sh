@@ -74,7 +74,9 @@ if [[ "$tool" == "pg_restore" ]]; then
             -\? | --help | -V | --version) restore_info=1 ;;
             --file | --file=* | --list) restore_no_db=1 ;;
             # 이미 있는 표를 대상으로 쓰는 옵션(줄임 포함)
-            --da* | --cl* | --t* | --ind* | --fu* | --use-l* | --sec*) restore_partial=1 ;;
+            --da* | --cl* | --ta* | --tri* | --ind* | --fu* | --use-l*) restore_partial=1 ;;
+            # pre-data에는 표를 만드는 문장이 들어 있다
+            --sec*) [[ "$a ${restore_args[i + 1]:-}" == *pre-data* ]] || restore_partial=1 ;;
             --*)
                 if [[ "$a" =~ ^--db(n(a(m(e)?)?)?)?(=(.*))?$ ]]; then
                     if [[ -n "${BASH_REMATCH[5]}" ]]; then

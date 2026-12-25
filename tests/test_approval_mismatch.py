@@ -5,6 +5,7 @@ import secrets
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from test_live_pg_hardening import ADMIN_URL, _admin, _apply_all_twice, live  # noqa: F401
@@ -65,7 +66,11 @@ def stored(live):  # noqa: F811
 
         def relay(pepper):
             mail = ResendEmailNotifier(
-                api_key="synthetic", from_email="test@example.org", to_email=EMAIL, public_base_url=ORIGIN
+                api_key="synthetic",
+                from_email="test@example.org",
+                to_email=EMAIL,
+                public_base_url=ORIGIN,
+                transport=httpx.MockTransport(lambda request: httpx.Response(500)),  # never reach the provider
             )
             mail.send_approval_request = Mock()
             return ApprovalRelayService(

@@ -53,7 +53,7 @@ def test_restore_into_an_empty_database_gets_the_whole_backup(run):
     assert result.restored == "backup"
 
 
-@pytest.mark.parametrize("extra", [[], ["-s"], ["--schema-only"], ["-1"]])
+@pytest.mark.parametrize("extra", [[], ["-s"], ["--schema-only"], ["-1"], ["--transaction-size=100"], ["--section=pre-data"], ["--section", "pre-data"]])
 def test_restore_over_existing_tables_stops_first(run, extra):
     result = run("pg-client.sh", *RESTORE, *extra, tables="34")
     assert result.returncode == 1
@@ -79,6 +79,8 @@ def test_restore_stops_when_tables_cannot_be_counted(run):
         ["-c", "--if-exists"],
         ["--clean"],
         ["--section=post-data"],
+        ["--section", "data"],
+        ["--trigger=a_trigger"],
         ["-L", "list"],
         ["-I", "an_index"],
     ],

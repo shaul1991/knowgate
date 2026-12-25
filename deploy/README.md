@@ -461,7 +461,7 @@ install -m 600 deploy/env.selfhost.example deploy/.env.selfhost    # 원래 파�
 
 예시 파일의 **기동 필수** 절을 채웁니다. 나머지는 복구가 끝난 뒤에 켜도 됩니다.
 
-- 원래 테넌트, 워크스페이스, 사용자 ID를 모르면 `<...>`를 그대로 두고 5)에서 채웁니다. DB만 띄우는 4)까지는 쓰이지 않습니다. 비밀번호 두 개, API 토큰, 프록시 네트워크 이름은 지금 채웁니다.
+- 원래 테넌트, 워크스페이스, 사용자 ID를 모르면 `<...>`를 그대로 두고 5)에서 채웁니다. 누가 임시로 채워 둔 값이 있어도 5)에서 다시 맞춥니다. DB만 띄우는 4)까지는 쓰이지 않습니다. 비밀번호 두 개, API 토큰, 프록시 네트워크 이름은 지금 채웁니다.
 - Gemini 키가 아직 없으면 `KNOWGATE_EMBED_PROVIDER`와 `KNOWGATE_CHAT_PROVIDER`를 `deterministic`으로 두고 `GEMINI_API_KEY`와 `GEMINI_CHAT_MODEL`은 비웁니다. 문서 목록은 보이지만 기존 문서의 검색은 되지 않습니다. 키를 받으면 두 공급자를 `gemini`로 되돌립니다. 그 전에는 문서를 동기화하거나 저장하지 않습니다(다른 임베딩으로 색인됩니다).
 - `KNOWGATE_PROXY_NETWORK`의 도커 네트워크는 미리 있어야 합니다. 리버스 프록시를 아직 띄우지 않았다면 `docker network create <이름>`으로 먼저 만듭니다.
 
@@ -506,7 +506,7 @@ EOF
 pg psql -c '\dt public.*'
 ```
 
-`Did not find any relation`으로 시작하는 줄이 나와야 합니다. 표가 보이면 아래의 '표가 이미 있을 때'로 갑니다.
+`Did not find any relation`으로 시작하는 줄이 나와야 합니다. 표가 보이면 다음 묶음을 건너뛰고 아래의 '표가 이미 있을 때'로 갑니다.
 
 ```bash
 # 백업에 없는 확장 기능과 앱 롤
@@ -519,15 +519,15 @@ pg pg_restore -n public --no-owner --no-privileges --exit-on-error -d knowgate <
 deploy/apply-migrations.sh --env-file deploy/.env.restore
 ```
 
-`pg-client.sh`의 `-d` 검사와 이미지 버전은 [위의 설명](#10-백업-매일)과 같습니다. `apply-migrations.sh`가 출력하는 `NOTICE: … already exists, skipping`은 정상이고, 마지막 줄이 `완료`면 성공입니다.
+`pg-client.sh`의 `-d` 검사와 이미지 버전은 [위의 설명](#10-백업-매일)과 같습니다. `psql`은 서버와 버전이 달라도 되므로 `postgres:17-alpine`으로 표시됩니다. `apply-migrations.sh`가 출력하는 `NOTICE: … already exists, skipping`은 정상이고, 마지막 줄이 `완료`면 성공입니다.
 
-**표가 이미 있을 때** — `pg_restore`가 `복원을 시작하지 않았습니다`로 멈추고, 그 앞의 `CREATE ROLE`도 `already exists`로 실패합니다. 바뀐 것은 없습니다. 어떤 자료가 있는지 먼저 봅니다. 행이 있는 표만 나옵니다.
+**표가 이미 있을 때** — 그대로 진행했더라도 `CREATE ROLE`이 `already exists`로 실패하고 `pg_restore`가 `복원을 시작하지 않았습니다`로 멈추므로 자료는 그대로입니다. 어떤 자료가 있는지 먼저 봅니다. 행이 있는 표만 나옵니다.
 
 ```bash
 pg psql -X -q -At --single-transaction -f - <deploy/lib/table-counts.sql | awk -F'|' '$2 > 0 { print $1, $2 }'
 ```
 
-- 아무것도 나오지 않으면 전체를 먼저 띄워 생긴 빈 표입니다. `deploy/compose.sh down -v`로 **DB 볼륨을 지우고** 4)를 처음부터 다시 합니다.
+- `대상:`과 `이미지:` 줄만 나오면 전체를 먼저 띄워 생긴 빈 표입니다. `deploy/compose.sh down -v`로 **DB 볼륨을 지우고** 4)를 처음부터 다시 합니다.
 - 행이 있으면 지우지 않습니다. 쓰던 DB이거나 복원이 이미 된 DB일 수 있습니다. 어디서 온 자료인지 확인하고, 필요한 자료면 먼저 백업합니다. 없어도 된다고 확인한 뒤에만 위와 같이 볼륨을 지웁니다.
 
 #### 5) 앱을 띄우기 전에 확인
@@ -546,13 +546,13 @@ pg psql -c "SELECT tenant_id, workspace_id, owner_id, count(*) AS total, count(*
 
 #### 6) 승인함의 예전 로그인 지우기
 
-백업 뒤에 로그아웃한 로그인도 함께 되살아나므로 앱을 띄우기 전에 지웁니다. 승인함을 쓰지 않으면 0건이고 해가 없습니다.
+백업 뒤에 로그아웃한 로그인도 함께 되살아나므로 앱을 띄우기 전에 지웁니다. 앞으로 승인함을 쓰지 않더라도 실행합니다. 쓴 적이 없으면 0건입니다.
 
 ```bash
 pg psql -v ON_ERROR_STOP=1 -c "DELETE FROM public.approval_inbox WHERE kind = 'view'"
 ```
 
-승인함을 쓰지 않으면 7)로 갑니다. 쓴다면 환경 파일의 '승인 중계와 승인함' 절에서 필요한 줄의 맨 앞 `# `를 지우고 채웁니다. 웹 푸시와 모바일 앱의 값만 나중에 넣어도 되고 나머지는 모두 필요합니다. `APPROVAL_OWNER_TENANT`와 `APPROVAL_OWNER_USER`는 원래 값이어야 하고, 모르면 아래에서 찾습니다. 승인함은 복구가 끝난 뒤에 켜도 되지만, 그때도 켜기 전에 아래의 해당하는 경우를 먼저 따릅니다.
+승인함을 쓰지 않으면 7)로 갑니다. 쓴다면 환경 파일의 '승인 중계와 승인함' 절에서 필요한 줄의 맨 앞 `# `를 지우고 채웁니다. 웹 푸시와 모바일 앱의 값만 나중에 넣어도 되고 나머지는 모두 필요합니다. `FORWARDED_ALLOW_IPS`도 채웁니다(8)의 1번). `APPROVAL_OWNER_TENANT`와 `APPROVAL_OWNER_USER`는 원래 값이어야 하고, 모르면 아래에서 찾습니다. 승인함은 복구가 끝난 뒤에 켜도 되지만, 그때도 켜기 전에 아래의 해당하는 경우를 먼저 따릅니다.
 
 ```bash
 pg psql -c "SELECT tenant_id, user_id, kind, count(*) FROM public.approval_inbox GROUP BY 1, 2, 3"
@@ -560,7 +560,7 @@ pg psql -c "SELECT tenant_id, user_id, kind, count(*) FROM public.approval_inbox
 
 pepper와 핀은 남아 있는 값에 따라 나뉩니다.
 
-- **pepper와 핀이 모두 있다**: 원래 값을 그대로 넣습니다.
+- **pepper와 핀이 모두 있다**: 원래 값을 그대로 넣습니다. 맞는지는 7)에서 띄울 때 확인됩니다. 틀리면 승인함만 닫히고 로그에 나오며, 원래 pepper를 찾을 수 없으면 아래의 'pepper가 없다'를 따릅니다. 이미 띄운 상태에서 해도 되고, 환경 파일을 고친 뒤 `deploy/compose.sh up -d`를 합니다.
 - **핀만 없다**: 표를 더 지우지 않습니다. [지문을 다시 확인하는 절차](../docs/approval-inbox.md#recover-the-comparison-display-before-cutover)로 핀을 찾습니다.
 - **pepper가 없다**: 저장된 패스키와 알림 구독을 풀 수 없습니다. 원래 핀으로 띄우든 등록 모드로 띄우든, 예전 행이 있는 동안 승인함과 승인 중계는 닫혀 있습니다. 나머지 기능은 뜨므로 승인함은 나중에 고쳐도 됩니다. 아래 명령으로 승인함의 행을 모두 지우고, 새 pepper를 넣고, `APPROVAL_PASSKEY_PIN=`처럼 핀은 빈 값으로 두고 `APPROVAL_ENROLLMENT=true`로 둡니다. 등록에는 공개 HTTPS 주소가 필요하므로 8)의 1번까지 마친 뒤 [Deployment and recovery의 4번](../docs/approval-inbox.md#deployment-and-recovery)대로 패스키를 새로 등록하고 핀을 고정합니다. 알림 구독과 모바일 앱도 다시 등록합니다.
 
@@ -595,7 +595,7 @@ api가 `healthy`가 아니면 `deploy/compose.sh logs api`의 오류를 봅니�
 | --- | --- |
 | `GEMINI_API_KEY is required` | 키를 넣거나, 2)의 방법으로 키 없이 먼저 띄운다 |
 | `Task Hub 활성화 시 ... 필요합니다` | Jira 값 3개를 넣거나 `KNOWGATE_TASK_HUB_ENABLED=false`로 둔다 |
-| `승인함 설정이 맞지 않아 승인함과 승인 중계를 닫습니다` | pepper나 핀이 원래와 다르다. 이어지는 문장에 볼 설정의 이름이 나온다. 문서 조회 같은 나머지 기능은 쓸 수 있고, 고칠 때까지 api는 2분쯤 뒤 `unhealthy`로 표시된다. 6)을 다시 본다 |
+| `승인함 설정이 맞지 않아 승인함과 승인 중계를 닫습니다` 또는 `Approval Relay가 활성화되었으나 설정이 미비` | pepper가 없거나 짧다, 또는 pepper나 핀이 원래와 다르다. 이어지는 문장에 볼 설정의 이름이 나온다. 문서 조회 같은 나머지 기능은 쓸 수 있고, 고칠 때까지 api는 2분쯤 뒤 `unhealthy`로 표시된다. 6)을 다시 본다 |
 
 환경 파일을 고친 뒤에는 `deploy/compose.sh up -d`로 다시 띄웁니다(`restart`는 새 값을 읽지 않습니다).
 
