@@ -109,6 +109,7 @@ class StatusService:
         self.tools_hash = tools_hash.strip()[:24]
         self.server_version = server_version.strip()[:48] or "0.1.0"
         self.live_cache_ttl = live_cache_ttl
+        self.approval_problem = ""
         self._lock = threading.Lock()
         self._live_cache: tuple[float, dict[str, Any]] | None = None
 
@@ -155,6 +156,16 @@ class StatusService:
                 ),
             },
         ]
+
+        if self.approval_problem:
+            integrations.append(
+                {
+                    "id": "approval_inbox",
+                    "name": "Approval inbox and relay",
+                    "status": "fail",
+                    "detail": f"Closed: {self.approval_problem}",
+                }
+            )
 
         overall = self._rollup_status(db_section["status"], ai_checks, integrations)
         activity_section = self._collect_activity(live_oversight=live_oversight)

@@ -218,6 +218,18 @@ def _build_postgres_repo(database_url: str, pool_max_size: int) -> PostgresKnowl
     return PostgresKnowledgeRepository(database_url)
 
 
+def _is_direct_loopback(request: Request) -> bool:
+    """프록시를 거치지 않고 같은 호스트(컨테이너)에서 온 요청인지. 프록시 헤더가 하나라도 있으면 아니다."""
+    return (
+        request.client is not None
+        and request.client.host in ("127.0.0.1", "::1")
+        and not any(
+            name in ("forwarded", "via", "x-real-ip") or name.startswith("x-forwarded-")
+            for name in request.headers
+        )
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -874,8 +886,12 @@ def create_app(
             return Response(status_code=202)
         return resp
 
-    @app.get("/health")
-    def health() -> dict[str, str]:
+    @app.get("/health", response_model=None)
+    def health(request: Request) -> dict[str, str] | JSONResponse:
+        # 승인함의 pepper·핀이 맞지 않으면 컨테이너 안의 healthcheck와 배포 확인에만 실패로 답해 배포를 멈춘다.
+        # 프록시를 거친 요청과 다른 주소에서 온 요청에는 평소와 같은 답을 해 설정 상태를 드러내지 않는다.
+        if approval_problem and _is_direct_loopback(request):
+            return JSONResponse(status_code=503, content={"status": "unavailable"})
         # server 모드의 /health는 인증 없이 외부에 열리므로 상태만 알린다(저장소·모델 구성은 정찰 정보가 된다).
         # 컨테이너 healthcheck는 HTTP 200만 본다.
         if cfg.knowgate_deployment == "server":
@@ -1530,6 +1546,7 @@ def create_app(
             detail="Approval Relay access denied: owner or allowlisted grant required",
         )
 
+    approval_problem = ""
     approval_relay_service: ApprovalRelayService | None = None
     if serve_http and (approval_relay is not None or cfg.knowgate_approval_relay_enabled):
         if approval_relay is not None:
@@ -1568,6 +1585,8 @@ def create_app(
                     "Approval Relay가 활성화되었으나 설정이 미비/유효하지 않아 /approvals 라우트를 등록하지 않습니다(404 fail-closed): %s",
                     "; ".join(approval_violations),
                 )
+                if cfg.approval_inbox_enabled:
+                    approval_problem = "; ".join(approval_violations)
             else:
                 approval_store = (
                     PostgresApprovalStore(repo)
@@ -1594,19 +1613,30 @@ def create_app(
                     token_pepper=approval_pepper,
                 )
         if approval_relay_service is not None:
-            from knowgate.approvals.inbox import configure_inbox
+            from knowgate.approvals.inbox import InboxMismatch, configure_inbox
 
-            owner_auth = configure_inbox(app, cfg, approval_relay_service, token_registry)
-            register_approval_routes(
-                app,
-                approval_relay_service,
-                resolve_identity=_resolve_identity,
-                authorize_caller=_authorize_approval_caller,
-                owner_auth=owner_auth,
-                demo_user_default=demo_user_default,
-                demo_roles_default=demo_roles_default,
-                demo_tenant_default=demo_tenant_default,
-            )
+            try:
+                owner_auth = configure_inbox(app, cfg, approval_relay_service, token_registry)
+            except InboxMismatch as exc:
+                approval_problem = str(exc)
+                approval_relay_service = None
+                logger.error(
+                    "승인함 설정이 맞지 않아 승인함과 승인 중계를 닫습니다(404 fail-closed). 나머지 기능은 계속 동작합니다: %s",
+                    approval_problem,
+                )
+            else:
+                register_approval_routes(
+                    app,
+                    approval_relay_service,
+                    resolve_identity=_resolve_identity,
+                    authorize_caller=_authorize_approval_caller,
+                    owner_auth=owner_auth,
+                    demo_user_default=demo_user_default,
+                    demo_roles_default=demo_roles_default,
+                    demo_tenant_default=demo_tenant_default,
+                )
+    if getattr(app.state, "status_service", None) is not None:
+        app.state.status_service.approval_problem = approval_problem
     app.state.approval_relay = approval_relay_service
 
     return app
