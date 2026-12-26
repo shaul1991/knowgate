@@ -49,8 +49,18 @@ _TASK = "FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = AN
 _LOCK_NODES = f"SELECT task_key, node_id {_TASK} FOR UPDATE"
 _NODES = f"SELECT *, (status = 'running' AND lease_expires_at > clock_timestamp()) AS held {_TASK}"
 _LOCK_CLAIM = "SELECT 1 FROM public.task_hub_state WHERE tenant_id = %s AND task_key = %s FOR UPDATE"
-_CLAIM = """SELECT claimed_by_user, claimed_by_device, claimed_by_agent, lease_id, lease_until > clock_timestamp() AS live
-            FROM public.task_hub_state WHERE tenant_id = %s AND task_key = %s"""
+_LOCK_LEDGER = "LOCK TABLE public.task_execution_nodes IN SHARE MODE"  # the app role may take it: it has UPDATE
+_TASKS = "SELECT DISTINCT task_key FROM public.task_execution_nodes WHERE tenant_id = %s"
+# The last statement of a check. Its clock is read after every wait, its own included: the caller's claim is
+# live and no node of the task is without a lease that is finished or still running.
+_STILL_VALID = """SELECT
+    (SELECT count(*) FROM public.task_hub_state
+      WHERE tenant_id = %(tenant)s AND task_key = %(claim)s AND lease_until > clock_timestamp()
+        AND claimed_by_user = %(user)s AND claimed_by_device = %(device)s AND claimed_by_agent = %(agent)s
+        AND lease_id IS NOT DISTINCT FROM %(lease)s::uuid) AS claims,
+    (SELECT count(*) FROM public.task_execution_nodes
+      WHERE tenant_id = %(tenant)s AND task_key = ANY(%(keys)s)
+        AND (status = 'done' OR (status = 'running' AND lease_expires_at > clock_timestamp()))) AS valid_nodes"""
 _RECEIPT = "public.task_hub_create_requests WHERE tenant_id = %s AND user_id = %s AND request_id = %s"
 # Waits for anyone writing the same receipt and leaves the row locked and empty until a pass fills it.
 _RESERVE = """INSERT INTO public.task_hub_create_requests (tenant_id, user_id, request_id, fingerprint)
@@ -145,12 +155,11 @@ def _verdict(node: Row, rows: list[Row], policy_digest: str | None) -> tuple[lis
     ], []
 
 
-def _holds_claim(cur: Any, tenant_id: str, caller: Caller) -> bool:
-    """Read only after the last lock wait: the holder and the clock are then the ones the completion is recorded under."""
-    claim = cur.execute(_CLAIM, (tenant_id, caller.claim_key)).fetchone()
-    return claim is not None and bool(claim["live"]) and (
-        claim["claimed_by_user"], claim["claimed_by_device"], claim["claimed_by_agent"], claim["lease_id"]
-    ) == (caller.user_id, caller.device, caller.agent, caller.lease_id)
+def _still_valid(cur: Any, tenant_id: str, caller: Caller, keys: list[str]) -> Row:
+    return cur.execute(_STILL_VALID, {
+        "tenant": tenant_id, "claim": caller.claim_key, "user": caller.user_id, "device": caller.device,
+        "agent": caller.agent, "lease": caller.lease_id, "keys": keys,
+    }).fetchone()
 
 
 def _refused(keys: Iterable[str], reasons: list[str]) -> CompletionRefused:
@@ -169,33 +178,35 @@ class CompletionGate:
         """Every other ledger task key of the tenant: any may be an earlier key of the issue. None without a ledger."""
         if not cur.execute("SELECT to_regclass('public.task_execution_nodes') IS NOT NULL AS present").fetchone()["present"]:
             return None
-        return [row["task_key"] for row in cur.execute(
-            "SELECT DISTINCT task_key FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key <> ALL(%s) ORDER BY 1",
-            (tenant_id, sorted(set(known))),
-        ).fetchall()]
+        return sorted({row["task_key"] for row in cur.execute(_TASKS, (tenant_id,)).fetchall()} - set(known))
 
     @staticmethod
-    def stored_pass(cur: Any, tenant_id: str, caller: Caller) -> TrustedVerification | None:
-        """The pass stored for this exact request, for a retry after Jira may already have been written. None if there is none.
+    def stored_pass(cur: Any, tenant_id: str, caller: Caller) -> TrustedVerification:
+        """The pass stored for this exact request, for a retry after Jira may already have been written. Unmanaged if none.
 
         It is given back only to the holder of a claim that is still live; the node leases are not asked for again.
+        The ledger stays locked while the completion is resumed, as it was when the pass was given.
         """
         receipt = (tenant_id, caller.user_id, caller.receipt_id)
         cur.execute(_LOCK_CLAIM, (tenant_id, caller.claim_key))
         cur.execute(f"SELECT 1 FROM {_RECEIPT} FOR UPDATE", receipt)
+        cur.execute(_LOCK_LEDGER)
         stored = cur.execute(f"SELECT fingerprint, jira_context FROM {_RECEIPT}", receipt).fetchone()
         if stored is None or stored["fingerprint"] != caller.fingerprint or not stored["jira_context"]:
-            return None
-        if not _holds_claim(cur, tenant_id, caller):
+            raise Unmanaged
+        trusted = TrustedVerification.model_validate(stored["jira_context"])
+        if _still_valid(cur, tenant_id, caller, [])["claims"] != 1:
             raise _refused([caller.claim_key], [_NO_CLAIM])
-        return TrustedVerification.model_validate(stored["jira_context"])
+        return trusted
 
     def check(
-        self, cur: Any, tenant_id: str, task_keys: Iterable[str], caller: Caller, report: CompletionVerification | None = None,
+        self, cur: Any, tenant_id: str, task_keys: Iterable[str], resolved: Iterable[str], caller: Caller,
+        report: CompletionVerification | None = None,
     ) -> TrustedVerification:
         """The evidence that opens completion, stored as the pass of this request. Unmanaged or CompletionRefused otherwise.
 
-        cur belongs to the transaction that will record the completion. task_keys are every key the issue goes by.
+        cur belongs to the transaction that will record the completion. task_keys are every key the issue goes by,
+        resolved every ledger task key the caller has asked Jira about, task_keys included.
         """
         keys = sorted(set(task_keys))
         receipt = (tenant_id, caller.user_id, caller.receipt_id)
@@ -203,17 +214,18 @@ class CompletionGate:
         cur.execute(_LOCK_CLAIM, (tenant_id, caller.claim_key))
         cur.execute(_RESERVE, (*receipt, caller.fingerprint))
         locked = {(row["task_key"], row["node_id"]) for row in cur.execute(_LOCK_NODES, (tenant_id, keys)).fetchall()}
-        cur.execute("LOCK TABLE public.task_execution_nodes IN SHARE MODE")  # no node is added or changed from here on
+        cur.execute(_LOCK_LEDGER)  # no node is added or changed from here on
+        appeared = {row["task_key"] for row in cur.execute(_TASKS, (tenant_id,)).fetchall()} - set(resolved)
         nodes = cur.execute(_NODES, (tenant_id, keys)).fetchall()
-        if not nodes:
+        if not nodes and not appeared:
             raise Unmanaged
         refusals: list[str] = []
+        if appeared:  # planned while this call waited; any of them may be an earlier key of the issue
+            refusals.append(f"ledger tasks appeared during the check ({', '.join(sorted(appeared))}); call again")
         if cur.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"] != "read committed":
             refusals.append("the check needs read committed isolation")  # a snapshot would hide what the locks waited for
         if not {(node["task_key"], node["node_id"]) for node in nodes} <= locked:
             refusals.append("a node was added during the check")  # its row is not locked, so evidence could still arrive
-        if not _holds_claim(cur, tenant_id, caller):
-            refusals.append(_NO_CLAIM)
         accepted: list[Row] = []
         heads: dict[str, str] = {}
         for node in nodes:
@@ -234,11 +246,18 @@ class CompletionGate:
                 refusals.append(f"{name}: {', '.join(problems)}")
             accepted += passed
             heads[name] = node["head_sha"] or ""
-        if refusals:
-            raise _refused(keys, refusals)
         trusted = TrustedVerification(
             sources=sorted({row["source"] for row in accepted}),
             evidence_digests=sorted(row["evidence_digest"] for row in accepted), nodes=heads, caller=report,
         )
-        cur.execute(_STORE, (json.dumps(trusted.model_dump(mode="json")), *receipt))
+        if not refusals:  # undone with everything else if the last look below refuses
+            cur.execute(_STORE, (json.dumps(trusted.model_dump(mode="json")), *receipt))
+        # Reading the reservations and the evidence may have waited too, so the leases are compared once more, last.
+        final = _still_valid(cur, tenant_id, caller, keys)
+        if final["claims"] != 1:
+            refusals.append(_NO_CLAIM)
+        if final["valid_nodes"] != len(nodes) and not any("no valid lease" in reason for reason in refusals):
+            refusals.append("a node lease ran out during the check")
+        if refusals:
+            raise _refused(keys, refusals)
         return trusted

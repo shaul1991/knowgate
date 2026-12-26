@@ -512,7 +512,7 @@ class TaskHubService:
         return current, described
 
     def _transition_or_fail(self, issue: TaskItem, target_names: tuple[str, ...]) -> str:
-        unknown = False
+        unknown = False  # whether Jira may have moved the issue although the call failed
         try:
             new_status = self.tracker.transition_issue(issue.key, target_names)
             if new_status is not None:
@@ -522,7 +522,10 @@ class TaskHubService:
         except (JiraClientError, LookupError) as exc:
             reason = str(exc)
             outcome = "Any lease is kept. If the request timed out, check the current status before trying again."
-            unknown = not isinstance(exc, (JiraWriteRejected, LookupError))
+            # transition_issue first reads the transitions (GET) and then sends one (POST). Nothing is written
+            # before the POST, and a rejected POST wrote nothing either. Only its other failures leave it open.
+            sent = isinstance(exc, JiraClientError) and " on GET " not in str(exc)
+            unknown = sent and not isinstance(exc, JiraWriteRejected)
         stopped = TaskNotFinished(
             f"{issue.key} was not confirmed as moved to {' / '.join(target_names)}: {reason}. "
             f"Available statuses: {self._available(issue.key)}. {outcome}"
@@ -884,17 +887,25 @@ class TaskHubService:
         try:
             with store._cursor(tenant_id) as cur:
                 others = gate.other_tasks(cur, tenant_id, names)
-                if others is None:
-                    return None
-                if resumed or _jira_is_done(issue):
-                    earlier = gate.stored_pass(cur, tenant_id, caller)
-                    if earlier is not None or resumed:
-                        return earlier  # resuming a comment receipt without a pass: the completion was unmanaged
+            if others is None:
+                return None
+            if resumed or _jira_is_done(issue):
+                try:
+                    with store._cursor(tenant_id) as cur:
+                        return gate.stored_pass(cur, tenant_id, caller)
+                except Unmanaged:
+                    if resumed:
+                        return None  # resuming a comment receipt without a pass: the completion was unmanaged
             # A moved issue still answers to its earlier keys, and its nodes may be planned under one of them.
-            # A key Jira cannot resolve is not known to be another issue, so it stops the completion.
-            names |= {key for key in others if self.tracker.get_issue(key).key == issue.key}
+            # A key Jira cannot resolve to an issue is not known to be another issue, so it stops the completion.
+            for key in others:
+                current = getattr(self.tracker.get_issue(key), "key", None)
+                if not isinstance(current, str) or not TASK_KEY_RE.fullmatch(current):
+                    raise LookupError("Jira did not name the issue")
+                if current == issue.key:
+                    names.add(key)
             with store._cursor(tenant_id) as cur:
-                return gate.check(cur, tenant_id, names, caller, params.verification)
+                return gate.check(cur, tenant_id, names, {*names, *others}, caller, params.verification)
         except Unmanaged:
             return None
         except CompletionRefused:
@@ -913,16 +924,19 @@ class TaskHubService:
         new_status = self._transition_or_fail(issue, _DONE_STATUSES)
         if new_status not in _DONE_STATUSES:
             # 전환 이름만 'Done'이고 도착 상태는 다를 수 있으므로 Jira가 끝난 상태로 보는지 확인한다.
+            unconfirmed = False  # the transition was sent; a failed read cannot tell where the issue is now
             try:
                 finished = self.tracker.get_issue(issue.key).status_category == "done"
             except (JiraClientError, LookupError):
-                finished = False
+                finished, unconfirmed = False, True
             if not finished:
-                raise TaskNotFinished(
+                stopped = TaskNotFinished(
                     f"{issue.key} moved to '{new_status}', which Jira does not confirm as finished. Any lease is kept. "
                     f"Available statuses: {self._available(issue.key)}. "
                     "Move it on from there and call complete_task again."
                 )
+                stopped.jira_outcome_unknown = unconfirmed
+                raise stopped
         return new_status
 
     def _find_followups(self, source_key: str) -> list[TaskItem]:

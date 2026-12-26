@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
+import httpx
 import pytest
 from hub_pg import task_hub_pg_dsn  # noqa: F401 - 원장 테이블이 없는 데이터베이스
 from psycopg import errors
@@ -26,6 +28,7 @@ from knowgate.config import Settings
 from knowgate.domain.models import Principal
 from knowgate.tasks import (
     InMemoryTaskStateStore,
+    JiraClient,
     JiraClientError,
     PostgresTaskStateStore,
     TaskHubService,
@@ -380,6 +383,8 @@ def _holding(env: Env, lock: str, change: str) -> str:
     """다른 세션이 change를 커밋할 때까지 게이트가 기다리게 될 행을 함께 잡는 SQL."""
     if lock == "node" and change.startswith("UPDATE public.task_execution_nodes"):
         return change  # 바꾸는 행이 곧 잡는 행이다
+    if lock == "paths":  # 경로 예약을 읽는 문장이 기다린다. 앱 롤은 DELETE 권한이 있어 이 잠금을 잡을 수 있다
+        return "LOCK TABLE public.task_execution_path_locks IN ACCESS EXCLUSIVE MODE"
     held = {
         "node": f"UPDATE public.task_execution_nodes SET updated_at = updated_at WHERE task_key = '{env.key}' AND node_id = 'n1'",
         "claim": f"UPDATE public.task_hub_state SET updated_at = updated_at WHERE task_key = '{env.key}'",
@@ -407,6 +412,7 @@ def test_change_committed_during_any_lock_wait_is_seen(env: Env, lock: str, chan
     ("task_hub_state SET lease_until", "node", "claim"), ("task_hub_state SET lease_until", "receipt", "claim"),
     ("task_execution_nodes SET lease_expires_at", "claim", "no valid lease"),
     ("task_execution_nodes SET lease_expires_at", "receipt", "no valid lease"),
+    ("task_hub_state SET lease_until", "paths", "claim"), ("task_execution_nodes SET lease_expires_at", "paths", "lease ran out"),
 ])
 def test_lease_running_out_during_a_lock_wait_is_seen(env: Env, expiring: str, lock: str, reason: str) -> None:
     env.task()
@@ -582,3 +588,132 @@ def test_valid_lease_and_trusted_evidence_complete_and_are_recorded(env: Env, fi
     expire(env.dsn, env.tenant, "n2")  # 끝난 뒤의 같은 입력 재시도는 원장 상태와 무관하게 영수증을 돌려준다
     replay = env.complete(verification=RECEIPT)
     assert replay["replayed"] and replay["completion"]["verification"] == trusted
+
+
+@pytest.mark.parametrize("lock", ["claim", "receipt"])
+def test_node_committed_under_an_earlier_key_during_a_lock_wait_is_not_left_out(env: Env, lock: str) -> None:
+    env.task()
+    env.verify(env.node())
+    old = env.moved_from()  # 호출이 시작될 때 이 키에는 원장 노드가 없다
+    added = f"INSERT INTO public.task_execution_nodes (tenant_id, task_key, node_id, repo) VALUES ('{env.tenant}', '{old}', 'n2', 'org/moved')"
+    before = env.observed()
+    [outcome] = behind_lock(env.dsn, env.tenant, _holding(env, lock, added), lambda: env.complete(), commit=True)
+    assert isinstance(outcome, CompletionRefused) and "appeared during the check" in str(outcome), outcome
+    assert env.observed() == before
+    env.refused(match=f"{old}/n2: no valid lease")  # 다시 부르면 그 노드까지 본다
+
+
+@pytest.mark.parametrize("answer", [{}, None, "EXE-1", {"key": "EXE-1"}, SimpleNamespace(key=""), SimpleNamespace(key=None), SimpleNamespace(key=" "), SimpleNamespace(key=7)])
+def test_unusable_answer_about_a_possible_earlier_key_refuses(env: Env, answer: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.node(key="ELSE-1")
+    get_issue = env.tracker.get_issue
+    monkeypatch.setattr(env.tracker, "get_issue", lambda key: answer if key == "ELSE-1" else get_issue(key))
+    env.refused(match="earlier key")
+
+
+def test_empty_jira_reply_about_a_possible_earlier_key_refuses(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.node(key="ELSE-1")
+    get_issue = env.tracker.get_issue
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json={}))) as transport:
+        jira = JiraClient("https://jira.invalid", "fixture", "fixture", client=transport)
+        monkeypatch.setattr(env.tracker, "get_issue", lambda key: jira.get_issue(key) if key == "ELSE-1" else get_issue(key))
+        env.refused(match="earlier key")
+
+
+def test_add_node_waits_while_a_stored_pass_is_resumed(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.verify(env.node())
+    transition = env.tracker.transition_issue
+
+    def moved_then_timed_out(*args: Any) -> Any:
+        transition(*args)
+        raise JiraClientError("Jira network error on POST /rest/api/3/issue/X/transitions: ReadTimeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "transition_issue", moved_then_timed_out)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    comment, blocked = env.tracker.add_comment, []
+
+    def during_the_recovery_comment(*args: Any) -> Any:
+        with session(env.dsn, env.tenant) as other, pytest.raises(errors.LockNotAvailable):
+            other.execute("SET lock_timeout = '200ms'")
+            other.execute(_add_pending_node(env.key))
+        blocked.append(True)
+        return comment(*args)
+
+    monkeypatch.setattr(env.tracker, "add_comment", during_the_recovery_comment)
+    assert env.complete()["completion"]["asserted_by"] == "trusted_evidence" and blocked == [True]
+    env.sql(_add_pending_node(env.key))
+
+
+def _stale_retry_is_refused(env: Env) -> None:
+    """Jira가 나중에 Done이 되고 커밋이 바뀐 뒤의 재시도. 남은 통과 기록이 있으면 그대로 끝나 버린다."""
+    env.tracker.get_issue(env.key).status = "완료"
+    env.sql(_move_head(env.key))
+    before = env.observed()
+    with pytest.raises(CompletionRefused, match="binding_mismatch:head_sha"):
+        env.complete()
+    assert env.observed() == before
+
+
+@pytest.mark.parametrize("status", [403, 500, None])
+def test_failure_before_the_transition_is_sent_discards_the_stored_pass(env: Env, status: int | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.verify(env.node())
+    posts: list[str] = []
+
+    def jira_api(request: httpx.Request) -> httpx.Response:
+        if request.method != "GET":
+            posts.append(request.url.path)
+        if status is None:
+            raise httpx.ConnectTimeout("no route")
+        return httpx.Response(status, json={"errorMessages": ["transitions are not readable"]})
+
+    with httpx.Client(transport=httpx.MockTransport(jira_api)) as transport, monkeypatch.context() as patch:
+        jira = JiraClient("https://jira.invalid", "fixture", "fixture", client=transport)
+        patch.setattr(env.tracker, "transition_issue", jira.transition_issue)  # GET /transitions에서 멈춘다
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    assert posts == []  # Jira에 쓴 것이 없다
+    _stale_retry_is_refused(env)
+
+
+def test_clean_unfinished_status_after_the_transition_discards_the_stored_pass(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.verify(env.node())
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "transition_issue", lambda *args: "In Review")  # Jira가 끝난 상태가 아니라고 확인해 준다
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    _stale_retry_is_refused(env)
+
+
+def test_confirmation_timeout_after_a_custom_done_transition_keeps_the_stored_pass(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    digest = env.verify(env.node())["evidence_digest"]
+    issue, get_issue = env.tracker.get_issue(env.key), env.tracker.get_issue
+    sent: list[str] = []
+
+    def custom_done(*args: Any) -> str:
+        sent.append("transition")
+        issue.status, issue.status_category = "Released", "done"
+        return "Released"
+
+    def confirmation_times_out(key: str) -> Any:
+        if sent:
+            raise JiraClientError("Jira network error on GET /rest/api/3/issue/X: ReadTimeout")
+        return get_issue(key)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "transition_issue", custom_done)
+        patch.setattr(env.tracker, "get_issue", confirmation_times_out)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    env.sql(_expire_lease(env.key))  # 통과 기록이 남아 있지 않으면 이 재시도는 lease 때문에 거부된다
+    monkeypatch.setattr(env.tracker, "transition_issue", lambda *args: pytest.fail("Jira was moved twice"))
+    done = env.complete()
+    assert done["completed"] and done["completion"]["verification"]["evidence_digests"] == [digest]
+    assert sent == ["transition"] and sum("[TaskHub Completed]" in c.body for c in issue.comments) == 1
