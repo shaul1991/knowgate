@@ -306,3 +306,25 @@ def test_failed_delivery_fails_the_step(repo, tmp_path) -> None:
     root, (first, _middle, last) = repo
     assert _signal_step()["run"].startswith("set -euo pipefail\n")
     _run(root, tmp_path, before=first, after=last, extra_env={"CURL_EXIT": "22"}, expect_ok=False)
+
+
+def test_path_added_by_one_merge_and_deleted_by_the_next_is_still_reported(repo, tmp_path) -> None:
+    root, (_first, _middle, last) = repo
+
+    def merge(branch: str, *, add: bool) -> None:
+        _git(root, "checkout", "-q", "-b", branch)
+        _commit(root, f"{branch}.txt", branch)
+        _git(root, "checkout", "-q", "main")
+        _git(root, "merge", "-q", "--no-ff", "--no-commit", branch)
+        if add:  # the file exists only in the merge commit itself, never on a side branch
+            (root / "merge-only.txt").write_text("x", encoding="utf-8")
+        _git(root, *(("add", "merge-only.txt") if add else ("rm", "-q", "merge-only.txt")))
+        _git(root, "commit", "-q", "-m", f"merge {branch}")
+
+    merge("side1", add=True)
+    merge("side2", add=False)
+    head = _git(root, "rev-parse", "HEAD")
+    assert "merge-only.txt" not in _git(root, "diff", "--name-only", last, head)
+
+    sent = _run(root, tmp_path, before=last, after=head)
+    assert sent["paths"] == ["merge-only.txt", "side1.txt", "side2.txt"]

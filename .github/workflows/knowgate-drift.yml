@@ -49,7 +49,8 @@ jobs:
             # the push shows in no end-to-end diff), plus the end-to-end diff for merge-only edits.
             {
               git rev-list "${BEFORE_SHA}..${GITHUB_SHA}" \
-                | git diff-tree --stdin --no-commit-id --name-only -r -z --root --no-renames
+                | git diff-tree --stdin --no-commit-id --name-only -r -z --root --no-renames \
+                    --diff-merges=first-parent
               git diff --name-only -z --no-renames "$BEFORE_SHA" "$GITHUB_SHA"
             } > "$WORK/paths.z"
           else
