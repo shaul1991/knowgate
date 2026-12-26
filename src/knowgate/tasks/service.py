@@ -20,7 +20,7 @@ from knowgate.domain.models import (
 )
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
-from knowgate.tasks.completion import CompletionGate, CompletionRefused
+from knowgate.tasks.completion import Caller, CompletionGate, CompletionRefused, Unmanaged
 from knowgate.tasks.execution_store import PostgresExecutionStore
 from knowgate.tasks.jira_client import JiraClientError, JiraWriteRejected, TaskTrackerPort
 from knowgate.tasks.models import (
@@ -50,6 +50,8 @@ _UNCONFIRMED_CREATION = "Task creation is unconfirmed. Retry with the same reque
 
 class TaskNotFinished(ValueError):
     """Raised when a completion or handoff stopped early; the lease is kept and the message says what to do next."""
+
+    jira_outcome_unknown = False  # True when Jira may have applied the write that stopped the call
 
 
 def _knowledge_error(exc: Exception) -> dict[str, Any]:
@@ -510,6 +512,7 @@ class TaskHubService:
         return current, described
 
     def _transition_or_fail(self, issue: TaskItem, target_names: tuple[str, ...]) -> str:
+        unknown = False
         try:
             new_status = self.tracker.transition_issue(issue.key, target_names)
             if new_status is not None:
@@ -519,10 +522,13 @@ class TaskHubService:
         except (JiraClientError, LookupError) as exc:
             reason = str(exc)
             outcome = "Any lease is kept. If the request timed out, check the current status before trying again."
-        raise TaskNotFinished(
+            unknown = not isinstance(exc, (JiraWriteRejected, LookupError))
+        stopped = TaskNotFinished(
             f"{issue.key} was not confirmed as moved to {' / '.join(target_names)}: {reason}. "
             f"Available statuses: {self._available(issue.key)}. {outcome}"
         )
+        stopped.jira_outcome_unknown = unknown
+        raise stopped
 
     def _available(self, issue_key: str) -> str:
         try:
@@ -764,11 +770,16 @@ class TaskHubService:
         except JiraClientError as exc:
             raise self._stopped(issue.key, issue.status, "checking the completion comment", exc, retry) from None
         # The last step before the Jira write. The ledger rows it locks stay locked until this call has ended.
+        gate_receipt = (*scope[:2], uuid5(scope[2], "completion-gate"))
         trusted = self._trusted_evidence(
-            principal, params, issue, (*scope[:2], uuid5(scope[2], "completion-gate")), comment_fingerprint,
-            resumed=resumed is not None, forced=overridden is not None,
+            principal, params, issue, gate_receipt[2], comment_fingerprint, resumed=resumed is not None,
         )
-        new_status = self._finish_issue(issue) if resumed is None else None
+        try:
+            new_status = self._finish_issue(issue) if resumed is None else None
+        except TaskNotFinished as exc:
+            if trusted is not None and not exc.jira_outcome_unknown:
+                self.state_store.clear_rejected_creation(*gate_receipt)  # Jira refused: a later retry is checked afresh
+            raise
         final_status = new_status or issue.status
 
         parent_area = _extract_area(issue.labels) or "personal"
@@ -833,6 +844,8 @@ class TaskHubService:
                 guard=guard,
             )
         except Exception as exc:
+            if trusted is not None and isinstance(exc, JiraWriteRejected):
+                self.state_store.clear_rejected_creation(*gate_receipt)
             keys = ", ".join(f["key"] for f in existing_followups + created_followups)
             done = f"Follow-ups that already exist: {keys or 'none known'}. "
             if creating:
@@ -854,41 +867,36 @@ class TaskHubService:
         }
 
     def _trusted_evidence(
-        self, principal: Principal, params: CompleteTaskInput, issue: TaskItem, scope: tuple[str, str, UUID],
-        fingerprint: str, *, resumed: bool, forced: bool,
+        self, principal: Principal, params: CompleteTaskInput, issue: TaskItem, receipt_id: UUID, fingerprint: str,
+        *, resumed: bool,
     ) -> TrustedVerification | None:
         """Ask the completion gate, once per completion. None means the ledger does not manage the task.
 
-        A pass is stored before the Jira write. When Jira already shows the issue finished, a retry with the same
-        inputs under the same claim gets that stored pass back: the node lease may have run out or the commit moved
+        The gate stores a pass before the Jira write. When Jira already shows the issue finished, a retry with the
+        same inputs by the same live holder gets that pass back: the node lease may have run out or the commit moved
         on since, and neither may strand the completion or replace what was verified.
         """
-        if self.completion_gate is None or not isinstance(self.state_store, PostgresTaskStateStore):
+        gate, store, tenant_id = self.completion_gate, self.state_store, principal.tenant_id
+        if gate is None or not isinstance(store, PostgresTaskStateStore):
             return None
-        tenant_id = principal.tenant_id
-        if resumed or _jira_is_done(issue):
-            try:
-                earlier = self.state_store.get_creation_receipt(*scope, fingerprint)
-            except ValueError:  # other inputs under this claim: a new completion
-                earlier = None
-            if earlier is not None:
-                return TrustedVerification.model_validate(earlier[1])
-            if resumed:
-                return None  # the comment receipt being resumed was verified for an unmanaged completion
+        caller = Caller(issue.key, principal.user_id, params.device, params.agent, params.lease_id, receipt_id, fingerprint)
         names = {params.task_key, issue.key}
         try:
-            with self.state_store._cursor(tenant_id) as cur:
-                others = self.completion_gate.open_tasks(cur, tenant_id, names)
-            if others is None:
-                return None
-            for key in others:  # a moved issue still answers to its earlier key, under which its nodes were planned
-                try:
-                    if self.tracker.get_issue(key).key == issue.key:
-                        names.add(key)
-                except LookupError:
-                    continue
-            with self.state_store._cursor(tenant_id) as cur:
-                trusted = self.completion_gate.check(cur, tenant_id, names, claim_key=issue.key, forced=forced)
+            with store._cursor(tenant_id) as cur:
+                others = gate.other_tasks(cur, tenant_id, names)
+                if others is None:
+                    return None
+                if resumed or _jira_is_done(issue):
+                    earlier = gate.stored_pass(cur, tenant_id, caller)
+                    if earlier is not None or resumed:
+                        return earlier  # resuming a comment receipt without a pass: the completion was unmanaged
+            # A moved issue still answers to its earlier keys, and its nodes may be planned under one of them.
+            # A key Jira cannot resolve is not known to be another issue, so it stops the completion.
+            names |= {key for key in others if self.tracker.get_issue(key).key == issue.key}
+            with store._cursor(tenant_id) as cur:
+                return gate.check(cur, tenant_id, names, caller, params.verification)
+        except Unmanaged:
+            return None
         except CompletionRefused:
             raise
         except Exception as exc:  # noqa: BLE001 - 관리 대상인지 알 수 없으면 거부한다. 접속 정보가 섞일 수 있어 종류만 남긴다
@@ -897,11 +905,6 @@ class TaskHubService:
                 f"{issue.key} cannot be completed: the execution ledger or an earlier key of the issue could not be "
                 "checked. Nothing was changed and any lease is kept."
             ) from None
-        if trusted is not None:
-            trusted.caller = params.verification
-            self.state_store.clear_rejected_creation(*scope)
-            self.state_store.reserve_creation(*scope, fingerprint, trusted.model_dump(mode="json"))
-        return trusted
 
     def _finish_issue(self, issue: TaskItem) -> str | None:
         """Move the issue to Done. Returns None when Jira already counts it as finished."""
