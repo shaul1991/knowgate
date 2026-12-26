@@ -162,6 +162,13 @@ def _still_valid(cur: Any, tenant_id: str, caller: Caller, keys: list[str]) -> R
     }).fetchone()
 
 
+def _read_committed(cur: Any, keys: Iterable[str]) -> None:
+    """Refuse a snapshot isolation level: it would hide what was committed while the locks were waited for."""
+    isolation = cur.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
+    if isolation != "read committed":
+        raise _refused(keys, [f"the check needs read committed isolation, not {isolation}"])
+
+
 def _refused(keys: Iterable[str], reasons: list[str]) -> CompletionRefused:
     return CompletionRefused(
         f"{' / '.join(keys)} is a managed task and cannot be completed: {'; '.join(reasons)}. "
@@ -188,6 +195,7 @@ class CompletionGate:
         The ledger stays locked while the completion is resumed, as it was when the pass was given.
         """
         receipt = (tenant_id, caller.user_id, caller.receipt_id)
+        _read_committed(cur, [caller.claim_key])
         cur.execute(_LOCK_CLAIM, (tenant_id, caller.claim_key))
         cur.execute(f"SELECT 1 FROM {_RECEIPT} FOR UPDATE", receipt)
         cur.execute(_LOCK_LEDGER)
@@ -210,6 +218,7 @@ class CompletionGate:
         """
         keys = sorted(set(task_keys))
         receipt = (tenant_id, caller.user_id, caller.receipt_id)
+        _read_committed(cur, keys)  # before anything is decided, "not managed" included
         # Everything that can wait, first. Nothing read before this point is used.
         cur.execute(_LOCK_CLAIM, (tenant_id, caller.claim_key))
         cur.execute(_RESERVE, (*receipt, caller.fingerprint))
@@ -222,8 +231,6 @@ class CompletionGate:
         refusals: list[str] = []
         if appeared:  # planned while this call waited; any of them may be an earlier key of the issue
             refusals.append(f"ledger tasks appeared during the check ({', '.join(sorted(appeared))}); call again")
-        if cur.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"] != "read committed":
-            refusals.append("the check needs read committed isolation")  # a snapshot would hide what the locks waited for
         if not {(node["task_key"], node["node_id"]) for node in nodes} <= locked:
             refusals.append("a node was added during the check")  # its row is not locked, so evidence could still arrive
         accepted: list[Row] = []

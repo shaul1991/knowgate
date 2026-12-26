@@ -45,6 +45,9 @@ logger = logging.getLogger(__name__)
 _IN_PROGRESS_STATUSES = ("In Progress", "진행 중")
 _DONE_STATUSES = ("Done", "완료")
 _CREATE_MARKER = "kg-request-"
+# JiraClient's own wording for a failed read. The method sits before the path, so a response body, which only
+# ever follows the path, cannot look like one.
+_JIRA_GET_FAILED = re.compile(r"Jira (?:network error|API \d{3}) on GET /\S*(?:: .*)?", re.DOTALL)
 _UNCONFIRMED_CREATION = "Task creation is unconfirmed. Retry with the same request_id and inputs to check Jira."
 
 
@@ -524,7 +527,9 @@ class TaskHubService:
             outcome = "Any lease is kept. If the request timed out, check the current status before trying again."
             # transition_issue first reads the transitions (GET) and then sends one (POST). Nothing is written
             # before the POST, and a rejected POST wrote nothing either. Only its other failures leave it open.
-            sent = isinstance(exc, JiraClientError) and " on GET " not in str(exc)
+            method = getattr(exc, "method", None)
+            read_only = method.upper() == "GET" if isinstance(method, str) else bool(_JIRA_GET_FAILED.fullmatch(str(exc)))
+            sent = isinstance(exc, JiraClientError) and not read_only
             unknown = sent and not isinstance(exc, JiraWriteRejected)
         stopped = TaskNotFinished(
             f"{issue.key} was not confirmed as moved to {' / '.join(target_names)}: {reason}. "
@@ -553,7 +558,7 @@ class TaskHubService:
 
     def _resume_finish(
         self, issue: TaskItem, scope: tuple[str, str, UUID], fingerprint: str,
-        *, require_done: bool = False,
+        *, require_done: bool = False, confirm: bool = True,
     ) -> dict[str, Any] | None:
         try:
             receipt = self.state_store.get_creation_receipt(*scope, fingerprint)
@@ -571,7 +576,7 @@ class TaskHubService:
             for comment in issue.comments
         ):
             raise JiraClientError("Jira comment is unconfirmed; check Jira and retry with the same inputs")
-        if not confirmed:
+        if confirm and not confirmed:
             self.state_store.record_creation(*scope, issue.key)
         return context
 
@@ -769,7 +774,7 @@ class TaskHubService:
         scope, comment_fingerprint = self._finish_receipt_key(principal, issue.key, "completion", guard, params)
         retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
         try:
-            resumed = self._resume_finish(issue, scope, comment_fingerprint, require_done=True)
+            resumed = self._resume_finish(issue, scope, comment_fingerprint, require_done=True, confirm=False)
         except JiraClientError as exc:
             raise self._stopped(issue.key, issue.status, "checking the completion comment", exc, retry) from None
         # The last step before the Jira write. The ledger rows it locks stay locked until this call has ended.
@@ -777,6 +782,8 @@ class TaskHubService:
         trusted = self._trusted_evidence(
             principal, params, issue, gate_receipt[2], comment_fingerprint, resumed=resumed is not None,
         )
+        if resumed is not None:  # confirmed only now: the gate has locked the ledger and seen the caller's live claim
+            self.state_store.record_creation(*scope, issue.key)
         try:
             new_status = self._finish_issue(issue) if resumed is None else None
         except TaskNotFinished as exc:
@@ -924,11 +931,15 @@ class TaskHubService:
         new_status = self._transition_or_fail(issue, _DONE_STATUSES)
         if new_status not in _DONE_STATUSES:
             # 전환 이름만 'Done'이고 도착 상태는 다를 수 있으므로 Jira가 끝난 상태로 보는지 확인한다.
-            unconfirmed = False  # the transition was sent; a failed read cannot tell where the issue is now
+            # The transition was sent. Only an answer that names another status category says it did not finish
+            # the issue; a failed read or an answer without the category leaves that open.
+            category: object = None
             try:
-                finished = self.tracker.get_issue(issue.key).status_category == "done"
+                category = getattr(self.tracker.get_issue(issue.key), "status_category", None)
             except (JiraClientError, LookupError):
-                finished, unconfirmed = False, True
+                pass
+            finished = category == "done"
+            unconfirmed = not (isinstance(category, str) and category.strip())
             if not finished:
                 stopped = TaskNotFinished(
                     f"{issue.key} moved to '{new_status}', which Jira does not confirm as finished. Any lease is kept. "

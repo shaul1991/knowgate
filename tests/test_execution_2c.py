@@ -18,6 +18,7 @@ import httpx
 import pytest
 from hub_pg import task_hub_pg_dsn  # noqa: F401 - 원장 테이블이 없는 데이터베이스
 from psycopg import errors
+from psycopg.conninfo import make_conninfo
 from pydantic import ValidationError
 from test_execution_1d import behind_lock, dsn, expire, session  # noqa: F401 - dsn은 모듈 범위 fixture다
 from test_task_hub import OWNER, FakeJiraTracker, _mcp_call
@@ -685,7 +686,8 @@ def test_clean_unfinished_status_after_the_transition_discards_the_stored_pass(e
     env.task()
     env.verify(env.node())
     with monkeypatch.context() as patch:
-        patch.setattr(env.tracker, "transition_issue", lambda *args: "In Review")  # Jira가 끝난 상태가 아니라고 확인해 준다
+        patch.setattr(env.tracker, "transition_issue", lambda *args: "In Review")
+        patch.setattr(env.tracker.get_issue(env.key), "status_category", "indeterminate")  # Jira가 끝나지 않았다고 확인해 준다
         with pytest.raises(TaskNotFinished):
             env.complete()
     _stale_retry_is_refused(env)
@@ -717,3 +719,68 @@ def test_confirmation_timeout_after_a_custom_done_transition_keeps_the_stored_pa
     done = env.complete()
     assert done["completed"] and done["completion"]["verification"]["evidence_digests"] == [digest]
     assert sent == ["transition"] and sum("[TaskHub Completed]" in c.body for c in issue.comments) == 1
+
+
+@pytest.mark.parametrize("failure", ["post_500_quoting_a_get", "confirmation_without_a_category"])
+def test_unclear_outcome_of_a_sent_transition_keeps_the_stored_pass(env: Env, failure: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    digest = env.verify(env.node())["evidence_digest"]
+    issue = env.tracker.get_issue(env.key)
+
+    def sent(*args: Any) -> str:
+        issue.status = "Released"  # 범주는 아직 비어 있다. 확인 응답이 상태 범주를 싣지 않은 것과 같다
+        if failure == "post_500_quoting_a_get":
+            raise JiraClientError("Jira API 500 on POST /rest/api/3/issue/X/transitions: proxy: Jira API 403 on GET /rest/api/3/x")
+        return "Released"
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "transition_issue", sent)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    issue.status_category = "done"
+    env.sql(_expire_lease(env.key))  # 통과 기록이 지워졌다면 이 재시도는 lease 때문에 거부된다
+    monkeypatch.setattr(env.tracker, "transition_issue", lambda *args: pytest.fail("Jira was moved twice"))
+    assert env.complete()["completion"]["verification"]["evidence_digests"] == [digest]
+
+
+def test_lost_comment_is_not_confirmed_for_a_caller_whose_claim_ran_out(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task(session_lease=False)
+    env.verify(env.node())
+    comment = env.tracker.add_comment
+
+    def posted_then_timed_out(*args: Any) -> None:
+        comment(*args)
+        raise JiraClientError("Jira network error on POST /rest/api/3/issue/X/comment: ReadTimeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "add_comment", posted_then_timed_out)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    env.sql("UPDATE public.task_hub_state SET lease_until = clock_timestamp() - interval '1 second' WHERE task_key = %s", env.key)
+    confirmed = "SELECT count(*) AS n FROM public.task_hub_create_requests WHERE issue_key IS NOT NULL"
+    before = env.observed()
+    with pytest.raises(CompletionRefused, match="no active Task Hub claim"):
+        env.complete()
+    with session(env.dsn, env.tenant) as conn:
+        assert conn.execute(confirmed).fetchone()["n"] == 0  # 댓글 영수증은 확정되지 않은 채로 남는다
+    assert env.observed() == before and before[4] is None
+
+    env.sql("UPDATE public.task_hub_state SET lease_until = clock_timestamp() + interval '5 minutes' WHERE task_key = %s", env.key)
+    assert env.complete()["completion"]["asserted_by"] == "trusted_evidence"  # 선점이 살아 있으면 같은 입력으로 마저 끝난다
+    with session(env.dsn, env.tenant) as conn:
+        assert conn.execute(confirmed).fetchone()["n"] == 1
+
+
+@pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
+@pytest.mark.parametrize("managed", [False, True])
+def test_snapshot_isolation_refuses_before_the_task_can_be_called_unmanaged(env: Env, isolation: str, managed: bool) -> None:
+    env.task()
+    if managed:
+        env.verify(env.node())
+    else:
+        env.node(key="ELSE-1")  # 원장에는 다른 이슈의 노드만 있다. 읽은 것만으로는 이 작업이 비관리다
+        env.tracker.get_issue = lambda key, known=env.tracker.get_issue: SimpleNamespace(key=key) if key == "ELSE-1" else known(key)
+    options = f"-c default_transaction_isolation={isolation.replace(' ', chr(92) + ' ')}"
+    with PostgresKnowledgeRepository(make_conninfo(env.dsn, options=options), pool_max_size=1, pool_timeout=5) as repo:
+        env.hub = TaskHubService(env.tracker, PostgresTaskStateStore(repo))
+        env.refused(match="read committed")
