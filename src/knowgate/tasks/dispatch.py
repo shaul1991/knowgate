@@ -112,7 +112,9 @@ def _lease_seconds(value: object) -> int:
 
 
 def _text(value: object, what: str) -> str:
-    if not isinstance(value, str) or not value.strip():
+    if type(value) is not str:  # a subclass could run its own code each time it is read
+        raise TypeError(f"{what} must be a plain string")
+    if not value.strip():
         raise ValueError(f"{what} is required")
     return value.strip()
 
@@ -120,9 +122,15 @@ def _text(value: object, what: str) -> str:
 class Dispatcher:
     def __init__(self, scheduler: Scheduler, *, coordinator: str) -> None:
         """`coordinator` is the main session's identity. It dispatches and revokes; it never executes a node."""
-        if type(scheduler) is not Scheduler:  # a subclass could answer for a plan it does not hold
+        self._scheduler, self.coordinator = scheduler, _text(coordinator, "coordinator")
+        self.scheduler  # noqa: B018 - refuses anything but a Scheduler
+
+    @property
+    def scheduler(self) -> Scheduler:
+        """The scheduler given at construction. Checked on every use: a subclass could answer for a plan it does not hold."""
+        if type(self._scheduler) is not Scheduler:
             raise TypeError("A dispatcher needs a Scheduler itself, not a subclass or a stand-in.")
-        self.scheduler, self.coordinator = scheduler, _text(coordinator, "coordinator")
+        return self._scheduler
 
     def dispatch(
         self, node_id: str, *, holder: str, approvals: Iterable[object] = (), lease_seconds: int = DEFAULT_LEASE_SECONDS,
@@ -169,7 +177,9 @@ class Dispatcher:
         """
         s = self.scheduler
         node = s.store._locked_node(cur, s.tenant_id, s.task_key, view.node_id)
-        if (node["status"], node["attempt"], node["blocked_reason"]) != view.seen:
+        # 'held' is read after the wait for the row: a lease that was renewed or made live meanwhile
+        # is not parked over, and neither it nor its write paths are touched.
+        if node["held"] or (node["status"], node["attempt"], node["blocked_reason"]) != view.seen:
             raise NodeNotReady(f"{s.task_key}/{view.node_id} changed while it was being dispatched; look at it again.")
         return node
 
@@ -201,6 +211,8 @@ class Dispatcher:
     def _held(self, grant: ExecutionGrant) -> tuple[PlanNode, tuple[str, str, str, UUID]]:
         """The registered plan node the grant is for, and the grant's key in the ledger."""
         s = self.scheduler
+        if type(grant) is not ExecutionGrant:
+            raise TypeError("A grant is an ExecutionGrant itself.")
         if (grant.tenant_id, grant.task_key) != (s.tenant_id, s.task_key):
             raise ExecutionError("The grant is for another task.")
         node = s.node(grant.node_id)
@@ -258,17 +270,25 @@ class Dispatcher:
         DiffRejected leaves the node running: the executor can fix the diff and report again.
         AwaitingDecision and PolicyDenied park the node, because the files changed need more than
         the declaration did.
+
+        Everything the caller passes is read once, into plain values, before the plan and the lease
+        are checked. From then on only those values are used, so reading an input cannot change
+        what the result is measured against.
         """
+        head_sha, approvals = _text(head_sha, "head_sha"), list(approvals)
+        changed: Any = changed_paths
+        if type(changed_paths) not in (str, bytes):  # one string is refused below as not being a list
+            changed = tuple(tuple(entry) if type(entry) in (tuple, list) else entry for entry in changed_paths)
+        files = [path for entry in changed for path in (entry if type(entry) is tuple else (entry,))] if type(changed) is tuple else []
+        if not all(type(path) is str for path in files):
+            raise TypeError("changed_paths holds plain strings, or (old, new) pairs of them")
         s = self.scheduler
         node, held = self._held(grant)
-        head_sha = _text(head_sha, "head_sha")
         s.store.checkpoint(*held, last_step="result reported", next_action="verify the actual diff", head_sha=head_sha)
-        changed = changed_paths if isinstance(changed_paths, (str, bytes)) else list(changed_paths)
         result = validate_actual_diff(node, changed, added_lines, deleted_lines)
         if not result.ok:
             raise DiffRejected(grant.node_id, result)
-        files = [path for entry in changed for path in (entry if isinstance(entry, (tuple, list)) else (entry,))]
-        decision: PolicyDecision = s.policy.decide(node, list(approvals), changed_paths=files)
+        decision: PolicyDecision = s.policy.decide(node, approvals, changed_paths=files)
         if decision.blocks:
             waiting = decision.outcome == "await_approval"
             reason = (POLICY_WAIT_PREFIX if waiting else DENIED_PREFIX) + policy_reason(decision)

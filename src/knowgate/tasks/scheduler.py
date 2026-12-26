@@ -184,6 +184,21 @@ def _file_under(prefix: str, glob: str) -> str | None:
     return prefix + rest
 
 
+def _plain(plan: object) -> None:
+    """Refuse a plan that is not exactly an ExecutionPlan of PlanNodes with plain str, int and tuple fields.
+
+    A subclass can show one thing to plan_digest and another to whoever reads its attributes.
+    """
+    texts, lists = ("node_id", "goal", "action_kind"), ("non_goals", "verification_contract", "write_paths", "depends_on")
+    plain = type(plan) is ExecutionPlan and type(plan.plan_id) is str and type(plan.nodes) is tuple and all(
+        type(node) is PlanNode and type(node.max_lines) is int and all(type(getattr(node, name)) is str for name in texts)
+        and all(type(getattr(node, name)) is tuple and all(type(item) is str for item in getattr(node, name)) for name in lists)
+        for node in plan.nodes
+    )
+    if not plain:
+        raise InvalidPlanError("A plan is an ExecutionPlan of PlanNodes whose fields are plain str, int and tuple values.")
+
+
 class Scheduler:
     """One task's plan, bound to its tenant, repo and policy. Refuses a plan that fails validation.
 
@@ -193,12 +208,13 @@ class Scheduler:
     refuses it.
     """
 
+    __slots__ = ("_plan", "_repo", "_task_key", "_tenant_id", "policy", "store")  # no method can be replaced on an instance
+
     def __init__(
         self, store: PostgresExecutionStore, tenant_id: str, task_key: str, repo: str, plan: ExecutionPlan,
         policy: PolicyContext | None = None,
     ) -> None:
-        if not isinstance(plan, ExecutionPlan):
-            raise InvalidPlanError("A scheduler needs an ExecutionPlan.")
+        _plain(plan)
         plan_digest(plan)  # raises InvalidPlanError with every violation
         if not all(isinstance(value, str) and value.strip() for value in (tenant_id, task_key, repo)):
             raise ValueError("tenant_id, task_key and repo are required")
@@ -214,6 +230,7 @@ class Scheduler:
     def digest(self) -> str:
         """Covers every node's action, line budget, write paths, dependencies and contract."""
         try:
+            _plain(self._plan)
             return plan_digest(self._plan)
         except (InvalidPlanError, AttributeError, TypeError) as exc:
             raise ExecutionError(f"{self._task_key} no longer has a valid plan; it is a different plan now.") from exc
@@ -289,12 +306,11 @@ class Scheduler:
         self, *, approvals: Mapping[str, Iterable[object]] | None = None, retry: Collection[str] = (),
     ) -> dict[str, NodeView]:
         """The state of every node. `approvals` are by node_id; `retry` names failed or blocked nodes to run again."""
+        # The caller's collections are read here, once. Nothing of the caller's runs after the plan is checked.
+        given, again = {name: list(found) for name, found in (approvals or {}).items()}, frozenset(retry)
         rows, nodes = self._rows(), self.nodes
         done = {name for name, row in rows.items() if row["status"] == "done"}
-        return {
-            name: self._view(nodes[name], rows[name], done, list((approvals or {}).get(name, ())), name in retry)
-            for name in sorted(rows)
-        }
+        return {name: self._view(nodes[name], rows[name], done, given.get(name, []), name in again) for name in sorted(rows)}
 
     def _view(self, node: PlanNode, row: Row, done: set[str], approvals: list[object], retry: bool) -> NodeView:
         name, status, reason = node.node_id, row["status"], row["blocked_reason"] or ""
