@@ -127,8 +127,10 @@ def verify_token(
 def ledger_decision(cur: Any, token: DecisionToken) -> Row:
     """Lock the token's ledger row and return it with `expired` by the database clock.
 
-    The row must record the same trusted origin and answer hash the token claims. A token that
-    says user_direct for a row someone stored as ticket_body is refused here.
+    The row must record the same trusted origin and answer hash the token claims, and every term
+    the token is bound to. A token that says user_direct for a row someone stored as ticket_body,
+    or that names a row stored for another commit, node, action, target or policy, is refused
+    here, whether the row is still unused or was used long ago.
     """
     where = "FROM public.task_execution_decisions WHERE tenant_id = %s AND decision_id = %s"
     cur.execute(f"SELECT 1 {where} FOR UPDATE", (token.tenant_id, token.decision_id))
@@ -137,6 +139,10 @@ def ledger_decision(cur: Any, token: DecisionToken) -> Row:
         raise DecisionRejected(f"Decision {token.decision_id} is unknown.")
     if not _trusted(token.source) or row["decided_by"] != f"{token.source}:sha256:{token.answer_digest}":
         raise UntrustedApproval(f"The ledger records decision {token.decision_id} as decided by {row['decided_by']!r}, not by the answer this token claims.")
+    stored = {name: row[name] for name in _BOUND[:-1]} | {"policy_binding": row["policy_version"]}
+    differs = [name for name, value in stored.items() if getattr(token, name) != value]
+    if differs:
+        raise DecisionRejected(f"The ledger holds decision {token.decision_id} for a different {', '.join(differs)}.")
     return row
 
 

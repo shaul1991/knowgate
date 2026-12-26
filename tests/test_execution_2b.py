@@ -685,3 +685,65 @@ def test_names_are_exact_non_blank_strings(store: PostgresExecutionStore, dsn: s
     with session(dsn, tenant) as conn:
         assert (count(conn, "decisions"), count(conn, "decisions", "consumed_at IS NOT NULL")) == (1, 0)
     assert effects_rows(dsn, tenant) == []
+
+
+# 독립 감사 R1 회귀: 원장에 저장된 결정 조건, intended 행의 lease
+
+
+@pytest.mark.parametrize("stored", [
+    {"head_sha": OTHER_SHA}, {"task_key": "T-2"}, {"node_id": "n2"}, {"action": "merge_main"}, {"target": "org/app@staging"},
+    {"policy_version": "1.0+sha256:" + "0" * 64},  # policy_digest가 다르다
+])
+def test_intended_row_is_not_resumed_when_the_stored_decision_has_other_terms(store: PostgresExecutionStore, dsn: str, tenant: str, stored: dict[str, str]) -> None:
+    current = node(store, tenant)
+    store.add_node(tenant, "T-1", "n2", repo="org/app", write_paths=["src/n2.py"])
+    store.add_node(tenant, "T-2", "n1", repo="org/app", write_paths=["src/t2.py"])
+    token = claimed(issue(store, tenant))  # 요청과 조건이 같고 출처도 맞는 증표. 원장 행의 조건만 다르다
+    asked, external = request(current, token=token), External()
+    terms = {
+        "task_key": "T-1", "node_id": "n1", "action": "deploy", "target": TARGET, "head_sha": SHA,
+        "policy_version": token.policy_binding,
+    } | stored
+    with session(dsn, tenant) as conn:  # 앱 롤이 할 수 있는 일만 한다: 행 추가와 소비 표시
+        conn.execute(
+            "INSERT INTO public.task_execution_decisions (tenant_id, decision_id, decided_by, expires_at,"
+            f" {', '.join(terms)}) VALUES (%s, %s, %s, %s, {', '.join(['%s'] * len(terms))})",
+            [tenant, token.decision_id, f"user_direct:sha256:{token.answer_digest}", token.expires_at, *terms.values()],
+        )
+    with pytest.raises(DecisionRejected, match=f"different.*{next(iter(stored)).removesuffix('_version')}"):
+        consume(store, token)
+    key = forged_effect(dsn, current, asked)
+    store.consume_decision(tenant, token.decision_id, used_by=key, **terms)
+    for _ in range(2):
+        with pytest.raises(DecisionRejected, match=f"different.*{next(iter(stored)).removesuffix('_version')}"):
+            perform_effect(store, asked, external)
+    assert external.calls == [] and [(row["status"], row["retry_count"]) for row in effects_rows(dsn, tenant)] == [("intended", 0)]
+
+
+def test_intended_row_under_an_unrelated_lease_is_not_resumed(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    asked, external = request(current, action="private_push"), External()
+    forged_effect(dsn, current, asked, lease_id=uuid4())
+    for _ in range(2):
+        with pytest.raises(StaleLease, match="another lease"):
+            perform_effect(store, asked, external)
+    assert external.calls == [] and [(row["status"], row["retry_count"]) for row in effects_rows(dsn, tenant)] == [("intended", 0)]
+
+
+def test_intended_row_is_not_resumed_after_a_lease_takeover(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    external = External(fail=1)
+    with pytest.raises(TimeoutError):  # 외부 호출의 결과를 모른 채 lease가 넘어간다
+        perform_effect(store, request(current, action="private_push"), external)
+    ledger.expire(dsn, tenant, "n1")
+    taken = store.claim_node(tenant, "T-1", "n1", holder="implementer")
+    assert taken["lease_id"] != current["lease_id"] and taken["head_sha"] == SHA
+    with pytest.raises(StaleLease, match="another lease"):  # 새 lease로도 옛 lease의 의도를 이어받지 않는다
+        perform_effect(store, request(taken, action="private_push"), external)
+    with pytest.raises(StaleLease):
+        perform_effect(store, request(current, action="private_push"), external)
+    assert [intent["lease_id"] for intent in external.calls] == [current["lease_id"]]
+    assert [(row["status"], row["retry_count"], row["lease_id"]) for row in effects_rows(dsn, tenant)] == [("intended", 0, current["lease_id"])]
+    # 새 lease에서 시작한 효과는 그 lease로 기록되고 끝난다
+    done = perform_effect(store, request(taken, action="commit"), external)
+    assert (done["status"], done["lease_id"]) == ("confirmed", taken["lease_id"])

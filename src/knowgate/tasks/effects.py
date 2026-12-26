@@ -13,7 +13,9 @@ Gates 2 and 3 are judged in the transaction that records the intent, after it ho
 locks: the lease is live by the database clock, and target_version, the evidence and the token all
 name the head_sha the node has at that moment. The token is used up in that same transaction. A
 retry finds the same row, because the key holds no retry number, and resumes it only when the row
-is this very effect, its decision was used for this key and neither lease nor decision has run out.
+is this very effect, intended under the caller's own live lease, its stored decision still has every
+term of the token and was used for this key, and neither lease nor decision has run out. An effect
+left 'intended' by a lease that was taken over is not resumed: nobody knows whether it happened.
 
 Then the external call is made with no database transaction open, and the receipt is committed
 under the key fixed before the call; the call sees a read-only copy of the intent. A confirmed
@@ -48,6 +50,7 @@ from knowgate.tasks.execution_store import (
     ExecutionError,
     PostgresExecutionStore,
     Row,
+    StaleLease,
     _digest,
     effect_key,
 )
@@ -178,6 +181,10 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest) -> Row
             raise DecisionRejected(f"Decision {decision_id} was not used for this effect.")
         if existing["status"] == "confirmed":
             return existing
+        if existing["lease_id"] != node["lease_id"]:  # _held made node["lease_id"] the caller's live lease
+            raise StaleLease(
+                f"Effect {key} was intended under another lease; its outcome is unknown and this lease does not resume it."
+            )
         if decision is not None and decision["expired"]:
             raise DecisionRejected(f"Decision {decision_id} expired at {decision['expires_at']}; the effect is not called again.")
         store._still_held(cur, request.tenant_id, request.task_key, request.node_id, request.lease_id)
