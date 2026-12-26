@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -10,9 +12,10 @@ import pytest
 from knowgate.api.app import create_app
 from knowgate.config import Settings
 from knowgate.domain.models import Principal
-from knowgate.tasks import InMemoryTaskStateStore, JiraClient, JiraClientError, TaskClaimConflict, TaskHubService
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.tasks import InMemoryTaskStateStore, JiraClient, JiraClientError, PostgresTaskStateStore, TaskClaimConflict, TaskHubService
 from knowgate.tasks.jira_client import adf_to_text, text_to_adf
-from knowgate.tasks.models import ClaimTaskInput, CompleteTaskInput, HandoffTaskInput, TaskComment, TaskItem
+from knowgate.tasks.models import ClaimTaskInput, CompleteTaskInput, CreateTaskInput, HandoffTaskInput, TaskComment, TaskItem
 from knowgate.tasks.service import TaskNotFinished
 
 
@@ -45,6 +48,9 @@ class FakeJiraTracker:
         ):
             if f'labels = "{token}"' in jql:
                 results = [i for i in results if token in i.labels]
+        if 'labels = "kg-request-' in jql:
+            marker = jql.split('labels = "', 1)[1].split('"', 1)[0]
+            results = [i for i in results if marker in i.labels]
         return results[:max_results]
 
     def get_issue(self, issue_key: str) -> TaskItem:
@@ -683,6 +689,108 @@ def test_expired_or_missing_lease_does_not_block(finish: Any) -> None:
     finish(hub, "m2", "codex")
     assert _holder(hub) == (None, None)
     finish(hub, "", "")  # no lease at all
+
+
+@pytest.mark.parametrize("finish", [_complete, _handoff])
+def test_session_lease_rejects_stale_and_legacy_writes(finish: Any) -> None:
+    hub, tracker = _claimed_hub()
+    _handoff(hub)
+    first, second = uuid4(), uuid4()
+
+    def claim(lease_id: Any) -> dict[str, Any]:
+        return hub.claim_task(OWNER, ClaimTaskInput(task_key="HUB-1", device="m1", agent="claude", lease_id=lease_id))
+
+    assert claim(first)["claimed"]
+    with pytest.raises(TaskClaimConflict):
+        claim(second)
+    _handoff(hub, lease_id=first)
+    claim(second)
+    before = tracker.issues["HUB-1"].model_copy(deep=True)
+    for args in ({"lease_id": first}, {}, {"force": True}):
+        with pytest.raises(TaskClaimConflict):
+            finish(hub, **args)
+        assert tracker.issues["HUB-1"] == before
+    finish(hub, lease_id=second)
+
+
+def test_in_flight_handoff_rejects_concurrent_takeover(monkeypatch: pytest.MonkeyPatch) -> None:
+    hub, tracker = _claimed_hub()
+    add_comment = tracker.add_comment
+
+    def comment_then_claim(key: str, body: str) -> None:
+        with pytest.raises(TaskClaimConflict, match="mutation already in progress"):
+            hub.claim_task(OWNER, ClaimTaskInput(
+                task_key=key, device="m2", agent="codex", lease_id=uuid4(), force=True,
+            ))
+        add_comment(key, body)
+
+    monkeypatch.setattr(tracker, "add_comment", comment_then_claim)
+    assert _handoff(hub)["handed_off"]
+
+
+def test_reconcile_create_after_jira_response_loss(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker = FakeJiraTracker()
+    store = InMemoryTaskStateStore()
+    hub = TaskHubService(tracker, store)
+    create = tracker.create_issue
+    request = CreateTaskInput(title="Synthetic task", request_id=uuid4())
+
+    def create_then_lose_response(**kwargs: Any) -> TaskItem:
+        create(**kwargs)
+        raise JiraClientError("simulated timeout")
+
+    monkeypatch.setattr(tracker, "create_issue", create_then_lose_response)
+    with pytest.raises((ValueError, JiraClientError)):
+        hub.create_task(OWNER, request)
+    monkeypatch.setattr(tracker, "create_issue", create)
+
+    tracker.search_error = JiraClientError("search unavailable")
+    with pytest.raises(ValueError, match="creation is unconfirmed"):
+        hub.create_task(OWNER, request)
+    tracker.search_error = None
+    recovered = TaskHubService(tracker, store).create_task(OWNER, request)
+    assert recovered["task"]["key"] == "HUB-1"
+    assert recovered["replayed"] is True
+    assert len(tracker.issues) == 1
+    with pytest.raises(ValueError, match="different creation inputs"):
+        hub.create_task(OWNER, request.model_copy(update={"title": "Conflicting task"}))
+
+
+def test_postgres_serializes_mutations_and_isolates_leases() -> None:
+    dsn = os.getenv("KNOWGATE_TEST_TASK_HUB_PG_DSN")
+    if not dsn:
+        pytest.skip("Requires a disposable PostgreSQL database with Task Hub migrations")
+    with PostgresKnowledgeRepository(dsn, pool_max_size=1) as repo, PostgresKnowledgeRepository(dsn) as other_repo:
+        store = PostgresTaskStateStore(repo)
+        other_store = PostgresTaskStateStore(other_repo)
+        key = "FIXTURE-984"
+        lease_id = uuid4()
+        with store.mutation("tenant-a", key):
+            store.claim(
+                tenant_id="tenant-a", task_key=key, device="m1", agent="codex",
+                user_id="owner", lease_minutes=5, lease_id=lease_id,
+            )
+            with pytest.raises(TaskClaimConflict):
+                with other_store.mutation("tenant-a", key):
+                    pytest.fail("Concurrent mutation acquired the same advisory lock")
+            with other_store.mutation("tenant-b", key):
+                assert other_store.get_state("tenant-b", key) is None
+        assert other_store.get_state("tenant-a", key).lease_id == lease_id
+        with pytest.raises(TaskClaimConflict):
+            other_store.claim(
+                tenant_id="tenant-a", task_key=key, device="m1", agent="codex",
+                user_id="owner", lease_minutes=5, lease_id=uuid4(),
+            )
+        assert store.handoff(
+            tenant_id="tenant-a", task_key=key, summary="checkpoint", next_step="resume",
+        ).lease_id is None
+        request_id = uuid4()
+        assert store.reserve_creation("tenant-a", "user-a", request_id, "fingerprint") == (True, None)
+        assert other_store.reserve_creation("tenant-a", "user-a", request_id, "fingerprint") == (False, None)
+        assert other_store.reserve_creation("tenant-a", "user-b", request_id, "fingerprint") == (True, None)
+        assert other_store.reserve_creation("tenant-b", "user-a", request_id, "fingerprint") == (True, None)
+        store.record_creation("tenant-a", "user-a", request_id, key)
+        assert other_store.reserve_creation("tenant-a", "user-a", request_id, "fingerprint") == (False, key)
 
 
 @pytest.mark.parametrize("finish", [_complete, _handoff])

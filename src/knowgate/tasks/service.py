@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from hashlib import sha256
 from typing import Any, get_args
 
 from knowgate.adapters.ai.failure import describe
@@ -30,6 +32,7 @@ from knowgate.tasks.models import (
     OversightType,
     TaskItem,
     TaskState,
+    TASK_KEY_RE,
 )
 from knowgate.tasks.store import InMemoryTaskStateStore, PostgresTaskStateStore, TaskClaimConflict, TaskStateStore
 
@@ -37,6 +40,8 @@ logger = logging.getLogger(__name__)
 
 _IN_PROGRESS_STATUSES = ("In Progress", "진행 중")
 _DONE_STATUSES = ("Done", "완료")
+_CREATE_MARKER = "kg-request-"
+_UNCONFIRMED_CREATION = "Task creation is unconfirmed. Retry with the same request_id and inputs to check Jira."
 
 
 class TaskNotFinished(ValueError):
@@ -335,6 +340,8 @@ class TaskHubService:
             if tag not in labels:
                 labels.append(tag)
         for extra in params.labels:
+            if extra.startswith(_CREATE_MARKER):
+                raise ValueError("kg-request- labels are reserved for task creation receipts")
             if extra not in labels:
                 labels.append(extra)
 
@@ -350,16 +357,53 @@ class TaskHubService:
         }
         if extra_fields:
             create_kwargs["extra_fields"] = extra_fields
+        if params.request_id is not None:
+            return self._create_once(principal, params, create_kwargs)
         created = self.tracker.create_issue(**create_kwargs)
         return {
             "created": True,
             "task": _issue_summary_dict(created, None),
         }
 
+    def _create_once(
+        self, principal: Principal, params: CreateTaskInput, create_kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        assert params.request_id is not None
+        scope = principal.tenant_id, principal.user_id, params.request_id
+        fingerprint = sha256(json.dumps(create_kwargs, sort_keys=True).encode()).hexdigest()
+        marker = _CREATE_MARKER + sha256(json.dumps(scope, default=str).encode()).hexdigest()[:40]
+        new, issue_key = self.state_store.reserve_creation(*scope, fingerprint)
+        if issue_key is not None:
+            task = self.tracker.get_issue(issue_key)
+        else:
+            try:
+                if new:
+                    create_kwargs["labels"].append(marker)
+                    task = self.tracker.create_issue(**create_kwargs)
+                else:
+                    project = create_kwargs["project_key"]
+                    matches = self.tracker.search_issues(
+                        f'project = "{project}" AND labels = "{marker}"', max_results=2,
+                    )
+                    exact = [item for item in matches if marker in item.labels and item.key.startswith(project + "-")]
+                    if len(exact) != 1:
+                        raise ValueError(_UNCONFIRMED_CREATION)
+                    task = exact[0]
+            except (JiraClientError, LookupError) as exc:
+                raise ValueError(_UNCONFIRMED_CREATION) from exc
+            if not TASK_KEY_RE.fullmatch(task.key):
+                raise ValueError(_UNCONFIRMED_CREATION)
+            self.state_store.record_creation(*scope, task.key)
+        return {"created": True, "replayed": not new, "task": _issue_summary_dict(task, None)}
+
     def claim_task(self, principal: Principal, params: ClaimTaskInput) -> dict[str, Any]:
         self._authorize(principal)
         # Verify task exists before claiming so typos do not create orphan lease rows.
         issue = self.tracker.get_issue(params.task_key)
+        with self.state_store.mutation(principal.tenant_id, issue.key):
+            return self._claim_task(principal, params, self.tracker.get_issue(issue.key))
+
+    def _claim_task(self, principal: Principal, params: ClaimTaskInput, issue: TaskItem) -> dict[str, Any]:
         oversight = extract_oversight(issue.labels)
         state = self.state_store.claim(
             tenant_id=principal.tenant_id,
@@ -368,10 +412,13 @@ class TaskHubService:
             agent=params.agent,
             user_id=principal.user_id,
             lease_minutes=params.lease_minutes,
+            lease_id=params.lease_id,
             oversight=oversight,
             force=params.force,
         )
         new_status = self.tracker.transition_issue(issue.key, _IN_PROGRESS_STATUSES)
+        if params.lease_id is not None and new_status is None and issue.status not in _IN_PROGRESS_STATUSES:
+            raise TaskNotFinished("Task is leased but Jira did not confirm In Progress. Check the task context before proceeding.")
         self.tracker.add_comment(
             issue.key,
             f"[TaskHub Claim] device={params.device} agent={params.agent} lease_until={state.lease_until.isoformat() if state.lease_until else ''}",
@@ -395,6 +442,13 @@ class TaskHubService:
         """
         own = (params.device, params.agent)
         state = self.state_store.get_state(principal.tenant_id, task_key)
+        active = state and state.lease_until and state.lease_until > datetime.now(timezone.utc)
+        if params.lease_id is not None or (state and state.lease_id is not None):
+            if (active and state and params.lease_id is not None and state.lease_id == params.lease_id
+                    and state.claimed_by_user == principal.user_id
+                    and (state.claimed_by_device, state.claimed_by_agent) == own):
+                return own, None
+            raise TaskClaimConflict("No matching active session lease. Check the task context before retrying.")
         if state is None or state.lease_until is None or state.lease_until <= datetime.now(timezone.utc):
             return own, None
         current = (state.claimed_by_device or "", state.claimed_by_agent or "")
@@ -441,6 +495,10 @@ class TaskHubService:
     def handoff_task(self, principal: Principal, params: HandoffTaskInput) -> dict[str, Any]:
         self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
+        with self.state_store.mutation(principal.tenant_id, issue.key):
+            return self._handoff_task(principal, params, self.tracker.get_issue(issue.key))
+
+    def _handoff_task(self, principal: Principal, params: HandoffTaskInput, issue: TaskItem) -> dict[str, Any]:
         holder, overridden = self._check_holder(principal, issue.key, params)
 
         new_status = None
@@ -503,6 +561,35 @@ class TaskHubService:
     ) -> dict[str, Any]:
         self._authorize(principal)
         issue = self.tracker.get_issue(params.task_key)
+        with self.state_store.mutation(principal.tenant_id, issue.key):
+            issue = self.tracker.get_issue(issue.key)
+            result = self._complete_task(principal, params, issue)
+
+        knowledge_indexed = False
+        knowledge_document_id: str | None = None
+        knowledge_error: dict[str, Any] | None = None
+        can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
+        if self.knowledge_service is not None and self.record_to_knowledge and can_write_worklog:
+            try:
+                knowledge_document_id = self._index_completed_worklog(
+                    principal=principal,
+                    issue=issue,
+                    parent_area=_extract_area(issue.labels) or "personal",
+                    params=params,
+                    followups=result["followups_existing"] + result["followups_created"],
+                )
+                knowledge_indexed = True
+            except Exception as exc:
+                logger.warning("Failed to auto-index completed worklog for %s: %s", issue.key, type(exc).__name__)
+                knowledge_error = _knowledge_error(exc)
+        return {
+            **result,
+            "knowledge_indexed": knowledge_indexed,
+            "knowledge_document_id": knowledge_document_id,
+            "knowledge_error": knowledge_error,
+        }
+
+    def _complete_task(self, principal: Principal, params: CompleteTaskInput, issue: TaskItem) -> dict[str, Any]:
         holder, overridden = self._check_holder(principal, issue.key, params)
         new_status = self._finish_issue(issue)
         final_status = new_status or issue.status
@@ -564,24 +651,6 @@ class TaskHubService:
             retry = "Call complete_task again to finish the rest, leaving out follow-ups that exist: Jira search may not list new ones yet."
             raise self._stopped(issue.key, final_status, step, exc, retry, done) from None
 
-        knowledge_indexed = False
-        knowledge_document_id: str | None = None
-        knowledge_error: dict[str, Any] | None = None
-        can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
-        if self.knowledge_service is not None and self.record_to_knowledge and can_write_worklog:
-            try:
-                knowledge_document_id = self._index_completed_worklog(
-                    principal=principal,
-                    issue=issue,
-                    parent_area=parent_area,
-                    params=params,
-                    followups=all_followups,
-                )
-                knowledge_indexed = True
-            except Exception as exc:
-                logger.warning("Failed to auto-index completed worklog for %s: %s", issue.key, type(exc).__name__)
-                knowledge_error = _knowledge_error(exc)
-
         return {
             "completed": True,
             "usage_mode": _usage_mode(issue.labels),
@@ -593,9 +662,6 @@ class TaskHubService:
             "followups_created": created_followups,
             "followups_existing": existing_followups,
             "hub_state": _format_lease(state),
-            "knowledge_indexed": knowledge_indexed,
-            "knowledge_document_id": knowledge_document_id,
-            "knowledge_error": knowledge_error,
         }
 
     def _finish_issue(self, issue: TaskItem) -> str | None:

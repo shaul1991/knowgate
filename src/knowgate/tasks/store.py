@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
+from uuid import UUID
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.tasks.jira_client import JiraClientError
 from knowgate.tasks.models import OversightType, TaskState
 
 
@@ -24,6 +27,14 @@ class TaskStateStore(Protocol):
 
     def get_state(self, tenant_id: str, task_key: str) -> TaskState | None: ...
 
+    def mutation(self, tenant_id: str, task_key: str) -> AbstractContextManager[None]: ...
+
+    def reserve_creation(
+        self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+    ) -> tuple[bool, str | None]: ...
+
+    def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None: ...
+
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]: ...
 
     def list_recent_states(self, tenant_id: str, *, limit: int = 12) -> list[TaskState]: ...
@@ -37,6 +48,7 @@ class TaskStateStore(Protocol):
         agent: str,
         user_id: str,
         lease_minutes: int,
+        lease_id: UUID | None = None,
         oversight: OversightType | None = None,
         force: bool = False,
         now: datetime | None = None,
@@ -98,6 +110,42 @@ class InMemoryTaskStateStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._rows: dict[tuple[str, str], TaskState] = {}
+        self._mutations: set[tuple[str, str]] = set()
+        self._create_requests: dict[tuple[str, str, UUID], tuple[str, str | None]] = {}
+
+    def reserve_creation(
+        self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+    ) -> tuple[bool, str | None]:
+        key = tenant_id, user_id, request_id
+        with self._lock:
+            earlier = self._create_requests.get(key)
+            if earlier is None:
+                self._create_requests[key] = fingerprint, None
+                return True, None
+            if earlier[0] != fingerprint:
+                raise ValueError("request_id was already used with different creation inputs")
+            return False, earlier[1]
+
+    def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None:
+        key = tenant_id, user_id, request_id
+        with self._lock:
+            fingerprint, earlier = self._create_requests[key]
+            if earlier is not None and earlier != issue_key:
+                raise ValueError("Creation request resolved to multiple Jira issues")
+            self._create_requests[key] = fingerprint, issue_key
+
+    @contextmanager
+    def mutation(self, tenant_id: str, task_key: str) -> Iterator[None]:
+        key = tenant_id, task_key
+        with self._lock:
+            if key in self._mutations:
+                raise TaskClaimConflict("Task mutation already in progress. Check context and retry.")
+            self._mutations.add(key)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._mutations.remove(key)
 
     @contextmanager
     def hold_claim(self, tenant_id: str, expected: TaskState) -> Iterator[None]:
@@ -143,6 +191,7 @@ class InMemoryTaskStateStore:
         agent: str,
         user_id: str,
         lease_minutes: int,
+        lease_id: UUID | None = None,
         oversight: OversightType | None = None,
         force: bool = False,
         now: datetime | None = None,
@@ -151,13 +200,18 @@ class InMemoryTaskStateStore:
         lease_until = ts + timedelta(minutes=lease_minutes)
         with self._lock:
             existing = self._rows.get((tenant_id, task_key))
-            if existing is not None and not force and _held_by_other(existing, (device, agent), ts):
-                raise _claim_conflict(existing)
+            if existing and existing.lease_until and existing.lease_until > ts:
+                same = (existing.claimed_by_device, existing.claimed_by_agent, existing.lease_id) == (device, agent, lease_id)
+                if lease_id is not None:
+                    same = same and existing.claimed_by_user == user_id
+                if not same and not (force and (lease_id is not None or existing.lease_id is None)):
+                    raise _claim_conflict(existing)
             updated = TaskState(
                 task_key=task_key,
                 claimed_by_device=device,
                 claimed_by_agent=agent,
                 claimed_by_user=user_id,
+                lease_id=lease_id,
                 lease_until=lease_until,
                 oversight=oversight,
                 handoff_summary=existing.handoff_summary if existing else None,
@@ -245,9 +299,73 @@ class PostgresTaskStateStore:
 
     def __init__(self, repo: PostgresKnowledgeRepository) -> None:
         self.repo = repo
+        self._transaction: ContextVar[tuple[str, Any] | None] = ContextVar("task_mutation", default=None)
+
+    def reserve_creation(
+        self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+    ) -> tuple[bool, str | None]:
+        key = tenant_id, user_id, request_id
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """INSERT INTO public.task_hub_create_requests (tenant_id, user_id, request_id, fingerprint)
+                   VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                (*key, fingerprint),
+            )
+            if cur.rowcount:
+                return True, None
+            cur.execute(
+                """SELECT fingerprint, issue_key FROM public.task_hub_create_requests
+                   WHERE tenant_id = %s AND user_id = %s AND request_id = %s""",
+                key,
+            )
+            row = cur.fetchone()
+            if row["fingerprint"] != fingerprint:
+                raise ValueError("request_id was already used with different creation inputs")
+            return False, row["issue_key"]
+
+    def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """UPDATE public.task_hub_create_requests SET issue_key = %s
+                   WHERE tenant_id = %s AND user_id = %s AND request_id = %s
+                     AND (issue_key IS NULL OR issue_key = %s)""",
+                (issue_key, tenant_id, user_id, request_id, issue_key),
+            )
+            if not cur.rowcount:
+                raise ValueError("Creation request resolved to multiple Jira issues")
+
+    @contextmanager
+    def mutation(self, tenant_id: str, task_key: str) -> Iterator[None]:
+        error: Exception | None = None
+        with self.repo._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s), hashtext(%s)) AS locked",
+                (f"knowgate.task_hub:{tenant_id}", task_key),
+            )
+            if not cur.fetchone()["locked"]:
+                raise TaskClaimConflict("Task mutation already in progress. Check context and retry.")
+            token = self._transaction.set((tenant_id, conn))
+            try:
+                yield
+            except (JiraClientError, ValueError, LookupError) as exc:
+                # Keep successful local steps if Jira stops the workflow partway through.
+                error = exc
+            finally:
+                self._transaction.reset(token)
+        if error is not None:
+            raise error
 
     @contextmanager
     def _cursor(self, tenant_id: str) -> Iterator[Any]:
+        transaction = self._transaction.get()
+        if transaction is not None:
+            scoped_tenant, conn = transaction
+            if tenant_id != scoped_tenant:
+                raise PermissionError("Task mutation tenant mismatch")
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+                yield cur
+            return
         with self.repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
             yield cur
@@ -268,6 +386,7 @@ class PostgresTaskStateStore:
             claimed_by_device=row.get("claimed_by_device"),
             claimed_by_agent=row.get("claimed_by_agent"),
             claimed_by_user=row.get("claimed_by_user"),
+            lease_id=row.get("lease_id"),
             lease_until=row.get("lease_until"),
             oversight=oversight,
             handoff_summary=row.get("handoff_summary"),
@@ -294,7 +413,7 @@ class PostgresTaskStateStore:
         with self._cursor(tenant_id) as cur:
             cur.execute(
                 """
-                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
                        lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, updated_at
                 FROM public.task_hub_state
@@ -311,7 +430,7 @@ class PostgresTaskStateStore:
         with self._cursor(tenant_id) as cur:
             cur.execute(
                 """
-                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
                        lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, updated_at
                 FROM public.task_hub_state
@@ -325,7 +444,7 @@ class PostgresTaskStateStore:
         with self._cursor(tenant_id) as cur:
             cur.execute(
                 """
-                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
                        lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, updated_at
                 FROM public.task_hub_state
@@ -348,6 +467,7 @@ class PostgresTaskStateStore:
         agent: str,
         user_id: str,
         lease_minutes: int,
+        lease_id: UUID | None = None,
         oversight: OversightType | None = None,
         force: bool = False,
         now: datetime | None = None,
@@ -359,28 +479,31 @@ class PostgresTaskStateStore:
                 """
                 INSERT INTO public.task_hub_state (
                     tenant_id, task_key, claimed_by_device, claimed_by_agent,
-                    claimed_by_user, lease_until, oversight, updated_at
+                    claimed_by_user, lease_id, lease_until, oversight, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (tenant_id, task_key) DO UPDATE SET
                     claimed_by_device = EXCLUDED.claimed_by_device,
                     claimed_by_agent = EXCLUDED.claimed_by_agent,
                     claimed_by_user = EXCLUDED.claimed_by_user,
+                    lease_id = EXCLUDED.lease_id,
                     lease_until = EXCLUDED.lease_until,
                     oversight = EXCLUDED.oversight,
                     updated_at = EXCLUDED.updated_at
-                WHERE %s
+                WHERE (%s AND (EXCLUDED.lease_id IS NOT NULL OR public.task_hub_state.lease_id IS NULL))
                    OR public.task_hub_state.lease_until IS NULL
                    OR public.task_hub_state.lease_until <= %s
                    OR (
                        public.task_hub_state.claimed_by_device = EXCLUDED.claimed_by_device
                        AND public.task_hub_state.claimed_by_agent = EXCLUDED.claimed_by_agent
+                       AND public.task_hub_state.lease_id IS NOT DISTINCT FROM EXCLUDED.lease_id
+                       AND (EXCLUDED.lease_id IS NULL OR public.task_hub_state.claimed_by_user = EXCLUDED.claimed_by_user)
                    )
-                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
                           lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
-                (tenant_id, task_key, device, agent, user_id, lease_until, oversight, ts, force, ts),
+                (tenant_id, task_key, device, agent, user_id, lease_id, lease_until, oversight, ts, force, ts),
             )
             row = cur.fetchone()
             if row is None:
@@ -416,6 +539,7 @@ class PostgresTaskStateStore:
                     claimed_by_device = NULL,
                     claimed_by_agent = NULL,
                     claimed_by_user = NULL,
+                    lease_id = NULL,
                     lease_until = NULL,
                     oversight = EXCLUDED.oversight,
                     handoff_summary = EXCLUDED.handoff_summary,
@@ -431,7 +555,7 @@ class PostgresTaskStateStore:
                        public.task_hub_state.claimed_by_device = %s
                        AND public.task_hub_state.claimed_by_agent = %s
                    )
-                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
                           lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,
@@ -468,6 +592,7 @@ class PostgresTaskStateStore:
                     claimed_by_device = NULL,
                     claimed_by_agent = NULL,
                     claimed_by_user = NULL,
+                    lease_id = NULL,
                     lease_until = NULL,
                     oversight = EXCLUDED.oversight,
                     handoff_summary = EXCLUDED.handoff_summary,
@@ -483,7 +608,7 @@ class PostgresTaskStateStore:
                        public.task_hub_state.claimed_by_device = %s
                        AND public.task_hub_state.claimed_by_agent = %s
                    )
-                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user,
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
                           lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, updated_at
                 """,

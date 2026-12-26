@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -55,6 +56,7 @@ class TaskState(BaseModel):
     claimed_by_device: str | None = None
     claimed_by_agent: str | None = None
     claimed_by_user: str | None = None
+    lease_id: UUID | None = None
     lease_until: datetime | None = None
     oversight: OversightType | None = None
     handoff_summary: str | None = None
@@ -151,6 +153,7 @@ class CreateTaskInput(BaseModel):
     priority: PriorityType | None = Field(default=None)
     issue_type: IssueTypeName = Field(default="Task")
     parent_key: str | None = Field(default=None, description="Optional parent Epic/Task key")
+    request_id: UUID | None = Field(default=None, description="Stable UUID for one logical creation. Reuse it with the same inputs after an uncertain response.")
 
     @field_validator("project_key")
     @classmethod
@@ -181,6 +184,7 @@ class ClaimTaskInput(BaseModel):
     agent: str = Field(..., min_length=1, max_length=64, description="Agent name, e.g. agy, claude, codex, hermes")
     lease_minutes: int = Field(default=30, ge=1, le=240)
     force: bool = Field(default=False, description="Force override an active lease held by another device/agent")
+    lease_id: UUID | None = Field(default=None, description="New UUID per acquisition. Reuse it for retries and renewal of this lease.")
 
     @field_validator("task_key")
     @classmethod
@@ -201,6 +205,7 @@ class HandoffTaskInput(BaseModel):
     blocked_reason: str | None = Field(default=None, max_length=1000)
     target_status: str | None = Field(default=None, max_length=64, description="Optional Jira status to transition to")
     force: bool = Field(default=False, description="Force handoff over an active lease held by another device/agent")
+    lease_id: UUID | None = Field(default=None, description="UUID passed to claim_task for this lease")
 
     @field_validator("task_key")
     @classmethod
@@ -244,6 +249,7 @@ class CompleteTaskInput(BaseModel):
         description="Optional follow-up tasks to create automatically in Jira",
     )
     force: bool = Field(default=False, description="Force completion over an active lease held by another device/agent")
+    lease_id: UUID | None = Field(default=None, description="UUID passed to claim_task for this lease")
 
     @field_validator("task_key")
     @classmethod
