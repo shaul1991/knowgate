@@ -1,8 +1,9 @@
 import base64
+import json
 import os
 import re
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -289,17 +290,27 @@ class Settings(BaseSettings):
         default=None, validation_alias=AliasChoices("execution_signing_key", "knowgate_execution_signing_key"),
     )
     # 즉시 거부할 정책 액션 이름(쉼표 구분 또는 JSON 배열, 예: deploy,payment). 러너를 통째로 멈추려면 execution_mode=off.
-    # 값은 항상 tuple이다. 타입에 str을 둔 것은 환경변수의 쉼표 구분 문자열이 JSON 해석 실패로 거부되지 않게 하려는 것이다.
-    execution_policy_kill_switches: tuple[str, ...] | str = Field(
+    # 값은 항상 tuple[str, ...]이다. 타입을 Any로 둔 것은 환경변수를 설정 소스가 미리 JSON으로 풀지 않게 하려는 것이다:
+    # 풀린 null은 "설정하지 않음"으로 버려져, 명시한 null이 스위치 없는 기동이 된다.
+    execution_policy_kill_switches: Any = Field(
         default=(), validation_alias=AliasChoices("execution_policy_kill_switches", "knowgate_execution_policy_kill_switches"),
     )
 
     @field_validator("execution_policy_kill_switches", mode="before")
     @classmethod
     def _parse_kill_switches(cls, v: object) -> object:
-        # 빈 문자열과 빈 목록만 "스위치 없음"이다. 빈 조각("a,", ",")이나 문자열이 아닌 항목은 버리지 않고 거부한다.
-        names = ([] if v == "" else [name.strip() for name in v.split(",")]) if isinstance(v, str) else v
-        if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) and _KILL_SWITCH_NAME.fullmatch(n) for n in names):
+        # 빈 문자열과 빈 목록만 "스위치 없음"이다. null·none, 빈 조각("a,", ","), 문자열이 아닌 항목은 버리지 않고 거부한다.
+        names = v
+        if isinstance(v, str) and v.strip().startswith("["):
+            try:
+                names = json.loads(v)
+            except ValueError:
+                names = None
+        elif isinstance(v, str):
+            names = [] if v == "" else [name.strip() for name in v.split(",")]
+        if not isinstance(names, (list, tuple)) or not all(
+            isinstance(n, str) and _KILL_SWITCH_NAME.fullmatch(n) and n not in ("null", "none") for n in names
+        ):
             raise ExecutionConfigError("EXECUTION_POLICY_KILL_SWITCHES must list policy action names (a-z, 0-9, _ . : -) with no empty item")
         return tuple(dict.fromkeys(names))
 

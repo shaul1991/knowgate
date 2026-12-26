@@ -44,11 +44,12 @@ from knowgate.tasks.effects import EffectBlocked
 from knowgate.tasks.evidence import EvidenceOutcome, EvidenceRecord, EvidenceSource
 from knowgate.tasks.execution_store import (
     DecisionRejected,
+    ExecutionError,
     NodeNotReady,
     PostgresExecutionStore,
 )
 from knowgate.tasks.models import CompleteTaskInput
-from knowgate.tasks.plan import ExecutionPlan, InvalidPlanError, PlanNode, plan_digest
+from knowgate.tasks.plan import ExecutionPlan, InvalidPlanError, PlanNode
 from knowgate.tasks.policy import DEFAULT_TABLE, ActionPolicyTable, Approval, decide
 from knowgate.tasks.runner import ExecutionRunner, PlanBinding, RunnerRefused
 from knowgate.tasks.scheduler import PLAN_NODE, NodeState
@@ -148,6 +149,13 @@ def test_settings_read_mode_key_and_kill_switches_from_the_environment(monkeypat
     assert (cfg.execution_mode, cfg.execution_policy_kill_switches) == ("enforce", ("deploy", "payment"))
     assert cfg.execution_signing_key_bytes() == KEY
     assert KEY_HEX not in repr(cfg) and KEY_HEX not in str(cfg.model_dump())
+    for name in ("EXECUTION_POLICY_KILL_SWITCHES", "KNOWGATE_EXECUTION_POLICY_KILL_SWITCHES"):
+        monkeypatch.setenv(name, '["deploy", "payment"]')
+        assert Settings(_env_file=None).execution_policy_kill_switches == ("deploy", "payment")
+        monkeypatch.setenv(name, "null")  # 명시한 null은 "스위치 없음"이 아니다
+        with pytest.raises(ExecutionConfigError):
+            Settings(_env_file=None)
+        monkeypatch.delenv(name)
     plain = Settings(_env_file=None, execution_signing_key="k" * 32, execution_policy_kill_switches=["deploy"])
     assert plain.execution_signing_key_bytes() == b"k" * 32 and plain.execution_policy_kill_switches == ("deploy",)
 
@@ -170,7 +178,7 @@ def test_invalid_execution_settings_fail_closed_without_showing_the_key(given: d
 
 
 @pytest.mark.parametrize("given", [
-    *({"execution_policy_kill_switches": value} for value in (",", " , ", "read,,write", "a,", ",a", ["deploy", None], None, 7)),
+    *({"execution_policy_kill_switches": value} for value in (",", " , ", "read,,write", "a,", ",a", ["deploy", None], None, 7, "null", " NULL ", "None", '["deploy", null]', "{}")),
     *({"execution_signing_key": value} for value in (
         1234567890123, b"s3cret-bytes-0123456789abcdef0123456789", ["s3cret-list"], {"k": "s3cret-dict"}, True, "s3cret-short",
     )),
@@ -341,6 +349,9 @@ def test_enforce_runs_a_plan_to_a_managed_completion(env: Env) -> None:  # noqa:
     ):
         with pytest.raises(CollectError, match=code):
             runner.record_evidence(plan, grant, proof(runner, plan, grant, **bad))
+    lint = type("Lint", (str,), {"__ne__": lambda self, other: False, "__eq__": lambda self, other: True, "__hash__": str.__hash__})("lint")
+    with pytest.raises(CollectError, match="check_name"):  # 비교를 바꿔 끼운 str 하위형도 필수 검사 이름이 되지 못한다
+        runner.record_evidence(plan, grant, proof(runner, plan, grant).model_copy(update={"check_name": lint}))
     assert rows(env)["evidence"] == 0
     runner.record_evidence(plan, grant, proof(runner, plan, grant))
     assert finish(runner, plan, grant)["status"] == "done"
@@ -471,20 +482,28 @@ def before_lock(monkeypatch: pytest.MonkeyPatch, method: str, act: Callable[[], 
     monkeypatch.setattr(PostgresExecutionStore, method, staticmethod(waited) if static else waited)
 
 
-def test_token_that_expires_while_dispatch_waits_for_the_lock_gives_no_lease(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+@pytest.mark.parametrize("call", ["dispatch", "complete_node"])
+def test_token_that_expires_while_the_lock_is_waited_for_opens_nothing(env: Env, monkeypatch: pytest.MonkeyPatch, call: str) -> None:  # noqa: F811
     env.task()
     runner, plan = enforcing(env), bound(env, step("n1", "deploy"))
     runner.register(plan)
-    token = runner.issue_decision(plan, "n1", target=TARGET, head_sha=SHA, answer=answer(), ttl=timedelta(seconds=1))
+
+    def issue(seconds: int) -> DecisionToken:
+        return runner.issue_decision(plan, "n1", target=TARGET, head_sha=SHA, answer=answer(), ttl=timedelta(seconds=seconds))
+
+    grant = work(runner, plan, "n1", tokens=[issue(300)]) if call == "complete_node" else None
+    token = issue(1)
     before_lock(monkeypatch, "_locked_node", lambda: time.sleep(1.1))
     with pytest.raises(DecisionRejected):
-        runner.dispatch(plan, "n1", holder="executor-1", tokens=[token])
-    assert rows(env)["path_locks"] == 0 and runner.views(plan)["n1"].state is not NodeState.RUNNING
+        finish(runner, plan, grant, tokens=[token]) if grant else runner.dispatch(plan, "n1", holder="executor-1", tokens=[token])
+    assert runner.views(plan)["n1"].state is (NodeState.RUNNING if grant else NodeState.WAITING_DECISION)
+    assert rows(env)["path_locks"] == (1 if grant else 0)
 
 
 @pytest.mark.parametrize(("method", "event", "intents"), [
     ("_held", "failure", 0), ("_held", "kill", 0), ("_held", "stop", 0),  # 잠금을 기다리는 동안: 의도도 남지 않는다
     ("_still_held", "kill", 1), ("_still_held", "stop", 1),  # 의도가 커밋되는 사이: 결과를 모르는 의도만 남는다
+    ("list_evidence", "kill", 1), ("list_evidence", "stop", 1),  # 호출 직전 마지막 증거 읽기를 기다리는 사이
 ])
 def test_failure_kill_or_stop_while_an_effect_waits_makes_no_external_call(
     env: Env, monkeypatch: pytest.MonkeyPatch, method: str, event: str, intents: int,  # noqa: F811
@@ -520,22 +539,45 @@ def test_directory_over_guarded_paths_needs_the_token_for_its_effect_too(env: En
     assert runner.perform_effect(plan, grant, **effect, token=token)["status"] == "confirmed" and len(call.calls) == 1
 
 
-@pytest.mark.parametrize("case", ["fake", "alias", "partial"])
-def test_plan_row_without_a_complete_registered_plan_still_closes_completion(env: Env, case: str) -> None:  # noqa: F811
+@pytest.mark.parametrize("case", ["fake", "alias", "partial", "leased", "leased alias"])
+def test_plan_row_without_a_complete_registered_plan_always_closes_completion(env: Env, case: str) -> None:  # noqa: F811
     env.task()
     runner = enforcing(env)
     plan = bound(env, step("n1", "file_edit"), step("n2", "ci_test"), repo=f"org/{env.key.lower()}")
+    key = env.moved_from() if "alias" in case else env.key  # alias: 이슈의 옛 키 아래에 그 행만 있다
     if case == "partial":  # 등록이 n2를 넣기 전에 끊겼다: 계획 행과 n1만 있다
         add = env.ledger.add_node
         env.ledger.add_node = lambda *args, **terms: add(*args, **terms) if args[2] != "n2" else 1 / 0
         with pytest.raises(ZeroDivisionError):
             runner.register(plan)
         assert rows(env)["nodes"] == 2
-    else:  # 러너가 등록한 적 없는 계획 행. alias는 이슈의 옛 키 아래에 그 행만 있다
-        key = env.moved_from() if case == "alias" else env.key
-        env.ledger.add_node(env.tenant, key, PLAN_NODE, repo=plan.repo, write_paths=(), depends_on=[plan_digest(plan.plan)])
+    elif "leased" in case:  # 계획 행 이름으로 lease와 검증 증거까지 갖춘 행: 작업 노드로 쳐 주지 않는다
+        env.verify(env.node(PLAN_NODE, key=key), policy_digest=runner.policy_digest)
+    else:  # 러너가 등록한 적 없는 계획 행
+        env.ledger.add_node(env.tenant, key, PLAN_NODE, repo=plan.repo, write_paths=(), depends_on=[runner.policy_digest])
     env.verify(env.node(), policy_digest=runner.policy_digest)  # n1만 보면 완료할 수 있는 상태다
     env.refused(match="@plan")
+
+
+@pytest.mark.parametrize("strict", [{"labels": ["oversight:hitl"]}, {"effects": {"n1": ["public_remote"]}}, {"delegation": "hitl"}])
+def test_policy_inputs_are_fixed_by_the_first_registration(env: Env, strict: dict[str, Any]) -> None:  # noqa: F811
+    env.task()
+    runner, call = enforcing(env), External()
+    plan, weaker = bound(env, step("n1", "private_push"), **strict), bound(env, step("n1", "private_push"))
+    runner.register(plan)
+    token = runner.issue_decision(plan, "n1", target=TARGET, head_sha=SHA, answer=answer(), ttl=timedelta(minutes=5))
+    grant = work(runner, plan, "n1", tokens=[token])
+    for attempt in (  # 라벨·효과·위임을 뺀 바인딩으로는 같은 작업에 아무것도 하지 못한다
+        lambda: runner.register(weaker),
+        lambda: runner.dispatch(weaker, "n1", holder="executor-2", retry=True),
+        lambda: runner.perform_effect(weaker, grant, target="org/app@other", payload={}, base_sha=OTHER_SHA, call=call),
+        lambda: finish(runner, weaker, grant),
+    ):
+        with pytest.raises(ExecutionError, match="different plan"):
+            attempt()
+    with pytest.raises(EffectBlocked, match="approval"):
+        runner.perform_effect(plan, grant, target="org/app@other", payload={}, base_sha=OTHER_SHA, call=call)
+    assert call.calls == [] and runner.register(plan) and runner.views(plan)["n1"].state is NodeState.RUNNING
 
 
 @pytest.mark.parametrize("hub", ["memory", "other_repo", "not_a_hub"])
