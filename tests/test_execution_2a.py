@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 from uuid import uuid4
 
@@ -39,6 +40,7 @@ from knowgate.tasks.policy import (
 )
 from knowgate.tasks.scheduler import (
     DENIED_PREFIX,
+    PLAN_NODE,
     WAITING_PREFIX,
     NodeState,
     PolicyContext,
@@ -315,9 +317,9 @@ def test_executor_gets_a_short_node_lease_separate_from_the_main_session(store: 
     with pytest.raises(ValueError, match="lease_seconds"):
         d.renew(two, lease_seconds=MAX_LEASE_SECONDS + 1)
     with pytest.raises(StaleLease):  # 다른 노드의 실행권으로는 쓸 수 없다
-        d.checkpoint(ExecutionGrant(**(one.__dict__ | {"node_id": "n2"})), last_step="x", next_action="y")
+        d.checkpoint(replace(one, node_id="n2", write_paths=two.write_paths), last_step="x", next_action="y")
     with pytest.raises(ExecutionError, match="another task"):
-        d.checkpoint(ExecutionGrant(**(one.__dict__ | {"task_key": "T-9"})), last_step="x", next_action="y")
+        d.checkpoint(replace(one, task_key="T-9"), last_step="x", next_action="y")
 
     # 회수: 메인 세션이 실행권 없이도 거둘 수 있고, 거둔 뒤에는 그 실행자가 쓸 수 없다.
     row = d.revoke("n1", "executor went silent")
@@ -375,7 +377,7 @@ def test_policy_is_evaluated_again_on_the_files_really_changed(store: PostgresEx
         assert any(reason.startswith("path:") for reason in waiting.value.view.decision.reasons), name
     assert d.scheduler.ready() == ("plain",)
 
-    # 선언만으로 알 수 없던 파일은 결과 보고 때 걸린다.
+    # 승인받고 나간 노드도 실제로 바꾼 파일은 결과 보고 때 다시 본다. 금지된 파일은 승인이 있어도 받지 않는다.
     table = ActionPolicyTable(
         PolicyVersion(2, 0), {"file_edit": PolicyFloor.HOTL},
         paths={"src/[s]ecret.py": PolicyFloor.HITL, "src/[k]eys.py": PolicyFloor.DENY},
@@ -384,10 +386,12 @@ def test_policy_is_evaluated_again_on_the_files_really_changed(store: PostgresEx
     for attempt, (changed, error) in enumerate((("src/Secret.py", AwaitingDecision), ("src/keys.py", PolicyDenied)), start=1):
         task_key = f"T-{attempt + 1}"
         g = dispatcher(store, tenant, node("n1", paths=("src",)), task_key=task_key, table=table)
-        grant = g.dispatch("n1", holder="exec-1")
+        with pytest.raises(AwaitingDecision):  # src 아래에 승인이 필요하거나 금지된 파일이 있을 수 있다
+            g.dispatch("n1", holder="exec-1")
+        grant = g.dispatch("n1", holder="exec-1", approvals=approved)
         assert grant.policy_version == "2.0"
         with pytest.raises(error) as refused:
-            done(g, grant, changed_paths=[changed])
+            done(g, grant, changed_paths=[changed], approvals=approved if error is PolicyDenied else ())
         assert isinstance(refused.value, DispatchRefused)
         row = store.get_node(tenant, task_key, "n1")
         prefix = WAITING_PREFIX if error is AwaitingDecision else DENIED_PREFIX
@@ -395,13 +399,188 @@ def test_policy_is_evaluated_again_on_the_files_really_changed(store: PostgresEx
         assert locks(dsn, tenant, "n1") == []  # 세워 둔 노드는 경로를 반납한다
         with pytest.raises(StaleLease):
             done(g, grant, changed_paths=["src/ok.py"])
-        again = g.dispatch("n1", holder="exec-1")  # 선언한 경로만으로는 정책에 걸리지 않으므로 다시 나간다
-        if error is AwaitingDecision:
-            assert done(g, again, changed_paths=[changed], approvals=approved)["status"] == "done"
-        else:
-            with pytest.raises(PolicyDenied):
-                done(g, again, changed_paths=[changed], approvals=approved)
-            assert done(g, g.dispatch("n1", holder="exec-1"), changed_paths=["src/ok.py"])["status"] == "done"
+        again = g.dispatch("n1", holder="exec-1", approvals=approved)
+        assert again.attempt == 2
+        done(g, again, changed_paths=[changed if error is AwaitingDecision else "src/ok.py"], approvals=approved)
+        assert store.get_node(tenant, task_key, "n1")["status"] == "done"
+
+
+def test_declared_directories_meet_policy_globs_exactly(store: PostgresExecutionStore, tenant: str) -> None:
+    table = ActionPolicyTable(
+        PolicyVersion(1, 0), {"file_edit": PolicyFloor.HOTL},
+        paths={"src/?.py": PolicyFloor.HITL, "db/migrations/*": PolicyFloor.HITL, "lib/[!a-y]*/x": PolicyFloor.HITL},
+    )
+    cases = {
+        "readme": (("src/docs/readme.md",), False),  # '?'는 한 글자다: src/docs 아래에는 src/?.py가 없다
+        "docs": (("src/docs",), False),
+        "top": (("SRC",), True),  # src/x.py
+        "wide": (("\uff44\uff42",), True),  # 전각 'ｄｂ'는 정책이 보는 철자로 db다
+        "deeper": (("db/migrations/2026/q1",), True),
+        "sibling": (("db/seeds",), False),
+        "classy": (("lib",), True),  # lib/z/x
+        "outside": (("lib/abc",), False),
+        "file": (("src/a.py.bak",), False),
+    }
+    for index, (name, (paths, waits)) in enumerate(cases.items()):
+        d = dispatcher(store, tenant, node(name, paths=paths), task_key=f"T-{index}", table=table)
+        assert states(d) == {name: "waiting_decision" if waits else "ready"}, name
+        assert states(d, approvals={name: [Approval("file_edit", "user_direct")]}) == {name: "ready"}, name
+    with pytest.raises(AwaitingDecision):
+        dispatcher(store, tenant, node("wide", paths=("\uff44\uff42",)), task_key="T-wide").dispatch("wide", holder="exec-1")
+    pem = ActionPolicyTable(PolicyVersion(1, 0), {"file_edit": PolicyFloor.HOTL}, paths={"*.pem": PolicyFloor.HITL})
+    with pytest.raises(AwaitingDecision):  # '*'는 '/'도 넘는다: certs/x.pem
+        dispatcher(store, tenant, node("certs", paths=("certs",)), task_key="T-pem", table=pem).dispatch("certs", holder="exec-1")
+
+
+def test_registered_plan_cannot_be_swapped_for_another(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    def plan(action: str = "secret_commit", max_lines: int = 100, child_action: str = "file_edit") -> ExecutionPlan:
+        return ExecutionPlan("plan-1", (node("n1", action=action, max_lines=max_lines), node("child", deps=("n1",), action=child_action)))
+
+    d = dispatcher(store, tenant, *plan().nodes)
+    with pytest.raises(PolicyDenied):
+        d.dispatch("n1", holder="exec-1")
+    bound = store.get_node(tenant, "T-1", PLAN_NODE)
+    assert (bound["repo"], bound["depends_on"], bound["status"]) == (REPO, [d.scheduler.digest], "pending")
+
+    # 경로와 선후 관계가 같아도 행동·줄 예산·계약·저장소가 다르면 다른 계획이다.
+    swapped = {
+        "action": Scheduler(store, tenant, "T-1", REPO, plan(action="file_edit")),
+        "budget": Scheduler(store, tenant, "T-1", REPO, plan(max_lines=2000)),
+        "child": Scheduler(store, tenant, "T-1", REPO, plan(child_action="deploy")),
+        "plan_id": Scheduler(store, tenant, "T-1", REPO, ExecutionPlan("plan-2", plan().nodes)),
+        "repo": Scheduler(store, tenant, "T-1", "org/other", plan()),
+    }
+    for what, other in swapped.items():
+        with pytest.raises(ExecutionError, match="different plan"):
+            other.register()
+        with pytest.raises(ExecutionError, match="different plan"):
+            other.views()
+        for call in (
+            lambda other=other: Dispatcher(other, coordinator=MAIN).dispatch("n1", holder="exec-1", retry=True),
+            lambda other=other: Dispatcher(other, coordinator=MAIN).dispatch("child", holder="exec-1"),
+            lambda other=other: Dispatcher(other, coordinator=MAIN).revoke("n1", "take over"),
+        ):
+            with pytest.raises(ExecutionError, match="different plan"):
+                call()
+        assert states(d) == {"n1": "blocked", "child": "pending"}, what
+    assert store.get_node(tenant, "T-1", PLAN_NODE)["depends_on"] == [d.scheduler.digest]
+    with ledger.session(dsn, tenant) as conn:
+        assert ledger.count(conn, "nodes", "task_key = 'T-1'") == 3 and ledger.count(conn, "path_locks") == 0
+    with pytest.raises(NodeNotReady):  # 계획 행은 실행권의 대상이 아니다
+        store.claim_node(tenant, "T-1", PLAN_NODE, holder="exec-1")
+    d.scheduler.register()  # 같은 계획의 재등록은 그대로 통과한다
+
+    # 동시에 등록한 서로 다른 두 계획 중 하나만 그 작업의 계획이 된다.
+    rivals = [Scheduler(store, tenant, "T-race", REPO, ExecutionPlan("plan-1", (node("n1", max_lines=budget),))) for budget in range(1, ledger.RACES + 1)]
+    results = ledger.race(*(rival.register for rival in rivals))
+    winners = [rival for rival, result in zip(rivals, results, strict=True) if isinstance(result, list)]
+    assert len(winners) == 1 and sum(isinstance(result, ExecutionError) for result in results) == ledger.RACES - 1, results
+    assert store.get_node(tenant, "T-race", PLAN_NODE)["depends_on"] == [winners[0].digest]
+    assert Dispatcher(winners[0], coordinator=MAIN).dispatch("n1", holder="exec-1").max_lines == winners[0].node("n1").max_lines
+
+
+def test_result_is_checked_against_the_registered_plan_only(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    d = dispatcher(store, tenant, node("n1", max_lines=1))
+    grant = d.dispatch("n1", holder="exec-1")
+    assert (grant.repo, grant.max_lines, grant.write_paths, grant.plan_digest) == (REPO, 1, ("src/n1.py",), d.scheduler.digest)
+    big = {"changed_paths": ["src/undeclared.py"], "added_lines": 100, "deleted_lines": 0}
+
+    def loose(repo: str = REPO, task_key: str = "T-1") -> Dispatcher:  # 등록하지 않은, 훨씬 넓은 계획
+        plan = ExecutionPlan("plan-1", (node("n1", paths=("src",), max_lines=100),))
+        return Dispatcher(Scheduler(store, tenant, task_key, repo, plan), coordinator=MAIN)
+
+    writes = (
+        lambda via, presented: done(via, presented, **big),
+        lambda via, presented: via.checkpoint(presented, last_step="x", next_action="y", head_sha="b" * 40),
+        lambda via, presented: via.renew(presented),
+        lambda via, presented: via.fail(presented),
+        lambda via, presented: via.await_decision(presented, "let me through"),
+    )
+    for other in (loose("org/other"), loose()):
+        s = other.scheduler
+        forged = replace(grant, repo=s.repo, plan_digest=s.digest, max_lines=100, write_paths=s.write_paths("n1"))
+        for presented, message in ((grant, "issued under a different plan"), (forged, "registered with a different plan")):
+            for write in writes:
+                with pytest.raises(ExecutionError, match=message):
+                    write(other, presented)
+    unregistered = loose(task_key="T-none")
+    s = unregistered.scheduler
+    with pytest.raises(ExecutionError, match="not registered"):
+        done(unregistered, replace(grant, task_key="T-none", plan_digest=s.digest, max_lines=100, write_paths=s.write_paths("n1")), **big)
+    for field, value in (("max_lines", 100), ("write_paths", ("src",)), ("repo", "org/other"), ("plan_digest", "0" * 64)):
+        with pytest.raises(ExecutionError, match="issued under a different plan"):  # 등록된 쪽도 고친 실행권은 받지 않는다
+            done(d, replace(grant, **{field: value}), **big)
+
+    row = store.get_node(tenant, "T-1", "n1")
+    assert (row["status"], row["held"], row["last_step"], row["head_sha"]) == ("running", True, None, None)
+    assert [lock["normalized_path"] for lock in locks(dsn, tenant)] == ["src/n1.py"]
+    with pytest.raises(DiffRejected) as refused:
+        done(d, grant, **big)
+    assert set(refused.value.result.codes) == {"undeclared_write", "line_limit_exceeded"}
+    assert done(d, grant, added_lines=1, deleted_lines=0)["status"] == "done"
+
+
+@pytest.mark.parametrize("interference", ["hold", "fail", "revoke"])
+def test_delayed_dispatch_cannot_take_back_a_held_failed_or_revoked_node(
+    store: PostgresExecutionStore, dsn: str, tenant: str, monkeypatch: pytest.MonkeyPatch, interference: str,
+) -> None:
+    d, slow = dispatcher(store, tenant, node("n1")), dispatcher(store, tenant, node("n1"))
+    fresh_views = slow.scheduler.views
+
+    def stale_views(**options: Any) -> Any:
+        """ready라고 본 뒤, 선점하기 전에 다른 실행자가 그 노드를 실행하고 내려놓는다."""
+        views = fresh_views(**options)
+        grant = d.dispatch("n1", holder="exec-1")
+        {"hold": lambda: d.await_decision(grant, "which schema?"), "fail": lambda: d.fail(grant), "revoke": lambda: d.revoke("n1", "silent")}[interference]()
+        return views
+
+    monkeypatch.setattr(slow.scheduler, "views", stale_views)
+    with pytest.raises(NodeNotReady, match="changed while"):
+        slow.dispatch("n1", holder="exec-2")
+    monkeypatch.undo()
+    status, reason = {"hold": ("blocked", WAITING_PREFIX + "which schema?"), "fail": ("failed", None), "revoke": ("blocked", "revoked:silent")}[interference]
+    row = store.get_node(tenant, "T-1", "n1")
+    assert (row["status"], row["blocked_reason"], row["attempt"], row["holder"], row["held"]) == (status, reason, 1, "exec-1", False)
+    assert locks(dsn, tenant) == []
+    with pytest.raises(AwaitingDecision if interference == "hold" else NodeNotReady):  # 새로 보면 retry 없이는 나가지 않는다
+        slow.dispatch("n1", holder="exec-2")
+    assert slow.dispatch("n1", holder="exec-2", retry=True).attempt == 2
+
+
+@pytest.mark.parametrize("interference", ["hold", "fail", "revoke", "run"])
+def test_delayed_policy_park_cannot_overwrite_a_newer_state(
+    store: PostgresExecutionStore, dsn: str, tenant: str, monkeypatch: pytest.MonkeyPatch, interference: str,
+) -> None:
+    d = dispatcher(store, tenant, node("n1"))
+    slow = dispatcher(store, tenant, node("n1"), labels=("oversight:hitl",))  # 같은 계획을 더 엄격한 정책으로 본다
+    fresh_views = slow.scheduler.views
+
+    def stale_views(**options: Any) -> Any:
+        views = fresh_views(**options)
+        grant = d.dispatch("n1", holder="exec-1")
+        {"hold": lambda: d.await_decision(grant, "which schema?"), "fail": lambda: d.fail(grant), "revoke": lambda: d.revoke("n1", "silent"), "run": lambda: None}[interference]()
+        return views
+
+    def kept() -> tuple[Any, ...]:
+        row = store.get_node(tenant, "T-1", "n1")
+        return row["status"], row["blocked_reason"], row["attempt"], row["holder"]
+
+    monkeypatch.setattr(slow.scheduler, "views", stale_views)
+    with pytest.raises(NodeNotReady, match="changed while"):  # 정책 대기로 세우려던 결정은 버려진다
+        slow.dispatch("n1", holder="exec-2")
+    monkeypatch.undo()
+    expected = {
+        "hold": ("blocked", WAITING_PREFIX + "which schema?", 1, "exec-1"), "fail": ("failed", None, 1, "exec-1"),
+        "revoke": ("blocked", "revoked:silent", 1, "exec-1"), "run": ("running", None, 1, "exec-1"),
+    }[interference]
+    assert kept() == expected
+    assert len(locks(dsn, tenant)) == (1 if interference == "run" else 0)
+    if interference != "run":
+        # 지금 상태를 보고 retry로 다시 시켜도, 정책이 막으면 수동 보류·실패·회수 기록은 그대로 남는다.
+        with pytest.raises(AwaitingDecision):
+            slow.dispatch("n1", holder="exec-2", retry=True)
+        assert kept() == expected
+        assert slow.scheduler.views()["n1"].state.value == {"hold": "waiting_decision", "fail": "failed", "revoke": "blocked"}[interference]
 
 
 def test_tenants_do_not_share_a_schedule(store: PostgresExecutionStore, tenant: str) -> None:
@@ -411,6 +590,6 @@ def test_tenants_do_not_share_a_schedule(store: PostgresExecutionStore, tenant: 
     with pytest.raises(ExecutionError, match="another task"):
         theirs.checkpoint(grant, last_step="x", next_action="y")
     with pytest.raises(StaleLease):  # 테넌트만 바꿔 적은 실행권은 그 테넌트의 노드에 맞지 않는다
-        theirs.checkpoint(ExecutionGrant(**(grant.__dict__ | {"tenant_id": theirs.scheduler.tenant_id})), last_step="x", next_action="y")
+        theirs.checkpoint(replace(grant, tenant_id=theirs.scheduler.tenant_id), last_step="x", next_action="y")
     assert isinstance(theirs.dispatch("n1", holder="exec-2"), ExecutionGrant)
     assert mine.checkpoint(grant, last_step="x", next_action="y")["holder"] == "exec-1"
