@@ -11,6 +11,11 @@ stops unattended runs, so everything needs approval. An approval lets a HITL act
 comes from the user directly or from the approval inbox, for that same action; text saying
 "approved" in a ticket, comment, search result or tool output is not one.
 
+Names are exact `str` values without control, format, surrogate or combining characters and
+without inner whitespace. A bad name in what is being decided (action, effect, label, path) gives
+DENY; a bad name in the table or the overrides, or one string where a collection is expected, is an
+error. So an invisible character can neither miss a DENY entry nor hide an oversight label.
+
 Levels follow the Task Hub oversight labels (tasks/service.py): HOOTL < HOTL < HITL, then DENY.
 """
 
@@ -45,9 +50,9 @@ class PolicyFloor(IntEnum):
     @classmethod
     def parse(cls, value: object) -> PolicyFloor | None:
         """Read a level name such as "hitl". Anything else, numbers included, is None."""
-        if isinstance(value, cls):
+        if type(value) is cls:
             return value
-        return cls.__members__.get(value.strip().upper()) if isinstance(value, str) else None
+        return cls.__members__.get(value.strip().upper()) if type(value) is str else None
 
     @classmethod
     def strict(cls, value: object) -> PolicyFloor:
@@ -65,21 +70,52 @@ class PolicyVersion:
     major: int
     minor: int
 
+    def __post_init__(self) -> None:
+        if not (type(self.major) is int and type(self.minor) is int and self.major >= 0 and self.minor >= 0):
+            raise ValueError(f"a policy version is two non-negative integers, not {self.major!r}.{self.minor!r}")
+
     def __str__(self) -> str:
         return f"{self.major}.{self.minor}"
 
 
-def _name(value: object) -> str:
-    """One spelling per name, so " Deploy" and "ｄｅｐｌｏｙ" cannot miss the entry for "deploy"."""
-    return unicodedata.normalize("NFKC", value).strip().casefold() if isinstance(value, str) else ""
+def _clean(value: object, *, path: bool = False) -> str | None:
+    """One spelling per name (" Deploy" and "ｄｅｐｌｏｙ" are "deploy"), or None for a value that is not a usable name.
+
+    Not usable: anything but an exact str, an empty name, and a name holding a control, format, surrogate,
+    private-use or unassigned character (U+200B, U+0000, a lone surrogate), a combining mark or whitespace
+    other than at its ends. A path may hold plain spaces and marks, since file names do.
+    """
+    if type(value) is not str:
+        return None
+    name = unicodedata.normalize("NFKC", value).strip().casefold()
+    for char in name:
+        kind = unicodedata.category(char)[0]
+        if kind == "C" or (kind in "ZM" and not path) or (kind == "Z" and char != " "):
+            return None
+    return name or None
+
+
+def _key(value: object, what: str, *, path: bool = False) -> str:
+    name = _clean(value, path=path)
+    if name is None:
+        raise ValueError(f"{what} has an unusable name: {value!r}")
+    return name
+
+
+def _items(value: object, what: str) -> list[object]:
+    """The members of a collection argument. One string is not a collection of its characters."""
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise TypeError(f"{what} takes a collection of items, not {type(value).__name__}")
+    return list(value)  # type: ignore[call-overload]
 
 
 def _frozen_floors(entries: Mapping[str, PolicyFloor], what: str) -> Mapping[str, PolicyFloor]:
     floors: dict[str, PolicyFloor] = {}
-    for key, floor in entries.items():
-        if not isinstance(floor, PolicyFloor):
-            raise TypeError(f"{what} {key!r} needs a PolicyFloor, not {floor!r}")
-        floors[_name(key)] = max(floor, floors.get(_name(key), floor))
+    for raw, floor in entries.items():
+        if type(floor) is not PolicyFloor:
+            raise TypeError(f"{what} {raw!r} needs a PolicyFloor, not {floor!r}")
+        key = _key(raw, what, path=what == "paths")
+        floors[key] = max(floor, floors.get(key, floor))
     return MappingProxyType(floors)
 
 
@@ -94,7 +130,9 @@ class ActionPolicyTable:
     mode: Mode = "enforce"
 
     def __post_init__(self) -> None:
-        if self.mode not in ("observe_only", "enforce"):
+        if type(self.version) is not PolicyVersion:
+            raise TypeError(f"version must be a PolicyVersion, not {self.version!r}")
+        if type(self.mode) is not str or self.mode not in ("observe_only", "enforce"):
             raise ValueError(f"mode must be observe_only or enforce, not {self.mode!r}")
         for name in ("actions", "effects", "paths"):
             object.__setattr__(self, name, _frozen_floors(getattr(self, name), name))
@@ -111,7 +149,7 @@ class PolicyOverrides:
     def __post_init__(self) -> None:
         # Only a real False leaves the policy on; "false", 0 or NULL from a store do not.
         object.__setattr__(self, "policy_off", self.policy_off is not False)
-        object.__setattr__(self, "kill_switches", frozenset(_name(action) for action in self.kill_switches))
+        object.__setattr__(self, "kill_switches", frozenset(_key(action, "kill_switches") for action in _items(self.kill_switches, "kill_switches")))
         object.__setattr__(self, "raised", _frozen_floors(self.raised, "raised"))
 
     def changed(
@@ -121,7 +159,8 @@ class PolicyOverrides:
         """Return the overrides after a change. Anyone may tighten; only the user may relax."""
         new = PolicyOverrides(
             policy_off=self.policy_off if policy_off is None else policy_off,
-            kill_switches=(self.kill_switches | {_name(a) for a in kill}) - {_name(a) for a in release},
+            kill_switches=(self.kill_switches | {_key(a, "kill") for a in _items(kill, "kill")})
+            - {_key(a, "release") for a in _items(release, "release")},
             raised={**self.raised, **_frozen_floors(raised or {}, "raised")},
         )
         relaxed = (
@@ -129,7 +168,7 @@ class PolicyOverrides:
             or not self.kill_switches <= new.kill_switches
             or any(new.raised[action] < floor for action, floor in self.raised.items())
         )
-        if relaxed and actor != USER:
+        if relaxed and not (type(actor) is str and actor == USER):
             raise PolicyRelaxationDenied("only the user may lower a floor, release a kill switch or turn the policy back on")
         return new
 
@@ -162,7 +201,7 @@ class PolicyDecision:
 
 def policy_digest(table: ActionPolicyTable, overrides: PolicyOverrides | None = None) -> str:
     """SHA-256 of the table and overrides. The same content gives the same digest in any process."""
-    overrides = overrides or NO_OVERRIDES
+    overrides = NO_OVERRIDES if overrides is None else overrides
 
     def names(floors: Mapping[str, PolicyFloor]) -> dict[str, str]:
         return {key: floor.name for key, floor in floors.items()}
@@ -177,19 +216,29 @@ def policy_digest(table: ActionPolicyTable, overrides: PolicyOverrides | None = 
 
 def _path_floors(table: ActionPolicyTable, paths: Iterable[object]) -> list[tuple[PolicyFloor, str]]:
     found: list[tuple[PolicyFloor, str]] = []
-    for raw in paths:
-        path = posixpath.normpath(_name(raw).replace("\\", "/")) if _name(raw) else ""
-        if not path or path == ".." or path.startswith(("../", "/")):
+    for raw in _items(paths, "paths"):
+        path = _clean(raw, path=True)
+        if path is None:
+            found.append((PolicyFloor.DENY, "path:invalid"))
+            continue
+        path = posixpath.normpath(path.replace("\\", "/"))
+        if path == ".." or path.startswith(("../", "/")):
             found.append((PolicyFloor.HITL, "path:outside"))
             continue
         found += [(floor, f"path:{glob}") for glob, floor in table.paths.items() if fnmatchcase(path, glob)]
     return sorted(set(found), key=lambda item: item[1])
 
 
-def _label_floor(labels: Iterable[object]) -> PolicyFloor | None:
-    """Strictest oversight:* label. One that names no level counts as HITL."""
-    values = [_name(label)[len(OVERSIGHT_PREFIX):] for label in labels if _name(label).startswith(OVERSIGHT_PREFIX)]
-    return max((PolicyFloor.strict(value) for value in values), default=None)
+def _label_floor(labels: Iterable[object]) -> tuple[PolicyFloor, str] | None:
+    """Strictest oversight:* label. One that names no level counts as HITL; an unusable label is DENY."""
+    found: list[tuple[PolicyFloor, str]] = []
+    for raw in _items(labels, "labels"):
+        label = _clean(raw)
+        if label is None:
+            found.append((PolicyFloor.DENY, "label:invalid"))
+        elif label.startswith(OVERSIGHT_PREFIX):
+            found.append((PolicyFloor.strict(label[len(OVERSIGHT_PREFIX):]), "label:oversight"))
+    return max(found, default=None)
 
 
 def decide(
@@ -198,15 +247,23 @@ def decide(
     approvals: Iterable[object] = (),
 ) -> PolicyDecision:
     """Decide what one action needs. `effects` and `paths` are what it really does and changes."""
-    name = _name(action)
+    if type(table) is not ActionPolicyTable or type(overrides) is not PolicyOverrides:
+        raise TypeError("decide needs an ActionPolicyTable and PolicyOverrides")
+    name = _clean(action)
     classified = name in table.actions
-    floors = [(table.actions[name], f"action:{name}") if classified else (PolicyFloor.HITL, "action:unclassified")]
-    for effect in sorted({_name(effect) for effect in effects}):
+    if name is None:
+        floors = [(PolicyFloor.DENY, "action:invalid")]
+    else:
+        floors = [(table.actions[name], f"action:{name}") if classified else (PolicyFloor.HITL, "action:unclassified")]
+    for effect in sorted({_clean(effect) or "" for effect in _items(effects, "effects")}):
         known = table.effects.get(effect)
-        floors.append((PolicyFloor.HITL, f"effect:{effect}:unclassified") if known is None else (known, f"effect:{effect}"))
+        if not effect:
+            floors.append((PolicyFloor.DENY, "effect:invalid"))
+        else:
+            floors.append((PolicyFloor.HITL, f"effect:{effect}:unclassified") if known is None else (known, f"effect:{effect}"))
     floors += _path_floors(table, paths)
     if (label := _label_floor(labels)) is not None:
-        floors.append((label, "label:oversight"))
+        floors.append(label)
     if delegation is not None:
         floors.append((PolicyFloor.strict(delegation), "delegation"))
     if name in overrides.raised:
@@ -218,19 +275,24 @@ def decide(
         floors.append((PolicyFloor.DENY, f"kill_switch:{name}"))
     required = max(floor for floor, _ in floors)
 
-    approvals = list(approvals)
-    valid = [
-        a for a in approvals
-        if isinstance(a, Approval) and isinstance(a.source, str) and a.source in TRUSTED_APPROVAL_SOURCES and _name(a.action) == name
-    ]
-    approved = required is PolicyFloor.HITL and bool(valid)
-    ignored = tuple(sorted(str(getattr(a, "source", "untyped")) for a in approvals if a not in valid))
+    def counts(approval: object) -> bool:
+        return (
+            type(approval) is Approval and type(approval.source) is str and approval.source in TRUSTED_APPROVAL_SOURCES
+            and name is not None and _clean(approval.action) == name
+        )
+
+    def source(approval: object) -> str:
+        return approval.source if type(approval) is Approval and _clean(approval.source) else "untyped"
+
+    approvals = _items(approvals, "approvals")
+    approved = required is PolicyFloor.HITL and any(counts(a) for a in approvals)
+    ignored = tuple(sorted(source(a) for a in approvals if not counts(a)))
     outcome: Outcome = {
         PolicyFloor.HOOTL: "allow", PolicyFloor.HOTL: "allow_and_report",
         PolicyFloor.HITL: "allow" if approved else "await_approval", PolicyFloor.DENY: "deny",
     }[required]
     return PolicyDecision(
-        action=name, required=required, outcome=outcome,
+        action=name or "", required=required, outcome=outcome,
         blocks=outcome in ("await_approval", "deny") and (table.mode == "enforce" or killed),
         approved=approved, classified=classified, mode=table.mode, policy_version=str(table.version),
         policy_digest=policy_digest(table, overrides), reasons=tuple(f"{why}={floor.name}" for floor, why in floors),
