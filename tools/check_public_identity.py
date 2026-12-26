@@ -2,16 +2,17 @@
 """Stop commits that would publish a personal email, a home directory path, or a secret.
 
 Before committing:  check_public_identity.py --check-config
-Before a push:      check_public_identity.py --range <base>..<head>
+Before a push:      check_public_identity.py --range <base>..<head>   (or <base>...<head>)
 
 --check-config reads the author and committer identity the next commit would carry (Git config
 and GIT_* environment together) and requires a GitHub noreply address.
 --range checks every commit in the range, not only the last one: author and committer email,
-the commit message, new file names, and added lines.
+the commit message, new file names, and added lines. Both ends must name commits.
 
 Addresses on reserved example domains are accepted in text, never as a commit identity.
 --allow-email-regex adds a whole-address pattern to both lists. Findings name the place and
-the kind, not the text, because this output may be pasted somewhere public.
+the kind, not the text, and hide a file name that holds such text, because this output may
+be pasted somewhere public.
 
 When tools/check_private_words.py and its word list are present, the same range is also
 checked against that list. The list stays outside the repository ($KNOWGATE_PRIVATE_WORDS).
@@ -37,15 +38,20 @@ TEXT_EMAILS = [
     r"git@github\.com",  # an SSH remote, not a mailbox
     r"noreply@anthropic\.com",
 ]
-EMAIL = re.compile(r"[A-Za-z0-9._%+\-\[\]]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}")
-HOME_PATH = re.compile(
-    r"(?<![A-Za-z0-9_.~-])/(?:Users|home)/[A-Za-z0-9._-]+|[A-Za-z]:\\+Users\\+[^\\\s\"']+"
+# The local part may be quoted ("first last"@...), with the quotes themselves escaped in JSON.
+EMAIL = re.compile(
+    r"(?:\"(?:[^\"\\\r\n]|\\.)*\\?\"|[A-Za-z0-9._%+\-\[\]]+)@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}"
 )
+USER_NAME = r"[^\s/\\\"'`<>|*?:;,()\[\]{}$%]+"  # any script; not a placeholder such as $USER
+UNIX_HOME = re.compile(r"/(?:Users|home)/" + USER_NAME)
+WINDOWS_HOME = re.compile(r"[a-z]:[\\/]+users[\\/]+" + USER_NAME, re.IGNORECASE)
+WORD_BEFORE = re.compile(r"[^\s\"'`=:,;()<>\[\]{}|]*$")
 SECRET = re.compile(
-    r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16}"
-    r"|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{35})"
+    r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|xox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|AIza[0-9A-Za-z_-]{35}|\b(?:AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,})"
     r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
+ESCAPE = re.compile(r"\\(u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|.)")
 
 
 class CannotCheck(Exception):
@@ -67,18 +73,36 @@ def allowed(email, patterns):
 
 
 def masked(email):
-    local, _, domain = email.partition("@")
-    return f"{local[:1]}***@{domain[:1]}***"
+    local, _, domain = email.rpartition("@")
+    return local.strip('"')[:1] + "***@" + domain[:1] + "***"
+
+
+def has_home_path(text):
+    if WINDOWS_HOME.search(text):
+        return True
+    for match in UNIX_HOME.finditer(text):
+        before = WORD_BEFORE.search(text[: match.start()])[0]
+        # After `src` or `site.example` this continues another path; after a flag such as -I it does not.
+        if before.startswith("-") or not re.search(r"[\w.~]$", before):
+            return True
+    return False
 
 
 def text_problems(text, text_emails):
-    if HOME_PATH.search(text):
-        yield "home directory path"
-    if SECRET.search(text):
-        yield "secret-like token"
-    for email in EMAIL.findall(text):
-        if not allowed(email, text_emails):
-            yield f"email address {masked(email)}"
+    """Return the kinds of stopped text found, never the text itself."""
+    found = []
+    # Read the line again with string escapes undone: in "\\n<token>" the n is not part of the token.
+    unescaped = ESCAPE.sub(lambda match: match[1] if match[1] in "/\\" else " ", text)
+    for variant in dict.fromkeys((text, unescaped)):
+        if has_home_path(variant):
+            found.append("home directory path")
+        if SECRET.search(variant):
+            found.append("secret-like token")
+        found += [
+            f"email address {masked(email)}"
+            for email in EMAIL.findall(variant) if not allowed(email, text_emails)
+        ]
+    return list(dict.fromkeys(found))
 
 
 def config_problems(identity_emails):
@@ -119,7 +143,15 @@ def additions(commit, parent):
     return found | {(f"{path}:{number}", line) for path, number, line in added_lines(patch)}
 
 
-def commit_problems(commit, identity_emails, text_emails):
+def safe_place(place, is_sensitive):
+    """Hide a file name that itself holds stopped text; keep the line number."""
+    if not is_sensitive(place):
+        return place
+    line = place.rpartition(":")[2]
+    return f"(file name hidden):{line}" if line.isdigit() and ":" in place else "(file name hidden)"
+
+
+def commit_problems(commit, identity_emails, text_emails, is_sensitive):
     author, committer, message = git(
         "show", "-s", "--no-show-signature", "--encoding=UTF-8", "--format=%ae%x00%ce%x00%B", commit
     ).split("\0", 2)
@@ -131,21 +163,22 @@ def commit_problems(commit, identity_emails, text_emails):
     # What a merge takes from one parent was checked in that parent's own commits.
     texts += sorted(set.intersection(*(additions(commit, parent) for parent in parents or [None])))
     for place, text in texts:
-        if any(text_problems(place, text_emails)):
-            place = "new file name (hidden)" if place == "new file name" else "(file name hidden)"
         for problem in text_problems(text, text_emails):
-            yield place, problem
+            yield safe_place(place, is_sensitive), problem
 
 
 def range_commits(spec):
-    base, dots, head = spec.partition("..")
-    if not (base and dots and head) or base.startswith("-") or head.startswith("."):
-        raise CannotCheck(f"--range needs <base>..<head>, got {spec!r}")
-    return git("rev-list", "--reverse", "--end-of-options", spec).split()
+    """Return the commits of <base>..<head> or <base>...<head>, both ends being commits."""
+    match = re.fullmatch(r"([^.:-][^:]*?)(\.\.\.?)([^.:-][^:]*)", spec)
+    if not match:  # a ':' names a file inside a commit, which has no author to check
+        raise CannotCheck("--range needs <base>..<head>, each naming a commit")
+    base, dots, head = match.groups()
+    ends = [git("rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}").strip() for rev in (base, head)]
+    return git("rev-list", "--reverse", "--end-of-options", dots.join(ends)).split()
 
 
-def private_word_problems(commits):
-    """Apply the optional private word list, or return None when it is not set up here."""
+def load_private_words():
+    """Return (the check_private_words module, its word list), or None when not set up here."""
     script = Path(__file__).with_name("check_private_words.py")
     if not script.exists():
         return None
@@ -155,19 +188,29 @@ def private_word_problems(commits):
     default_list = Path(words_check.DEFAULT_LIST).expanduser()
     if not os.environ.get("KNOWGATE_PRIVATE_WORDS") and not default_list.exists():
         return None
+    try:
+        return words_check, words_check.load_words()
+    except words_check.CannotCheck:
+        # The reason names the list's local path, so it is not repeated here.
+        raise CannotCheck(
+            "the private word list ($KNOWGATE_PRIVATE_WORDS or its default place) is unreadable or empty"
+        ) from None
+
+
+def private_word_problems(commits, private, is_sensitive):
+    words_check, words = private
     problems = []
     try:
-        words = words_check.load_words()
         for commit in commits:
             for place, text in words_check.commit_texts(commit):
                 haystack = words_check.normalize(text)
-                shown = words_check.without_words(place, words)
+                shown = place[:11] + safe_place(place[11:], is_sensitive)  # "<10 hex> <place>"
                 problems += [
                     f"private word (list line {number}) in {shown}"
                     for number, word in words if word in haystack
                 ]
     except words_check.CannotCheck as error:
-        raise CannotCheck(str(error))
+        raise CannotCheck(str(error)) from None
     return problems
 
 
@@ -188,24 +231,30 @@ def main():
             parser.error(f"--allow-email-regex {pattern!r}: {error}")
     identity_emails = IDENTITY_EMAILS + args.allow_email_regex
     text_emails = identity_emails + TEXT_EMAILS
-    problems, notes = [], []
+    problems, notes, private = [], [], None
+
+    def is_sensitive(text):
+        if text_problems(text, text_emails):
+            return True
+        return bool(private) and any(word in private[0].normalize(text) for _, word in private[1])
+
     try:
         if args.check_config:
             problems += config_problems(identity_emails)
             notes.append("current Git identity")
         if args.range:
+            private = load_private_words()
             commits = range_commits(args.range)
             for commit in commits:
-                problems += [
-                    f"{commit[:10]} {place}: {problem}"
-                    for place, problem in commit_problems(commit, identity_emails, text_emails)
-                ]
-            listed = private_word_problems(commits)
-            problems += listed or []
-            words = "not set up, skipped" if listed is None else "applied"
-            notes.append(f"{len(commits)} commit(s) in {args.range} (private word list {words})")
+                found = commit_problems(commit, identity_emails, text_emails, is_sensitive)
+                problems += [f"{commit[:10]} {place}: {problem}" for place, problem in found]
+            if private:
+                problems += private_word_problems(commits, private, is_sensitive)
+            words = "applied" if private else "not set up, skipped"
+            notes.append(f"{len(commits)} commit(s) in the range (private word list {words})")
     except CannotCheck as error:
-        print(f"public identity check could not run: {error}", file=sys.stderr)
+        reason = "the details hold text this check stops" if is_sensitive(str(error)) else error
+        print(f"public identity check could not run: {reason}", file=sys.stderr)
         return 2
     if problems:
         print("\n".join(problems), file=sys.stderr)

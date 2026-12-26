@@ -24,6 +24,19 @@ BAD_TEXTS = {
     "token": TOKEN,
     "private key": PRIVATE_KEY,
     "email": OTHER_EMAIL,
+    "quoted email": '"alice smith"@' + CORP,
+    "escaped quoted email": '\\"alice\\"@' + CORP,
+    "path after a flag": "-I" + HOME_PATH,
+    "linux path after a flag": "-isystem" + LINUX_HOME,
+    "path after an escaped tab": "\\t" + HOME_PATH,
+    "file url": "file://" + LINUX_HOME,
+    "lowercase windows path": WINDOWS_HOME.lower(),
+    "forward slash windows path": WINDOWS_HOME.replace("\\", "/"),
+    "hangul mac path": "/" + "Users/홍길동/문서",
+    "hangul linux path": "/" + "home/홍길동/문서",
+    "token after an escaped newline": "\\n" + TOKEN,
+    "fine-grained token after an escape": "\\r\\n" + "github_pat_" + "a1B2_" * 6,
+    "api key after an escape": "\\n" + "sk-" + "a1B2" * 6,
 }
 
 
@@ -182,13 +195,17 @@ def test_bad_text_in_a_changed_file_is_stopped(git, env, kind):
 
 def test_bad_text_in_a_file_name_is_stopped(git, env):
     commit(git, f"exports/{OTHER_EMAIL}.txt", "clean\n")
+    commit(git, f"exports/{TOKEN}.txt", f"{HOME_PATH}\n")
     result = check_range(git, env)
     assert result.returncode == 1
-    assert "file name" in result.stderr
+    assert "new file name: email address" in result.stderr
+    assert "(file name hidden):1: home directory path" in result.stderr
+    assert OTHER_EMAIL not in result.stderr and TOKEN not in result.stderr
 
 
-def test_synthetic_addresses_pass(git, env):
-    commit(git, "b.txt", f"contact {PERSONAL} or git@github.com:owner/repo.git\npkg@1.2.3\n",
+def test_synthetic_addresses_and_non_home_paths_pass(git, env):
+    paths = ["src/" + "home/views.py", "https://site.example/" + "home/page", "/" + "home/$USER/x"]
+    commit(git, "b.txt", f"contact {PERSONAL} or git@github.com:owner/repo.git\npkg@1.2.3\n{paths}\n",
            message=f"subject\n\nCo-Authored-By: Bot <noreply@anthropic.com>\nSigned-off-by: a <{NOREPLY}>")
     result = check_range(git, env)
     assert result.returncode == 0, result.stderr
@@ -225,11 +242,27 @@ def test_text_added_by_the_merge_itself_is_stopped(git, env):
     assert f"{merge[:10]} sneaked.txt:1" in result.stderr
 
 
-@pytest.mark.parametrize("bad", ["HEAD", "no-such-ref..HEAD", "--all..HEAD"])
-def test_unusable_range_cannot_run(git, env, bad):
+@pytest.mark.parametrize("bad", [
+    "HEAD", "no-such-ref..HEAD", "--all..HEAD", "base..", "..HEAD", "base....HEAD",
+    "base..HEAD:b.txt", "base..HEAD^{tree}", "base^{tree}..HEAD", "base:a.txt..HEAD", "base...HEAD:b.txt",
+    "base..HEAD -- a.txt", "base.." + OTHER_EMAIL,
+])
+def test_range_that_does_not_name_two_commits_cannot_run(git, env, bad):
+    commit(git, "b.txt", f"{HOME_PATH}\n", GIT_AUTHOR_EMAIL=PERSONAL)
     result = check(git, env, f"--range={bad}")
     assert result.returncode == 2
     assert "could not run" in result.stderr
+    assert OTHER_EMAIL not in result.stderr
+
+
+def test_three_dot_range_checks_both_sides(git, env):
+    git("checkout", "-q", "-b", "feature")
+    commit(git, "feature.txt", "work\n")
+    git("checkout", "-q", "main")
+    other = commit(git, "upstream.txt", "more\n", GIT_COMMITTER_EMAIL=PERSONAL)
+    result = check(git, env, "--range", "main...feature")
+    assert result.returncode == 1
+    assert f"{other[:10]} committer email" in result.stderr
 
 
 def test_no_mode_is_a_usage_error(git, env):
@@ -258,10 +291,24 @@ def test_private_word_list_is_applied_to_the_range_when_present(git, env, tmp_pa
     assert "zebra" not in result.stderr.lower()
 
 
+def test_findings_do_not_repeat_what_a_file_name_holds(git, env, tmp_path):
+    words = tmp_path / "words.txt"
+    words.write_text("Zebra Fakename\n", encoding="utf-8")
+    first = commit(git, "zebra fakename/b.txt", f"{HOME_PATH}\n")
+    second = commit(git, f"{TOKEN}/c.txt", "met zebra fakename today\n")
+    result = check_range(git, env, KNOWGATE_PRIVATE_WORDS=str(words))
+    assert result.returncode == 1
+    assert f"{first[:10]} (file name hidden):1: home directory path" in result.stderr
+    assert f"private word (list line 1) in {second[:10]} (file name hidden):1" in result.stderr
+    assert "zebra" not in result.stderr.lower() and TOKEN not in result.stderr
+
+
 def test_unreadable_private_word_list_cannot_run(git, env, tmp_path):
     commit(git, "b.txt", "one\n")
     result = check_range(git, env, KNOWGATE_PRIVATE_WORDS=str(tmp_path / "missing.txt"))
     assert result.returncode == 2
+    assert "could not run" in result.stderr
+    assert str(tmp_path) not in result.stderr and "missing.txt" not in result.stderr
 
 
 def test_checker_holds_no_private_word_list_of_its_own():
