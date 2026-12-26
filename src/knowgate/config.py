@@ -1,8 +1,11 @@
+import base64
+import binascii
 import os
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 UsageRate = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False, strict=True)]
@@ -13,6 +16,14 @@ _PROJECT_ENV_FILE = _PROJECT_ROOT / ".env"
 # 인스턴스 프로필(.env.personal, .env.company 등)을 지정하는 환경변수.
 # 프로젝트 .env(공용 비밀값) 뒤에 로드되어 같은 키를 덮어쓴다. 실제 환경변수가 항상 최우선이다.
 ENV_FILE_VAR = "KNOWGATE_ENV_FILE"
+
+# 실행 러너 결정 증표 서명 키의 최소 길이(tasks/decision.py의 MIN_KEY_BYTES와 같다)와 킬 스위치 이름 형식(tasks/policy.py의 IDENTIFIER).
+EXECUTION_SIGNING_KEY_MIN_BYTES = 32
+_KILL_SWITCH_NAME = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
+
+
+class ExecutionConfigError(RuntimeError):
+    """실행 러너 설정이 잘못됐다. pydantic 검증 오류는 입력값을 그대로 보여 주므로 서명 키 문제는 이 예외로 알린다."""
 
 
 class Settings(BaseSettings):
@@ -268,6 +279,55 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("approval_allowed_users", "knowgate_approval_allowed_users"),
     )
 
+    # Opt-in 격리 실행 러너(tasks/runner.py — 기본 off: 설정하지 않으면 기존 동작 그대로)
+    # - off: 러너 없음 | observe: 계획·정책·증거를 평가해 관찰만 하고 아무것도 쓰지 않음 | enforce: 전체 게이트 적용(PostgreSQL 필요)
+    execution_mode: Literal["off", "observe", "enforce"] = Field(
+        default="off", validation_alias=AliasChoices("execution_mode", "knowgate_execution_mode"),
+    )
+    # 결정 증표(HITL 승인) HMAC 서명 키. 32바이트 이상이며 enforce에서는 필수다. 기본값은 없고 환경에서만 읽는다.
+    # 'hex:<16진수>' 또는 'base64:<값>'이면 디코드하고, 접두사가 없으면 UTF-8 바이트 그대로 쓴다.
+    execution_signing_key: SecretStr | None = Field(
+        default=None, validation_alias=AliasChoices("execution_signing_key", "knowgate_execution_signing_key"),
+    )
+    # 즉시 거부할 정책 액션 이름(쉼표 구분 또는 JSON 배열, 예: deploy,payment). 러너를 통째로 멈추려면 execution_mode=off.
+    # 값은 항상 tuple이다. 타입에 str을 둔 것은 환경변수의 쉼표 구분 문자열이 JSON 해석 실패로 거부되지 않게 하려는 것이다.
+    execution_policy_kill_switches: tuple[str, ...] | str = Field(
+        default=(), validation_alias=AliasChoices("execution_policy_kill_switches", "knowgate_execution_policy_kill_switches"),
+    )
+
+    @field_validator("execution_policy_kill_switches", mode="before")
+    @classmethod
+    def _parse_kill_switches(cls, v: object) -> object:
+        names = [name.strip() for name in v.split(",") if name.strip()] if isinstance(v, str) else v
+        if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) and _KILL_SWITCH_NAME.fullmatch(n) for n in names):
+            raise ValueError("kill switches are policy action names: lowercase ASCII letters, digits and _ . : -")
+        return tuple(dict.fromkeys(names))
+
+    @model_validator(mode="after")
+    def _require_execution_signing_key(self) -> "Settings":
+        if self.execution_signing_key is None and self.execution_mode == "enforce":
+            raise ExecutionConfigError("EXECUTION_MODE=enforce requires EXECUTION_SIGNING_KEY")
+        self.execution_signing_key_bytes()  # 주어진 키는 모드와 무관하게 기동 시점에 검사한다
+        return self
+
+    def execution_signing_key_bytes(self) -> bytes | None:
+        """서명 키의 바이트. 설정하지 않았으면 None. 오류 문구에는 키를 넣지 않는다."""
+        if self.execution_signing_key is None:
+            return None
+        raw = self.execution_signing_key.get_secret_value().strip()
+        try:
+            if raw.startswith("hex:"):
+                key = bytes.fromhex(raw[4:])
+            elif raw.startswith("base64:"):
+                key = base64.b64decode(raw[7:], validate=True)
+            else:
+                key = raw.encode("utf-8")
+        except (ValueError, binascii.Error):
+            raise ExecutionConfigError("EXECUTION_SIGNING_KEY is not valid hex or base64") from None
+        if len(key) < EXECUTION_SIGNING_KEY_MIN_BYTES:
+            raise ExecutionConfigError(f"EXECUTION_SIGNING_KEY must be at least {EXECUTION_SIGNING_KEY_MIN_BYTES} bytes")
+        return key
+
     @field_validator(
         "knowgate_authz_mode",
         "knowgate_auth_mode",
@@ -275,6 +335,7 @@ class Settings(BaseSettings):
         "knowgate_smtp_security",
         "knowgate_storage_backend",
         "knowgate_jev_profile",
+        "execution_mode",
         mode="before",
     )
     @classmethod
