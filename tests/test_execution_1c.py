@@ -101,7 +101,7 @@ def test_plan_round_trips_through_json_with_the_same_digest():
 
 def test_digest_tracks_content_but_not_path_spelling():
     base = plan(node("A", paths=("src/a.py", "docs/a.md")), node("B", deps=("A",)))
-    same = plan(node("A", paths=("./docs/x/../a.md", "src\\a.py")), node("B", deps=("A",)))
+    same = plan(node("A", paths=("./docs//a.md/", "src\\a.py")), node("B", deps=("A",)))
     assert plan_digest(same) == plan_digest(base)
     changed = [
         plan(node("A", paths=("src/a.py", "docs/a.md")), node("B")),
@@ -114,13 +114,40 @@ def test_digest_tracks_content_but_not_path_spelling():
     assert len(digests) == len(changed) and plan_digest(base) not in digests
 
 
-def test_invalid_plan_gets_no_digest_waves_or_pairs():
-    broken = plan(node("A", deps=("B",)), node("B", deps=("A",)))
-    for fn in (plan_digest, topological_waves, compute_parallel_pairs):
-        with pytest.raises(InvalidPlanError):
-            fn(broken)
+@pytest.mark.parametrize("broken", [
+    plan(node("A", deps=("B",)), node("B", deps=("A",))),
+    plan(node("A", max_lines=MAX_NODE_LINES + 1), node("B")),
+    plan(node("A", paths=("src/x.py",)), node("B", paths=("src/x.py",))),
+    plan(node("A", goal=""), node("B", deps=("A",))),
+    plan(node("A", paths=("../x",)), node("B")),
+    ExecutionPlan("wave", ()),
+], ids=["cycle", "budget", "overlap", "contract", "path", "empty"])
+def test_rejected_plan_fails_closed_with_no_waves_pairs_or_digest(broken):
+    result = validate_plan(broken)
+    assert not result.ok and not result.valid
+    assert result.waves == () and result.parallel_pairs == ()
+    assert topological_waves(broken) == () and compute_parallel_pairs(broken) == ()
     with pytest.raises(InvalidPlanError):
-        plan_digest(plan(node("A", max_lines=MAX_NODE_LINES + 1)))
+        plan_digest(broken)
+
+
+def test_accepted_plan_result_carries_waves_and_pairs():
+    result = validate_plan(real_plan())
+    assert result.valid and result.waves == topological_waves(real_plan())
+    assert result.parallel_pairs == compute_parallel_pairs(real_plan())
+
+
+def test_one_shot_iterables_are_materialised_so_validation_and_execution_see_the_same_plan():
+    hidden = node("B", paths=iter(["src/a.py"]), deps=iter(["A"]), non_goals=iter(["n"]), verification_contract=(x for x in ["v"]))
+    assert hidden.write_paths == ("src/a.py",) and hidden.depends_on == ("A",)
+    assert hidden.non_goals == ("n",) and hidden.verification_contract == ("v",)
+    candidate = ExecutionPlan("wave", iter([node("A"), node("B", paths=("src/a.py",))]))
+    assert isinstance(candidate.nodes, tuple) and len(candidate.nodes) == 2
+    for _ in range(2):  # 두 번째 검증에서도 같은 겹침이 보여야 한다.
+        assert validate_plan(candidate).codes == ("write_path_overlap",)
+    assert validate_plan(ExecutionPlan("wave", iter([node("A"), hidden]))).ok
+    assert codes(ExecutionPlan("wave", "AB")) == {"invalid_plan"}
+    assert codes(ExecutionPlan("wave", (node("A"), "B"))) == {"invalid_plan"}
 
 
 def test_parallelism_is_transitive_order_not_wave_membership():
@@ -140,6 +167,15 @@ def test_parallelism_is_transitive_order_not_wave_membership():
 def test_cycle_is_rejected(edges):
     result = validate_plan(plan(*(node(name, deps=deps) for name, deps in edges.items())))
     assert not result.ok and "dependency_cycle" in result.codes
+
+
+def test_node_between_two_cycles_is_not_reported_as_cyclic():
+    candidate = plan(
+        node("A", deps=("B",)), node("B", deps=("A",)), node("C", deps=("B",)),
+        node("D", deps=("C", "E")), node("E", deps=("D",)), node("F", deps=("E",)),
+    )
+    (violation,) = validate_plan(candidate).violations
+    assert violation.code == "dependency_cycle" and violation.node_ids == ("A", "B", "D", "E")
 
 
 def test_cycle_report_names_only_the_nodes_on_the_cycle():
@@ -185,7 +221,7 @@ def test_empty_plan_and_blank_plan_id_are_rejected():
 
 @pytest.mark.parametrize("raw,expected", [
     ("src/a.py", "src/a.py"),
-    ("./a/../b", "b"),
+    ("./b/", "b"),
     ("src\\knowgate\\tasks\\plan.py", "src/knowgate/tasks/plan.py"),
     ("src/a/", "src/a"),
     ("src//a/./b.py", "src/a/b.py"),
@@ -197,7 +233,8 @@ def test_normalize_write_path(raw, expected):
 
 
 @pytest.mark.parametrize("raw", [
-    "../outside", "a/../../outside", "src/../..", "..\\outside", "./..",
+    "../outside", "a/../../outside", "src/../..", "..\\outside", "./..", "./a/../b", "src/pkg/../pkg/a.py",
+    "src/../D:/other", "src\\..\\D:\\other", "src/D:/other", "src/a.py:stream", "src/\ud800.py", "\udfff",
     "/etc/passwd", "\\\\server\\share", "\\abs", "C:\\repo\\a.py", "c:a.py", "~/a.py",
     "", "   ", ".", "a/..", " src/a.py", "src/a.py ", "src/a\x00.py", "src/a\n.py",
     "src/*.py", "src/a?.py", ".git/hooks/pre-commit", "sub/.GIT/config", None, 3, b"src/a.py",
@@ -210,7 +247,7 @@ def test_normalize_write_path_rejects_escape_absolute_and_ambiguous(raw):
 
 @pytest.mark.parametrize("left,right", [
     ("src/a.py", "src/a.py"),
-    ("./a/../b", "b"),
+    ("./b", "b"),
     ("src\\a\\b.py", "src/a/b.py"),
     ("SRC/A.py", "src/a.py"),
     ("src/a/", "src/a"),
@@ -267,7 +304,19 @@ def test_max_lines_boundary():
     assert codes(plan(node("A", max_lines=2501))) == {"max_lines_exceeded"}
 
 
-@pytest.mark.parametrize("bad", [-1, True, 100.0, "100", None])
+class LyingInt(int):
+    """비교와 덧셈을 속여 상한 검사를 지나가려는 int 하위형."""
+
+    def __gt__(self, other):
+        return False
+
+    def __add__(self, other):
+        return 0
+
+    __radd__ = __add__
+
+
+@pytest.mark.parametrize("bad", [-1, True, 100.0, "100", None, LyingInt(999999)])
 def test_malformed_max_lines_is_rejected(bad):
     assert "invalid_max_lines" in codes(plan(node("A", max_lines=bad)))
 
@@ -292,6 +341,26 @@ def test_malformed_max_lines_is_rejected(bad):
 def test_missing_required_contract_is_rejected(field, value, code):
     result = validate_plan(plan(node("A"), node("B", **{field: value})))
     assert result.codes == (code,) and result.violations[0].node_ids == ("B",)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("goal", "목표 \ud800"),
+    ("action_kind", "\udc00"),
+    ("non_goals", ("정상", "x\ud83d")),
+    ("verification_contract", ("\ude00 pytest",)),
+])
+def test_lone_surrogate_text_is_rejected(field, value):
+    candidate = plan(node("A"), node("B", **{field: value}))
+    result = validate_plan(candidate)
+    assert result.codes == ("invalid_text",) and result.violations[0].node_ids == ("B",)
+    json.dumps(result.to_dict()).encode("utf-8")
+    with pytest.raises(InvalidPlanError):
+        plan_digest(candidate)
+
+
+def test_lone_surrogate_in_plan_id_or_dependency_is_rejected():
+    assert codes(ExecutionPlan("wave\ud800", (node("A"),))) == {"invalid_text"}
+    assert not validate_plan(plan(node("A"), node("B", deps=("\ud800",)))).ok
 
 
 def test_write_node_needs_write_paths_and_read_only_node_needs_neither():
@@ -342,7 +411,7 @@ def diff_codes(target: PlanNode, changed, added: int, deleted: int) -> tuple[str
 
 def test_actual_diff_inside_declared_paths_and_budget_is_accepted():
     target = node("A", paths=("src/pkg/", "tests/test_a.py"), max_lines=300)
-    changed = ["src/pkg/a.py", "./src/pkg/sub/../b.py", "tests\\test_a.py", ("src/pkg/old.py", "src/pkg/new.py")]
+    changed = iter(["src/pkg/a.py", "./src/pkg/sub//b.py", "tests/test_a.py", ("src/pkg/old.py", "src/pkg/new.py")])
     assert validate_actual_diff(target, changed, 200, 100).ok
     assert validate_actual_diff(verifier("V"), [], 0, 0).ok
 
@@ -354,7 +423,7 @@ def test_actual_diff_inside_declared_paths_and_budget_is_accepted():
     ["SRC/PKG/a.py"],
     [("src/pkg/a.py", "src/moved.py")],
     [("src/outside.py", "src/pkg/a.py")],
-    [["src/pkg/a.py", "src/pkg/b.py", "elsewhere.py"]],
+    [["src/pkg/a.py", "elsewhere.py"]],
 ])
 def test_actual_diff_outside_declared_paths_is_rejected(changed):
     target = node("A", paths=("src/pkg/",), max_lines=300)
@@ -362,7 +431,12 @@ def test_actual_diff_outside_declared_paths_is_rejected(changed):
     assert result.codes == ("undeclared_write",) and result.violations[0].node_ids == ("A",)
 
 
-@pytest.mark.parametrize("changed", [["../outside.py"], ["/abs/a.py"], [None], [("src/pkg/a.py", 3)], "src/pkg/a.py"])
+@pytest.mark.parametrize("changed", [
+    ["../outside.py"], ["/abs/a.py"], [None], [("src/pkg/a.py", 3)], "src/pkg/a.py",
+    ["src/pkg/../pkg/a.py"], ["src/pkg/../../outside.py"], ["outside/..\\src/pkg/x"], ["src\\pkg\\x"],
+    ["src/pkg\\..\\..\\x"], ["src/pkg/D:/x"], ["src/pkg/\ud800.py"],
+    [()], [("src/pkg/a.py",)], [("src/pkg/a.py", "src/pkg/b.py", "src/pkg/c.py")], [["src/pkg/a.py"]],
+])
 def test_actual_diff_with_unreadable_paths_is_rejected(changed):
     target = node("A", paths=("src/pkg/",), max_lines=300)
     assert "invalid_changed_path" in diff_codes(target, changed, 1, 0)
@@ -386,7 +460,9 @@ def test_actual_diff_line_limits():
     assert diff_codes(node("A", max_lines="많이"), paths, 1, 0) == ("line_limit_exceeded",)
 
 
-@pytest.mark.parametrize("added,deleted", [(-1, 0), (0, -1), (True, 0), ("1", 0), (1.0, 0), (None, 0)])
+@pytest.mark.parametrize("added,deleted", [
+    (-1, 0), (0, -1), (True, 0), ("1", 0), (1.0, 0), (None, 0), (LyingInt(5000), 0), (0, LyingInt(5000)),
+])
 def test_actual_diff_with_malformed_line_counts_is_rejected(added, deleted):
     assert diff_codes(node("A"), ["src/a.py"], added, deleted) == ("invalid_diff",)
 
