@@ -76,10 +76,12 @@ jobs:
 
       - name: Run full test suite (unit + live PG16 Forced RLS)
         env:
-          # tests/test_execution_0a.py fails the job if any Task Hub PostgreSQL test is skipped or not collected.
           KNOWGATE_REQUIRE_TASK_HUB_PG: "1"
           KNOWGATE_LIVE_PG_ADMIN_URL: postgresql://postgres:kg_ci_ephemeral_password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
-        run: uv run pytest -q
+        run: uv run pytest -q --junitxml=task-hub-pg-junit.xml
+
+      - name: Check that this run executed and passed all 14 Task Hub PostgreSQL tests
+        run: uv run python tests/hub_pg.py task-hub-pg-junit.xml
 
       - name: Run 80-case eng_ops RAG benchmark gate
         run: uv run python -m knowgate.eval.runner --suite eng_ops

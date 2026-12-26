@@ -4,6 +4,7 @@
 - 없으면 KNOWGATE_LIVE_PG_ADMIN_URL(버려도 되는 PG16 pgvector 클러스터의 superuser URL)에 임시 데이터베이스와
   로그인 롤을 만들고 끝나면 지운다.
 - 둘 다 없으면 건너뛰고, KNOWGATE_REQUIRE_TASK_HUB_PG=1이면 실패한다.
+- `python tests/hub_pg.py <junit.xml>`은 그 pytest 실행에서 14건이 모두 통과했는지 확인하고 아니면 1로 끝난다.
 
 다른 live PG 테스트는 클러스터에 knowgate_app 롤이 있으면 전체를 건너뛴다. 그래서 fixture 범위를 모듈로 두고,
 여기서 만든 knowgate_app은 모듈이 끝날 때 지운다. 원래 있던 knowgate_app은 건드리지 않는다.
@@ -13,6 +14,8 @@ from __future__ import annotations
 
 import os
 import secrets
+import sys
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -28,6 +31,49 @@ DSN_ENV = "KNOWGATE_TEST_TASK_HUB_PG_DSN"
 ADMIN_ENV = "KNOWGATE_LIVE_PG_ADMIN_URL"
 REQUIRE_ENV = "KNOWGATE_REQUIRE_TASK_HUB_PG"
 MIGRATIONS = Path(__file__).resolve().parents[1] / "db" / "migrations"
+
+
+RECOVERY = "tests/test_task_hub_receipt_recovery.py::"
+TASK_HUB_PG_TESTS = frozenset(
+    {
+        "tests/test_task_hub.py::test_postgres_serializes_mutations_and_isolates_leases",
+        RECOVERY + "test_search_rejection_keeps_reservation_after_http_write_timeout[postgres-False]",
+        RECOVERY + "test_search_rejection_keeps_reservation_after_http_write_timeout[postgres-True]",
+        RECOVERY + "test_http_create_rejection_allows_retry[postgres]",
+        RECOVERY + "test_completion_replay_reuses_worklog_and_failed_attempt_can_retry[postgres]",
+        RECOVERY + "test_lost_completion_comment_keeps_followup_on_identical_retry[postgres]",
+        RECOVERY + "test_worklog_finishing_after_reclaim_preserves_new_lease[postgres]",
+        RECOVERY + "test_alias_handoff_repairs_lost_comment_without_repeating_transition[postgres-timeout]",
+        RECOVERY + "test_alias_handoff_repairs_lost_comment_without_repeating_transition[postgres-reject]",
+        RECOVERY + "test_alias_handoff_repairs_lost_comment_without_repeating_transition[postgres-external_change]",
+        RECOVERY + "test_alias_handoff_repairs_lost_comment_without_repeating_transition[postgres-edited_comment]",
+        RECOVERY + "test_changed_completion_stops_before_any_extra_jira_write[postgres]",
+        RECOVERY + "test_completion_recovery_requires_current_done_category[postgres-indeterminate]",
+        RECOVERY + "test_completion_recovery_requires_current_done_category[postgres-None]",
+    }
+)
+
+
+def task_hub_pg_problems(report: str | Path) -> list[str]:
+    """저장소 루트에서 실행한 pytest의 JUnit XML에서 14건 중 통과하지 않은 것을 '노드: 결과'로 돌려준다."""
+    outcomes: dict[str, str] = {}
+    for case in ET.parse(report).getroot().iter("testcase"):
+        node = f"{case.get('classname', '').replace('.', '/')}.py::{case.get('name')}"
+        outcome = next((child.tag for child in case if child.tag in {"skipped", "failure", "error"}), "passed")
+        if outcomes.get(node, "passed") == "passed":  # teardown 오류는 같은 노드의 두 번째 항목으로 온다
+            outcomes[node] = outcome
+    return [f"{node}: {outcomes.get(node, 'missing')}" for node in sorted(TASK_HUB_PG_TESTS) if outcomes.get(node) != "passed"]
+
+
+def main(argv: list[str]) -> int:
+    try:
+        problems = task_hub_pg_problems(argv[0])
+    except (IndexError, OSError, ET.ParseError) as exc:
+        problems = [f"cannot read the JUnit report: {exc!r}"]
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    print(f"Task Hub PostgreSQL tests passed: {len(TASK_HUB_PG_TESTS) - len(problems)}/{len(TASK_HUB_PG_TESTS)}")
+    return 1 if problems else 0
 
 
 def missing_postgres() -> NoReturn:
@@ -47,32 +93,50 @@ def require_unprivileged_role(dsn: str) -> None:
         pytest.fail(f"Task Hub PostgreSQL tests need an unprivileged app role, got {user!r}", pytrace=False)
 
 
-@contextmanager
-def provisioned_dsn(admin_url: str) -> Iterator[str]:
-    suffix = uuid4().hex[:8]
-    database, role, password = f"kg_task_hub_{suffix}", f"kg_task_hub_app_{suffix}", secrets.token_urlsafe(18)
-    drop_app_role = False
-    with psycopg.connect(admin_url, autocommit=True) as admin:
+def _cleanup(admin_url: str, database: str | None, roles: list[str]) -> None:
+    """설정에 쓴 연결이 끊겼어도 지울 수 있도록 매번 새 관리자 연결로 지운다. 직접 만든 것만 받는다."""
+    for attempt in range(3):
         try:
-            drop_app_role = admin.execute("SELECT 1 FROM pg_roles WHERE rolname = 'knowgate_app'").fetchone() is None
+            with psycopg.connect(admin_url, autocommit=True) as admin:
+                if database:
+                    admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database)))
+                for role in roles:
+                    admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+            return
+        except psycopg.OperationalError:
+            if attempt == 2:
+                raise
+
+
+@contextmanager
+def provisioned_dsn(admin_url: str, suffix: str | None = None) -> Iterator[str]:
+    suffix = suffix or uuid4().hex[:8]
+    database, role, password = f"kg_task_hub_{suffix}", f"kg_task_hub_app_{suffix}", secrets.token_urlsafe(18)
+    created_db: str | None = None
+    created_roles: list[str] = []  # CREATE가 성공한 것만. 지우는 순서대로 둔다.
+    app_role = "CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"  # 001_init.sql과 같다
+    try:
+        with psycopg.connect(admin_url, autocommit=True) as admin:
             admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
-            with psycopg.connect(make_conninfo(admin_url, dbname=database), autocommit=True) as conn:
-                for path in [MIGRATIONS / "001_init.sql", *sorted(MIGRATIONS.glob("*task_hub*.sql"))]:
-                    conn.execute(path.read_text(encoding="utf-8"))
-                # 정책과 권한은 knowgate_app에 걸려 있다. 그 비밀번호를 바꾸지 않도록 멤버 롤로 접속한다.
-                conn.execute(
-                    sql.SQL(
-                        "CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD {} IN ROLE knowgate_app"
-                    ).format(sql.Identifier(role), sql.Literal(password))
-                )
-            dsn = make_conninfo(admin_url, dbname=database, user=role, password=password)
-            require_unprivileged_role(dsn)
-            yield dsn
-        finally:
-            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database)))
-            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
-            if drop_app_role:
-                admin.execute("DROP ROLE IF EXISTS knowgate_app")
+            created_db = database
+            if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = 'knowgate_app'").fetchone() is None:
+                admin.execute(app_role)
+                created_roles.append("knowgate_app")
+        with psycopg.connect(make_conninfo(admin_url, dbname=database), autocommit=True) as conn:
+            for path in [MIGRATIONS / "001_init.sql", *sorted(MIGRATIONS.glob("*task_hub*.sql"))]:
+                conn.execute(path.read_text(encoding="utf-8"))
+            # 정책과 권한은 knowgate_app에 걸려 있다. 그 비밀번호를 바꾸지 않도록 멤버 롤로 접속한다.
+            conn.execute(
+                sql.SQL(
+                    "CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD {} IN ROLE knowgate_app"
+                ).format(sql.Identifier(role), sql.Literal(password))
+            )
+            created_roles.insert(0, role)
+        dsn = make_conninfo(admin_url, dbname=database, user=role, password=password)
+        require_unprivileged_role(dsn)
+        yield dsn
+    finally:
+        _cleanup(admin_url, created_db, created_roles)
 
 
 @pytest.fixture(scope="module")
@@ -84,3 +148,7 @@ def task_hub_pg_dsn() -> Iterator[str]:
             yield dsn
     else:
         missing_postgres()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
