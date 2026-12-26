@@ -5,6 +5,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 from uuid import UUID
@@ -16,6 +17,23 @@ from knowgate.tasks.models import CompletionRecord, CompletionVerification, Over
 
 class TaskClaimConflict(ValueError):
     """Raised when a task is already actively leased by another device/agent."""
+
+
+@dataclass(frozen=True)
+class ReleaseGuard:
+    updated_at: datetime | None
+    lease_id: UUID | None = None
+
+
+def _check_release(state: TaskState | None, guard: ReleaseGuard | None, now: datetime) -> None:
+    if guard is None:
+        return
+    if (state.updated_at if state else None) != guard.updated_at:
+        raise TaskClaimConflict("The task changed before the lease was released.")
+    if guard.lease_id is not None and (
+        state is None or state.lease_id != guard.lease_id or state.lease_until is None or state.lease_until <= now
+    ):
+        raise TaskClaimConflict("The session lease changed or expired before release.")
 
 
 class TaskStateStore(Protocol):
@@ -34,6 +52,8 @@ class TaskStateStore(Protocol):
     ) -> tuple[bool, str | None]: ...
 
     def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None: ...
+
+    def clear_rejected_creation(self, tenant_id: str, user_id: str, request_id: UUID) -> None: ...
 
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]: ...
 
@@ -66,6 +86,7 @@ class TaskStateStore(Protocol):
         blocked_reason: str | None = None,
         oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
+        guard: ReleaseGuard | None = None,
         now: datetime | None = None,
     ) -> TaskState: ...
 
@@ -77,8 +98,11 @@ class TaskStateStore(Protocol):
         summary: str,
         artifacts: list[str] | None = None,
         verification: CompletionVerification | None = None,
+        request_fingerprint: str | None = None,
+        followups: list[dict[str, Any]] | None = None,
         oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
+        guard: ReleaseGuard | None = None,
         now: datetime | None = None,
     ) -> TaskState: ...
 
@@ -135,6 +159,13 @@ class InMemoryTaskStateStore:
             if earlier is not None and earlier != issue_key:
                 raise ValueError("Creation request resolved to multiple Jira issues")
             self._create_requests[key] = fingerprint, issue_key
+
+    def clear_rejected_creation(self, tenant_id: str, user_id: str, request_id: UUID) -> None:
+        key = tenant_id, user_id, request_id
+        with self._lock:
+            current = self._create_requests.get(key)
+            if current is not None and current[1] is None:
+                del self._create_requests[key]
 
     @contextmanager
     def mutation(self, tenant_id: str, task_key: str) -> Iterator[None]:
@@ -221,6 +252,7 @@ class InMemoryTaskStateStore:
                 claimed_by_agent=agent,
                 claimed_by_user=user_id,
                 lease_id=lease_id,
+                has_lease_history=bool(self._lease_ids.get(key)),
                 lease_until=lease_until,
                 oversight=oversight,
                 handoff_summary=existing.handoff_summary if existing else None,
@@ -246,6 +278,7 @@ class InMemoryTaskStateStore:
         blocked_reason: str | None = None,
         oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
+        guard: ReleaseGuard | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
@@ -253,11 +286,13 @@ class InMemoryTaskStateStore:
             existing = self._rows.get((tenant_id, task_key))
             if existing is not None and holder is not None and _held_by_other(existing, holder, ts):
                 raise _claim_conflict(existing)
+            _check_release(existing, guard, ts)
             updated = TaskState(
                 task_key=task_key,
                 claimed_by_device=None,
                 claimed_by_agent=None,
                 claimed_by_user=None,
+                has_lease_history=existing.has_lease_history if existing else False,
                 lease_until=None,
                 oversight=oversight,
                 handoff_summary=summary,
@@ -278,8 +313,11 @@ class InMemoryTaskStateStore:
         summary: str,
         artifacts: list[str] | None = None,
         verification: CompletionVerification | None = None,
+        request_fingerprint: str | None = None,
+        followups: list[dict[str, Any]] | None = None,
         oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
+        guard: ReleaseGuard | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
@@ -287,11 +325,13 @@ class InMemoryTaskStateStore:
             existing = self._rows.get((tenant_id, task_key))
             if existing is not None and holder is not None and _held_by_other(existing, holder, ts):
                 raise _claim_conflict(existing)
+            _check_release(existing, guard, ts)
             updated = TaskState(
                 task_key=task_key,
                 claimed_by_device=None,
                 claimed_by_agent=None,
                 claimed_by_user=None,
+                has_lease_history=existing.has_lease_history if existing else False,
                 lease_until=None,
                 oversight=oversight,
                 handoff_summary=summary,
@@ -299,7 +339,10 @@ class InMemoryTaskStateStore:
                 git_ref=None,
                 artifacts=list(artifacts or []),
                 blocked_reason=None,
-                completion=CompletionRecord(recorded_at=ts, verification=verification),
+                completion=CompletionRecord(
+                    recorded_at=ts, verification=verification, request_fingerprint=request_fingerprint,
+                    followups=followups or [],
+                ),
                 updated_at=ts,
             )
             self._rows[(tenant_id, task_key)] = updated
@@ -345,6 +388,14 @@ class PostgresTaskStateStore:
             )
             if not cur.rowcount:
                 raise ValueError("Creation request resolved to multiple Jira issues")
+
+    def clear_rejected_creation(self, tenant_id: str, user_id: str, request_id: UUID) -> None:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """DELETE FROM public.task_hub_create_requests
+                   WHERE tenant_id = %s AND user_id = %s AND request_id = %s AND issue_key IS NULL""",
+                (tenant_id, user_id, request_id),
+            )
 
     @contextmanager
     def mutation(self, tenant_id: str, task_key: str) -> Iterator[None]:
@@ -399,6 +450,7 @@ class PostgresTaskStateStore:
             claimed_by_agent=row.get("claimed_by_agent"),
             claimed_by_user=row.get("claimed_by_user"),
             lease_id=row.get("lease_id"),
+            has_lease_history=row.get("has_lease_history", False),
             lease_until=row.get("lease_until"),
             oversight=oversight,
             handoff_summary=row.get("handoff_summary"),
@@ -426,7 +478,7 @@ class PostgresTaskStateStore:
         with self._cursor(tenant_id) as cur:
             cur.execute(
                 """
-                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, cardinality(lease_ids) > 0 AS has_lease_history,
                        lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, completion, updated_at
                 FROM public.task_hub_state
@@ -443,7 +495,7 @@ class PostgresTaskStateStore:
         with self._cursor(tenant_id) as cur:
             cur.execute(
                 """
-                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, cardinality(lease_ids) > 0 AS has_lease_history,
                        lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, completion, updated_at
                 FROM public.task_hub_state
@@ -457,7 +509,7 @@ class PostgresTaskStateStore:
         with self._cursor(tenant_id) as cur:
             cur.execute(
                 """
-                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
+                SELECT task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, cardinality(lease_ids) > 0 AS has_lease_history,
                        lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                        blocked_reason, completion, updated_at
                 FROM public.task_hub_state
@@ -519,7 +571,7 @@ class PostgresTaskStateStore:
                        AND public.task_hub_state.lease_id IS NOT DISTINCT FROM EXCLUDED.lease_id
                        AND (EXCLUDED.lease_id IS NULL OR public.task_hub_state.claimed_by_user = EXCLUDED.claimed_by_user)
                    )
-                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, cardinality(lease_ids) > 0 AS has_lease_history,
                           lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, completion, updated_at
                 """,
@@ -549,6 +601,7 @@ class PostgresTaskStateStore:
         blocked_reason: str | None = None,
         oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
+        guard: ReleaseGuard | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
@@ -576,18 +629,24 @@ class PostgresTaskStateStore:
                     blocked_reason = EXCLUDED.blocked_reason,
                     completion = NULL,
                     updated_at = EXCLUDED.updated_at
-                WHERE %s
+                WHERE (%s OR public.task_hub_state.updated_at = %s)
+                  AND (%s::uuid IS NULL OR (
+                      public.task_hub_state.lease_id = %s AND public.task_hub_state.lease_until > clock_timestamp()
+                  ))
+                  AND (%s
                    OR public.task_hub_state.lease_until IS NULL
                    OR public.task_hub_state.lease_until <= %s
                    OR (
                        public.task_hub_state.claimed_by_device = %s
                        AND public.task_hub_state.claimed_by_agent = %s
-                   )
-                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
+                   ))
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, cardinality(lease_ids) > 0 AS has_lease_history,
                           lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, completion, updated_at
                 """,
-                (tenant_id, task_key, oversight, summary, next_step, git_ref, artifacts_json, blocked_reason, ts, holder is None, ts, *(holder or ("", ""))),
+                (tenant_id, task_key, oversight, summary, next_step, git_ref, artifacts_json, blocked_reason, ts, guard is None, guard.updated_at if guard else None,
+                 guard.lease_id if guard else None, guard.lease_id if guard else None,
+                 holder is None, ts, *(holder or ("", ""))),
             )
             row = cur.fetchone()
             if row is None:
@@ -602,12 +661,18 @@ class PostgresTaskStateStore:
         summary: str,
         artifacts: list[str] | None = None,
         verification: CompletionVerification | None = None,
+        request_fingerprint: str | None = None,
+        followups: list[dict[str, Any]] | None = None,
         oversight: OversightType | None = None,
         holder: tuple[str, str] | None = None,
+        guard: ReleaseGuard | None = None,
         now: datetime | None = None,
     ) -> TaskState:
         ts = _utc_now(now)
-        completion_json = CompletionRecord(recorded_at=ts, verification=verification).model_dump_json()
+        completion_json = CompletionRecord(
+            recorded_at=ts, verification=verification, request_fingerprint=request_fingerprint,
+            followups=followups or [],
+        ).model_dump_json()
         artifacts_json = json.dumps(list(artifacts or []), ensure_ascii=False)
         with self._cursor(tenant_id) as cur:
             cur.execute(
@@ -632,18 +697,24 @@ class PostgresTaskStateStore:
                     blocked_reason = NULL,
                     completion = EXCLUDED.completion,
                     updated_at = EXCLUDED.updated_at
-                WHERE %s
+                WHERE (%s OR public.task_hub_state.updated_at = %s)
+                  AND (%s::uuid IS NULL OR (
+                      public.task_hub_state.lease_id = %s AND public.task_hub_state.lease_until > clock_timestamp()
+                  ))
+                  AND (%s
                    OR public.task_hub_state.lease_until IS NULL
                    OR public.task_hub_state.lease_until <= %s
                    OR (
                        public.task_hub_state.claimed_by_device = %s
                        AND public.task_hub_state.claimed_by_agent = %s
-                   )
-                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id,
+                   ))
+                RETURNING task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, cardinality(lease_ids) > 0 AS has_lease_history,
                           lease_until, oversight, handoff_summary, next_step, git_ref, artifacts,
                           blocked_reason, completion, updated_at
                 """,
-                (tenant_id, task_key, oversight, summary, artifacts_json, completion_json, ts, holder is None, ts, *(holder or ("", ""))),
+                (tenant_id, task_key, oversight, summary, artifacts_json, completion_json, ts, guard is None, guard.updated_at if guard else None,
+                 guard.lease_id if guard else None, guard.lease_id if guard else None,
+                 holder is None, ts, *(holder or ("", ""))),
             )
             row = cur.fetchone()
             if row is None:

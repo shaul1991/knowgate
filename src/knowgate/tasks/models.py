@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
@@ -65,6 +65,8 @@ class CompletionRecord(BaseModel):
     recorded_at: datetime
     asserted_by: Literal["caller"] = "caller"
     verification: CompletionVerification | None = None
+    request_fingerprint: str | None = None
+    followups: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class TaskState(BaseModel):
@@ -73,6 +75,7 @@ class TaskState(BaseModel):
     claimed_by_agent: str | None = None
     claimed_by_user: str | None = None
     lease_id: UUID | None = None
+    has_lease_history: bool = False
     lease_until: datetime | None = None
     oversight: OversightType | None = None
     handoff_summary: str | None = None

@@ -788,9 +788,10 @@ class KnowGateMCPAdapter:
             )
             if self.capture_answer is not None:
                 self.capture_answer(principal, res)
+            payload = res.model_dump(mode="json")
             return {
-                **res.model_dump(mode="json"),
-                "provenance": "retrieved_reference",
+                **payload,
+                "provenance": "retrieved_reference" if payload.get("citations") else "retrieval_outcome",
                 "grants_authority": False,
             }
 

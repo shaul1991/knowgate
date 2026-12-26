@@ -11,6 +11,10 @@ class JiraClientError(RuntimeError):
     """Sanitized Jira API error without exposing credentials or tokens."""
 
 
+class JiraWriteRejected(JiraClientError):
+    """Jira returned a client error that confirms the write was rejected."""
+
+
 class TaskTrackerPort(Protocol):
     base_url: str
 
@@ -137,7 +141,10 @@ class JiraClient:
                 detail = ""
             if resp.status_code == 404:
                 raise LookupError(f"Jira resource not found ({path})")
-            raise JiraClientError(f"Jira API {resp.status_code} on {method} {path}" + (f": {detail}" if detail else ""))
+            error = JiraClientError
+            if method == "POST" and resp.status_code < 500 and resp.status_code not in (408, 429):
+                error = JiraWriteRejected
+            raise error(f"Jira API {resp.status_code} on {method} {path}" + (f": {detail}" if detail else ""))
 
         try:
             return resp.json()

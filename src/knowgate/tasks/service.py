@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from typing import Any, get_args
-from uuid import UUID
+from uuid import UUID, NAMESPACE_URL, uuid5
 
 from knowgate.adapters.ai.failure import describe
 from knowgate.domain.models import (
@@ -20,7 +20,7 @@ from knowgate.domain.models import (
 )
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
-from knowgate.tasks.jira_client import JiraClientError, TaskTrackerPort
+from knowgate.tasks.jira_client import JiraClientError, JiraWriteRejected, TaskTrackerPort
 from knowgate.tasks.models import (
     AreaType,
     ClaimTaskInput,
@@ -35,7 +35,7 @@ from knowgate.tasks.models import (
     TaskState,
     TASK_KEY_RE,
 )
-from knowgate.tasks.store import InMemoryTaskStateStore, PostgresTaskStateStore, TaskClaimConflict, TaskStateStore
+from knowgate.tasks.store import InMemoryTaskStateStore, PostgresTaskStateStore, ReleaseGuard, TaskClaimConflict, TaskStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +136,19 @@ def _format_lease(state: TaskState | None) -> dict[str, Any] | None:
         "blocked_reason": state.blocked_reason,
         "updated_at": state.updated_at.isoformat() if state.updated_at else None,
     }
+
+
+def _completion_payload(state: TaskState | None, *, jira_done: bool = True) -> dict[str, Any] | None:
+    if state is None or state.completion is None:
+        return None
+    return {
+        **state.completion.model_dump(mode="json", exclude={"request_fingerprint", "followups"}),
+        "current": jira_done and state.updated_at == state.completion.recorded_at,
+    }
+
+
+def _jira_is_done(issue: TaskItem) -> bool:
+    return issue.status in _DONE_STATUSES or issue.status_category == "done"
 
 
 def _issue_summary_dict(item: TaskItem, state: TaskState | None) -> dict[str, Any]:
@@ -329,11 +342,14 @@ class TaskHubService:
                 "description": issue.description,
                 "created": issue.created,
                 "comments": [c.model_dump() for c in issue.comments],
-                "completion": state.completion.model_dump(mode="json") if state and state.completion else None,
+                "completion": _completion_payload(state, jira_done=_jira_is_done(issue)),
             },
             "related_knowledge": related_knowledge,
             "related_knowledge_source": (
-                {"provenance": "retrieved_reference", "grants_authority": False}
+                {
+                    "provenance": "retrieved_reference" if related_knowledge["citations"] else "retrieval_outcome",
+                    "grants_authority": False,
+                }
                 if related_knowledge is not None else None
             ),
         }
@@ -400,12 +416,16 @@ class TaskHubService:
                     if len(exact) != 1:
                         raise ValueError(_UNCONFIRMED_CREATION)
                     task = exact[0]
+            except JiraWriteRejected:
+                self.state_store.clear_rejected_creation(*scope)
+                raise
             except (JiraClientError, LookupError) as exc:
                 raise ValueError(_UNCONFIRMED_CREATION) from exc
             if not TASK_KEY_RE.fullmatch(task.key):
                 raise ValueError(_UNCONFIRMED_CREATION)
             self.state_store.record_creation(*scope, task.key)
-        return {"created": True, "replayed": not new, "task": _issue_summary_dict(task, None)}
+        state = self.state_store.get_state(principal.tenant_id, task.key) if not new else None
+        return {"created": True, "replayed": not new, "task": _issue_summary_dict(task, state)}
 
     def claim_task(self, principal: Principal, params: ClaimTaskInput) -> dict[str, Any]:
         self._authorize(principal)
@@ -451,15 +471,15 @@ class TaskHubService:
 
     def _check_holder(
         self, principal: Principal, task_key: str, params: HandoffTaskInput | CompleteTaskInput,
+        state: TaskState | None,
     ) -> tuple[tuple[str, str], str | None]:
         """Refuse to pass another holder's active lease unless forced.
 
         Returns the only holder whose lease may be released later, and a description of the lease being overridden.
         """
         own = (params.device, params.agent)
-        state = self.state_store.get_state(principal.tenant_id, task_key)
         if state is None or state.lease_until is None or state.lease_until <= datetime.now(timezone.utc):
-            if params.lease_id is None and (state is None or state.lease_id is None):
+            if params.lease_id is None and (state is None or (not state.has_lease_history and state.lease_id is None)):
                 return own, None
             raise TaskClaimConflict("No matching active session lease. Check the task context before retrying.")
         current = (state.claimed_by_device or "", state.claimed_by_agent or "")
@@ -498,6 +518,32 @@ class TaskHubService:
         except (JiraClientError, LookupError):
             return "could not be read"
 
+    def _comment_once(
+        self, principal: Principal, issue: TaskItem, kind: str, guard: ReleaseGuard,
+        params: HandoffTaskInput | CompleteTaskInput, lines: list[str],
+    ) -> None:
+        identity = f"{principal.tenant_id}:{principal.user_id}:{issue.key}:{kind}:{guard.lease_id or guard.updated_at}"
+        request_id = uuid5(NAMESPACE_URL, f"knowgate:comment:{identity}")
+        scope = principal.tenant_id, principal.user_id, request_id
+        fingerprint = sha256(json.dumps(params.model_dump(
+            mode="json", exclude={"task_key", "target_status", "followups"},
+        ), sort_keys=True).encode()).hexdigest()
+        new, confirmed = self.state_store.reserve_creation(*scope, fingerprint)
+        if confirmed:
+            return
+        marker = f"[TaskHub Receipt {request_id}]"
+        if new:
+            try:
+                self.tracker.add_comment(issue.key, "\n".join([lines[0], marker, *lines[1:]]))
+            except JiraWriteRejected:
+                self.state_store.clear_rejected_creation(*scope)
+                raise
+        else:
+            latest = self.tracker.get_issue(issue.key)
+            if not any(marker in comment.body.splitlines() for comment in latest.comments):
+                raise JiraClientError("Jira comment is unconfirmed; check Jira and retry with the same inputs")
+        self.state_store.record_creation(*scope, issue.key)
+
     @staticmethod
     def _stopped(issue_key: str, status: str, step: str, exc: Exception, retry: str, done: str = "") -> TaskNotFinished:
         logger.warning("Finishing %s stopped while %s: %s", issue_key, step, type(exc).__name__)
@@ -514,7 +560,9 @@ class TaskHubService:
             return self._handoff_task(principal, params, self.tracker.get_issue(issue.key))
 
     def _handoff_task(self, principal: Principal, params: HandoffTaskInput, issue: TaskItem) -> dict[str, Any]:
-        holder, overridden = self._check_holder(principal, issue.key, params)
+        observed = self.state_store.get_state(principal.tenant_id, issue.key)
+        holder, overridden = self._check_holder(principal, issue.key, params, observed)
+        guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
 
         new_status = None
         target = (params.target_status or "").strip()
@@ -539,7 +587,7 @@ class TaskHubService:
         oversight = extract_oversight(issue.labels)
         step = "adding the handoff comment"
         try:
-            self.tracker.add_comment(issue.key, "\n".join(lines))
+            self._comment_once(principal, issue, "handoff", guard, params, lines)
             step = "releasing the lease"
             state = self.state_store.handoff(
                 tenant_id=principal.tenant_id,
@@ -551,6 +599,7 @@ class TaskHubService:
                 blocked_reason=params.blocked_reason,
                 oversight=oversight,
                 holder=holder,
+                guard=guard,
             )
         except Exception as exc:
             retry = "Call handoff_task again without target_status to finish the rest."
@@ -607,12 +656,28 @@ class TaskHubService:
         }
 
     def _complete_task(self, principal: Principal, params: CompleteTaskInput, issue: TaskItem) -> dict[str, Any]:
-        holder, overridden = self._check_holder(principal, issue.key, params)
+        observed = self.state_store.get_state(principal.tenant_id, issue.key)
+        fingerprint = sha256(json.dumps(
+            [principal.user_id, params.model_dump(mode="json", exclude={"task_key"})], sort_keys=True,
+        ).encode()).hexdigest()
+        oversight = extract_oversight(issue.labels)
+        if (observed and observed.lease_until is None and observed.completion
+                and observed.updated_at == observed.completion.recorded_at
+                and observed.completion.request_fingerprint == fingerprint
+                and _jira_is_done(issue)):
+            return {
+                "completed": True, "replayed": True, "usage_mode": _usage_mode(issue.labels),
+                "oversight": oversight, "task_key": issue.key, "url": issue.url,
+                "transitioned_to": None, "status": issue.status,
+                "completion": _completion_payload(observed), "followups_created": [],
+                "followups_existing": observed.completion.followups, "hub_state": _format_lease(observed),
+            }
+        holder, overridden = self._check_holder(principal, issue.key, params, observed)
+        guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
         new_status = self._finish_issue(issue)
         final_status = new_status or issue.status
 
         parent_area = _extract_area(issue.labels) or "personal"
-        oversight = extract_oversight(issue.labels)
         created_followups: list[dict[str, Any]] = []
         existing_followups: list[dict[str, Any]] = []
         creating = False
@@ -634,7 +699,8 @@ class TaskHubService:
                     earlier.remove(match)
                     continue
                 step, creating = f"creating follow-up '{fu.title}'", True
-                created_followups.append(self._create_followup(principal, issue, fu, parent_area))
+                task, replayed = self._create_followup(principal, issue, fu, parent_area)
+                (existing_followups if replayed else created_followups).append(task)
                 creating = False
 
             step = "adding the completion comment"
@@ -652,7 +718,7 @@ class TaskHubService:
             all_followups = existing_followups + created_followups
             if all_followups:
                 lines.append("Follow-ups: " + ", ".join(f["key"] for f in all_followups))
-            self.tracker.add_comment(issue.key, "\n".join(lines))
+            self._comment_once(principal, issue, "completion", guard, params, lines)
 
             step = "releasing the lease"
             state = self.state_store.complete(
@@ -661,8 +727,11 @@ class TaskHubService:
                 summary=params.summary,
                 artifacts=params.artifacts,
                 verification=params.verification,
+                request_fingerprint=fingerprint,
+                followups=all_followups,
                 oversight=oversight,
                 holder=holder,
+                guard=guard,
             )
         except Exception as exc:
             keys = ", ".join(f["key"] for f in existing_followups + created_followups)
@@ -680,7 +749,7 @@ class TaskHubService:
             "url": issue.url,
             "transitioned_to": new_status,
             "status": final_status,
-            "completion": state.completion.model_dump(mode="json") if state.completion else None,
+            "completion": _completion_payload(state),
             "followups_created": created_followups,
             "followups_existing": existing_followups,
             "hub_state": _format_lease(state),
@@ -688,7 +757,7 @@ class TaskHubService:
 
     def _finish_issue(self, issue: TaskItem) -> str | None:
         """Move the issue to Done. Returns None when Jira already counts it as finished."""
-        if issue.status in _DONE_STATUSES or issue.status_category == "done":
+        if _jira_is_done(issue):
             return None
         new_status = self._transition_or_fail(issue, _DONE_STATUSES)
         if new_status not in _DONE_STATUSES:
@@ -717,9 +786,10 @@ class TaskHubService:
 
     def _create_followup(
         self, principal: Principal, issue: TaskItem, fu: FollowupSpec, parent_area: str,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], bool]:
         area = fu.area or (parent_area if parent_area in get_args(AreaType) else "personal")
-        task = self.create_task(
+        title = " ".join(fu.title.split())
+        receipt = self.create_task(
             principal,
             CreateTaskInput(
                 title=fu.title,
@@ -731,10 +801,13 @@ class TaskHubService:
                 requires=fu.requires,
                 priority=fu.priority,
                 parent_key=issue.parent_key,
+                request_id=uuid5(NAMESPACE_URL, f"knowgate:followup:{issue.key}:{title}"),
             ),
-        )["task"]
-        task["linked_to_source"] = self._link_followup(issue.key, task["key"])
-        return task
+        )
+        task = receipt["task"]
+        if not receipt["replayed"]:
+            task["linked_to_source"] = self._link_followup(issue.key, task["key"])
+        return task, receipt["replayed"]
 
     def _link_followup(self, source_key: str, followup_key: str) -> bool:
         # 설명의 "Follow-up from" 문구는 항상 남으므로 연결 실패가 완료 처리를 막지 않게 한다.

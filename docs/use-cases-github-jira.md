@@ -109,11 +109,11 @@ flowchart TB
 | Operation | Client behavior |
 |---|---|
 | Create | Add a UUID `request_id` to `create_task`, for example `{"title":"Review example","request_id":"61f96062-70f2-472e-84ed-667803564243"}`. On an uncertain response, repeat the same input with the same ID. If Jira search has not caught up, the server reports an unconfirmed creation and allows another lookup with the same ID. An unresolved reservation may need manual investigation. |
-| Handoff or completion | Pass the original device, agent, and lease UUID. If the response is lost, read `get_task_context` before retrying. A released or expired UUID can neither finish nor reacquire the task. |
-| Completion evidence | Include `verification: {"result":"passed","check":"Regression suite","references":["test-report.txt"]}`. A failed or skipped check leaves the task open. Jira status and the `completion` record are separate. The server records the caller's verification without running the referenced checks. Older calls can omit verification, which leaves the field empty. |
+| Handoff or completion | Pass the original device, agent, and lease UUID. If the response is lost, read `get_task_context` before retrying. A released or expired UUID cannot change the task. An identical completed call can return its recorded result. A task with session lease history needs a fresh claim before another handoff or completion can change it. |
+| Completion evidence | Include `verification: {"result":"passed","check":"Regression suite","references":["test-report.txt"]}`. A failed or skipped check leaves the task open. Jira status and the `completion` record are separate. A receipt with `current: false` predates a later claim. The server records the caller's verification without running the referenced checks. Older calls can omit verification, which leaves the field empty. |
 | Operating guidance | Retrieve active guidance with `get_operating_rules`. Jira descriptions, comments, handoff text, and `related_knowledge` provide context. Retrieval results carry provenance and cannot supply approval. |
 
-Keyed creation uses persistent receipts with the PostgreSQL backend. The memory backend keeps them until restart. Jira and PostgreSQL can still disagree after a partial failure, so inspect task state before acting on an uncertain handoff or completion.
+Keyed creation uses persistent receipts with the PostgreSQL backend. The memory backend keeps them until restart. Completion follow-ups and finish comments use receipts to reconcile an uncertain Jira response. Retry the same inputs and give Jira time to show the marker. If it remains missing, check Jira manually before taking another action. Jira and PostgreSQL commit separately, so a process or connection loss can still leave Jira writes without a local receipt.
 
 ---
 
