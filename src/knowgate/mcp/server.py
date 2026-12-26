@@ -34,6 +34,7 @@ from knowgate.tasks.models import (
 
 if TYPE_CHECKING:
     from knowgate.config import Settings
+    from knowgate.tasks.runner import ExecutionRunner
     from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
@@ -207,8 +208,11 @@ class KnowGateMCPAdapter:
         server_version: str | None = None,
         usage_tenant: ContextVar[str] | None = None,
         learned_rules_enabled: bool = False,
+        execution_runner: ExecutionRunner | None = None,
     ) -> None:
         self.usage_tenant = usage_tenant
+        # 도구를 더하지 않는다. complete_task가 어떻게 끝났는지만 러너의 관찰 기록에 남긴다.
+        self.execution_runner = execution_runner
         self.ask_service = ask_service
         self.capture_answer = capture_answer
         self.knowledge_service = knowledge_service
@@ -664,7 +668,10 @@ class KnowGateMCPAdapter:
             if name == "handoff_task":
                 return self.task_hub.handoff_task(principal, HandoffTaskInput.model_validate(raw_args))
             if name == "complete_task":
-                return self.task_hub.complete_task(
+                complete = self.task_hub.complete_task
+                if self.execution_runner is not None:
+                    complete = self.execution_runner.watching(complete)
+                return complete(
                     principal,
                     CompleteTaskInput.model_validate(raw_args),
                     allowed_workspaces=caller_allowed_workspaces,

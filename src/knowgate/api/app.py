@@ -25,6 +25,7 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.api.agent_read import mount_agent_read
 from knowgate.approvals import (
     ApprovalRelayService,
     ExpoPushNotifier,
@@ -100,6 +101,7 @@ from knowgate.tasks import (
     PostgresTaskStateStore,
     TaskHubService,
 )
+from knowgate.tasks.runner import ExecutionRunner
 
 
 class AskRequest(BaseModel):
@@ -390,6 +392,9 @@ def create_app(
             allowed_tenant=default_tenant,
         )
 
+    # 기본 off면 None이다. enforce는 PostgreSQL 원장이 없으면 여기서 기동을 거부한다.
+    execution_runner = ExecutionRunner.from_settings(cfg, repo, task_hub_svc)
+
     memory_writer_svc: PersonalMemoryWriter | None = None
     if cfg.knowgate_memory_write_enabled:
         memory_writer_svc = PersonalMemoryWriter(
@@ -430,6 +435,7 @@ def create_app(
         resolve_skills=resolve_company_skills if skill_store is not None else None,
         task_hub=task_hub_svc,
         learned_rules_enabled=bool(rule_writers),
+        execution_runner=execution_runner,
         memory_writer=memory_writer_svc,
         rules_store=(
             rules_store
@@ -491,6 +497,7 @@ def create_app(
     app.state.knowledge_service = knowledge_svc
     app.state.ask_service = ask_svc
     app.state.mcp_adapter = mcp_adapter
+    app.state.execution_runner = execution_runner
     app.state.jev_classifier = jev_classifier
 
     # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED) 및 옵트인 MIT 무료 OIDC/SSO(KNOWGATE_AUTH_OIDC_ENABLED):
@@ -1638,6 +1645,10 @@ def create_app(
     if getattr(app.state, "status_service", None) is not None:
         app.state.status_service.approval_problem = approval_problem
     app.state.approval_relay = approval_relay_service
+
+    if serve_http:
+        # 기본 꺼짐이면 아무 경로도 걸지 않는다. 켜면 rustsso NHI 전용 읽기 경로 하나가 열린다.
+        mount_agent_read(app, cfg, task_hub_svc)
 
     return app
 

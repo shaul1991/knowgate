@@ -5,7 +5,14 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 TASK_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}-[0-9]{1,8}$")
 PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
@@ -61,14 +68,31 @@ class CompletionVerification(BaseModel):
     )
 
 
+class TrustedVerification(BaseModel):
+    """What let a managed task complete. Built by tasks/completion.py from the execution ledger, never from caller input."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sources: list[str] = Field(description="Trusted evidence sources that were accepted")
+    evidence_digests: list[str] = Field(description="evidence_digest of every accepted ledger row")
+    nodes: dict[str, str] = Field(description="Verified head_sha by '<task_key>/<node_id>'")
+    caller: CompletionVerification | None = Field(default=None, description="The caller's own report, kept as a note only")
+
+
 class CompletionRecord(BaseModel):
     recorded_at: datetime
-    asserted_by: Literal["caller"] = "caller"
-    verification: CompletionVerification | None = None
+    asserted_by: Literal["caller", "trusted_evidence"] = "caller"
+    verification: CompletionVerification | TrustedVerification | None = None
     request_fingerprint: str | None = None
     knowledge_document_id: str | None = None
     knowledge_workspace: str | None = None
     followups: list[dict[str, Any]] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _asserted_by_follows_verification(self) -> CompletionRecord:
+        # Derived, so neither a stored value nor a caller can claim trusted evidence without the ledger's record.
+        self.asserted_by = "trusted_evidence" if isinstance(self.verification, TrustedVerification) else "caller"
+        return self
 
 
 class TaskState(BaseModel):

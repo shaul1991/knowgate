@@ -1,8 +1,13 @@
+import base64
+import ipaddress
+import json
 import os
+import re
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 UsageRate = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False, strict=True)]
@@ -13,6 +18,30 @@ _PROJECT_ENV_FILE = _PROJECT_ROOT / ".env"
 # 인스턴스 프로필(.env.personal, .env.company 등)을 지정하는 환경변수.
 # 프로젝트 .env(공용 비밀값) 뒤에 로드되어 같은 키를 덮어쓴다. 실제 환경변수가 항상 최우선이다.
 ENV_FILE_VAR = "KNOWGATE_ENV_FILE"
+
+# 실행 러너 결정 증표 서명 키의 최소 길이(tasks/decision.py의 MIN_KEY_BYTES와 같다)와 킬 스위치 이름 형식(tasks/policy.py의 IDENTIFIER).
+EXECUTION_SIGNING_KEY_MIN_BYTES = 32
+_KILL_SWITCH_NAME = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
+
+
+class ExecutionConfigError(RuntimeError):
+    """실행 러너 설정이 잘못됐다. pydantic 검증 오류는 입력값을 그대로 보여 주므로 서명 키 문제는 이 예외로 알린다."""
+
+
+class AgentNhiConfigError(RuntimeError):
+    """rustsso NHI 읽기 실험 설정이 잘못됐다. 문구는 고정이며 설정값(특히 리소스 서버 비밀값)을 싣지 않는다."""
+
+
+# rustsso 신원 표(agent_nhi_subject_map_json)의 한 줄이 가져야 하는 필드. 다른 필드는 받지 않는다.
+_AGENT_NHI_SUBJECT_KEYS = frozenset({"iss", "client_id", "sub", "tenant_id", "workspace_id", "principal_id"})
+_AGENT_NHI_REQUIRED = (
+    "agent_nhi_introspection_url", "agent_nhi_resource_secret", "agent_nhi_expected_issuer",
+    "agent_nhi_expected_audience", "agent_nhi_allowed_tenants", "agent_nhi_bound_workspace", "agent_nhi_subject_map_json",
+)
+
+
+def _nhi_alias(name: str) -> AliasChoices:
+    return AliasChoices(name, f"knowgate_{name}")
 
 
 class Settings(BaseSettings):
@@ -268,6 +297,167 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("approval_allowed_users", "knowgate_approval_allowed_users"),
     )
 
+    # Opt-in 격리 실행 러너(tasks/runner.py — 기본 off: 설정하지 않으면 기존 동작 그대로)
+    # - off: 러너 없음 | observe: 계획·정책·증거를 평가해 관찰만 하고 아무것도 쓰지 않음 | enforce: 전체 게이트 적용(PostgreSQL 필요)
+    execution_mode: Literal["off", "observe", "enforce"] = Field(
+        default="off", validation_alias=AliasChoices("execution_mode", "knowgate_execution_mode"),
+    )
+    # 결정 증표(HITL 승인) HMAC 서명 키. 32바이트 이상이며 enforce에서는 필수다. 기본값은 없고 환경에서만 읽는다.
+    # 'hex:<16진수>' 또는 'base64:<값>'이면 디코드하고, 접두사가 없으면 UTF-8 바이트 그대로 쓴다.
+    execution_signing_key: SecretStr | None = Field(
+        default=None, validation_alias=AliasChoices("execution_signing_key", "knowgate_execution_signing_key"),
+    )
+    # 즉시 거부할 정책 액션 이름(쉼표 구분 또는 JSON 배열, 예: deploy,payment). 러너를 통째로 멈추려면 execution_mode=off.
+    # 값은 항상 tuple[str, ...]이다. 타입을 Any로 둔 것은 환경변수를 설정 소스가 미리 JSON으로 풀지 않게 하려는 것이다:
+    # 풀린 null은 "설정하지 않음"으로 버려져, 명시한 null이 스위치 없는 기동이 된다.
+    execution_policy_kill_switches: Any = Field(
+        default=(), validation_alias=AliasChoices("execution_policy_kill_switches", "knowgate_execution_policy_kill_switches"),
+    )
+
+    # Opt-in 격리 rustsso NHI 읽기 실험(api/agent_read.py — 기본 꺼짐: 켜지 않으면 경로가 없고 기존 동작 그대로)
+    # 켜면 POST /api/v1/agent-read/list_tasks 하나가 열리고, 아래 값이 하나라도 빠지거나 틀리면 기동을 거부한다.
+    agent_nhi_read_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_read_enabled"))
+    # rustsso `/oauth2/introspect` 주소. https만 받는다(루프백은 http 허용).
+    agent_nhi_introspection_url: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_introspection_url"))
+    # introspection에 쓰는 리소스 서버 Bearer 비밀값. 기본값은 없고 환경에서만 읽는다. 공백이 있으면 거부한다.
+    agent_nhi_resource_secret: SecretStr | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_resource_secret"))
+    # 토큰의 iss(`.../realms/<realm>` 꼴)와 aud가 정확히 이 값이어야 한다.
+    agent_nhi_expected_issuer: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_expected_issuer"))
+    agent_nhi_expected_audience: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_expected_audience"))
+    # 이 경로가 읽을 수 있는 격리 테넌트(쉼표 구분 또는 JSON 배열). 켰는데 비어 있으면 기동을 거부한다.
+    # 값은 항상 tuple[str, ...]이다. 타입이 Any인 까닭은 execution_policy_kill_switches와 같다.
+    agent_nhi_allowed_tenants: Any = Field(default=(), validation_alias=_nhi_alias("agent_nhi_allowed_tenants"))
+    # 이 경로가 여는 단 하나의 워크스페이스. Task Hub는 워크스페이스를 나누지 않으므로, 표의 모든 줄이 이 값이어야 한다.
+    agent_nhi_bound_workspace: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_bound_workspace"))
+    # rustsso 신원 -> KnowGate 신원 표. JSON 배열이고 한 줄은
+    # {"iss","client_id","sub","tenant_id","workspace_id","principal_id"}이다. tenant_id는 위 허용 목록에,
+    # workspace_id는 위 워크스페이스와 같아야 한다.
+    agent_nhi_subject_map_json: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_subject_map_json"))
+    # 0보다 크고 10 이하인 초. 범위 검사는 아래 검증기가 한다(pydantic 오류 대신 AgentNhiConfigError로 알린다).
+    agent_nhi_introspect_timeout_seconds: float = Field(
+        default=3.0, validation_alias=_nhi_alias("agent_nhi_introspect_timeout_seconds"),
+    )
+
+    @field_validator("agent_nhi_introspect_timeout_seconds", mode="before")
+    @classmethod
+    def _check_agent_nhi_timeout(cls, v: object) -> object:
+        number: object = v
+        if type(v) is str:
+            try:
+                number = float(v.strip())
+            except ValueError:
+                number = None
+        # bool·NaN·무한대·0 이하·상한 초과는 모두 여기서 걸린다(NaN은 어떤 비교도 참이 아니다).
+        if type(number) not in (int, float) or not 0 < number <= 10:  # type: ignore[operator]
+            raise AgentNhiConfigError("AGENT_NHI_INTROSPECT_TIMEOUT_SECONDS must be a number above 0 and at most 10")
+        return float(number)  # type: ignore[arg-type]
+
+    @field_validator("agent_nhi_bound_workspace", mode="before")
+    @classmethod
+    def _check_agent_nhi_workspace(cls, v: object) -> object:
+        if v is None or v == "":
+            return None  # 설정하지 않은 것이다: 켜져 있으면 아래에서 기동을 거부한다
+        if not _is_agent_nhi_name(v):
+            raise AgentNhiConfigError("AGENT_NHI_BOUND_WORKSPACE must be one workspace id without whitespace")
+        return v
+
+    @field_validator("agent_nhi_resource_secret", mode="before")
+    @classmethod
+    def _check_agent_nhi_secret(cls, v: object) -> object:
+        # 문자열이 아니거나 공백·제어 문자가 섞인 값은 pydantic이 입력값을 보여 주기 전에 여기서 거부한다.
+        if v is None or isinstance(v, SecretStr):
+            return v
+        if type(v) is not str or not all(ch.isprintable() and not ch.isspace() for ch in v):
+            raise AgentNhiConfigError("invalid agent_nhi_resource_secret: it must be text without whitespace")
+        return v or None  # 빈 값은 설정하지 않은 것이다: 켜져 있으면 아래에서 기동을 거부한다
+
+    @field_validator("agent_nhi_allowed_tenants", mode="before")
+    @classmethod
+    def _parse_agent_nhi_tenants(cls, v: object) -> object:
+        names = v
+        if isinstance(v, str) and v.strip().startswith("["):
+            try:
+                names = json.loads(v)
+            except ValueError:
+                names = None
+        elif isinstance(v, str):
+            names = [] if v.strip() == "" else [name.strip() for name in v.split(",")]
+        if not isinstance(names, (list, tuple)) or not all(_is_agent_nhi_name(n) for n in names):
+            raise AgentNhiConfigError("AGENT_NHI_ALLOWED_TENANTS must list tenant ids with no empty or null item")
+        return tuple(dict.fromkeys(names))
+
+    @model_validator(mode="after")
+    def _require_agent_nhi_settings(self) -> "Settings":
+        self.agent_nhi_auth_config()  # 켜져 있을 때만 검사한다. 꺼져 있으면 나머지 값은 읽지 않는다
+        return self
+
+    def agent_nhi_auth_config(self) -> Any:
+        """rustsso NHI 검증 설정(`AgentAuthConfig`). 꺼져 있으면 None, 켰는데 빠지거나 틀린 값이 있으면 `AgentNhiConfigError`."""
+        if not self.agent_nhi_read_enabled:
+            return None
+        # 지연 import: auth 패키지가 이 모듈을 읽는다.
+        from knowgate.auth.agent_identity import AgentAuthConfig
+
+        missing = [name.upper() for name in _AGENT_NHI_REQUIRED if not getattr(self, name)]
+        if missing:
+            raise AgentNhiConfigError("AGENT_NHI_READ_ENABLED requires " + ", ".join(missing))
+        issuer, secret = str(self.agent_nhi_expected_issuer), self.agent_nhi_resource_secret
+        if not _is_agent_nhi_url(issuer) or not _is_agent_nhi_url(str(self.agent_nhi_introspection_url)):
+            raise AgentNhiConfigError(
+                "AGENT_NHI_EXPECTED_ISSUER and AGENT_NHI_INTROSPECTION_URL must be https URLs (http only on loopback)"
+                " with a valid host and no credentials, query or fragment"
+            )
+        tenants, workspace = self.agent_nhi_allowed_tenants, str(self.agent_nhi_bound_workspace)
+        try:
+            return AgentAuthConfig(
+                introspection_url=str(self.agent_nhi_introspection_url),
+                issuer=issuer,
+                realm=issuer.rpartition("/realms/")[2],
+                audience=str(self.agent_nhi_expected_audience),
+                resource_secret=secret.get_secret_value() if secret else "",
+                principals=_agent_nhi_principals(self.agent_nhi_subject_map_json, issuer, tenants, workspace),
+                timeout_seconds=self.agent_nhi_introspect_timeout_seconds,
+            )
+        except ValueError as exc:  # AgentAuthConfig의 문구는 고정이며 설정값을 싣지 않는다
+            reason = str(exc)
+        raise AgentNhiConfigError(f"invalid agent NHI settings: {reason}")
+
+    @field_validator("execution_policy_kill_switches", mode="before")
+    @classmethod
+    def _parse_kill_switches(cls, v: object) -> object:
+        # 빈 문자열과 빈 목록만 "스위치 없음"이다. null·none, 빈 조각("a,", ","), 문자열이 아닌 항목은 버리지 않고 거부한다.
+        names = v
+        if isinstance(v, str) and v.strip().startswith("["):
+            try:
+                names = json.loads(v)
+            except ValueError:
+                names = None
+        elif isinstance(v, str):
+            names = [] if v == "" else [name.strip() for name in v.split(",")]
+        if not isinstance(names, (list, tuple)) or not all(
+            isinstance(n, str) and _KILL_SWITCH_NAME.fullmatch(n) and n not in ("null", "none") for n in names
+        ):
+            raise ExecutionConfigError("EXECUTION_POLICY_KILL_SWITCHES must list policy action names (a-z, 0-9, _ . : -) with no empty item")
+        return tuple(dict.fromkeys(names))
+
+    @field_validator("execution_signing_key", mode="before")
+    @classmethod
+    def _check_signing_key(cls, v: object) -> object:
+        if v is not None and not isinstance(v, SecretStr):
+            _signing_key_bytes(v)  # 문자열이 아니거나 짧은 값은 pydantic이 입력값을 보여 주기 전에 여기서 거부한다
+        return v
+
+    @model_validator(mode="after")
+    def _require_execution_signing_key(self) -> "Settings":
+        if self.execution_signing_key is None and self.execution_mode == "enforce":
+            raise ExecutionConfigError("EXECUTION_MODE=enforce requires EXECUTION_SIGNING_KEY")
+        return self
+
+    def execution_signing_key_bytes(self) -> bytes | None:
+        """서명 키의 바이트. 설정하지 않았으면 None."""
+        key = self.execution_signing_key
+        return None if key is None else _signing_key_bytes(key.get_secret_value())
+
     @field_validator(
         "knowgate_authz_mode",
         "knowgate_auth_mode",
@@ -275,6 +465,7 @@ class Settings(BaseSettings):
         "knowgate_smtp_security",
         "knowgate_storage_backend",
         "knowgate_jev_profile",
+        "execution_mode",
         mode="before",
     )
     @classmethod
@@ -329,6 +520,79 @@ class Settings(BaseSettings):
 
     def mcp_allowed_origins_list(self) -> list[str]:
         return [o for o in (normalize_origin(x) for x in self.knowgate_mcp_allowed_origins.split(",")) if o]
+
+
+def _signing_key_bytes(raw: object) -> bytes:
+    """서명 키 설정값의 바이트. 어떤 오류에도 값 자체는 문구·인자·원인 예외에 넣지 않는다."""
+    key = b""
+    if type(raw) is str:
+        text = raw.strip()
+        try:
+            key = bytes.fromhex(text[4:]) if text.startswith("hex:") else (
+                base64.b64decode(text[7:], validate=True) if text.startswith("base64:") else text.encode("utf-8")
+            )
+        except ValueError:  # binascii.Error도 ValueError다
+            key = b""
+    if len(key) < EXECUTION_SIGNING_KEY_MIN_BYTES:
+        raise ExecutionConfigError(
+            f"invalid execution_signing_key: it must be text of at least {EXECUTION_SIGNING_KEY_MIN_BYTES} bytes (hex: and base64: are decoded)"
+        ) from None
+    return key
+
+
+def _is_agent_nhi_name(value: object) -> bool:
+    """테넌트·워크스페이스 이름: 공백·제어 문자가 없는 글자이고, 비었거나 null·none(대소문자 무관)이 아니다."""
+    return (
+        type(value) is str and value != "" and value.lower() not in ("null", "none")
+        and all(ch.isprintable() and not ch.isspace() for ch in value)
+    )
+
+
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
+
+
+def _is_agent_nhi_url(value: str) -> bool:
+    """자격 증명(빈 것 포함)·쿼리·프래그먼트·공백이 없는 https URL(루프백만 http). 호스트는 IP이거나 RFC 1123 이름이다."""
+    try:
+        url = urlsplit(value)
+        host, extras = url.hostname or "", "@" in url.netloc or url.port == 0
+        if len(host) > 253 or not _HOSTNAME.fullmatch(host):  # DNS 이름은 전체 253바이트까지다
+            ipaddress.ip_address(host)  # 이름도 IP도 아니면 ValueError다. 파서 오류(원문 포함)와 함께 삼킨다
+    except ValueError:
+        return False
+    clean = value.isascii() and all(ch.isprintable() and not ch.isspace() for ch in value) and "?" not in value and "#" not in value
+    return bool(clean and host and not extras) and (url.scheme == "https" or (url.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")))
+
+
+def _agent_nhi_principals(raw: object, issuer: str, tenants: tuple[str, ...], workspace: str) -> dict[tuple[str, str, str], Any]:
+    """신원 표 JSON을 `(iss, client_id, sub) -> AgentPrincipal`로 읽는다. 어긋난 줄이 하나라도 있으면 전체를 거부한다."""
+    from knowgate.auth.agent_identity import AgentPrincipal
+    from knowgate.auth.agent_scope import NHI_TOOL_CEILING
+
+    try:
+        entries = json.loads(raw) if type(raw) is str else None
+    except (ValueError, RecursionError):
+        entries = None
+    if type(entries) is not list or not entries:
+        raise AgentNhiConfigError("AGENT_NHI_SUBJECT_MAP_JSON must be a non-empty JSON array of subject entries") from None
+    principals: dict[tuple[str, str, str], Any] = {}
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != _AGENT_NHI_SUBJECT_KEYS or not all(type(v) is str for v in entry.values()):
+            raise AgentNhiConfigError(
+                "each AGENT_NHI_SUBJECT_MAP_JSON entry must have exactly the text fields " + ", ".join(sorted(_AGENT_NHI_SUBJECT_KEYS))
+            )
+        key = (entry["iss"], entry["client_id"], entry["sub"])
+        # rustsso NHI 토큰은 client_id가 곧 sub다. 다른 발급자·허용 목록 밖 테넌트·겹치는 신원은 닿을 수 없거나 범위를 넓힌다.
+        # Task Hub 하나는 워크스페이스를 나누지 않는다: 두 번째 워크스페이스는 첫 번째의 과제와 선점을 그대로 보게 된다.
+        scoped = entry["tenant_id"] in tenants and entry["workspace_id"] == workspace
+        if entry["iss"] != issuer or entry["client_id"] != entry["sub"] or not scoped or key in principals:
+            raise AgentNhiConfigError(
+                "each AGENT_NHI_SUBJECT_MAP_JSON entry must be a distinct NHI (client_id equal to sub) of the expected issuer"
+                " mapped to a tenant in AGENT_NHI_ALLOWED_TENANTS and to AGENT_NHI_BOUND_WORKSPACE"
+            )
+        principals[key] = AgentPrincipal(entry["tenant_id"], entry["workspace_id"], entry["principal_id"], NHI_TOOL_CEILING)
+    return principals
 
 
 def normalize_origin(raw: str) -> str:

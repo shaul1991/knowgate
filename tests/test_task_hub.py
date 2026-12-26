@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -9,6 +8,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
+from hub_pg import task_hub_pg_dsn  # noqa: F401
 from knowgate.api.app import create_app
 from knowgate.config import Settings
 from knowgate.domain.models import Principal
@@ -940,10 +940,8 @@ def test_unverified_completion_leaves_task_and_lease_unchanged(result: str) -> N
     assert _holder(hub) == ("m1", "claude")
 
 
-def test_postgres_serializes_mutations_and_isolates_leases() -> None:
-    dsn = os.getenv("KNOWGATE_TEST_TASK_HUB_PG_DSN")
-    if not dsn:
-        pytest.skip("Requires a disposable PostgreSQL database with Task Hub migrations")
+def test_postgres_serializes_mutations_and_isolates_leases(task_hub_pg_dsn: str) -> None:  # noqa: F811
+    dsn = task_hub_pg_dsn
     with PostgresKnowledgeRepository(dsn, pool_max_size=1) as repo, PostgresKnowledgeRepository(dsn) as other_repo:
         store = PostgresTaskStateStore(repo)
         other_store = PostgresTaskStateStore(other_repo)
