@@ -20,7 +20,7 @@ from knowgate.domain.models import (
 )
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
-from knowgate.tasks.completion import CompletionGate
+from knowgate.tasks.completion import CompletionGate, CompletionRefused
 from knowgate.tasks.execution_store import PostgresExecutionStore
 from knowgate.tasks.jira_client import JiraClientError, JiraWriteRejected, TaskTrackerPort
 from knowgate.tasks.models import (
@@ -35,6 +35,7 @@ from knowgate.tasks.models import (
     OversightType,
     TaskItem,
     TaskState,
+    TrustedVerification,
     TASK_KEY_RE,
 )
 from knowgate.tasks.store import InMemoryTaskStateStore, PostgresTaskStateStore, ReleaseGuard, TaskClaimConflict, TaskStateStore
@@ -196,10 +197,12 @@ class TaskHubService:
         execution_store: PostgresExecutionStore | None = None,
         execution_policy_digest: str | None = None,
     ) -> None:
-        # Without the ledger no task is managed, and complete_task behaves as it did before the ledger existed.
-        self.completion_gate = (
-            CompletionGate(execution_store, policy_digest=execution_policy_digest) if execution_store is not None else None
-        )
+        # The completion check reads the execution ledger on the connection that records the completion, so it is
+        # on whenever the state lives in PostgreSQL and needs nothing passed in. An in-memory store has no ledger.
+        in_postgres = isinstance(state_store, PostgresTaskStateStore)
+        if execution_store is not None and not (in_postgres and execution_store.repo is state_store.repo):
+            raise ValueError("execution_store must use the same PostgreSQL repository as state_store")
+        self.completion_gate = CompletionGate(policy_digest=execution_policy_digest) if in_postgres else None
         self.tracker = tracker
         self.state_store = state_store
         self.ask_service = ask_service
@@ -753,10 +756,6 @@ class TaskHubService:
                 "followups_existing": observed.completion.followups, "hub_state": _format_lease(observed),
             }
         holder, overridden = self._check_holder(principal, issue.key, params, observed)
-        # Before any Jira write. Whether the task is managed comes from the ledger, under both names the task goes by.
-        trusted = self.completion_gate.check(principal.tenant_id, {params.task_key, issue.key}) if self.completion_gate else None
-        if trusted is not None:
-            trusted.caller = params.verification
         guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
         scope, comment_fingerprint = self._finish_receipt_key(principal, issue.key, "completion", guard, params)
         retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
@@ -764,6 +763,11 @@ class TaskHubService:
             resumed = self._resume_finish(issue, scope, comment_fingerprint, require_done=True)
         except JiraClientError as exc:
             raise self._stopped(issue.key, issue.status, "checking the completion comment", exc, retry) from None
+        # The last step before the Jira write. The ledger rows it locks stay locked until this call has ended.
+        trusted = self._trusted_evidence(
+            principal, params, issue, (*scope[:2], uuid5(scope[2], "completion-gate")), comment_fingerprint,
+            resumed=resumed is not None, forced=overridden is not None,
+        )
         new_status = self._finish_issue(issue) if resumed is None else None
         final_status = new_status or issue.status
 
@@ -848,6 +852,56 @@ class TaskHubService:
             "followups_existing": existing_followups,
             "hub_state": _format_lease(state),
         }
+
+    def _trusted_evidence(
+        self, principal: Principal, params: CompleteTaskInput, issue: TaskItem, scope: tuple[str, str, UUID],
+        fingerprint: str, *, resumed: bool, forced: bool,
+    ) -> TrustedVerification | None:
+        """Ask the completion gate, once per completion. None means the ledger does not manage the task.
+
+        A pass is stored before the Jira write. When Jira already shows the issue finished, a retry with the same
+        inputs under the same claim gets that stored pass back: the node lease may have run out or the commit moved
+        on since, and neither may strand the completion or replace what was verified.
+        """
+        if self.completion_gate is None or not isinstance(self.state_store, PostgresTaskStateStore):
+            return None
+        tenant_id = principal.tenant_id
+        if resumed or _jira_is_done(issue):
+            try:
+                earlier = self.state_store.get_creation_receipt(*scope, fingerprint)
+            except ValueError:  # other inputs under this claim: a new completion
+                earlier = None
+            if earlier is not None:
+                return TrustedVerification.model_validate(earlier[1])
+            if resumed:
+                return None  # the comment receipt being resumed was verified for an unmanaged completion
+        names = {params.task_key, issue.key}
+        try:
+            with self.state_store._cursor(tenant_id) as cur:
+                others = self.completion_gate.open_tasks(cur, tenant_id, names)
+            if others is None:
+                return None
+            for key in others:  # a moved issue still answers to its earlier key, under which its nodes were planned
+                try:
+                    if self.tracker.get_issue(key).key == issue.key:
+                        names.add(key)
+                except LookupError:
+                    continue
+            with self.state_store._cursor(tenant_id) as cur:
+                trusted = self.completion_gate.check(cur, tenant_id, names, claim_key=issue.key, forced=forced)
+        except CompletionRefused:
+            raise
+        except Exception as exc:  # noqa: BLE001 - 관리 대상인지 알 수 없으면 거부한다. 접속 정보가 섞일 수 있어 종류만 남긴다
+            logger.warning("Completion gate could not check %s: %s", issue.key, type(exc).__name__)
+            raise CompletionRefused(
+                f"{issue.key} cannot be completed: the execution ledger or an earlier key of the issue could not be "
+                "checked. Nothing was changed and any lease is kept."
+            ) from None
+        if trusted is not None:
+            trusted.caller = params.verification
+            self.state_store.clear_rejected_creation(*scope)
+            self.state_store.reserve_creation(*scope, fingerprint, trusted.model_dump(mode="json"))
+        return trusted
 
     def _finish_issue(self, issue: TaskItem) -> str | None:
         """Move the issue to Done. Returns None when Jira already counts it as finished."""

@@ -1,7 +1,8 @@
 """관리 대상 작업의 완료 게이트(tasks/completion.py) 계약.
 
-실행 원장(038)에 노드가 있는 작업은 유효한 lease와 신뢰된 독립 통과 증거가 모두 있어야 complete_task가
-Jira를 건드린다. 원장에 노드가 없는 작업은 이전과 똑같이 끝난다. PostgreSQL 준비 규칙은 test_execution_1d와 같다.
+실행 원장(038)에 노드가 있는 작업은 호출자의 Task Hub 선점, 유효한 lease, 신뢰된 독립 통과 증거가 모두 있어야
+complete_task가 Jira를 건드린다. 원장에 노드가 없는 작업은 이전과 똑같이 끝난다.
+PostgreSQL 준비 규칙은 test_execution_1d와 같다. 연결 풀은 일부러 1개로 둔다. 게이트가 연결을 따로 빌리면 멈춘다.
 """
 
 from __future__ import annotations
@@ -12,17 +13,26 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from hub_pg import task_hub_pg_dsn  # noqa: F401 - 원장 테이블이 없는 데이터베이스
+from psycopg import errors
 from pydantic import ValidationError
-from test_execution_1d import dsn, expire, session  # noqa: F401 - dsn은 모듈 범위 fixture다
+from test_execution_1d import behind_lock, dsn, expire, session  # noqa: F401 - dsn은 모듈 범위 fixture다
 from test_task_hub import OWNER, FakeJiraTracker, _mcp_call
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.api.app import create_app
 from knowgate.config import Settings
-from knowgate.tasks import PostgresTaskStateStore, TaskHubService
-from knowgate.tasks.completion import CompletionRefused
+from knowgate.tasks import (
+    InMemoryTaskStateStore,
+    JiraClientError,
+    PostgresTaskStateStore,
+    TaskHubService,
+)
+from knowgate.tasks.completion import CompletionRefused, _source
+from knowgate.tasks.evidence import EvidenceSource
 from knowgate.tasks.execution_store import PostgresExecutionStore
 from knowgate.tasks.models import ClaimTaskInput, CompleteTaskInput
+from knowgate.tasks.service import TaskNotFinished
 
 TENANT = OWNER.tenant_id
 SHA, OTHER_SHA = "a" * 40, "b" * 40
@@ -39,12 +49,23 @@ class Env:
     key: str = ""
     claim: dict[str, Any] | None = None
 
-    def task(self) -> str:
+    def task(self, *, claimed: bool = True, session_lease: bool = True) -> str:
         """In Progress로 선점된 새 티켓. 원장에는 아직 아무것도 없다."""
         self.key = self.tracker.create_issue(project_key="EXE" + uuid4().hex[:7].upper(), summary="Work").key
-        self.claim = {"task_key": self.key, "device": "fixture", "agent": "codex", "lease_id": uuid4()}
-        self.hub.claim_task(OWNER, ClaimTaskInput(**self.claim))
+        self.claim = {"task_key": self.key, "device": "fixture", "agent": "codex"} | ({"lease_id": uuid4()} if session_lease else {})
+        if claimed:
+            self.hub.claim_task(OWNER, ClaimTaskInput(**self.claim))
         return self.key
+
+    def moved_from(self) -> str:
+        """이 티켓이 옮겨지기 전의 키. Jira는 옛 키로 물어도 같은 이슈를 지금 키로 답한다."""
+        old = f"OLD-{uuid4().int % 10**8}"
+        self.tracker.issues[old] = self.tracker.get_issue(self.key)
+        return old
+
+    def sql(self, statement: str, *args: Any) -> None:
+        with session(self.dsn, TENANT) as conn:
+            conn.execute(statement, args)
 
     def node(self, node_id: str = "n1", *, head_sha: str | None = SHA, tenant: str = TENANT, key: str = "") -> dict[str, Any]:
         """구현자가 lease를 잡고 head_sha를 기록한 실행 노드."""
@@ -71,21 +92,22 @@ class Env:
         """거부된 호출이 바꾸면 안 되는 것: Jira 상태와 댓글, Task Hub 선점과 완료 기록."""
         issue = self.tracker.get_issue(self.key)
         state = self.hub.state_store.get_state(TENANT, self.key)
-        return issue.status, [c.body for c in issue.comments], state.lease_id, state.lease_until, state.completion, state.updated_at
+        hub = (state.lease_id, state.lease_until, state.completion, state.updated_at) if state else (None,) * 4
+        return issue.status, [c.body for c in issue.comments], *hub
 
-    def refused(self, call: Callable[[], Any] | None = None, match: str = "") -> None:
+    def refused(self, call: Callable[[], Any] | None = None, match: str | None = None) -> None:
         before = self.observed()
         with pytest.raises(CompletionRefused, match=match):
             (call or self.complete)()
         assert self.observed() == before
-        assert before[0] == "진행 중" and before[2] == self.claim["lease_id"]
+        assert before[0] in ("진행 중", "할 일") and before[2] == self.claim.get("lease_id")
 
 
 @pytest.fixture
 def env(dsn: str) -> Iterator[Env]:  # noqa: F811
-    with PostgresKnowledgeRepository(dsn, pool_max_size=4) as repo:
-        tracker, ledger = FakeJiraTracker(), PostgresExecutionStore(repo)
-        yield Env(TaskHubService(tracker, PostgresTaskStateStore(repo), execution_store=ledger), tracker, ledger, dsn)
+    with PostgresKnowledgeRepository(dsn, pool_max_size=1, pool_timeout=5) as repo:
+        tracker = FakeJiraTracker()  # 원장을 넘기지 않는다. PostgreSQL 상태 저장소면 게이트가 켜져 있어야 한다
+        yield Env(TaskHubService(tracker, PostgresTaskStateStore(repo)), tracker, PostgresExecutionStore(repo), dsn)
 
 
 def test_unmanaged_task_completes_as_before(env: Env) -> None:
@@ -97,11 +119,42 @@ def test_unmanaged_task_completes_as_before(env: Env) -> None:
     assert env.complete(verification=RECEIPT)["replayed"]
 
 
-def test_service_without_ledger_keeps_the_old_behaviour(env: Env) -> None:
-    env.hub = TaskHubService(env.tracker, env.hub.state_store)
+def test_in_memory_store_has_no_ledger_and_refuses_one_it_cannot_share_a_transaction_with(env: Env) -> None:
+    env.hub = TaskHubService(env.tracker, InMemoryTaskStateStore())
     env.task()
     env.node()
     assert env.complete()["completion"]["asserted_by"] == "caller"
+    with pytest.raises(ValueError, match="same PostgreSQL repository"):
+        TaskHubService(env.tracker, InMemoryTaskStateStore(), execution_store=env.ledger)
+
+
+def test_database_without_ledger_tables_is_unmanaged(task_hub_pg_dsn: str) -> None:  # noqa: F811
+    with PostgresKnowledgeRepository(task_hub_pg_dsn, pool_max_size=1, pool_timeout=5) as repo:
+        tracker = FakeJiraTracker()
+        hub = TaskHubService(tracker, PostgresTaskStateStore(repo))
+        key = tracker.create_issue(project_key="EXE" + uuid4().hex[:7].upper(), summary="Work").key
+        assert hub.complete_task(OWNER, CompleteTaskInput(task_key=key, summary="Done"))["status"] == "완료"
+
+
+def test_one_pooled_connection_serves_the_whole_completion(env: Env) -> None:
+    assert env.hub.state_store.repo._pool_max_size == 1
+    env.task()
+    assert env.complete()["completed"]  # 비관리
+    env.task()
+    env.verify(env.node())
+    assert env.complete()["completion"]["asserted_by"] == "trusted_evidence"  # 관리
+    env.task()
+    env.node()
+    env.refused()
+
+
+@pytest.mark.parametrize(("stored", "read"), [
+    ("trusted_ci", EvidenceSource.TRUSTED_CI), ("trusted_isolated_verifier", EvidenceSource.TRUSTED_ISOLATED_VERIFIER),
+    ("external_url", EvidenceSource.EXTERNAL_URL), ("ci", EvidenceSource.CALLER_ASSERTED),
+    ("TRUSTED_CI", EvidenceSource.CALLER_ASSERTED), ("", EvidenceSource.CALLER_ASSERTED),
+])
+def test_ledger_source_is_parsed_by_value(stored: str, read: EvidenceSource) -> None:
+    assert _source(stored) is read  # Python 3.11에서 `str in Enum`은 TypeError다
 
 
 @pytest.mark.parametrize("extra", [{}, {"force": True}, {"verification": RECEIPT}, {"artifacts": [SHA, "sha256:" + ARTIFACT]}])
@@ -197,6 +250,7 @@ def test_evidence_without_a_recorded_head_sha_is_refused(env: Env) -> None:
 
 def test_evidence_under_another_policy_is_refused(env: Env) -> None:
     env.hub = TaskHubService(env.tracker, env.hub.state_store, execution_store=env.ledger, execution_policy_digest="9" * 64)
+    assert env.hub.completion_gate.policy_digest == "sha256:" + "9" * 64
     env.task()
     env.verify(env.node())
     env.refused(match="binding_mismatch:policy_digest")
@@ -209,20 +263,156 @@ def test_unreadable_ledger_refuses(env: Env, monkeypatch: pytest.MonkeyPatch) ->
     def broken(tenant_id: str) -> Any:
         raise RuntimeError("postgresql://user:secret@host/db is down")
 
-    monkeypatch.setattr(env.ledger, "_tx", broken)
+    monkeypatch.setattr(env.hub.completion_gate, "check", lambda *args, **kwargs: broken(""))
     before = env.observed()
     with pytest.raises(CompletionRefused) as caught:
         env.complete()
     assert "secret" not in str(caught.value) and env.observed() == before
 
 
-def test_node_planned_under_the_requested_key_still_gates_a_moved_issue(env: Env) -> None:
+@pytest.mark.parametrize("asked_by_old_key", [False, True])
+def test_nodes_planned_under_an_earlier_key_still_gate_a_moved_issue(env: Env, asked_by_old_key: bool) -> None:
     env.task()
-    old = "OLD-" + env.key.split("-")[1]
-    env.tracker.issues[old] = env.tracker.get_issue(env.key)  # Jira는 옮겨진 이슈의 옛 키에도 답한다
+    old = env.moved_from()
+    node = env.node(key=old)
+    if asked_by_old_key:
+        env.claim["task_key"] = old
+    env.refused(match=f"{old}/n1: missing:independent_verification")
+    env.verify(node)
+    assert env.complete()["completion"]["verification"]["nodes"] == {f"{old}/n1": SHA}
+
+
+def test_jira_failing_to_resolve_a_possible_earlier_key_refuses(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    old = env.moved_from()
     env.node(key=old)
-    env.claim["task_key"] = old
-    env.refused(match="independent_verification")
+    get_issue = env.tracker.get_issue
+
+    def flaky(key: str) -> Any:
+        if key == old:
+            raise JiraClientError("Jira is unavailable")
+        return get_issue(key)
+
+    monkeypatch.setattr(env.tracker, "get_issue", flaky)
+    env.refused(match="earlier key")
+
+
+def _all_done(env: Env) -> None:
+    node = env.node()
+    env.verify(node)
+    env.ledger.finish_node(TENANT, env.key, "n1", node["lease_id"], status="done")
+
+
+@pytest.mark.parametrize("claim", ["never", "expired_legacy", "expired_session", "forced_over_another"])
+def test_managed_task_needs_a_live_claim_even_when_every_node_is_done(env: Env, claim: str) -> None:
+    env.task(claimed=claim != "never", session_lease=claim == "expired_session")
+    _all_done(env)
+    if claim.startswith("expired"):
+        env.sql("UPDATE public.task_hub_state SET lease_until = clock_timestamp() - interval '1 second' WHERE task_key = %s", env.key)
+    if claim == "forced_over_another":
+        env.claim |= {"device": "other", "force": True}
+    before = env.observed()
+    # 만료된 세션 선점은 게이트에 닿기 전에 기존 선점 검사가 막는다. 나머지는 게이트가 막는다.
+    with pytest.raises(ValueError, match="No matching active session lease" if claim == "expired_session" else "no active Task Hub claim"):
+        env.complete()
+    assert env.observed() == before and before[0] in ("진행 중", "할 일")
+
+
+def _expire_lease(key: str) -> str:
+    return f"UPDATE public.task_execution_nodes SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE task_key = '{key}'"
+
+
+def _move_head(key: str) -> str:
+    return f"UPDATE public.task_execution_nodes SET head_sha = '{OTHER_SHA}' WHERE task_key = '{key}'"
+
+
+def _add_pending_node(key: str) -> str:
+    return f"""WITH held AS (UPDATE public.task_execution_nodes SET updated_at = updated_at WHERE task_key = '{key}' RETURNING repo)
+               INSERT INTO public.task_execution_nodes (tenant_id, task_key, node_id, repo) SELECT '{TENANT}', '{key}', 'n2', repo FROM held"""
+
+
+def _record_trusted_failure(key: str) -> str:
+    copied = "tenant_id, task_key, node_id, attempt, lease_id, repo, base_sha, head_sha, contract_digest, policy_digest, verifier, source, artifact_digest"
+    return f"""WITH held AS (UPDATE public.task_execution_nodes SET updated_at = updated_at WHERE task_key = '{key}' RETURNING 1)
+               INSERT INTO public.task_execution_evidence ({copied}, run_id, result, evidence_digest)
+               SELECT {copied}, 'run-late', 'fail', 'late-' || evidence_digest FROM public.task_execution_evidence, held WHERE task_key = '{key}'"""
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    (_expire_lease, "no valid lease"), (_move_head, "binding_mismatch:head_sha"), (_add_pending_node, "n2: no valid lease"),
+    (_record_trusted_failure, "blocked:independent_verification"),
+])
+def test_change_committed_while_the_gate_waits_for_the_node_is_seen(env: Env, change: Callable[[str], str], reason: str) -> None:
+    env.task()
+    env.verify(env.node())
+    before = env.observed()
+    [outcome] = behind_lock(env.dsn, TENANT, change(env.key), lambda: env.complete(), commit=True)
+    assert isinstance(outcome, CompletionRefused) and reason in str(outcome), outcome
+    assert env.observed() == before
+
+
+def test_ledger_cannot_change_between_the_check_and_the_jira_write(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.verify(env.node())
+    transition, blocked = env.tracker.transition_issue, []
+
+    def during_the_jira_write(*args: Any) -> Any:
+        for statement in (_move_head(env.key), _record_trusted_failure(env.key), _expire_lease(env.key)):
+            with session(env.dsn, TENANT) as other, pytest.raises(errors.LockNotAvailable):
+                other.execute("SET lock_timeout = '200ms'")
+                other.execute(statement)
+            blocked.append(statement)
+        return transition(*args)
+
+    monkeypatch.setattr(env.tracker, "transition_issue", during_the_jira_write)
+    assert env.complete()["completion"]["verification"]["nodes"] == {f"{env.key}/n1": SHA}
+    assert len(blocked) == 3
+    env.sql(_move_head(env.key))  # 호출이 끝나면 잠금도 풀린다
+
+
+@pytest.mark.parametrize("lost", ["transition_response", "state_write"])
+def test_retry_after_a_lost_response_keeps_the_verified_evidence(env: Env, lost: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    digest = env.verify(env.node())["evidence_digest"]
+    with monkeypatch.context() as patch:
+        if lost == "transition_response":
+            transition = env.tracker.transition_issue
+
+            def moved_then_timed_out(*args: Any) -> Any:
+                transition(*args)
+                raise JiraClientError("Jira timed out")
+
+            patch.setattr(env.tracker, "transition_issue", moved_then_timed_out)
+        else:
+            patch.setattr(env.hub.state_store, "complete", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("write lost")))
+        with pytest.raises(TaskNotFinished):
+            env.complete(verification=RECEIPT)
+    issue = env.tracker.get_issue(env.key)
+    assert issue.status == "완료" and len(issue.comments) == (2 if lost == "state_write" else 1)
+
+    # 그 사이 lease가 끝나고 커밋이 바뀌어도, 이미 검증하고 기록한 완료는 같은 입력으로 마저 끝난다.
+    env.sql(_expire_lease(env.key))
+    env.sql(_move_head(env.key))
+    monkeypatch.setattr(env.tracker, "transition_issue", lambda *args: pytest.fail("Jira was moved twice"))
+    done = env.complete(verification=RECEIPT)
+    assert done["completed"] and done["completion"]["asserted_by"] == "trusted_evidence"
+    assert done["completion"]["verification"] == {
+        "sources": ["trusted_ci"], "evidence_digests": [digest], "nodes": {f"{env.key}/n1": SHA}, "caller": RECEIPT,
+    }
+    assert len(issue.comments) == 2 and sum("[TaskHub Completed]" in c.body for c in issue.comments) == 1
+
+
+def test_retry_after_a_rejected_jira_write_is_a_new_completion_and_is_checked_again(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    env.task()
+    env.verify(env.node())
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "no_transitions", True)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    env.sql(_move_head(env.key))
+    env.refused(match="binding_mismatch:head_sha")
+    env.sql(f"UPDATE public.task_execution_nodes SET head_sha = '{SHA}' WHERE task_key = %s", env.key)
+    assert env.complete()["completion"]["verification"]["nodes"] == {f"{env.key}/n1": SHA}
 
 
 @pytest.mark.parametrize("finished", [False, True])
