@@ -26,6 +26,22 @@ class ExecutionConfigError(RuntimeError):
     """실행 러너 설정이 잘못됐다. pydantic 검증 오류는 입력값을 그대로 보여 주므로 서명 키 문제는 이 예외로 알린다."""
 
 
+class AgentNhiConfigError(RuntimeError):
+    """rustsso NHI 읽기 실험 설정이 잘못됐다. 문구는 고정이며 설정값(특히 리소스 서버 비밀값)을 싣지 않는다."""
+
+
+# rustsso 신원 표(agent_nhi_subject_map_json)의 한 줄이 가져야 하는 필드. 다른 필드는 받지 않는다.
+_AGENT_NHI_SUBJECT_KEYS = frozenset({"iss", "client_id", "sub", "tenant_id", "workspace_id", "principal_id"})
+_AGENT_NHI_REQUIRED = (
+    "agent_nhi_introspection_url", "agent_nhi_resource_secret", "agent_nhi_expected_issuer",
+    "agent_nhi_expected_audience", "agent_nhi_allowed_tenants", "agent_nhi_subject_map_json",
+)
+
+
+def _nhi_alias(name: str) -> AliasChoices:
+    return AliasChoices(name, f"knowgate_{name}")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(_PROJECT_ENV_FILE, ".env"),
@@ -296,6 +312,81 @@ class Settings(BaseSettings):
         default=(), validation_alias=AliasChoices("execution_policy_kill_switches", "knowgate_execution_policy_kill_switches"),
     )
 
+    # Opt-in 격리 rustsso NHI 읽기 실험(api/agent_read.py — 기본 꺼짐: 켜지 않으면 경로가 없고 기존 동작 그대로)
+    # 켜면 POST /api/v1/agent-read/list_tasks 하나가 열리고, 아래 값이 하나라도 빠지거나 틀리면 기동을 거부한다.
+    agent_nhi_read_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_read_enabled"))
+    # rustsso `/oauth2/introspect` 주소. https만 받는다(루프백은 http 허용).
+    agent_nhi_introspection_url: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_introspection_url"))
+    # introspection에 쓰는 리소스 서버 Bearer 비밀값. 기본값은 없고 환경에서만 읽는다. 공백이 있으면 거부한다.
+    agent_nhi_resource_secret: SecretStr | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_resource_secret"))
+    # 토큰의 iss(`.../realms/<realm>` 꼴)와 aud가 정확히 이 값이어야 한다.
+    agent_nhi_expected_issuer: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_expected_issuer"))
+    agent_nhi_expected_audience: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_expected_audience"))
+    # 이 경로가 읽을 수 있는 격리 테넌트(쉼표 구분 또는 JSON 배열). 켰는데 비어 있으면 기동을 거부한다.
+    # 값은 항상 tuple[str, ...]이다. 타입이 Any인 까닭은 execution_policy_kill_switches와 같다.
+    agent_nhi_allowed_tenants: Any = Field(default=(), validation_alias=_nhi_alias("agent_nhi_allowed_tenants"))
+    # rustsso 신원 -> KnowGate 신원 표. JSON 배열이고 한 줄은
+    # {"iss","client_id","sub","tenant_id","workspace_id","principal_id"}이다. tenant_id는 위 허용 목록에 있어야 한다.
+    agent_nhi_subject_map_json: str | None = Field(default=None, validation_alias=_nhi_alias("agent_nhi_subject_map_json"))
+    agent_nhi_introspect_timeout_seconds: float = Field(
+        default=3.0, gt=0, le=10, allow_inf_nan=False, validation_alias=_nhi_alias("agent_nhi_introspect_timeout_seconds"),
+    )
+
+    @field_validator("agent_nhi_resource_secret", mode="before")
+    @classmethod
+    def _check_agent_nhi_secret(cls, v: object) -> object:
+        # 문자열이 아니거나 공백·제어 문자가 섞인 값은 pydantic이 입력값을 보여 주기 전에 여기서 거부한다.
+        if v is None or isinstance(v, SecretStr):
+            return v
+        if type(v) is not str or not all(ch.isprintable() and not ch.isspace() for ch in v):
+            raise AgentNhiConfigError("invalid agent_nhi_resource_secret: it must be text without whitespace")
+        return v or None  # 빈 값은 설정하지 않은 것이다: 켜져 있으면 아래에서 기동을 거부한다
+
+    @field_validator("agent_nhi_allowed_tenants", mode="before")
+    @classmethod
+    def _parse_agent_nhi_tenants(cls, v: object) -> object:
+        names = v
+        if isinstance(v, str) and v.strip().startswith("["):
+            try:
+                names = json.loads(v)
+            except ValueError:
+                names = None
+        elif isinstance(v, str):
+            names = [] if v.strip() == "" else [name.strip() for name in v.split(",")]
+        if not isinstance(names, (list, tuple)) or not all(type(n) is str and n and not any(ch.isspace() for ch in n) for n in names):
+            raise AgentNhiConfigError("AGENT_NHI_ALLOWED_TENANTS must list tenant ids with no empty item")
+        return tuple(dict.fromkeys(names))
+
+    @model_validator(mode="after")
+    def _require_agent_nhi_settings(self) -> "Settings":
+        self.agent_nhi_auth_config()  # 켜져 있을 때만 검사한다. 꺼져 있으면 나머지 값은 읽지 않는다
+        return self
+
+    def agent_nhi_auth_config(self) -> Any:
+        """rustsso NHI 검증 설정(`AgentAuthConfig`). 꺼져 있으면 None, 켰는데 빠지거나 틀린 값이 있으면 `AgentNhiConfigError`."""
+        if not self.agent_nhi_read_enabled:
+            return None
+        # 지연 import: auth 패키지가 이 모듈을 읽는다.
+        from knowgate.auth.agent_identity import AgentAuthConfig
+
+        missing = [name.upper() for name in _AGENT_NHI_REQUIRED if not getattr(self, name)]
+        if missing:
+            raise AgentNhiConfigError("AGENT_NHI_READ_ENABLED requires " + ", ".join(missing))
+        issuer, secret = str(self.agent_nhi_expected_issuer), self.agent_nhi_resource_secret
+        try:
+            return AgentAuthConfig(
+                introspection_url=str(self.agent_nhi_introspection_url),
+                issuer=issuer,
+                realm=issuer.rpartition("/realms/")[2],
+                audience=str(self.agent_nhi_expected_audience),
+                resource_secret=secret.get_secret_value() if secret else "",
+                principals=_agent_nhi_principals(self.agent_nhi_subject_map_json, issuer, self.agent_nhi_allowed_tenants),
+                timeout_seconds=self.agent_nhi_introspect_timeout_seconds,
+            )
+        except ValueError as exc:  # AgentAuthConfig의 문구는 고정이며 설정값을 싣지 않는다
+            reason = str(exc)
+        raise AgentNhiConfigError(f"invalid agent NHI settings: {reason}")
+
     @field_validator("execution_policy_kill_switches", mode="before")
     @classmethod
     def _parse_kill_switches(cls, v: object) -> object:
@@ -412,6 +503,34 @@ def _signing_key_bytes(raw: object) -> bytes:
             f"invalid execution_signing_key: it must be text of at least {EXECUTION_SIGNING_KEY_MIN_BYTES} bytes (hex: and base64: are decoded)"
         ) from None
     return key
+
+
+def _agent_nhi_principals(raw: object, issuer: str, tenants: tuple[str, ...]) -> dict[tuple[str, str, str], Any]:
+    """신원 표 JSON을 `(iss, client_id, sub) -> AgentPrincipal`로 읽는다. 어긋난 줄이 하나라도 있으면 전체를 거부한다."""
+    from knowgate.auth.agent_identity import AgentPrincipal
+    from knowgate.auth.agent_scope import NHI_TOOL_CEILING
+
+    try:
+        entries = json.loads(raw) if type(raw) is str else None
+    except (ValueError, RecursionError):
+        entries = None
+    if type(entries) is not list or not entries:
+        raise AgentNhiConfigError("AGENT_NHI_SUBJECT_MAP_JSON must be a non-empty JSON array of subject entries") from None
+    principals: dict[tuple[str, str, str], Any] = {}
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != _AGENT_NHI_SUBJECT_KEYS or not all(type(v) is str for v in entry.values()):
+            raise AgentNhiConfigError(
+                "each AGENT_NHI_SUBJECT_MAP_JSON entry must have exactly the text fields " + ", ".join(sorted(_AGENT_NHI_SUBJECT_KEYS))
+            )
+        key = (entry["iss"], entry["client_id"], entry["sub"])
+        # rustsso NHI 토큰은 client_id가 곧 sub다. 다른 발급자·허용 목록 밖 테넌트·겹치는 신원은 닿을 수 없거나 범위를 넓힌다.
+        if entry["iss"] != issuer or entry["client_id"] != entry["sub"] or entry["tenant_id"] not in tenants or key in principals:
+            raise AgentNhiConfigError(
+                "each AGENT_NHI_SUBJECT_MAP_JSON entry must be a distinct NHI (client_id equal to sub) of the expected issuer"
+                " mapped to a tenant in AGENT_NHI_ALLOWED_TENANTS"
+            )
+        principals[key] = AgentPrincipal(entry["tenant_id"], entry["workspace_id"], entry["principal_id"], NHI_TOOL_CEILING)
+    return principals
 
 
 def normalize_origin(raw: str) -> str:
