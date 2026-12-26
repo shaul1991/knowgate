@@ -28,7 +28,9 @@ from knowgate.auth.agent_identity import (
     AgentAuthConfig,
     AgentPrincipal,
     RustssoIntrospectionClient,
+    VerifiedAgent,
 )
+from knowgate.auth.agent_scope import ToolGrant
 from knowgate.config import AgentNhiConfigError, Settings
 from knowgate.domain.models import Principal
 from knowgate.tasks import InMemoryTaskStateStore, TaskHubService
@@ -120,7 +122,7 @@ def nhi_settings(rustsso: FakeRustsso, **overrides: Any) -> Settings:
     values: dict[str, Any] = {
         **APP, "agent_nhi_read_enabled": True, "agent_nhi_introspection_url": rustsso.url,
         "agent_nhi_resource_secret": SECRET, "agent_nhi_expected_issuer": rustsso.issuer,
-        "agent_nhi_expected_audience": AUDIENCE, "agent_nhi_allowed_tenants": (TENANT,),
+        "agent_nhi_expected_audience": AUDIENCE, "agent_nhi_allowed_tenants": (TENANT,), "agent_nhi_bound_workspace": WORKSPACE,
         "agent_nhi_subject_map_json": subject_map(rustsso.issuer), "agent_nhi_introspect_timeout_seconds": 2.0,
     }
     return Settings(**{**values, **overrides})
@@ -179,6 +181,7 @@ def test_default_settings_leave_the_experiment_off() -> None:
     assert cfg.agent_nhi_introspection_url is None and cfg.agent_nhi_resource_secret is None
     assert cfg.agent_nhi_expected_issuer is None and cfg.agent_nhi_expected_audience is None
     assert cfg.agent_nhi_allowed_tenants == () and cfg.agent_nhi_subject_map_json is None
+    assert cfg.agent_nhi_bound_workspace is None
     assert cfg.agent_nhi_introspect_timeout_seconds == 3.0
 
 
@@ -235,12 +238,31 @@ def test_existing_mcp_and_rest_clients_behave_the_same_when_enabled(rustsso: Fak
         {"agent_nhi_expected_issuer": None},
         {"agent_nhi_expected_issuer": "https://auth.example.com/no-realm"},
         {"agent_nhi_expected_issuer": "https://auth.example.com/realms/admin"},
+        {"agent_nhi_expected_issuer": "auth.example.com/realms/x2-lab"},
+        {"agent_nhi_expected_issuer": "ftp://auth.example.com/realms/x2-lab"},
+        {"agent_nhi_expected_issuer": "http://auth.example.com/realms/x2-lab"},
+        {"agent_nhi_expected_issuer": "https://user:pw@auth.example.com/realms/x2-lab"},
+        {"agent_nhi_expected_issuer": "https://auth.example.com/realms/x2-lab?a=1"},
+        {"agent_nhi_expected_issuer": "https://auth.example.com/realms/x2-lab#f"},
+        {"agent_nhi_expected_issuer": "https:///realms/x2-lab"},
         {"agent_nhi_expected_audience": None},
         {"agent_nhi_expected_audience": "two words"},
         {"agent_nhi_allowed_tenants": ()},
         {"agent_nhi_allowed_tenants": ("other-tenant",)},  # 표의 테넌트가 허용 목록 밖
         {"agent_nhi_allowed_tenants": "nhi-lab,"},
         {"agent_nhi_allowed_tenants": 7},
+        {"agent_nhi_allowed_tenants": None},
+        {"agent_nhi_allowed_tenants": "null"},
+        {"agent_nhi_allowed_tenants": "nhi-lab,NULL"},
+        {"agent_nhi_allowed_tenants": ("nhi-lab", "None")},
+        {"agent_nhi_allowed_tenants": "nhi-lab, ,spare"},
+        {"agent_nhi_bound_workspace": None},
+        {"agent_nhi_bound_workspace": ""},
+        {"agent_nhi_bound_workspace": "  "},
+        {"agent_nhi_bound_workspace": "Null"},
+        {"agent_nhi_bound_workspace": "two words"},
+        {"agent_nhi_bound_workspace": 3},
+        {"agent_nhi_bound_workspace": "another-workspace"},  # 표의 워크스페이스가 묶인 워크스페이스와 다르다
         {"agent_nhi_subject_map_json": None},
         {"agent_nhi_subject_map_json": "{not json"},
         {"agent_nhi_subject_map_json": "{}"},
@@ -250,17 +272,26 @@ def test_existing_mcp_and_rest_clients_behave_the_same_when_enabled(rustsso: Fak
         {"agent_nhi_introspect_timeout_seconds": float("inf")},
         {"agent_nhi_introspect_timeout_seconds": float("nan")},
         {"agent_nhi_introspect_timeout_seconds": 60},
+        {"agent_nhi_introspect_timeout_seconds": -1},
+        {"agent_nhi_introspect_timeout_seconds": True},
+        {"agent_nhi_introspect_timeout_seconds": None},
+        {"agent_nhi_introspect_timeout_seconds": "fast"},
+        {"agent_nhi_introspect_timeout_seconds": "nan"},
+        {"agent_nhi_introspect_timeout_seconds": [1]},
     ],
 )
 def test_enabling_with_a_missing_or_invalid_setting_refuses_to_start(rustsso: FakeRustsso, overrides: dict[str, Any]) -> None:
-    with pytest.raises((AgentNhiConfigError, ValueError)) as caught:
+    with pytest.raises(AgentNhiConfigError) as caught:
         nhi_settings(rustsso, **overrides)
 
     error = caught.value
     for text in (str(error), repr(error), repr(error.__cause__), repr(error.__context__)):
         assert SECRET not in text
-    if not any("timeout" in name for name in overrides):
-        assert isinstance(error, AgentNhiConfigError)
+    # 꺼져 있어도 null 테넌트·깨진 기한 같은 값 자체의 오류는 같은 예외로 알린다(pydantic ValidationError가 아니다).
+    (name, value), = overrides.items()
+    if "timeout" in name or ("tenants" in name and value not in ((), ("other-tenant",))):
+        with pytest.raises(AgentNhiConfigError):
+            Settings(**APP, **overrides)
 
 
 @pytest.mark.parametrize(
@@ -270,6 +301,7 @@ def test_enabling_with_a_missing_or_invalid_setting_refuses_to_start(rustsso: Fa
         {"tenant_id": "other-tenant"},  # 허용 목록 밖 테넌트
         {"client_id": "another-client"},  # NHI는 client_id가 곧 sub다
         {"workspace_id": ""},
+        {"workspace_id": "second-workspace"},  # 허브 하나는 워크스페이스 하나만 연다
         {"principal_id": "has space"},
         {"extra": "field"},
         {"sub": ...},
@@ -298,13 +330,14 @@ def test_secret_never_shows_in_settings_text_and_env_names_work(rustsso: FakeRus
         "AGENT_NHI_RESOURCE_SECRET": SECRET, "AGENT_NHI_EXPECTED_ISSUER": rustsso.issuer,
         "KNOWGATE_AGENT_NHI_EXPECTED_AUDIENCE": AUDIENCE, "AGENT_NHI_ALLOWED_TENANTS": f"{TENANT}, spare-lab",
         "AGENT_NHI_SUBJECT_MAP_JSON": subject_map(rustsso.issuer), "AGENT_NHI_INTROSPECT_TIMEOUT_SECONDS": "1.5",
+        "KNOWGATE_AGENT_NHI_BOUND_WORKSPACE": WORKSPACE,
     }
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     from_env = Settings(_env_file=None)
     config = from_env.agent_nhi_auth_config()
 
-    assert from_env.agent_nhi_allowed_tenants == (TENANT, "spare-lab")
+    assert from_env.agent_nhi_allowed_tenants == (TENANT, "spare-lab") and from_env.agent_nhi_bound_workspace == WORKSPACE
     assert isinstance(config, AgentAuthConfig) and config.resource_secret == SECRET and config.timeout_seconds == 1.5
     assert (config.issuer, config.realm, config.audience) == (rustsso.issuer, REALM, AUDIENCE)
     assert dict(config.principals) == {
@@ -351,14 +384,10 @@ def test_valid_nhi_token_lists_only_the_isolated_workspace_tasks(rustsso: FakeRu
     assert SECRET not in caplog.text and TOKEN not in caplog.text and SECRET not in response.text
 
 
-def test_read_filters_pass_through_and_matching_scope_claims_are_accepted(rustsso: FakeRustsso) -> None:
+def test_read_filters_pass_through_with_exact_types(rustsso: FakeRustsso) -> None:
     client, hub, _ = lab(rustsso)
 
-    response = client.post(
-        PATH, headers={**bearer(), "X-Tenant-Id": TENANT, "X-Workspace-Id": WORKSPACE},
-        params={"tenant_id": TENANT, "tool": "list_tasks"},
-        json={"workspace_id": WORKSPACE, "tool": "list_tasks", "area": "infra", "limit": 5, "include_done": True},
-    )
+    response = client.post(PATH, headers=bearer(), json={"area": "infra", "limit": 5, "include_done": True, "status": "할 일"})
 
     assert response.status_code == 200 and [task["key"] for task in response.json()["tasks"]] == ["HUB-2"]
     assert (hub.calls[0][2].area, hub.calls[0][2].limit, hub.calls[0][2].include_done) == ("infra", 5, True)
@@ -447,16 +476,26 @@ def test_unreachable_rustsso_fails_closed(rustsso: FakeRustsso) -> None:
         [("Authorization", f"Bearer {TOKEN} extra")],
         [("Authorization", f"Bearer {TOKEN}, Bearer {TOKEN}")],
         [("Authorization", "Bearer " + "a" * 9000)],
+        [("Authorization", f'Bearer "{TOKEN}"')],  # 따옴표로 싼 값은 b64token이 아니다
+        [("Authorization", f"Bearer '{TOKEN}'")],
+        [("Authorization", f"Bearer {TOKEN}%0a")],
+        [("Authorization", f"Bearer ={TOKEN}")],
+        [("Authorization", f"Bearer {TOKEN}=x")],
+        [("Authorization", f"Bearer {TOKEN};a=b")],
+        [("Authorization", f"Bearer {TOKEN}\u00e9".encode("latin-1"))],
+        [("Authorization", "Bearer \x7f")],
         [("Authorization", f"Bearer {TOKEN}"), ("Authorization", f"Bearer {TOKEN}")],
         [("X-Demo-User", "owner_demo"), ("X-Demo-Tenant", TENANT)],  # demo 신원으로도 넘어가지 않는다
         [("Cookie", "kg_session=anything"), ("X-Api-Key", API_TOKEN)],
         [("Authorization", f"Bearer {API_TOKEN}")],  # KnowGate 정적 API 토큰은 rustsso가 모른다
     ],
 )
-def test_missing_or_malformed_authorization_is_401_with_no_fallback(rustsso: FakeRustsso, headers: list[tuple[str, str]]) -> None:
+def test_missing_or_malformed_authorization_is_401_with_no_fallback(rustsso: FakeRustsso, headers: list[tuple[str, Any]]) -> None:
     static = json.dumps({API_TOKEN: {"user_id": "owner_demo", "roles": [], "tenant_id": TENANT}})
     client, hub, _ = lab(rustsso, knowgate_api_tokens=static)
-    rustsso.answers({"active": False})  # rustsso는 자기가 내지 않은 토큰을 모른다
+    # 모양이 틀린 헤더는 rustsso가 살아 있다고 답할 값이어도 묻지 않는다. 정적 API 토큰은 rustsso가 모른다.
+    if headers == [("Authorization", f"Bearer {API_TOKEN}")]:
+        rustsso.answers({"active": False})
 
     response = client.post(PATH, headers=headers)
 
@@ -488,6 +527,19 @@ def test_missing_or_malformed_authorization_is_401_with_no_fallback(rustsso: Fak
         {"headers": {"X-Demo-Tenant": "personal"}},
         {"headers": {"X-KnowGate-Workspace": "main"}},
         {"headers": {"X-Tenant-Id": TENANT}, "json": {"tenant_id": "personal"}},
+        # 자기 값과 같아도 범위 이름은 요청에 올 수 없다: 범위는 표가 정한다.
+        {"params": {"tenant_id": TENANT}},
+        {"params": {"tool": "list_tasks"}},
+        {"json": {"workspace_id": WORKSPACE}},
+        {"headers": {"X-Workspace-Id": WORKSPACE}},
+        {"params": {"project_key": "OTHER"}},
+        {"params": {"device": "m1"}},
+        {"json": {"agent": "x2"}},
+        {"json": {"device": "m1", "limit": 5}},
+        {"headers": {"X-Project-Key": "OTHER"}},
+        {"headers": {"X-Tool": "claim_task"}},
+        {"headers": {"X-KnowGate-Device": "m1"}},
+        {"headers": {"X-Agent": "x2"}},
     ],
 )
 def test_tenant_workspace_or_tool_expansion_is_403(rustsso: FakeRustsso, request_kwargs: dict[str, Any]) -> None:
@@ -507,7 +559,7 @@ def test_any_other_tool_name_is_refused_and_nothing_is_written(rustsso: FakeRust
     response = client.post(f"/api/v1/agent-read/{tool}", headers=bearer(), json=arguments)
 
     assert_refused(response, hub, 403, 404)
-    assert_refused(client.post(PATH, headers=bearer(), json={"tool": tool, **arguments}), hub, 400, 403)
+    assert_refused(client.post(PATH, headers=bearer(), json={"tool": tool, **arguments}), hub, 403)
     assert json.dumps({key: item.model_dump() for key, item in tracker.issues.items()}, sort_keys=True) == before
     assert len(tracker.issues) == 2
 
@@ -532,6 +584,24 @@ def test_other_paths_and_methods_under_the_prefix_stay_closed(rustsso: FakeRusts
         ({"json": {"limit": 500}}, 400),
         ({"json": {"area": "not-an-area"}}, 400),
         ({"json": ["list"]}, 400),
+        ({"json": {"limit": "5"}}, 400),  # 타입을 바꿔 읽지 않는다
+        ({"json": {"limit": True}}, 400),
+        ({"json": {"limit": 5.0}}, 400),
+        ({"json": {"limit": 0}}, 400),
+        ({"json": {"include_done": "true"}}, 400),
+        ({"json": {"include_done": 1}}, 400),
+        ({"json": {"area": 3}}, 400),
+        ({"json": {"status": ""}}, 400),
+        ({"json": {"status": " Done"}}, 400),
+        ({"json": {"status": "Do\nne"}}, 400),
+        ({"json": {"status": ["Done"]}}, 400),
+        ({"json": {"area": None}}, 400),
+        ({"content": b'{"limit": 5, "limit": 50}'}, 400),  # 같은 이름 두 번
+        ({"content": b'{"area": "oss", "area": "infra"}'}, 400),
+        ({"content": b'{"limit": NaN}'}, 400),
+        ({"content": b'{"limit": Infinity}'}, 400),
+        ({"content": b'{"limit": -Infinity}'}, 400),
+        ({"content": b"\xff\xfe"}, 400),
         ({"content": b"{not json"}, 400),
         ({"content": b'{"status": "' + b"x" * 5000 + b'"}'}, 400),
     ],
@@ -540,20 +610,68 @@ def test_malformed_requests_are_refused_without_task_data(rustsso: FakeRustsso, 
     client, hub, _ = lab(rustsso)
 
     assert_refused(client.post(PATH, headers=bearer(), **request_kwargs), hub, status)
+    # 본문이 깨져 있어도 신원이 먼저다: 토큰이 없으면 401이고 rustsso에 묻지 않는다.
+    rustsso.seen.clear()
+    assert_refused(client.post(PATH, **request_kwargs), hub, 401)
+    assert rustsso.seen == []
+
+
+def test_a_scope_name_hidden_behind_a_duplicate_key_is_still_refused(rustsso: FakeRustsso) -> None:
+    client, hub, _ = lab(rustsso)
+
+    for raw in (b'{"tenant_id": "personal", "tenant_id": "nhi-lab"}', b'{"project_key": "OTHER", "project_key": null}'):
+        assert_refused(client.post(PATH, headers=bearer(), content=raw), hub, 400, 403)
 
 
 # 5. 허용 목록과 서비스 쪽 거부: 표와 허용 목록이 어긋나도 요청에서 다시 닫는다
 
 
-def bare_app(rustsso: FakeRustsso, hub: TaskHubService, *, allowed: tuple[str, ...], tenant: str = TENANT) -> TestClient:
-    """설정 검사를 거치지 않고 경로만 건다: 표의 테넌트가 허용 목록 밖인 상태를 만들 수 있다."""
+def bare_app(
+    rustsso: FakeRustsso, hub: TaskHubService, *, allowed: tuple[str, ...] = (TENANT,), tenant: str = TENANT,
+    workspace: str = WORKSPACE, **route: Any,
+) -> TestClient:
+    """설정 검사를 거치지 않고 경로만 건다: 표가 허용 목록·묶인 워크스페이스와 어긋난 상태를 만들 수 있다."""
     config = AgentAuthConfig(
         introspection_url=rustsso.url, issuer=rustsso.issuer, realm=REALM, audience=AUDIENCE, resource_secret=SECRET,
-        principals={(rustsso.issuer, NHI_SUB, NHI_SUB): AgentPrincipal(tenant, WORKSPACE, AGENT, frozenset({"list_tasks"}))},
+        principals={(rustsso.issuer, NHI_SUB, NHI_SUB): AgentPrincipal(tenant, workspace, AGENT, frozenset({"list_tasks"}))},
     )
     app = FastAPI()
-    register_agent_read_routes(app, verifier=RustssoIntrospectionClient(config), task_hub=hub, allowed_tenants=allowed)
+    route = {"verifier": RustssoIntrospectionClient(config), "bound_workspace": WORKSPACE, **route}
+    register_agent_read_routes(app, task_hub=hub, allowed_tenants=allowed, **route)
     return TestClient(app)
+
+
+def test_a_second_workspace_on_the_same_hub_never_sees_the_bound_workspace_tasks(rustsso: FakeRustsso) -> None:
+    # 허브는 워크스페이스 하나의 과제만 갖는다. 같은 테넌트의 다른 워크스페이스로 대응된 신원에게는 닫는다.
+    hub, _ = lab_hub()
+    assert bare_app(rustsso, hub).post(PATH, headers=bearer()).status_code == 200
+    hub.calls.clear()
+
+    assert_refused(bare_app(rustsso, hub, workspace="second-workspace").post(PATH, headers=bearer()), hub, 403)
+    assert_refused(bare_app(rustsso, hub, bound_workspace="second-workspace").post(PATH, headers=bearer()), hub, 403)
+    for unbound in ("", None):
+        with pytest.raises(ValueError, match="bound workspace"):
+            bare_app(rustsso, hub, bound_workspace=unbound)
+
+
+def test_a_token_that_expires_while_the_request_is_handled_is_401(rustsso: FakeRustsso) -> None:
+    hub, _ = lab_hub()
+    now = [1_800_000_000.0]
+
+    class Verifier:
+        def verify(self, token: object) -> VerifiedAgent:
+            now[0] += 5  # 검증하고 본문을 읽는 사이에 시간이 흐른다
+            grant = ToolGrant("nhi", TENANT, WORKSPACE, AGENT, frozenset({"list_tasks"}))
+            return VerifiedAgent(grant, rustsso.issuer, NHI_SUB, NHI_SUB, expires_at)
+
+    client = bare_app(rustsso, hub, verifier=Verifier(), clock=lambda: now[0])
+    expires_at = 1_800_000_006
+    assert client.post(PATH, headers=bearer()).status_code == 200  # 검증 뒤(…005)에도 아직 살아 있다
+    hub.calls.clear()
+    for expires_at in (1_800_000_010, 1_800_000_014):  # 만료 시각과 같아진 순간부터 닫는다
+        response = client.post(PATH, headers=bearer())
+        assert_refused(response, hub, 401)
+        assert response.headers["www-authenticate"] == "Bearer"
 
 
 def test_a_mapped_tenant_outside_the_allowlist_is_403(rustsso: FakeRustsso) -> None:

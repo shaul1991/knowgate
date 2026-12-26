@@ -7,7 +7,10 @@
   세션·API 키·정적 Bearer 토큰·demo 헤더는 읽지 않으며, 검증이 실패해도 그쪽으로 넘어가지 않는다.
 - 닫힌 실패: 헤더가 없거나 여럿이거나 모양이 다름, introspection 실패·기한 초과, 폐기·만료, 다른 `iss`·`aud`,
   NHI가 아닌 신원(`act`·`imp_ro`), 표에 없는 신원, 허용 목록 밖 테넌트는 과제를 한 건도 돌려주지 않는다.
-- 테넌트·워크스페이스는 표가 정한다. 요청(쿼리·본문·헤더)이 다른 값을 대면 고르지 않고 403으로 거부한다.
+- 테넌트·워크스페이스는 표가 정한다. 요청(쿼리·본문·헤더)이 테넌트·워크스페이스·프로젝트·도구·기기·에이전트를
+  대면, 값이 같더라도 403으로 거부한다. 본문은 중복 이름이 없는 JSON 객체여야 하고 필터 타입을 바꿔 읽지 않는다.
+- Task Hub는 워크스페이스를 나누지 않는다. 그래서 경로는 워크스페이스 하나에 묶이고, 다른 워크스페이스로
+  대응된 신원은 거부한다. 토큰이 요청을 처리하는 사이 만료되면 과제를 읽기 직전에 다시 걸러 401이다.
 - 부르는 것은 `TaskHubService.list_tasks` 하나이고, 프로젝트는 서비스의 기본 프로젝트로 고정이다.
   서비스 자신의 테넌트·사용자 검사는 그대로 적용되며 우회하지 않는다.
 - 응답과 로그에는 토큰·비밀값·introspection 응답이 나오지 않는다. 로그에는 고정된 사유 코드만 남는다.
@@ -15,10 +18,11 @@
 
 from __future__ import annotations
 
-import itertools
 import json
 import logging
-from collections.abc import Iterable
+import re
+import time
+from collections.abc import Callable, Iterable
 from typing import Any, Protocol
 
 from fastapi import FastAPI, Request
@@ -32,7 +36,7 @@ from knowgate.auth.agent_identity import (
     VerifiedAgent,
     bearer_token,
 )
-from knowgate.auth.agent_scope import ToolGrant
+from knowgate.auth.agent_scope import ToolGrant, is_clean_text
 from knowgate.config import Settings
 from knowgate.domain.models import Principal
 from knowgate.tasks.models import ListTasksInput
@@ -43,9 +47,12 @@ logger = logging.getLogger(__name__)
 TOOL = "list_tasks"
 ROUTE = "/api/v1/agent-read/{tool}"
 MAX_BODY_BYTES = 4096
-_SCOPE_KEYS = ("tenant_id", "workspace_id", "tool")
-# 본문으로 받는 읽기 필터. project_key는 받지 않는다: 다른 프로젝트는 범위 확장이다.
-_FILTER_KEYS = frozenset({"area", "status", "include_done", "limit"})
+_B64TOKEN = re.compile(r"[A-Za-z0-9._~+/-]+=*")  # RFC 6750 b64token
+# 요청이 댈 수 없는 범위 이름. 본문·쿼리에서는 이 이름 그대로, 헤더에서는 X- 헤더 이름에 이 낱말이 들어 있으면 403이다.
+_SCOPE_KEYS = frozenset({"tenant_id", "workspace_id", "project_key", "tool", "device", "agent"})
+_SCOPE_HEADER_WORDS = ("tenant", "workspace", "project", "tool", "device", "agent")
+# 본문으로 받는 읽기 필터와 그 정확한 타입. bool은 int가 아니고, 문자열 숫자는 숫자가 아니다.
+_FILTER_TYPES: dict[str, type] = {"area": str, "status": str, "include_done": bool, "limit": int}
 # 토큰은 유효하지만 이 경로를 쓸 수 없는 신원(403). 그 밖의 검증 실패는 모두 401이다.
 _FORBIDDEN_REASONS = frozenset({"unmapped_subject", "unmapped_actor", "invalid_principal_kind", "invalid_delegation", "no_tools", "not_live"})
 _ERRORS = {400: "bad_request", 401: "unauthorized", 403: "forbidden", 502: "upstream_unavailable"}
@@ -63,67 +70,96 @@ class _Refused(Exception):
         self.status, self.reason = status, reason
 
 
-def _authenticate(verifier: AgentVerifier, authorization: list[str]) -> VerifiedAgent:
-    if len(authorization) != 1:
-        raise _Refused(401, "missing_or_repeated_authorization")
+def _bearer(authorization: list[str]) -> str:
+    """헤더 하나에서 b64token을 꺼낸다. 따옴표·공백·제어 문자·비ASCII가 있으면 rustsso에 묻기 전에 거부한다."""
+    token = ""
+    if len(authorization) == 1:
+        try:
+            token = bearer_token(authorization[0])
+        except AgentAuthError:
+            token = ""
+    if not _B64TOKEN.fullmatch(token):
+        raise _Refused(401, "invalid_token")
+    return token
+
+
+def _authenticate(verifier: AgentVerifier, token: str) -> VerifiedAgent:
     try:
-        return verifier.verify(bearer_token(authorization[0]))
+        return verifier.verify(token)
     except AgentAuthError as exc:
         reason = exc.reason
     raise _Refused(403 if reason in _FORBIDDEN_REASONS else 401, reason)
 
 
-async def _read_body(request: Request) -> dict[str, Any]:
+async def _read_body(request: Request) -> bytes | None:
+    """본문을 상한까지만 읽는다. 넘으면 None이다. 해석은 신원 검증 뒤에 한다."""
     raw = b""
     async for chunk in request.stream():
         raw += chunk
         if len(raw) > MAX_BODY_BYTES:
-            raise _Refused(400, "body_too_large")
-    if not raw.strip():
-        return {}
-    try:
-        body = json.loads(raw)
-    except (ValueError, RecursionError):
-        body = None
+            return None
+    return raw
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def _parse_body(raw: bytes | None) -> dict[str, Any]:
+    if raw is None:
+        raise _Refused(400, "body_too_large")
+    body: Any = {}
+    if raw.strip():
+        try:
+            body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            body = None
     if type(body) is not dict:
         raise _Refused(400, "malformed_body")
     return body
 
 
-def _authorize(grant: ToolGrant, tool: str, request: Request, body: dict[str, Any], tenants: frozenset[str]) -> ListTasksInput:
-    """요청이 댄 도구·테넌트·워크스페이스를 모두 모아, 하나라도 표와 다르면 거부한다. 통과하면 읽기 필터를 돌려준다."""
-    claims: dict[str, list[Any]] = {"tenant_id": [grant.tenant_id], "workspace_id": [grant.workspace_id], "tool": [tool]}
-    for key, value in request.query_params.multi_items():
-        if key not in claims:
-            raise _Refused(400, "unknown_query_parameter")
-        claims[key].append(value)
-    for name, value in request.headers.items():
-        if name.startswith("x-") and "tenant" in name:
-            claims["tenant_id"].append(value)
-        elif name.startswith("x-") and "workspace" in name:
-            claims["workspace_id"].append(value)
-    for key in _SCOPE_KEYS:
-        if key in body:
-            claims[key].append(body[key])
-    targets = itertools.product(claims["tool"], claims["tenant_id"], claims["workspace_id"])
-    if not all(grant.permits(name, tenant_id=tenant, workspace_id=workspace) for name, tenant, workspace in targets):
+def _authorize(
+    grant: ToolGrant, tool: str, request: Request, raw: bytes | None, tenants: frozenset[str], workspace: str
+) -> ListTasksInput:
+    """도구·테넌트·워크스페이스를 표의 값으로만 정하고, 요청이 범위를 대면 거부한다. 통과하면 읽기 필터를 돌려준다."""
+    if not grant.permits(tool, tenant_id=grant.tenant_id, workspace_id=grant.workspace_id):
+        raise _Refused(403, "tool_not_allowed")
+    # permits가 이미 막지만, 이 경로가 여는 도구·허용 목록·묶인 워크스페이스는 표나 상한이 바뀌어도 여기서 다시 닫는다.
+    if tool != TOOL or grant.tenant_id not in tenants or grant.workspace_id != workspace:
+        raise _Refused(403, "scope_not_allowed")
+    if any(name.startswith("x-") and any(word in name for word in _SCOPE_HEADER_WORDS) for name in request.headers):
         raise _Refused(403, "scope_expansion")
-    # permits가 이미 막지만, 이 경로가 여는 도구와 허용 목록은 표나 상한이 바뀌어도 여기서 다시 닫는다.
-    if tool != TOOL or grant.tenant_id not in tenants:
-        raise _Refused(403, "tenant_not_allowed" if tool == TOOL else "tool_not_allowed")
-    filters = {key: value for key, value in body.items() if key not in claims}
-    if "project_key" in filters:
+    query = set(request.query_params.keys())
+    if query:
+        raise _Refused(403 if query & _SCOPE_KEYS else 400, "scope_expansion" if query & _SCOPE_KEYS else "unknown_query_parameter")
+    body = _parse_body(raw)
+    if body.keys() & _SCOPE_KEYS:
         raise _Refused(403, "scope_expansion")
-    if not filters.keys() <= _FILTER_KEYS:
-        raise _Refused(400, "unknown_parameter")
+    if not body.keys() <= _FILTER_TYPES.keys() or any(type(value) is not _FILTER_TYPES[key] for key, value in body.items()):
+        raise _Refused(400, "invalid_parameter")
+    status = body.get("status")
+    if status is not None and (not status or status != status.strip() or not status.isprintable()):
+        raise _Refused(400, "invalid_parameter")
     try:
-        return ListTasksInput(**filters)
+        return ListTasksInput(**body)  # 타입은 위에서 정확히 맞췄다. 여기서는 범위와 영역 이름만 걸린다
     except ValidationError:
         pass
     raise _Refused(400, "invalid_parameter")
 
 
-def _list_tasks(task_hub: TaskHubService, grant: ToolGrant, params: ListTasksInput) -> dict[str, Any]:
+def _list_tasks(task_hub: TaskHubService, agent: VerifiedAgent, params: ListTasksInput, clock: Callable[[], float]) -> dict[str, Any]:
+    grant = agent.grant
+    # 검증한 뒤 본문을 읽고 해석하는 사이 만료됐을 수 있다. 과제를 읽기 직전에 다시 본다.
+    if agent.expires_at <= clock():
+        raise _Refused(401, "expired")
     principal = Principal(user_id=grant.principal_id, roles=[], tenant_id=grant.tenant_id, workspace_id=grant.workspace_id)
     try:
         return task_hub.list_tasks(principal, params)
@@ -135,17 +171,22 @@ def _list_tasks(task_hub: TaskHubService, grant: ToolGrant, params: ListTasksInp
 
 
 def register_agent_read_routes(
-    app: FastAPI, *, verifier: AgentVerifier, task_hub: TaskHubService, allowed_tenants: Iterable[str]
+    app: FastAPI, *, verifier: AgentVerifier, task_hub: TaskHubService, allowed_tenants: Iterable[str],
+    bound_workspace: str, clock: Callable[[], float] = time.time,
 ) -> None:
-    """읽기 경로를 건다. `verifier`가 통과시킨 NHI만, `allowed_tenants` 안의 자기 테넌트에서 `list_tasks`를 부른다."""
+    """읽기 경로를 건다. `verifier`가 통과시킨 NHI만, `allowed_tenants` 안의 `bound_workspace`에서 `list_tasks`를 부른다."""
+    if not is_clean_text(bound_workspace):
+        raise ValueError("the agent read route needs one bound workspace")
     tenants = frozenset(allowed_tenants)
 
     @app.post(ROUTE, response_model=None)
     async def agent_read(tool: str, request: Request) -> JSONResponse:
         try:
-            agent = await run_in_threadpool(_authenticate, verifier, request.headers.getlist("authorization"))
-            params = _authorize(agent.grant, tool, request, await _read_body(request), tenants)
-            result = await run_in_threadpool(_list_tasks, task_hub, agent.grant, params)
+            token = _bearer(request.headers.getlist("authorization"))
+            raw = await _read_body(request)
+            agent = await run_in_threadpool(_authenticate, verifier, token)
+            params = _authorize(agent.grant, tool, request, raw, tenants, bound_workspace)
+            result = await run_in_threadpool(_list_tasks, task_hub, agent, params, clock)
         except _Refused as refused:
             logger.warning("agent-read refused: %s", refused.reason)
             headers = {"Cache-Control": "no-store"} | ({"WWW-Authenticate": "Bearer"} if refused.status == 401 else {})
@@ -165,5 +206,6 @@ def mount_agent_read(app: FastAPI, settings: Settings, task_hub: TaskHubService 
     if task_hub is None:
         raise RuntimeError("AGENT_NHI_READ_ENABLED requires the Task Hub (KNOWGATE_TASK_HUB_ENABLED)")
     register_agent_read_routes(
-        app, verifier=RustssoIntrospectionClient(config), task_hub=task_hub, allowed_tenants=settings.agent_nhi_allowed_tenants
+        app, verifier=RustssoIntrospectionClient(config), task_hub=task_hub,
+        allowed_tenants=settings.agent_nhi_allowed_tenants, bound_workspace=str(settings.agent_nhi_bound_workspace),
     )
