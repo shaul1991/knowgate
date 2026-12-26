@@ -9,6 +9,7 @@ import itertools
 import os
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from unittest.mock import ANY
 
@@ -144,6 +145,28 @@ def test_characters_that_change_or_vanish_in_normalization_cannot_hide_a_name(ch
             with pytest.raises(ValueError):
                 build()
     assert decide(TABLE, "commit", paths=[f"db/migrations/9{char}.sql"]).required >= HITL
+
+
+@pytest.mark.parametrize("path", ["AGENTS.md\u0345", "agents.md\u0345", "AGENTS\u0345.md", "\u0345AGENTS.md", "docs/α\u0345.md",
+                                  ".github/workflows/ci.yml\u0345", "AGENTS.md\u0345\u0301"])
+def test_path_with_a_mark_that_normalization_turns_into_a_letter_is_denied(path: str) -> None:
+    for table in (DEFAULT_TABLE, TABLE):
+        decision = decide(table, "read", paths=[path])
+        assert (decision.required, decision.outcome) == (DENY, "deny") and "path:invalid=DENY" in decision.reasons
+        with pytest.raises(ValueError):
+            dataclasses.replace(table, paths={path: DENY})
+    assert decide(DEFAULT_TABLE, "read", paths=["AGENTS.md"]).required == HITL
+    assert decide(DEFAULT_TABLE, "read", paths=["docs/re\u0301sume\u0301.md"]).required == HOOTL  # 합쳐지는 결합 문자는 정상 파일 이름
+
+
+def test_no_combining_mark_in_a_path_survives_as_a_letter() -> None:
+    marks = [chr(point) for point in range(sys.maxunicode + 1) if unicodedata.category(chr(point))[0] == "M"]
+    assert len(marks) > 2000
+    for mark in marks:
+        reasons = decide(TABLE, "read", paths=[f"AGENTS.md{mark}"]).reasons
+        folded = unicodedata.normalize("NFKC", mark).casefold()
+        stays_a_mark = all(unicodedata.category(char)[0] == "M" for char in folded)
+        assert ("path:invalid=DENY" in reasons) is not stays_a_mark, hex(ord(mark))
 
 
 @pytest.mark.parametrize("name", NOT_IDENTIFIERS)

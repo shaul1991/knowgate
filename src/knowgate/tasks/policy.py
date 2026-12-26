@@ -87,6 +87,8 @@ def _usable(text: str, *, path: bool) -> bool:
         kind = unicodedata.category(char)[0]
         if kind == "C" or char in BLANK_LETTERS or (kind in "ZM" and not path) or (kind == "Z" and char != " "):
             return False
+        if kind == "M" and any(unicodedata.category(c)[0] != "M" for c in unicodedata.normalize("NFKC", char).casefold()):
+            return False  # a mark that normalization turns into a letter (U+0345), so the path would name another file
     return True
 
 
@@ -98,7 +100,7 @@ def _clean(value: object, kind: Literal["name", "label", "path"] = "name") -> st
     (U+3164), a combining mark or whitespace other than at its ends. This is checked on the value as given,
     after NFKC and after casefold, because each step can turn a refused character into an accepted one
     (casefold makes the mark U+0345 a letter). A name (action, effect, kill switch, raised floor, approval)
-    must also be an ASCII identifier after those steps. A path may hold plain spaces and marks.
+    must also be an ASCII identifier after those steps. A path may hold plain spaces and marks that stay marks.
     """
     if type(value) is not str:
         return None
