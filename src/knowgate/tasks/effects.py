@@ -9,21 +9,33 @@ An effect is reserved only when all of these hold, in this order:
 3. Evidence (evidence.py): trusted independent checks passed for the node's current attempt,
    lease, checkpointed commit and policy digest. The binding is built from the ledger row.
 
-Then the intent is committed, the external call is made with no database transaction open, and the
-receipt is committed. The ledger uses the token up in the same transaction that records the intent.
-The effect key does not contain a retry number, so a retry finds the same row: a confirmed effect
-returns its receipt without another call, and an unconfirmed one (outcome unknown) calls again with
-the same key, which the external system should take as its idempotency key.
+Gates 2 and 3 are judged in the transaction that records the intent, after it holds the node's
+locks: the lease is live by the database clock, and target_version, the evidence and the token all
+name the head_sha the node has at that moment. The token is used up in that same transaction. A
+retry finds the same row, because the key holds no retry number, and resumes it only when the row
+is this very effect, its decision was used for this key and neither lease nor decision has run out.
+
+Then the external call is made with no database transaction open, and the receipt is committed
+under the key fixed before the call; the call sees a read-only copy of the intent. A confirmed
+effect returns its receipt without another call. An unconfirmed one (outcome unknown) calls again
+with the same key, which the external system should take as its idempotency key.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Literal
 from uuid import UUID
 
-from knowgate.tasks.decision import DecisionToken, verify_token
+from knowgate.tasks.decision import (
+    DecisionToken,
+    consume_locked,
+    ledger_decision,
+    require_text,
+    verify_token,
+)
 from knowgate.tasks.evidence import (
     EvidenceBinding,
     EvidenceRecord,
@@ -31,9 +43,12 @@ from knowgate.tasks.evidence import (
     evaluate_evidence,
 )
 from knowgate.tasks.execution_store import (
+    DecisionRejected,
+    EffectConflict,
     ExecutionError,
     PostgresExecutionStore,
     Row,
+    _digest,
     effect_key,
 )
 from knowgate.tasks.policy import (
@@ -47,6 +62,8 @@ from knowgate.tasks.policy import (
 )
 
 Gate = Literal["policy", "approval", "evidence"]
+_NAMES = ("tenant_id", "task_key", "node_id", "action", "target", "target_version", "base_sha", "contract_digest")
+_SAME = ("task_key", "node_id", "action", "target", "target_version")
 
 
 class EffectBlocked(ExecutionError):
@@ -79,6 +96,9 @@ class EffectRequest:
     overrides: PolicyOverrides = NO_OVERRIDES
     token: DecisionToken | None = None
 
+    def __post_init__(self) -> None:
+        require_text(**{name: getattr(self, name) for name in _NAMES})
+
 
 def build_effect_key(tenant_id: str, node_id: str, action: str, target_version: str, *, task_key: str, target: str) -> str:
     """The ledger key of one effect. The same effect always gets the same key, whatever the attempt.
@@ -86,6 +106,7 @@ def build_effect_key(tenant_id: str, node_id: str, action: str, target_version: 
     A node is identified by task_key and node_id, and an action by what it acts on, so both are
     part of the key; a retry number is not, and there is no way to pass one.
     """
+    require_text(tenant_id=tenant_id, node_id=node_id, action=action, target_version=target_version, task_key=task_key, target=target)
     return effect_key(tenant_id, task_key, node_id, action, target, target_version)
 
 
@@ -105,51 +126,80 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest) -> Row
     if needs_decision and not gate.approved:
         raise EffectBlocked("approval", f"{gate.action} needs the user's approval ({', '.join(gate.reasons)}) and has no trusted decision.")
 
-    node = store.get_node(request.tenant_id, request.task_key, request.node_id)
-    if node is None:
-        raise LookupError(f"Unknown execution node {request.task_key}/{request.node_id}")
-    if node["head_sha"] is None:
-        raise EffectBlocked("evidence", "The node has no checkpointed commit, so no evidence can cover it; checkpoint first.")
-    verdict = evaluate_evidence(
-        requirement=request.requirement, implementer=node["holder"], records=request.records,
-        current=EvidenceBinding(
-            tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id, attempt=node["attempt"],
-            lease_id=str(node["lease_id"]), repo=node["repo"], base_sha=request.base_sha, head_sha=node["head_sha"],
-            contract_digest=request.contract_digest, policy_digest=f"sha256:{gate.policy_digest}",
-        ),
-    )
-    if not verdict.satisfied:
-        raise EffectBlocked(
-            "evidence",
-            f"{gate.action} lacks trusted evidence for the current attempt: missing {list(verdict.missing_checks)},"
-            f" blocked {list(verdict.blocked_checks)}, problems {list(verdict.problems)}.",
+    key = build_effect_key(request.tenant_id, request.node_id, gate.action, request.target_version, task_key=request.task_key, target=request.target)
+    intent = _digest(request.payload)
+    with store._tx(request.tenant_id) as cur:
+        # From here the node cannot change: its repo and row are locked and the lease is live.
+        node = store._held(cur, request.tenant_id, request.task_key, request.node_id, request.lease_id)
+        if node["head_sha"] is None:
+            raise EffectBlocked("evidence", "The node has no checkpointed commit, so no evidence can cover it; checkpoint first.")
+        if request.target_version != node["head_sha"]:
+            raise EffectBlocked("evidence", f"target_version {request.target_version} is not the node's current head_sha {node['head_sha']}; the evidence does not cover it.")
+        verdict = evaluate_evidence(
+            requirement=request.requirement, implementer=node["holder"], records=request.records,
+            current=EvidenceBinding(
+                tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id, attempt=node["attempt"],
+                lease_id=str(node["lease_id"]), repo=node["repo"], base_sha=request.base_sha, head_sha=node["head_sha"],
+                contract_digest=request.contract_digest, policy_digest=f"sha256:{gate.policy_digest}",
+            ),
         )
+        if not verdict.satisfied:
+            raise EffectBlocked(
+                "evidence",
+                f"{gate.action} lacks trusted evidence for the current attempt: missing {list(verdict.missing_checks)},"
+                f" blocked {list(verdict.blocked_checks)}, problems {list(verdict.problems)}.",
+            )
+        existing = store._locked_effect(cur, request.tenant_id, key)
+        decision_id = decision = None
+        if needs_decision:
+            verify_token(
+                token, tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id, policy=gate,
+                target=request.target, head_sha=node["head_sha"],
+            )
+            decision_id, decision = token.decision_id, ledger_decision(cur, token)
+        if existing is None:
+            if needs_decision:
+                consume_locked(cur, store, token, key, node)
+            store._still_held(cur, request.tenant_id, request.task_key, request.node_id, request.lease_id)
+            return cur.execute(
+                """INSERT INTO public.task_execution_effects
+                   (tenant_id, effect_key, task_key, node_id, action, target, target_version, intent_digest, lease_id,
+                    decision_id)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING *""",
+                (request.tenant_id, key, request.task_key, request.node_id, gate.action, request.target,
+                 request.target_version, intent, request.lease_id, decision_id),
+            ).fetchone()
+        # A row under this key must be this very effect, whoever wrote it.
+        wanted = {name: getattr(request, name) for name in _SAME} | {"intent_digest": intent, "decision_id": decision_id}
+        differs = sorted(name for name, value in wanted.items() if existing[name] != value)
+        if differs:
+            raise EffectConflict(f"Effect {key} is recorded with a different {', '.join(differs)}.")
+        if decision is not None and decision["consumed_by_effect_key"] != key:
+            raise DecisionRejected(f"Decision {decision_id} was not used for this effect.")
+        if existing["status"] == "confirmed":
+            return existing
+        if decision is not None and decision["expired"]:
+            raise DecisionRejected(f"Decision {decision_id} expired at {decision['expires_at']}; the effect is not called again.")
+        store._still_held(cur, request.tenant_id, request.task_key, request.node_id, request.lease_id)
+        return cur.execute(
+            "UPDATE public.task_execution_effects SET retry_count = retry_count + 1 WHERE tenant_id = %s AND effect_key = %s RETURNING *",
+            (request.tenant_id, key),
+        ).fetchone()
 
-    decision_id = binding = None
-    if needs_decision:
-        verify_token(
-            token, tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id, policy=gate,
-            target=request.target, head_sha=node["head_sha"],
-        )
-        decision_id, binding = token.decision_id, token.policy_binding
-    # The ledger checks the lease, the head_sha and the token again under its locks, in one transaction.
-    return store.record_intent(
-        request.tenant_id, request.task_key, request.node_id, request.lease_id, action=gate.action, target=request.target,
-        target_version=request.target_version, payload=request.payload, decision_id=decision_id, policy_version=binding,
-    )
 
-
-def perform_effect(store: PostgresExecutionStore, request: EffectRequest, call: Callable[[Row], dict[str, Any]]) -> Row:
+def perform_effect(store: PostgresExecutionStore, request: EffectRequest, call: Callable[[Mapping[str, Any]], dict[str, Any]]) -> Row:
     """Reserve the effect, make the external call, store its receipt. Returns the confirmed ledger row.
 
-    `call` gets the committed intent row and returns the receipt as a JSON object. It runs between
-    two transactions, never inside one. If it raises, the intent stays 'intended' and the error
-    goes to the caller, who may retry with the same request.
+    `call` gets a read-only copy of the committed intent row and returns the receipt as a JSON
+    object. It runs between two transactions, never inside one, right after the transaction that
+    checked the gates, the lease and the decision. If it raises, the intent stays 'intended' and
+    the error goes to the caller, who may retry with the same request.
     """
     intent = reserve_effect(store, request)
     if intent["status"] == "confirmed":
         return intent
-    receipt = call(intent)
+    key: str = intent["effect_key"]  # fixed before the call; nothing the call does can change what is confirmed
+    receipt = call(MappingProxyType(dict(intent)))
     if not isinstance(receipt, dict):
         raise TypeError(f"The external call must return its receipt as a dict, not {type(receipt).__name__}")
-    return store.confirm_effect(request.tenant_id, intent["effect_key"], receipt)
+    return store.confirm_effect(request.tenant_id, key, receipt)

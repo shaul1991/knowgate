@@ -9,8 +9,9 @@ The token is bound to tenant, task, node, action, target, head_sha and the polic
 under (version and digest), and its decision_id is derived from those terms together with the
 source and the answer hash. Changing any of them, or naming a ledger row that was not issued here,
 no longer matches the id. The ledger (execution_store.py) holds the row, the expiry and the single
-use: consumption is one transaction that compares every term and the database clock after waiting
-for the row lock, so of two concurrent uses exactly one succeeds.
+use: consumption is one transaction that locks the node and the row and then compares every term,
+the node's current head_sha, the origin the ledger recorded and the database clock, so of two
+concurrent uses exactly one succeeds. Every name is an exact non-blank `str`; 123 is not "123".
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4, uuid5
 
 from knowgate.tasks.execution_store import DecisionRejected, PostgresExecutionStore, Row
@@ -38,9 +40,11 @@ class UntrustedApproval(DecisionRejected):
 
 @dataclass(frozen=True)
 class ApprovalAnswer:
-    """The user's answer as received. `text_sha256` is the hash the receiving channel recorded."""
+    """The user's answer as received. `verdict` is what the channel recorded the user chose
+    ("approved" or anything else), `text_sha256` the hash it recorded for the text."""
 
     source: str
+    verdict: str
     text: str
     text_sha256: str
 
@@ -66,6 +70,13 @@ def policy_binding(policy: PolicyDecision) -> str:
     return f"{policy.policy_version}+sha256:{policy.policy_digest}"
 
 
+def require_text(**values: object) -> None:
+    """Refuse anything but an exact non-blank str, so 123 and "123" can never name two things."""
+    for name, value in values.items():
+        if type(value) is not str or not value.strip():
+            raise TypeError(f"{name} must be a non-blank str, not {value!r}")
+
+
 def _trusted(source: object) -> bool:
     return type(source) is str and source in TRUSTED_APPROVAL_SOURCES
 
@@ -74,6 +85,8 @@ def _answer_digest(answer: object) -> str:
     wanted = f"an approval must be the user's answer from one of {sorted(TRUSTED_APPROVAL_SOURCES)}"
     if type(answer) is not ApprovalAnswer or not _trusted(answer.source):
         raise UntrustedApproval(f"{wanted}, not {getattr(answer, 'source', type(answer).__name__)!r}.")
+    if type(answer.verdict) is not str or answer.verdict != "approved":
+        raise DecisionRejected(f"Only an answer recorded as approved issues a decision, not {answer.verdict!r}.")
     if type(answer.text) is not str or not answer.text.strip():
         raise UntrustedApproval(f"{wanted}; this one has no text.")
     digest = hashlib.sha256(answer.text.encode("utf-8")).hexdigest()
@@ -96,6 +109,7 @@ def verify_token(
 
     Expiry and single use are not checked here; only the ledger can, at the moment of consumption.
     """
+    require_text(tenant_id=tenant_id, task_key=task_key, node_id=node_id, target=target, head_sha=head_sha)
     if type(token) is not DecisionToken or type(policy) is not PolicyDecision:
         raise DecisionRejected("A decision token and the current policy decision are required.")
     if not _trusted(token.source):
@@ -108,6 +122,31 @@ def verify_token(
     differs = [name for name, value in wanted.items() if getattr(token, name) != value]
     if differs:
         raise DecisionRejected(f"Decision {token.decision_id} was made for a different {', '.join(differs)}.")
+
+
+def ledger_decision(cur: Any, token: DecisionToken) -> Row:
+    """Lock the token's ledger row and return it with `expired` by the database clock.
+
+    The row must record the same trusted origin and answer hash the token claims. A token that
+    says user_direct for a row someone stored as ticket_body is refused here.
+    """
+    where = "FROM public.task_execution_decisions WHERE tenant_id = %s AND decision_id = %s"
+    cur.execute(f"SELECT 1 {where} FOR UPDATE", (token.tenant_id, token.decision_id))
+    row = cur.execute(f"SELECT *, expires_at <= clock_timestamp() AS expired {where}", (token.tenant_id, token.decision_id)).fetchone()
+    if row is None:
+        raise DecisionRejected(f"Decision {token.decision_id} is unknown.")
+    if not _trusted(token.source) or row["decided_by"] != f"{token.source}:sha256:{token.answer_digest}":
+        raise UntrustedApproval(f"The ledger records decision {token.decision_id} as decided by {row['decided_by']!r}, not by the answer this token claims.")
+    return row
+
+
+def consume_locked(cur: Any, store: PostgresExecutionStore, token: DecisionToken, used_by: str, node: Row) -> Row:
+    """Use a verified token up inside the caller's transaction. `node` is the locked ledger node."""
+    if node["head_sha"] != token.head_sha:
+        raise DecisionRejected(f"Decision {token.decision_id} was made for a different head_sha; the node is now at {node['head_sha']}.")
+    ledger_decision(cur, token)
+    terms = {name: getattr(token, name) for name in ("task_key", "node_id", "action", "target", "head_sha")}
+    return store._consume(cur, token.tenant_id, token.decision_id, used_by, terms | {"policy_version": token.policy_binding})
 
 
 class DecisionService:
@@ -123,8 +162,9 @@ class DecisionService:
             raise TypeError("policy must be the PolicyDecision the user was asked about")
         if policy.required is PolicyFloor.DENY or not policy.action:
             raise DecisionRejected(f"{policy.action or 'this action'} is denied; an approval cannot allow it.")
+        require_text(tenant_id=tenant_id, task_key=task_key, node_id=node_id, target=target, head_sha=head_sha)
         digest = _answer_digest(answer)
-        if type(head_sha) is not str or not _SHA_RE.fullmatch(head_sha):
+        if not _SHA_RE.fullmatch(head_sha):
             raise ValueError(f"head_sha must be a full commit id, not {head_sha!r}")
         if not isinstance(ttl, timedelta) or not timedelta(0) < ttl <= MAX_TTL:
             raise ValueError(f"ttl must be positive and at most {MAX_TTL}, not {ttl!r}")
@@ -138,15 +178,21 @@ class DecisionService:
             head_sha=head_sha, policy_version=terms["policy_binding"], decided_by=f"{answer.source}:sha256:{digest}",
             expires_at=datetime.now(UTC) + ttl,
         )
-        return DecisionToken(decision_id=row["decision_id"], expires_at=row["expires_at"], **terms)
+        token = DecisionToken(decision_id=row["decision_id"], expires_at=row["expires_at"], **terms)
+        with self.store._tx(tenant_id) as cur:  # what the ledger kept is what was approved
+            ledger_decision(cur, token)
+        return token
 
     def consume(
         self, token: DecisionToken, *, used_by: str, tenant_id: str, task_key: str, node_id: str, policy: PolicyDecision,
         target: str, head_sha: str,
     ) -> Row:
-        """Use the token up for exactly what it was issued for. A refusal leaves it unused."""
+        """Use the token up for exactly what it was issued for, while the node is still at its head_sha.
+
+        A refusal leaves the token unused.
+        """
+        require_text(used_by=used_by)
         verify_token(token, tenant_id=tenant_id, task_key=task_key, node_id=node_id, policy=policy, target=target, head_sha=head_sha)
-        return self.store.consume_decision(
-            tenant_id, token.decision_id, used_by=used_by, task_key=task_key, node_id=node_id, action=policy.action,
-            target=target, head_sha=head_sha, policy_version=token.policy_binding,
-        )
+        with self.store._tx(tenant_id) as cur:
+            node = self.store._locked_node(cur, tenant_id, task_key, node_id, repo_lock=False)
+            return consume_locked(cur, self.store, token, used_by, node)
