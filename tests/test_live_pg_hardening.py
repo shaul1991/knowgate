@@ -97,6 +97,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "035_task_hub_receipt_hardening.sql",
         "036_task_hub_worklog_receipt.sql",
         "037_task_hub_finish_receipt_context.sql",
+        "038_task_execution.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -355,6 +356,47 @@ def test_task_hub_receipt_upgrade_revokes_old_grants_and_retires_expired_ids(liv
                 tenant_id=tenant, task_key=task_key, device="demo", agent="codex",
                 user_id="tester", lease_minutes=10, lease_id=lease_id,
             )
+
+
+def test_task_execution_ledger_reapplies_over_rows_and_keeps_api_roles_out(live: LiveEnv) -> None:
+    tables = [f"public.task_execution_{name}" for name in ("nodes", "path_locks", "evidence", "decisions", "effects")]
+    tenant, lease_id = f"exec-{uuid4().hex[:8]}", uuid4()
+    with _admin(live.supa_db) as c:
+        c.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+        _apply_all_twice(c)
+        c.execute(
+            "INSERT INTO public.task_execution_nodes (tenant_id, task_key, node_id, repo) VALUES (%s, 'T-1', 'n1', 'r')",
+            (tenant,),
+        )
+        c.execute(
+            "INSERT INTO public.task_execution_path_locks VALUES (%s, 'r', 'src/a.py', 'T-1', 'n1', %s)", (tenant, lease_id)
+        )
+        # An operator or a Supabase default may have granted more than the migration does.
+        c.execute(f"GRANT ALL ON TABLE {', '.join(tables)} TO anon, authenticated, service_role, knowgate_app")
+        for _ in range(2):
+            _apply(c, "038_task_execution.sql")
+        for table in tables:
+            flags = c.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = %s::regclass", (table,)
+            ).fetchone()
+            assert flags == {"relrowsecurity": True, "relforcerowsecurity": True}, table
+            for role in API_ROLES:
+                assert not c.execute(
+                    "SELECT has_table_privilege(%s, %s, %s) AS allowed", (role, table, ALL_TABLE_PRIVS)
+                ).fetchone()["allowed"], (role, table)
+            assert not c.execute(
+                "SELECT has_table_privilege('knowgate_app', %s, 'TRUNCATE, REFERENCES, TRIGGER') AS allowed", (table,)
+            ).fetchone()["allowed"], table
+        assert not c.execute(
+            "SELECT has_table_privilege('knowgate_app', 'public.task_execution_evidence', 'UPDATE, DELETE') AS allowed"
+        ).fetchone()["allowed"]
+    with psycopg.connect(live.app_url(live.supa_db), row_factory=dict_row) as app:
+        seen = "SELECT count(*) AS n FROM public.task_execution_path_locks"
+        assert app.execute(seen).fetchone()["n"] == 0  # app.tenant_id is not set
+        app.execute("SELECT set_config('app.tenant_id', %s, false)", (f"{tenant}-other",))
+        assert app.execute(seen).fetchone()["n"] == 0
+        app.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+        assert app.execute(seen).fetchone()["n"] == 1  # the rows survived both re-applications
 
 
 def test_task_hub_backfill_rejects_partial_owner_visibility(live: LiveEnv) -> None:
