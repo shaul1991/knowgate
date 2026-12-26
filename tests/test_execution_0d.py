@@ -99,7 +99,14 @@ def replace(repo, path, old, new):
     (repo / path).write_text(text.replace(old, new, 1))
 
 
-def migration(repo, sql, name="038_widgets.sql"):
+def numbered(repo, suffix, offset=1):
+    """적용된 마지막 마이그레이션 번호 + offset 으로 파일 이름을 만든다(기본은 다음 번호)."""
+    last = max(int(path.name[:3]) for path in (repo / "db/migrations").glob("[0-9][0-9][0-9]_*.sql"))
+    return f"{last + offset:03d}_{suffix}"
+
+
+def migration(repo, sql, name=None):
+    name = name or numbered(repo, "widgets.sql")
     (repo / "db/migrations" / name).write_bytes(sql if isinstance(sql, bytes) else sql.encode())
 
 
@@ -130,9 +137,9 @@ def rename_applied(repo):
     "delete": lambda repo: (repo / "db/migrations/020_orchestration_usage.sql").unlink(),
     "rename": rename_applied,
     "mode": lambda repo: (repo / "db/migrations/013_task_hub.sql").chmod(0o755),
-    "reused-number": lambda repo: migration(repo, GOOD_TABLE, "037_widgets.sql"),
-    "duplicate-new-number": lambda repo: [migration(repo, "SELECT 1;", name) for name in ("038_a.sql", "038_b.sql")],
-    "symlink": lambda repo: os.symlink("001_init.sql", repo / "db/migrations/038_link.sql"),
+    "reused-number": lambda repo: migration(repo, GOOD_TABLE, numbered(repo, "widgets.sql", 0)),
+    "duplicate-new-number": lambda repo: [migration(repo, "SELECT 1;", name) for name in (numbered(repo, "a.sql"), numbered(repo, "b.sql"))],
+    "symlink": lambda repo: os.symlink("001_init.sql", repo / "db/migrations" / numbered(repo, "link.sql")),
 })
 def test_applied_migrations_are_immutable(repo, change):
     change(repo)
