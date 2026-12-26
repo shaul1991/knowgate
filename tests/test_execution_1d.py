@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import threading
+import unicodedata
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -38,6 +39,8 @@ from knowgate.tasks.execution_store import (
 TABLES = ("nodes", "path_locks", "evidence", "decisions", "effects")
 SHA, OTHER_SHA = "a" * 40, "b" * 40
 RACES = 8
+NFC_NAME = unicodedata.normalize("NFC", "한글.md")
+NFD_NAME = unicodedata.normalize("NFD", NFC_NAME)
 
 
 @pytest.fixture(scope="module")
@@ -329,15 +332,45 @@ def test_lease_that_expires_while_waiting_for_a_lock_cannot_write(store: Postgre
 
 def test_lease_without_its_reservations_cannot_write(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
     lease = running(store, tenant, write_paths=["src/a.py", "src/b.py"])["lease_id"]
-    with session(dsn, tenant) as conn:  # 다른 claim이 만료로 보고 회수한 뒤의 상태
-        conn.execute("DELETE FROM public.task_execution_path_locks WHERE normalized_path = 'src/b.py'")
-    for write in (
-        lambda: store.renew_lease(tenant, "T-1", "n1", lease),
-        lambda: store.checkpoint(tenant, "T-1", "n1", lease, last_step="late", next_action="late"),
-        lambda: store.record_intent(tenant, "T-1", "n1", lease, **INTENT),
-    ):
-        with pytest.raises(StaleLease, match="write paths"):
-            write()
+    # 예약 하나가 사라진 상태, 이어서 개수는 같지만 다른 경로나 다른 저장소로 바뀐 상태
+    for path, repo in ((None, None), ("src/c.py", "org/app"), ("src/b.py", "org/other")):
+        with session(dsn, tenant) as conn:
+            conn.execute("DELETE FROM public.task_execution_path_locks WHERE normalized_path <> 'src/a.py'")
+            if path:
+                conn.execute(
+                    "INSERT INTO public.task_execution_path_locks VALUES (%s, %s, %s, 'T-1', 'n1', %s)", (tenant, repo, path, lease)
+                )
+        for write in (
+            lambda: store.renew_lease(tenant, "T-1", "n1", lease),
+            lambda: store.checkpoint(tenant, "T-1", "n1", lease, last_step="late", next_action="late"),
+            lambda: store.record_intent(tenant, "T-1", "n1", lease, **INTENT),
+        ):
+            with pytest.raises(StaleLease, match="write paths"):
+                write()
+
+
+def test_lease_that_expires_while_waiting_for_a_decision_or_effect_row_cannot_write(
+    store: PostgresExecutionStore, dsn: str, tenant: str,
+) -> None:
+    leases = {}
+    for node_id in ("n1", "n2"):  # 저장소가 달라야 서로의 repo 잠금을 기다리지 않는다
+        store.add_node(tenant, "T-1", node_id, repo=f"org/{node_id}", write_paths=["src/a.py"])
+        leases[node_id] = lease = store.claim_node(tenant, "T-1", node_id, holder="implementer", lease_seconds=2)["lease_id"]
+        store.checkpoint(tenant, "T-1", node_id, lease, last_step="pushed", next_action="merge", head_sha=SHA)
+    approved = decision(store, tenant)
+    store.record_intent(tenant, "T-1", "n2", leases["n2"], **INTENT)
+    # lease 검사를 지난 뒤 증표 행(n1)과 효과 행(n2)을 기다리는 사이 lease가 끝난다. 먼저 잡은 쪽은 롤백한다
+    results = behind_lock(
+        dsn, tenant,
+        "SELECT 1 FROM public.task_execution_decisions FOR UPDATE; SELECT 1 FROM public.task_execution_effects FOR UPDATE",
+        lambda: store.record_intent(tenant, "T-1", "n1", leases["n1"], decision_id=approved, policy_version="p1", **INTENT),
+        lambda: store.record_intent(tenant, "T-1", "n2", leases["n2"], **INTENT),
+        hold=2.3,
+    )
+    assert all(isinstance(result, StaleLease) and "while waiting" in str(result) for result in results), results
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+        assert [row["retry_count"] for row in conn.execute("SELECT retry_count FROM public.task_execution_effects")] == [0]
 
 
 def test_store_refuses_snapshot_isolation(dsn: str, tenant: str) -> None:
@@ -354,11 +387,13 @@ def test_path_list_must_be_a_list_and_case_does_not_split_a_path(store: Postgres
     for wrong in ({"write_paths": "src"}, {"write_paths": b"src"}, {"write_paths": ["src"], "depends_on": "n0"}):
         with pytest.raises(TypeError, match="list of strings"):
             store.add_node(tenant, "T-1", "n0", repo="org/app", **wrong)
-    assert running(store, tenant, write_paths=["README.md", "Docs/Guide"])["write_paths"] == ["docs/guide", "readme.md"]
-    for other, path in (("n2", "readme.md"), ("n3", "docs/GUIDE/intro.md")):
+    held = running(store, tenant, write_paths=["README.md", "Docs/Guide", "Σ.md", NFC_NAME])["write_paths"]
+    assert held == sorted(["docs/guide", "readme.md", "σ.md", NFC_NAME])
+    for other, path in (("n2", "readme.md"), ("n3", "docs/GUIDE/intro.md"), ("n4", "ς.md"), ("n5", NFD_NAME)):
         store.add_node(tenant, "T-1", other, repo="org/app", write_paths=[path])
         with pytest.raises(PathConflict, match="reserved by T-1/n1"):
             store.claim_node(tenant, "T-1", other, holder="second")
+    assert NFC_NAME != NFD_NAME and normalize_path(NFD_NAME) == NFC_NAME
 
 
 def test_blank_tenant_is_no_tenant(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
@@ -376,7 +411,7 @@ def test_blank_tenant_is_no_tenant(store: PostgresExecutionStore, dsn: str, tena
                 )
 
 
-@pytest.mark.parametrize(("raw", "expected"), [("src/a.py", "src/a.py"), ("./src//pkg/", "src/pkg"), ("a/./b", "a/b"), ("README.md", "readme.md")])
+@pytest.mark.parametrize(("raw", "expected"), [("src/a.py", "src/a.py"), ("./src//pkg/", "src/pkg"), ("a/./b", "a/b"), ("README.md", "readme.md"), ("Σ.md", "σ.md"), ("ς.md", "σ.md")])
 def test_normalize_path(raw: str, expected: str) -> None:
     assert normalize_path(raw) == expected
 

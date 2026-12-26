@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
@@ -61,13 +62,18 @@ def _digest(value: Any) -> str:
 
 
 def normalize_path(path: str) -> str:
-    """Return the lock key for a repo-relative path: lowercase, without '.' and empty segments.
+    """Return the lock key for a repo-relative path: NFC, case-folded, without '.' and empty segments.
 
-    Lowercase, because README.md and readme.md are one file on a case-insensitive checkout.
+    README.md and readme.md are one file on a case-insensitive checkout, and so are the composed
+    and decomposed spellings of one name on a normalising one. Case folding rather than lower(),
+    which keeps 'Σ' and 'ς' apart.
     """
-    if not isinstance(path, str) or path.startswith("/") or any(c in "\\:" or not c.isprintable() for c in path):
+    if not isinstance(path, str):
+        raise TypeError(f"Write path must be a string: {path!r}")
+    path = unicodedata.normalize("NFC", unicodedata.normalize("NFC", path).casefold())
+    if path.startswith("/") or any(c in "\\:" or not c.isprintable() for c in path):
         raise ValueError(f"Write path must be a repo-relative POSIX path: {path!r}")
-    parts = [part for part in path.lower().split("/") if part not in ("", ".")]
+    parts = [part for part in path.split("/") if part not in ("", ".")]
     if not parts or ".." in parts:
         raise ValueError(f"Write path must name something inside the repo: {path!r}")
     return "/".join(parts)
@@ -139,11 +145,14 @@ class PostgresExecutionStore:
         if not node["held"]:
             raise StaleLease(f"The lease on {task_key}/{node_id} has expired or was released; claim the node again.")
         reserved = cur.execute(
-            """SELECT count(*) AS n FROM public.task_execution_path_locks
+            """SELECT repo, normalized_path FROM public.task_execution_path_locks
                WHERE tenant_id = %s AND task_key = %s AND node_id = %s AND lease_id = %s""",
             (tenant_id, task_key, node_id, lease_id),
-        ).fetchone()["n"]
-        if reserved != len(node["write_paths"]):
+        ).fetchall()
+        # The exact set, not its size: the same number of rows for other paths reserves nothing the node writes.
+        if sorted((lock["repo"], lock["normalized_path"]) for lock in reserved) != [
+            (node["repo"], path) for path in sorted(node["write_paths"])
+        ]:
             raise StaleLease(f"{task_key}/{node_id} no longer holds all of its write paths; claim the node again.")
         return node
 
@@ -230,6 +239,22 @@ class PostgresExecutionStore:
                 (lease_id, holder, lease_seconds, tenant_id, task_key, node_id),
             )
             return self._node(cur, tenant_id, task_key, node_id)
+
+    @staticmethod
+    def _still_held(cur: Any, tenant_id: str, task_key: str, node_id: str, lease_id: UUID) -> None:
+        """Refuse when the lease ran out while this transaction waited for another row lock.
+
+        Called after the last such wait and right before the write. Raising rolls back everything
+        the transaction did, a consumed decision included.
+        """
+        live = cur.execute(
+            """SELECT 1 FROM public.task_execution_nodes
+               WHERE tenant_id = %s AND task_key = %s AND node_id = %s AND lease_id = %s AND status = 'running'
+                 AND lease_expires_at > clock_timestamp()""",
+            (tenant_id, task_key, node_id, lease_id),
+        ).fetchone()
+        if live is None:
+            raise StaleLease(f"The lease on {task_key}/{node_id} has expired while waiting; claim the node again.")
 
     def renew_lease(self, tenant_id: str, task_key: str, node_id: str, lease_id: UUID, *, lease_seconds: int = 900) -> Row:
         """Extend a live lease. An expired one is not revived: the node has to be claimed again."""
@@ -423,6 +448,7 @@ class PostgresExecutionStore:
                     ).fetchone()
                     if (used["head_sha"], used["policy_version"]) != (node["head_sha"], policy_version):
                         raise DecisionRejected(f"Decision {decision_id} was made for a different commit or policy.")
+                self._still_held(cur, tenant_id, task_key, node_id, lease_id)
                 return cur.execute(
                     """UPDATE public.task_execution_effects SET retry_count = retry_count + 1
                        WHERE tenant_id = %s AND effect_key = %s RETURNING *""",
@@ -433,6 +459,7 @@ class PostgresExecutionStore:
                     "task_key": task_key, "node_id": node_id, "action": action, "target": target,
                     "head_sha": node["head_sha"], "policy_version": policy_version,
                 })
+            self._still_held(cur, tenant_id, task_key, node_id, lease_id)
             return cur.execute(
                 """INSERT INTO public.task_execution_effects
                    (tenant_id, effect_key, task_key, node_id, action, target, target_version, intent_digest, lease_id,
