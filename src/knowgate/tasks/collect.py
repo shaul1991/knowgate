@@ -1,37 +1,41 @@
 """신뢰 CI와 격리 로컬 검증의 결과를 `EvidenceRecord`(evidence.py)로 모아 실행 원장(execution_store.py)에 남긴다.
 
 받는 입력은 두 가지다.
-- GitHub Actions의 CheckRun 또는 WorkflowRun JSON과, 그 실행이 올린 산출물(artifact) JSON
-- 격리 로컬 검증기가 남긴 매니페스트 JSON과 JUnit XML 원본 바이트
+- GitHub Actions: WorkflowRun JSON, 그 실행이 올린 산출물의 메타데이터 JSON과 내려받은 zip 바이트, 그리고 검사 하나를
+  가리킬 때는 CheckRun JSON. zip 안의 `knowgate-checkout.json`은 작업이 직접 적은 기록이다(`Checkout`).
+- 격리 로컬 검증기: 매니페스트 JSON과 JUnit XML 원본 바이트
 
 `source`와 `outcome`은 호출자가 고르지 못한다. 출처는 어느 함수가 읽었는지로, 결과는 실행 상태나 JUnit 내용으로
-정해진다. 입력에서 읽은 값(`Observation`)은 요청(`Expectation`)의 repo, base_sha, head_sha, check_name, verifier와
-글자 그대로 같아야 하고, run_id와 artifact_digest는 요청이 적었으면 그 값과 같아야 한다. 하나라도 다르면
-`CollectError`로 거부한다. 고쳐 읽거나 대소문자를 맞춰 주지 않는다.
+정해진다. 읽은 값(`Observation`)은 요청(`Expectation`)의 repo, base_sha, head_sha, check_name, verifier와 글자 그대로
+같아야 하고, run_id와 artifact_digest는 요청이 적었으면 그 값과 같아야 한다. 다르면 `CollectError`로 거부한다.
 
-통과가 아닌 결과는 통과로 바꾸지 않는다. 끝난 실행의 실패·오류·취소·건너뜀은 그 결과 그대로 증거가 되고,
-끝나지 않은 실행과 대응하는 결과가 없는 결론(neutral 등)은 증거로 만들지 않는다. 현재 시도에 남은 신뢰 출처의
-비통과 증거는 그 검사를 막으므로(evaluate_evidence), 아직 결론이 없는 실행을 미리 적어 두면 안 되기 때문이다.
+REST 응답의 head_sha는 PR의 head일 뿐 작업이 실제로 체크아웃한 커밋이 아니다(pull_request 이벤트의 기본 체크아웃은
+합성 병합 커밋이다). 그래서 작업이 적은 checked_out_sha가 head_sha와 같아야 한다. 그 기록은 GitHub이 계산한 해시와
+바이트가 일치하는 산출물 안에 있고, 저장소·실행·재시도 번호가 응답들과 서로 맞아야 한다. base_sha는 이 저장소 안의
+PR 항목(head.sha, base.sha)으로만 확인하므로 PR 없이 돈 실행과 포크 PR은 거부된다.
 
-base_sha는 실행의 `pull_requests` 항목으로만 확인한다. head.sha와 base.sha가 요청과 같고 양쪽 저장소가 요청한
-저장소인 PR이 있어야 한다. PR 없이 돈 실행(push, 포크 PR)과 합성 병합 커밋에서 돈 실행은 그래서 거부된다.
+끝난 실행의 실패·오류·취소·건너뜀은 그 결과 그대로 증거가 되고, 끝나지 않은 실행과 대응하는 결과가 없는 결론
+(neutral 등)은 증거로 만들지 않는다. 현재 시도에 남은 신뢰 출처의 비통과 증거는 그 검사를 막기 때문이다.
 
-이 모듈은 입력이 서로 맞는지와 요청과 맞는지만 본다. 입력 파일을 신뢰할 수 있는 경로(GitHub API 응답, 격리
-검증기의 출력 디렉터리)에서 가져오는 것은 호출하는 쪽의 책임이다.
+이 모듈은 입력이 서로 맞는지와 요청과 맞는지만 본다. 입력을 신뢰할 수 있는 경로(GitHub API, 격리 검증기의 출력
+디렉터리)에서 가져오는 것은 호출하는 쪽의 책임이다.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 import xml.etree.ElementTree as ET
+import zipfile
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 from uuid import UUID
+from xml.parsers import expat
 
-from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from knowgate.tasks.evidence import (
     TRUSTED_SOURCES,
@@ -43,27 +47,25 @@ from knowgate.tasks.evidence import (
 )
 
 GITHUB_VERIFIER = "ci:github-actions"
-MAX_JUNIT_BYTES = 32 * 1024 * 1024
+CHECKOUT_FILE = "knowgate-checkout.json"
+MAX_ARTIFACT_BYTES = 32 * 1024 * 1024
+_MAX_CHECKOUT_BYTES = 64 * 1024
 _API, _WEB = "https://api.github.com/repos/", "https://github.com/"
 # 전부 fullmatch로만 쓴다. 숫자는 ASCII만 받는다(\d는 다른 문자 체계의 숫자도 받는다).
-_REPO = r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+"
-_ID = r"[1-9][0-9]*"
-_REPO_RE = re.compile(_REPO)
-_CHECK_RUN_URL_RE = re.compile(rf"{re.escape(_API)}({_REPO})/check-runs/({_ID})")
+_REPO_RE = re.compile(r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+")
 _COUNT_RE = re.compile(r"[0-9]{1,9}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
-_RUN_ID_RE = re.compile(r"[\x21-\x7e]{1,200}")
+# 로컬 검증기의 이름 공간. ci:*와 gha-*는 CI 경로만 만든다.
+_LOCAL_VERIFIER_RE = re.compile(r"local:[a-z0-9][a-z0-9._-]{0,99}")
+_LOCAL_RUN_ID_RE = re.compile(r"local-run-[A-Za-z0-9._-]{1,100}")
 _CONCLUSIONS = {
-    "success": EvidenceOutcome.PASSED,
-    "failure": EvidenceOutcome.FAILED,
-    "timed_out": EvidenceOutcome.ERROR,
-    "startup_failure": EvidenceOutcome.ERROR,
-    "cancelled": EvidenceOutcome.CANCELLED,
-    "skipped": EvidenceOutcome.SKIPPED,
+    "success": EvidenceOutcome.PASSED, "failure": EvidenceOutcome.FAILED, "timed_out": EvidenceOutcome.ERROR,
+    "startup_failure": EvidenceOutcome.ERROR, "cancelled": EvidenceOutcome.CANCELLED, "skipped": EvidenceOutcome.SKIPPED,
 }
 # 실행 원장의 result는 pass/fail/error뿐이다. 나머지 결과는 저장하지 않는다.
 _LEDGER_RESULTS = {EvidenceOutcome.PASSED: "pass", EvidenceOutcome.FAILED: "fail", EvidenceOutcome.ERROR: "error"}
-_JUNIT_COUNTS = ("failures", "errors", "skipped")
+_JUNIT_MARKS = {"error": "errors", "failure": "failures", "skipped": "skipped"}  # 무거운 순서
+_DTD_HANDLERS = ("StartDoctypeDeclHandler", "EntityDeclHandler", "UnparsedEntityDeclHandler", "NotationDeclHandler")
 
 
 class CollectError(ValueError):
@@ -88,11 +90,22 @@ class Expectation(_Strict):
     artifact_digest: str | None = None
 
 
+class Checkout(_Strict):
+    """CI 작업이 산출물에 넣는 기록: 어느 저장소의 어느 실행·재시도가 어느 커밋을 체크아웃해 검증했는지."""
+
+    repository: str
+    repository_id: int
+    run_id: int
+    run_attempt: int
+    checked_out_sha: str
+    check_run_id: int | None = None
+
+
 class LocalManifest(_Strict):
     """격리 로컬 검증기가 산출물 옆에 남기는 기록. 결과는 여기 적지 않고 산출물에서 읽는다."""
 
     format: Literal["knowgate.local-verification.v1"]
-    isolated: Literal[True]
+    isolated: bool
     repo: str
     base_sha: str
     head_sha: str
@@ -101,12 +114,13 @@ class LocalManifest(_Strict):
     verifier: str
     artifact_digest: str
 
-    @field_validator("run_id")
-    @classmethod
-    def _run_id(cls, value: str) -> str:
-        if not _RUN_ID_RE.fullmatch(value):
-            raise ValueError("run_id must be 1-200 printable ASCII characters without spaces")
-        return value
+    @model_validator(mode="after")
+    def _local_only(self) -> LocalManifest:
+        if type(self.isolated) is not bool or self.isolated is not True:
+            raise ValueError("isolated must be true")
+        if not _LOCAL_VERIFIER_RE.fullmatch(self.verifier) or not _LOCAL_RUN_ID_RE.fullmatch(self.run_id):
+            raise ValueError("verifier must be local:<name> and run_id must be local-run-<id>")
+        return self
 
 
 @dataclass(frozen=True)
@@ -145,10 +159,16 @@ def _field(payload: Mapping[str, Any], key: str, kind: type, code: str = "field_
     return value
 
 
-def _mapping(payload: object, what: str) -> Mapping[str, Any]:
+def _mapping(payload: object, what: str, code: str = "field_invalid") -> Mapping[str, Any]:
     if not isinstance(payload, Mapping):
-        raise CollectError("field_invalid", f"{what} must be a JSON object")
+        raise CollectError(code, f"{what} must be a JSON object")
     return payload
+
+
+def _sha256(data: object, code: str) -> str:
+    if type(data) is not bytes or len(data) > MAX_ARTIFACT_BYTES:
+        raise CollectError(code, "expected the raw bytes")
+    return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
 def load_json(text: str | bytes) -> Any:
@@ -183,138 +203,166 @@ def _github_outcome(payload: Mapping[str, Any]) -> EvidenceOutcome:
     return outcome
 
 
-def _pull_request_bases(payload: Mapping[str, Any], repo: str, head_sha: str) -> frozenset[str]:
+def _pull_request_bases(payload: Mapping[str, Any], repo: str, repo_id: int, head_sha: str) -> frozenset[str]:
     """이 저장소 안에서 head_sha를 head로 둔 PR들의 base.sha."""
     bases: set[str] = set()
     listed = payload.get("pull_requests")
     for item in listed if isinstance(listed, list) else ():
         try:
-            head, base = item["head"], item["base"]
-            inside = head["repo"]["url"] == base["repo"]["url"] == _API + repo
-            if inside and head["sha"] == head_sha and type(base["sha"]) is str:
-                bases.add(base["sha"])
+            sides = [(side["repo"]["url"], type(side["repo"]["id"]), side["repo"]["id"]) for side in (item["head"], item["base"])]
+            if sides == [(_API + repo, int, repo_id)] * 2 and item["head"]["sha"] == head_sha and type(item["base"]["sha"]) is str:
+                bases.add(item["base"]["sha"])
         except (KeyError, TypeError, IndexError):
             continue
     return frozenset(bases)
 
 
-def _artifact_digest(artifact: object, repo: str, workflow_run_id: int, head_sha: str) -> str:
-    """산출물이 그 저장소의 그 실행, 그 커밋에서 나왔는지 확인하고 GitHub이 계산한 해시를 돌려준다."""
+def _artifact_digest(artifact: object, archive: object, repo: str, repo_id: int, run_id: int, head_sha: str) -> str:
+    """산출물이 그 저장소의 그 실행, 그 커밋에서 나왔고 받은 바이트가 GitHub이 계산한 해시와 같은지 확인한다."""
     artifact = _mapping(artifact, "artifact")
     artifact_id = _field(artifact, "id", int, "artifact_url_untrusted")
     if artifact.get("url") != f"{_API}{repo}/actions/artifacts/{artifact_id}":
         raise CollectError("artifact_url_untrusted")
     run = artifact.get("workflow_run")
-    if not isinstance(run, Mapping) or type(run.get("id")) is not int or (run["id"], run.get("head_sha")) != (workflow_run_id, head_sha):
+    named = ("id", "repository_id", "head_repository_id")
+    if not isinstance(run, Mapping) or any(type(run.get(name)) is not int for name in named) or (
+        [run[name] for name in named], run.get("head_sha")
+    ) != ([run_id, repo_id, repo_id], head_sha):
         raise CollectError("artifact_run_mismatch")
     if artifact.get("expired") is not False:
         raise CollectError("artifact_expired")
     digest = artifact.get("digest")
     if type(digest) is not str or not _DIGEST_RE.fullmatch(digest):
         raise CollectError("artifact_digest_invalid")
+    if _sha256(archive, "artifact_digest_mismatch") != digest:
+        raise CollectError("artifact_digest_mismatch", "the bytes are not the artifact GitHub recorded")
     return digest
 
 
-def observe_check_run(payload: object, artifact: object) -> Observation:
-    """GET /repos/{repo}/check-runs/{id} 응답과 GET /repos/{repo}/actions/artifacts/{id} 응답을 읽는다."""
-    payload = _mapping(payload, "check run")
-    check_id = _field(payload, "id", int, "url_untrusted")
-    api = _CHECK_RUN_URL_RE.fullmatch(_field(payload, "url", str, "url_untrusted"))
-    if api is None or api[2] != str(check_id):
-        raise CollectError("url_untrusted", "url")
-    repo = api[1]
-    # Actions가 만든 검사의 화면 주소에는 워크플로 실행 번호가 들어 있다. 산출물을 그 실행에 묶는 데 쓴다.
-    page = _field(payload, "html_url", str, "url_untrusted")
-    web = re.fullmatch(rf"{re.escape(_WEB + repo)}/actions/runs/({_ID})/job/{check_id}", page)
-    if web is None or payload.get("details_url", page) != page:
-        raise CollectError("url_untrusted", "html_url")
-    app = payload.get("app")
-    if not isinstance(app, Mapping) or app.get("slug") != "github-actions":
-        raise CollectError("app_untrusted")
-    head_sha = _field(payload, "head_sha", str)
-    return Observation(
-        source=EvidenceSource.TRUSTED_CI, repo=repo, head_sha=head_sha,
-        base_shas=_pull_request_bases(payload, repo, head_sha), check_name=_field(payload, "name", str),
-        outcome=_github_outcome(payload), run_id=f"gha-check-run-{check_id}", verifier=GITHUB_VERIFIER,
-        artifact_digest=_artifact_digest(artifact, repo, int(web[1]), head_sha), reference=page,
-    )
+def _checkout(archive: bytes) -> Checkout:
+    """해시를 확인한 산출물 zip에서 작업이 적은 기록을 읽는다. 같은 이름이 둘이면 어느 쪽인지 알 수 없어 거부한다."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive)) as bundle:
+            if bundle.namelist().count(CHECKOUT_FILE) != 1:
+                raise KeyError(CHECKOUT_FILE)
+            with bundle.open(CHECKOUT_FILE) as member:
+                text = member.read(_MAX_CHECKOUT_BYTES + 1)
+        if len(text) > _MAX_CHECKOUT_BYTES:
+            raise ValueError("too large")
+        return Checkout.model_validate(load_json(text))
+    except Exception as exc:  # noqa: BLE001 - zipfile은 손상된 입력에 여러 종류의 예외를 낸다. 어느 것이든 거부다.
+        raise CollectError("checkout_invalid", type(exc).__name__) from None
 
 
-def observe_workflow_run(payload: object, artifact: object) -> Observation:
-    """GET /repos/{repo}/actions/runs/{id} 응답과 그 실행의 산출물 응답을 읽는다. 검사 이름은 워크플로 이름이다."""
-    payload = _mapping(payload, "workflow run")
-    run_id = _field(payload, "id", int, "url_untrusted")
-    repository = payload.get("repository")
-    repo = repository.get("full_name") if isinstance(repository, Mapping) else None
+def observe_ci(run: object, artifact: object, archive: object, check_run: object = None) -> Observation:
+    """GET .../actions/runs/{id}, GET .../actions/artifacts/{id} 응답과 그 산출물 zip을 읽는다.
+
+    check_run(GET .../check-runs/{id})을 주면 그 검사의 이름과 결과를 쓰고, 없으면 워크플로 실행의 것을 쓴다.
+    """
+    run = _mapping(run, "workflow run")
+    run_id = _field(run, "id", int, "url_untrusted")
+    repository = _mapping(run.get("repository"), "repository", "url_untrusted")
+    repo, repo_id = repository.get("full_name"), _field(repository, "id", int, "url_untrusted")
     if type(repo) is not str or not _REPO_RE.fullmatch(repo):
         raise CollectError("url_untrusted", "repository")
     page = f"{_WEB}{repo}/actions/runs/{run_id}"
-    if payload.get("url") != f"{_API}{repo}/actions/runs/{run_id}" or payload.get("html_url") != page:
+    if run.get("url") != f"{_API}{repo}/actions/runs/{run_id}" or run.get("html_url") != page:
         raise CollectError("url_untrusted", "url")
-    head_repository = payload.get("head_repository")
-    if not isinstance(head_repository, Mapping) or head_repository.get("full_name") != repo:
+    origin = run.get("head_repository")
+    if not isinstance(origin, Mapping) or type(origin.get("id")) is not int or (origin.get("full_name"), origin["id"]) != (repo, repo_id):
         raise CollectError("repo_mismatch", "the run was started from another repository")
-    head_sha = _field(payload, "head_sha", str)
+    head_sha, attempt = _field(run, "head_sha", str), _field(run, "run_attempt", int)
+    bases = _pull_request_bases(run, repo, repo_id, head_sha)
+    check_id = None
+    if check_run is None:
+        name, outcome, evidence_run_id = _field(run, "name", str), _github_outcome(run), f"gha-workflow-run-{run_id}-{attempt}"
+    else:
+        check = _mapping(check_run, "check run")
+        check_id = _field(check, "id", int, "url_untrusted")
+        page = f"{page}/job/{check_id}"
+        if check.get("url") != f"{_API}{repo}/check-runs/{check_id}" or check.get("html_url") != page or check.get("details_url", page) != page:
+            raise CollectError("url_untrusted", "check run")
+        app, suite = check.get("app"), check.get("check_suite")
+        if not isinstance(app, Mapping) or app.get("slug") != "github-actions":
+            raise CollectError("app_untrusted")
+        if not isinstance(suite, Mapping) or type(suite.get("id")) is not int or type(run.get("check_suite_id")) is not int or (
+            suite["id"], check.get("head_sha")
+        ) != (run["check_suite_id"], head_sha):
+            raise CollectError("run_mismatch", "the check run is not part of the workflow run")
+        bases &= _pull_request_bases(check, repo, repo_id, head_sha)
+        name, outcome, evidence_run_id = _field(check, "name", str), _github_outcome(check), f"gha-check-run-{check_id}-{attempt}"
+    digest = _artifact_digest(artifact, archive, repo, repo_id, run_id, head_sha)
+    done = _checkout(archive)
+    # 이전 재시도나 다른 작업이 올린 산출물은 지금의 실행·검사를 증명하지 못한다.
+    if (done.repository, done.repository_id, done.run_id, done.run_attempt) != (repo, repo_id, run_id, attempt) or (
+        check_id is not None and done.check_run_id != check_id
+    ):
+        raise CollectError("checkout_mismatch", "the artifact was written by another run, attempt or job")
+    if done.checked_out_sha != head_sha:
+        raise CollectError("checked_out_sha_mismatch", "the job did not verify head_sha (a merge commit, for example)")
     return Observation(
-        source=EvidenceSource.TRUSTED_CI, repo=repo, head_sha=head_sha,
-        base_shas=_pull_request_bases(payload, repo, head_sha), check_name=_field(payload, "name", str),
-        outcome=_github_outcome(payload), run_id=f"gha-workflow-run-{run_id}-{_field(payload, 'run_attempt', int)}",
-        verifier=GITHUB_VERIFIER, artifact_digest=_artifact_digest(artifact, repo, run_id, head_sha), reference=page,
+        source=EvidenceSource.TRUSTED_CI, repo=repo, head_sha=head_sha, base_shas=bases, check_name=name, outcome=outcome,
+        run_id=evidence_run_id, verifier=GITHUB_VERIFIER, artifact_digest=digest, reference=page,
     )
 
 
 # 격리 로컬 검증
 
 
-def junit_outcome(report: bytes) -> EvidenceOutcome:
-    """pytest 형식 JUnit XML(testsuite 또는 그것만 담은 testsuites)의 결과.
+def _junit_tally(element: ET.Element) -> dict[str, int]:
+    seen = dict.fromkeys(("tests", *_JUNIT_MARKS.values()), 0)
+    for case in element.iter("testcase"):
+        seen["tests"] += 1
+        marks = {child.tag for child in case}
+        if worst := next((name for tag, name in _JUNIT_MARKS.items() if tag in marks), None):
+            seen[worst] += 1
+    return seen
 
-    오류 > 실패 > 건너뜀 > 실행 없음 순으로 하나라도 있으면 통과가 아니다. 스위트에 적힌 합계가 실제 케이스와
-    다르면 거부한다. DTD와 엔티티 선언은 받지 않는다.
+
+def junit_outcome(report: bytes) -> EvidenceOutcome:
+    """JUnit XML(testsuites 또는 testsuite, 중첩 포함)의 결과. 오류 > 실패 > 건너뜀 > 실행 없음 순으로 통과가 아니다.
+
+    모든 testsuite는 tests/failures/errors/skipped를 적어야 하고, 그 값과 루트 testsuites가 적은 값은 그 아래 모든
+    testcase를 센 것과 같아야 한다. DTD와 엔티티 선언은 인코딩과 무관하게 파서가 만나는 즉시 거부한다.
     """
-    if type(report) is not bytes or len(report) > MAX_JUNIT_BYTES:
-        raise CollectError("junit_invalid", "expected the raw report bytes")
+
+    def forbid(*_: object) -> None:
+        raise ValueError("DTD and entity declarations are not accepted")
+
+    _sha256(report, "junit_invalid")
+    parser, builder = expat.ParserCreate(), ET.TreeBuilder()
+    parser.StartElementHandler, parser.EndElementHandler = builder.start, builder.end
+    for handler in _DTD_HANDLERS:
+        setattr(parser, handler, forbid)
     try:
-        text = report.decode("utf-8")
-        if "<!doctype" in text.lower() or "<!entity" in text.lower():
-            raise ValueError("DTD is not accepted")
-        root = ET.fromstring(text)
-        suites = [root] if root.tag == "testsuite" else root.findall("testsuite") if root.tag == "testsuites" else []
-        if not suites or len(suites) != len(list(root.iter("testsuite"))) or len(list(root.iter("testcase"))) != sum(
-            len(suite.findall("testcase")) for suite in suites
+        parser.Parse(report, True)
+        root = builder.close()
+        cases = list(root.iter("testcase"))
+        in_cases = sum(child.tag in _JUNIT_MARKS for case in cases for child in case)
+        # 케이스는 testsuite 바로 아래에만, 결과 표시는 케이스 바로 아래에만 있어야 빠짐없이 센다.
+        if root.tag not in ("testsuites", "testsuite") or len(cases) != sum(len(suite.findall("testcase")) for suite in root.iter("testsuite")) or (
+            in_cases != sum(element.tag in _JUNIT_MARKS for element in root.iter())
         ):
-            raise ValueError("expected flat test suites")
-        total = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
-        for suite in suites:
-            cases = suite.findall("testcase")
-            seen = {"tests": len(cases), "failures": 0, "errors": 0, "skipped": 0}
-            for case in cases:
-                marks = {child.tag for child in case}
-                # 표시가 겹친 케이스는 무거운 쪽 하나로 센다.
-                for name, tag in (("errors", "error"), ("failures", "failure"), ("skipped", "skipped")):
-                    if tag in marks:
-                        seen[name] += 1
-                        break
-            for name, count in seen.items():
-                declared = suite.get(name, "")
-                if not _COUNT_RE.fullmatch(declared) or int(declared) != count:
+            raise ValueError("unexpected report structure")
+        for element in (item for item in root.iter() if item.tag in ("testsuites", "testsuite")):
+            for name, count in _junit_tally(element).items():
+                declared = element.get(name)
+                if declared is None and element.tag == "testsuites":
+                    continue
+                if declared is None or not _COUNT_RE.fullmatch(declared) or int(declared) != count:
                     raise ValueError(f"{name} does not match the test cases")
-                total[name] += count
-    except (ValueError, ET.ParseError) as exc:
+    except (ValueError, expat.ExpatError) as exc:
         raise CollectError("junit_invalid", str(exc)[:120]) from None
-    if total["errors"]:
-        return EvidenceOutcome.ERROR
-    if total["failures"]:
-        return EvidenceOutcome.FAILED
-    if total["skipped"]:
-        return EvidenceOutcome.SKIPPED
+    total = _junit_tally(root)
+    for name, outcome in (("errors", EvidenceOutcome.ERROR), ("failures", EvidenceOutcome.FAILED), ("skipped", EvidenceOutcome.SKIPPED)):
+        if total[name]:
+            return outcome
     return EvidenceOutcome.PASSED if total["tests"] else EvidenceOutcome.NOT_RUN
 
 
 def observe_local(manifest: object, report: bytes) -> Observation:
     """매니페스트와 JUnit 원본을 읽는다. artifact_digest는 report 바이트의 SHA-256이고 매니페스트와 같아야 한다."""
-    if not isinstance(manifest, Mapping):
-        raise CollectError("manifest_invalid", "manifest must be a JSON object")
+    manifest = _mapping(manifest, "manifest", "manifest_invalid")
     declared = manifest.get("artifact_digest")
     if type(declared) is not str or not _DIGEST_RE.fullmatch(declared):
         raise CollectError("artifact_digest_invalid")
@@ -323,7 +371,7 @@ def observe_local(manifest: object, report: bytes) -> Observation:
     except ValidationError as exc:
         raise CollectError("manifest_invalid", f"{exc.error_count()} invalid field(s)") from None
     outcome = junit_outcome(report)
-    if "sha256:" + hashlib.sha256(report).hexdigest() != entry.artifact_digest:
+    if _sha256(report, "junit_invalid") != entry.artifact_digest:
         raise CollectError("artifact_digest_mismatch", "the manifest names another artifact")
     return Observation(
         source=EvidenceSource.TRUSTED_ISOLATED_VERIFIER, repo=entry.repo, head_sha=entry.head_sha,
@@ -363,12 +411,8 @@ def match(seen: Observation, want: Expectation) -> EvidenceRecord:
         raise CollectError("record_invalid", f"{exc.error_count()} invalid field(s)") from None
 
 
-def collect_check_run(payload: object, artifact: object, want: Expectation) -> EvidenceRecord:
-    return match(observe_check_run(payload, artifact), want)
-
-
-def collect_workflow_run(payload: object, artifact: object, want: Expectation) -> EvidenceRecord:
-    return match(observe_workflow_run(payload, artifact), want)
+def collect_ci(run: object, artifact: object, archive: object, want: Expectation, check_run: object = None) -> EvidenceRecord:
+    return match(observe_ci(run, artifact, archive, check_run), want)
 
 
 def collect_local(manifest: object, report: bytes, want: Expectation) -> EvidenceRecord:
