@@ -500,6 +500,41 @@ def test_token_that_expires_while_the_lock_is_waited_for_opens_nothing(env: Env,
     assert rows(env)["path_locks"] == (1 if grant else 0)
 
 
+@pytest.mark.parametrize("own", [True, False])
+def test_expired_token_reports_a_result_only_if_this_attempts_own_effect_used_it(env: Env, own: bool) -> None:  # noqa: F811
+    env.task()
+    runner, plan = enforcing(env), bound(env, step("n1", "deploy"))
+    runner.register(plan)
+    terms = {"target": TARGET, "head_sha": SHA}
+    grant = work(runner, plan, "n1", tokens=[runner.issue_decision(plan, "n1", **terms, answer=answer(), ttl=timedelta(minutes=5))])
+    token = runner.issue_decision(plan, "n1", **terms, answer=answer(), ttl=timedelta(seconds=2))
+    if own:
+        runner.perform_effect(plan, grant, target=TARGET, payload={"ref": "main"}, base_sha=OTHER_SHA, call=External(), token=token)
+    else:  # 다른 세션이 무관한 키로 써 버린 증표
+        DecisionService(env.ledger, KEY).consume(
+            token, used_by="elsewhere", tenant_id=env.tenant, task_key=env.key, node_id="n1", policy=decide(DEFAULT_TABLE, "deploy"), **terms,
+        )
+    time.sleep(2.1)
+    if own:
+        assert finish(runner, plan, grant, tokens=[token])["status"] == "done"
+    else:
+        with pytest.raises(DecisionRejected):
+            finish(runner, plan, grant, tokens=[token])
+    assert runner.views(plan)["n1"].state is (NodeState.DONE if own else NodeState.RUNNING)
+    assert rows(env) | {"nodes": 0, "evidence": 0, "decisions": 0} == dict.fromkeys(TABLES, 0) | {"path_locks": 0 if own else 1, "effects": int(own)}
+
+
+@pytest.mark.parametrize("plan_id", ["", "   "])
+def test_blank_plan_id_is_refused_in_observe_and_enforce(env: Env, plan_id: str) -> None:  # noqa: F811
+    env.task()
+    plan = PlanBinding(env.tenant, env.key, "org/app", ExecutionPlan(plan_id, (step("n1", "ci_test"),)))
+    seen = ExecutionRunner(env.ledger, mode="observe", signing_key=KEY).observe(plan)
+    assert seen.violations == ("missing_plan_id",) and seen.plan_digest is None and not seen.nodes
+    with pytest.raises(InvalidPlanError, match="plan_id"):
+        enforcing(env).register(plan)
+    assert rows(env)["nodes"] == 0
+
+
 @pytest.mark.parametrize(("method", "event", "intents"), [
     ("_held", "failure", 0), ("_held", "kill", 0), ("_held", "stop", 0),  # 잠금을 기다리는 동안: 의도도 남지 않는다
     ("_still_held", "kill", 1), ("_still_held", "stop", 1),  # 의도가 커밋되는 사이: 결과를 모르는 의도만 남는다

@@ -138,7 +138,12 @@ class PlanBinding:
 
     @property
     def bound(self) -> ExecutionPlan:
-        """The plan as the ledger keeps it: its id ends in a digest of the labels, the delegation and the effects."""
+        """The plan as the ledger keeps it: its id ends in a digest of the labels, the delegation and the effects.
+
+        An invalid plan is returned as given, so it is refused for what is wrong with it (a blank id stays blank).
+        """
+        if not validate_plan(self.plan).ok:
+            return self.plan
         delegation = None if self.delegation is None else PolicyFloor.strict(self.delegation).name
         inputs = [sorted(set(self.labels)), delegation, sorted((node_id, sorted(set(kinds))) for node_id, kinds in self.effects.items())]
         digest = hashlib.sha256(json.dumps(inputs, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -238,16 +243,25 @@ class PlanAwareGate(CompletionGate):
         return super().check(_WithoutPlanRow(cur, self._plans), *args, **options)
 
 
-def _live(cur: Any, tokens: Iterable[DecisionToken], head_sha: str | None = None) -> None:
+_OWN_EFFECT = """SELECT 1 FROM public.task_execution_effects WHERE tenant_id = %s AND effect_key = %s AND decision_id = %s
+    AND task_key = %s AND node_id = %s AND action = %s AND target = %s AND target_version = %s AND lease_id = %s"""
+
+
+def _live(cur: Any, tokens: Iterable[DecisionToken], done: tuple[str, Any] | None = None) -> None:
     """Refuse a token that cannot open what is asked, by the database clock as it is now that `cur` got this far.
 
-    To start a node (no head_sha) the token must be unused and unexpired. To report a result it must be for the
-    reported commit, and may have been used meanwhile by the node's own effect.
+    To start a node (no `done`) the token must be unused and unexpired. To report a result (`done` is the reported
+    commit and the reporting lease) it must be for that commit, and may be past its time only if the effect it was
+    used for is in the ledger as this attempt's own: the token's node, action and target, at that commit, under that lease.
     """
     for token in tokens:
         row = ledger_decision(cur, token)
-        used = row["consumed_at"] is not None
-        if (used or row["expired"]) if head_sha is None else (token.head_sha != head_sha or (row["expired"] and not used)):
+        if done is None:
+            dead = row["consumed_at"] is not None or row["expired"]
+        else:
+            own = (token.tenant_id, row["consumed_by_effect_key"], token.decision_id, token.task_key, token.node_id, token.action, token.target, *done)
+            dead = token.head_sha != done[0] or (row["expired"] and cur.execute(_OWN_EFFECT, own).fetchone() is None)
+        if dead:
             raise DecisionRejected(f"Decision {token.decision_id} is used up, expired or for another commit; ask for a new one.")
 
 
@@ -414,7 +428,7 @@ class ExecutionRunner:
             raise TypeError("tokens is a collection of DecisionToken objects")
         return found
 
-    def _approvals(self, s: Scheduler, node_id: str, tokens: tuple[DecisionToken, ...], head_sha: str | None = None) -> list[Approval]:
+    def _approvals(self, s: Scheduler, node_id: str, tokens: tuple[DecisionToken, ...], done: tuple[str, Any] | None = None) -> list[Approval]:
         """The approvals the presented tokens prove. Only a token this runner's key issued for the node counts.
 
         They are looked at here, before anything else is done, and again under the node's locks (`_live`).
@@ -428,7 +442,7 @@ class ExecutionRunner:
                 target=token.target, head_sha=token.head_sha,
             )
             with self.store._tx(s.tenant_id) as cur:
-                _live(cur, [token], head_sha)
+                _live(cur, [token], done)
         return [Approval(decision.action, token.source) for token in tokens]
 
     # Enforce: the ledger
@@ -466,9 +480,9 @@ class ExecutionRunner:
         deleted_lines: int, tokens: Iterable[DecisionToken] = (),
     ) -> Row:
         self._enforcing()
-        tokens = self._tokens(tokens)
-        dispatcher = self._dispatcher(self._binding(plan), lambda cur: _live(cur, tokens, head_sha))
-        approvals = self._approvals(dispatcher.scheduler, self._grant(grant).node_id, tokens, head_sha)
+        tokens, done = self._tokens(tokens), (head_sha, self._grant(grant).lease_id)
+        dispatcher = self._dispatcher(self._binding(plan), lambda cur: _live(cur, tokens, done))
+        approvals = self._approvals(dispatcher.scheduler, grant.node_id, tokens, done)
         return dispatcher.complete(
             grant, head_sha=head_sha, changed_paths=changed_paths, added_lines=added_lines, deleted_lines=deleted_lines,
             approvals=approvals,
