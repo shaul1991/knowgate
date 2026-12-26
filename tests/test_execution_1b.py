@@ -39,7 +39,7 @@ def record(check: str = "pytest", **changes: object) -> EvidenceRecord:
     binding = changes.pop("binding", CURRENT)
     fields: dict[str, object] = {
         "binding": binding, "check_name": check, "outcome": EvidenceOutcome.PASSED,
-        "source": EvidenceSource.TRUSTED_CI, "verifier": VERIFIER, "artifact_digest": ARTIFACT,
+        "source": EvidenceSource.TRUSTED_CI, "verifier": VERIFIER, "artifact_digest": ARTIFACT, "run_id": "ci-run-100",
     }
     return EvidenceRecord(**(fields | changes))
 
@@ -92,13 +92,13 @@ def test_self_verification_is_rejected(verifier: str) -> None:
     result = judge(full_set(verifier=verifier))
     assert result.satisfied is False
     assert result.missing_checks == ("pytest",)
-    assert reasons(result) & {"self_verification", "verifier_missing"}
+    assert reasons(result) & {"self_verification", "verifier_invalid"}
 
 
 def test_unknown_implementer_cannot_prove_separation() -> None:
     result = judge(full_set(), implementer="  ")
     assert result.satisfied is False
-    assert "implementer_missing" in result.problems
+    assert "implementer_invalid" in result.problems
 
 
 @pytest.mark.parametrize("missing", CHECKS)
@@ -173,7 +173,7 @@ def test_requirement_can_narrow_trusted_sources() -> None:
     assert "untrusted_source" in reasons(result)
 
 
-@pytest.mark.parametrize("artifact", [None, "", "sha256:", "c" * 64, "sha256:" + "C" * 64, "md5:" + "c" * 32])
+@pytest.mark.parametrize("artifact", [None, "", "sha256:", "c" * 64, "sha256:" + "C" * 64, "md5:" + "c" * 32, ARTIFACT + "\n"])
 def test_missing_or_malformed_artifact_digest_is_rejected(artifact: str | None) -> None:
     result = judge(full_set(artifact_digest=artifact))
     assert result.satisfied is False
@@ -182,7 +182,8 @@ def test_missing_or_malformed_artifact_digest_is_rejected(artifact: str | None) 
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("head_sha", ""), ("base_sha", "main"), ("lease_id", " "), ("tenant_id", ""), ("contract_digest", ""), ("policy_digest", "x")],
+    [("head_sha", ""), ("head_sha", HEAD + "\n"), ("base_sha", BASE + "\n"), ("contract_digest", "sha256:" + "d" * 64 + "\n"),
+     ("policy_digest", "sha256:" + "e" * 64 + "\n"), ("base_sha", "main"), ("lease_id", " "), ("tenant_id", ""), ("contract_digest", ""), ("policy_digest", "x")],
 )
 def test_malformed_current_binding_never_matches_equally_malformed_evidence(field: str, value: str) -> None:
     broken = CURRENT.model_copy(update={field: value})
@@ -197,7 +198,7 @@ def test_evidence_digest_is_deterministic_and_covers_every_field() -> None:
     assert evidence_digest(base).startswith("sha256:") and len(evidence_digest(base)) == 71
     variants = [
         record("ruff"), record(outcome=EvidenceOutcome.FAILED), record(source=EvidenceSource.CALLER_ASSERTED),
-        record(verifier="ci:other"), record(artifact_digest="sha256:" + "9" * 64), record(reference="run-1"),
+        record(verifier="ci:other"), record(run_id="ci-run-101"), record(artifact_digest="sha256:" + "9" * 64), record(reference="run-1"),
         *(record(binding=CURRENT.model_copy(update={name: "x"})) for name in EvidenceBinding.model_fields if name != "attempt"),
         record(binding=CURRENT.model_copy(update={"attempt": 9})),
     ]
@@ -221,10 +222,113 @@ def test_evaluation_cannot_be_hand_built_as_satisfied() -> None:
     with pytest.raises(ValidationError):
         EvidenceEvaluation(satisfied=True)
     with pytest.raises(ValidationError):
-        EvidenceEvaluation(satisfied=True, required_checks=CHECKS, satisfied_checks=CHECKS, problems=("implementer_missing",))
+        EvidenceEvaluation(satisfied=True, required_checks=CHECKS, satisfied_checks=CHECKS, problems=("implementer_invalid",))
 
 
 def test_checks_outside_the_requirement_neither_help_nor_block() -> None:
     result = judge([*full_set(), record("lint", outcome=EvidenceOutcome.FAILED), record("docs", source=EvidenceSource.CALLER_ASSERTED)])
     assert result.satisfied is True
     assert result.blocked_checks == () and result.rejections == ()
+
+
+# --- 독립 감사(시도 1)에서 나온 우회 경로 ---
+
+INVALID = (ValidationError, TypeError)
+
+
+@pytest.mark.parametrize("run_id", ["", "  ", "run 1", "run-1\n", "run\u200b1"])
+def test_run_id_is_required_and_non_blank(run_id: str) -> None:
+    with pytest.raises(ValidationError):
+        record(run_id=run_id)
+    with pytest.raises(ValidationError):
+        EvidenceRecord(binding=CURRENT, check_name="pytest", outcome=EvidenceOutcome.PASSED, source=EvidenceSource.TRUSTED_CI)
+    with pytest.raises(INVALID):
+        judge([record().model_copy(update={"run_id": run_id}), record("ruff"), record("invariants")])
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        lambda item: item.model_copy(update={"binding": CURRENT.model_copy(update={"attempt": 2.0})}),
+        lambda item: item.model_copy(update={"binding": CURRENT.model_copy(update={"attempt": "2"})}),
+        lambda item: item.model_copy(update={"binding": CURRENT.model_dump()}),
+        lambda item: item.model_copy(update={"binding": None}),
+        lambda item: item.model_copy(update={"source": "trusted_ci"}),
+        lambda item: item.model_copy(update={"outcome": "passed"}),
+        lambda item: item.model_copy(update={"artifact_digest": ARTIFACT.encode()}),
+        lambda item: item.model_copy(update={"verifier": None}),
+        lambda item: item.model_copy(update={"trusted": True}),
+        lambda item: item.model_dump(),
+    ],
+)
+def test_records_tampered_after_validation_are_refused(tamper: object) -> None:
+    tampered = tamper(record())  # type: ignore[operator]
+    with pytest.raises(INVALID):
+        judge([tampered, record("ruff"), record("invariants")])
+    with pytest.raises(INVALID):
+        evidence_digest(tampered)
+
+
+def test_bool_attempt_does_not_equal_attempt_one() -> None:
+    first = CURRENT.model_copy(update={"attempt": 1})
+    forged = first.model_copy(update={"attempt": True})
+    assert judge([record(check, binding=first) for check in CHECKS], current=first).satisfied is True
+    with pytest.raises(INVALID):
+        judge([record(check, binding=forged) for check in CHECKS], current=first)
+    with pytest.raises(INVALID):
+        judge([record(check, binding=first) for check in CHECKS], current=forged)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        {"allowed_sources": frozenset(EvidenceSource)},
+        {"allowed_sources": frozenset({EvidenceSource.CALLER_ASSERTED})},
+        {"allowed_sources": frozenset({"trusted_ci"})},
+        {"allowed_sources": [EvidenceSource.TRUSTED_CI]},
+        {"required_checks": frozenset()},
+        {"required_checks": ["pytest"]},
+    ],
+)
+def test_requirement_tampered_after_validation_is_refused(update: dict[str, object]) -> None:
+    forged = REQUIREMENT.model_copy(update=update)
+    with pytest.raises(INVALID):
+        judge([record(check, source=EvidenceSource.CALLER_ASSERTED) for check in CHECKS], requirement=forged)
+    with pytest.raises(INVALID):
+        judge(full_set(), requirement=forged)
+
+
+def test_non_model_arguments_are_refused() -> None:
+    for changes in ({"requirement": REQUIREMENT.model_dump()}, {"current": CURRENT.model_dump()}, {"implementer": None}, {"implementer": 7}):
+        with pytest.raises(INVALID):
+            judge(full_set(), **changes)
+
+
+INVISIBLE = ["\u200b", "\u200d", "\u00ad", "\ufeff", "\u2060", "\x00", "\x1f", "\n", "\ufe0f", "\u034f"]
+
+
+@pytest.mark.parametrize("char", INVISIBLE)
+@pytest.mark.parametrize("place", ["{c}{i}", "{i}{c}", "agent:{c}claude-impl"])
+def test_invisible_characters_cannot_disguise_the_implementer_as_a_verifier(char: str, place: str) -> None:
+    result = judge(full_set(verifier=place.format(c=char, i=IMPLEMENTER)))
+    assert result.satisfied is False
+    assert reasons(result) & {"verifier_invalid", "self_verification"}
+    assert judge(full_set(), implementer=place.format(c=char, i=IMPLEMENTER)).problems == ("implementer_invalid",)
+
+
+@pytest.mark.parametrize("verifier", ["\u0430gent:claude-impl", "agent:claude\u2010impl", "agent:claude impl", "검증기", "ci:" + "a" * 200])
+def test_verifier_ids_outside_the_plain_ascii_set_are_refused(verifier: str) -> None:
+    result = judge(full_set(verifier=verifier))
+    assert result.satisfied is False
+    assert "verifier_invalid" in reasons(result)
+
+
+def test_satisfied_evaluation_without_accepted_evidence_cannot_be_deserialized() -> None:
+    genuine = judge(full_set())
+    assert EvidenceEvaluation.model_validate_json(genuine.model_dump_json()) == genuine
+    for accepted in ([], list(genuine.accepted[:2]), ["x", "y", "z"], [ARTIFACT + "\n"] * 3):
+        payload = genuine.model_dump(mode="json") | {"accepted": accepted}
+        with pytest.raises(ValidationError):
+            EvidenceEvaluation.model_validate(payload, strict=False)
+    with pytest.raises(ValidationError):
+        EvidenceEvaluation(satisfied=True, required_checks=tuple(sorted(CHECKS)), satisfied_checks=tuple(sorted(CHECKS)))
