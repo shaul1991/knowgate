@@ -209,12 +209,13 @@ class CompletionGate:
 
     def check(
         self, cur: Any, tenant_id: str, task_keys: Iterable[str], resolved: Iterable[str], caller: Caller,
-        report: CompletionVerification | None = None,
+        report: CompletionVerification | None = None, *, resuming: bool = False,
     ) -> TrustedVerification:
         """The evidence that opens completion, stored as the pass of this request. Unmanaged or CompletionRefused otherwise.
 
         cur belongs to the transaction that will record the completion. task_keys are every key the issue goes by,
-        resolved every ledger task key the caller has asked Jira about, task_keys included.
+        resolved every ledger task key the caller has asked Jira about, task_keys included. resuming says the
+        completion was begun without a pass, when nothing managed the task: it is only told whether that still holds.
         """
         keys = sorted(set(task_keys))
         receipt = (tenant_id, caller.user_id, caller.receipt_id)
@@ -229,6 +230,8 @@ class CompletionGate:
         if not nodes and not appeared:
             raise Unmanaged
         refusals: list[str] = []
+        if resuming:  # its Jira write was never checked, so no evidence found now can stand in for a pass
+            refusals.append("the ledger began to manage it after this completion was started, with no stored pass")
         if appeared:  # planned while this call waited; any of them may be an earlier key of the issue
             refusals.append(f"ledger tasks appeared during the check ({', '.join(sorted(appeared))}); call again")
         if not {(node["task_key"], node["node_id"]) for node in nodes} <= locked:

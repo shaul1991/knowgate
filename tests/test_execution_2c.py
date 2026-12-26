@@ -771,6 +771,37 @@ def test_lost_comment_is_not_confirmed_for_a_caller_whose_claim_ran_out(env: Env
         assert conn.execute(confirmed).fetchone()["n"] == 1
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_lost_comment_of_an_unmanaged_task_is_not_confirmed_once_the_ledger_manages_it(
+    env: Env, monkeypatch: pytest.MonkeyPatch, alias: bool,
+) -> None:
+    env.task(session_lease=False)  # 원장에 노드가 없어 통과 영수증 없이 끝내기 시작한다
+    comment = env.tracker.add_comment
+
+    def posted_then_timed_out(*args: Any) -> None:
+        comment(*args)
+        raise JiraClientError("Jira network error on POST /rest/api/3/issue/X/comment: ReadTimeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "add_comment", posted_then_timed_out)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    env.node(key=env.moved_from() if alias else "")  # 증거 없는 첫 노드가 그 뒤에 생긴다
+    env.sql("UPDATE public.task_hub_state SET lease_until = clock_timestamp() - interval '1 second' WHERE task_key = %s", env.key)
+    before = env.observed()
+    with pytest.raises(CompletionRefused, match="managed task"):
+        env.complete()
+    with session(env.dsn, env.tenant) as conn:
+        assert conn.execute("SELECT count(*) AS n FROM public.task_hub_create_requests WHERE issue_key IS NOT NULL").fetchone()["n"] == 0
+    assert env.observed() == before and before[4] is None
+
+    env.sql("UPDATE public.task_hub_state SET lease_until = clock_timestamp() + interval '5 minutes' WHERE task_key = %s", env.key)
+    before = env.observed()
+    with pytest.raises(CompletionRefused, match="no stored pass"):  # 선점이 살아 있어도 통과 없이 이어 끝내지 못한다
+        env.complete()
+    assert env.observed() == before and before[4] is None
+
+
 @pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
 @pytest.mark.parametrize("managed", [False, True])
 def test_snapshot_isolation_refuses_before_the_task_can_be_called_unmanaged(env: Env, isolation: str, managed: bool) -> None:

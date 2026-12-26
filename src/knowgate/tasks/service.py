@@ -901,8 +901,7 @@ class TaskHubService:
                     with store._cursor(tenant_id) as cur:
                         return gate.stored_pass(cur, tenant_id, caller)
                 except Unmanaged:
-                    if resumed:
-                        return None  # resuming a comment receipt without a pass: the completion was unmanaged
+                    pass  # no pass was stored: the locked check below says whether the ledger manages the task now
             # A moved issue still answers to its earlier keys, and its nodes may be planned under one of them.
             # A key Jira cannot resolve to an issue is not known to be another issue, so it stops the completion.
             for key in others:
@@ -912,7 +911,9 @@ class TaskHubService:
                 if current == issue.key:
                     names.add(key)
             with store._cursor(tenant_id) as cur:
-                return gate.check(cur, tenant_id, names, {*names, *others}, caller, params.verification)
+                return gate.check(
+                    cur, tenant_id, names, {*names, *others}, caller, params.verification, resuming=resumed,
+                )
         except Unmanaged:
             return None
         except CompletionRefused:
