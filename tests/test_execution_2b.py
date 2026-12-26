@@ -1,0 +1,505 @@
+"""결정 증표(tasks/decision.py)와 외부 효과 예약(tasks/effects.py)의 계약.
+
+비특권 앱 롤로 접속한 PostgreSQL에서 확인한다. 준비 규칙과 픽스처는 tests/test_execution_1d.py와 같다.
+승인은 사용자가 직접 답했거나 승인함에서 온 원답과 그 해시가 맞을 때만 증표가 되고, 증표는 발급된
+대상·커밋·정책에 한 번만 쓰인다. 외부 효과는 정책·증거·증표를 모두 통과한 뒤 의도를 먼저 커밋하고 나간다.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any
+from uuid import uuid4
+
+import pytest
+import test_execution_1d as ledger
+from test_execution_1d import OTHER_SHA, RACES, SHA, behind_lock, count, race, session
+
+from knowgate.tasks.decision import (
+    ApprovalAnswer,
+    DecisionService,
+    DecisionToken,
+    UntrustedApproval,
+    _decision_id,
+    verify_token,
+)
+from knowgate.tasks.effects import (
+    EffectBlocked,
+    EffectRequest,
+    build_effect_key,
+    perform_effect,
+    reserve_effect,
+)
+from knowgate.tasks.evidence import (
+    EvidenceBinding,
+    EvidenceOutcome,
+    EvidenceRecord,
+    EvidenceSource,
+    VerificationRequirement,
+)
+from knowgate.tasks.execution_store import DecisionRejected, PostgresExecutionStore
+from knowgate.tasks.policy import (
+    DEFAULT_TABLE,
+    NO_OVERRIDES,
+    ActionPolicyTable,
+    PolicyDecision,
+    PolicyFloor,
+    PolicyOverrides,
+    decide,
+    policy_digest,
+)
+
+dsn, store, tenant = ledger.dsn, ledger.store, ledger.tenant  # 1D와 같은 픽스처를 쓴다
+TARGET = "org/app@production"
+UNTRUSTED = ("ticket_body", "ticket_comment", "search_result", "tool_output", "delegated_agent", "", "USER_DIRECT", " user_direct")
+REQUIREMENT = VerificationRequirement(required_checks=frozenset({"tests"}))
+OBSERVE = ActionPolicyTable(
+    version=DEFAULT_TABLE.version, actions=DEFAULT_TABLE.actions, effects=DEFAULT_TABLE.effects, mode="observe_only"
+)
+
+
+def answer(source: str = "user_direct", text: str = "배포해도 됩니다") -> ApprovalAnswer:
+    return ApprovalAnswer(source=source, text=text, text_sha256=hashlib.sha256(text.encode()).hexdigest())
+
+
+def policy(action: str = "deploy", overrides: PolicyOverrides = NO_OVERRIDES, table: ActionPolicyTable = DEFAULT_TABLE) -> PolicyDecision:
+    return decide(table, action, overrides=overrides)
+
+
+def node(store: PostgresExecutionStore, tenant_id: str) -> dict[str, Any]:
+    store.add_node(tenant_id, "T-1", "n1", repo="org/app", write_paths=["src/n1.py"])
+    lease = store.claim_node(tenant_id, "T-1", "n1", holder="implementer")["lease_id"]
+    return store.checkpoint(tenant_id, "T-1", "n1", lease, last_step="built", next_action="release", head_sha=SHA)
+
+
+def issue(store: PostgresExecutionStore, tenant_id: str, **changes: Any) -> DecisionToken:
+    terms = {"policy": policy(), "target": TARGET, "head_sha": SHA, "answer": answer(), "ttl": timedelta(minutes=5)} | changes
+    return DecisionService(store).issue(tenant_id, "T-1", "n1", **terms)
+
+
+def consume(store: PostgresExecutionStore, token: DecisionToken, **changes: Any) -> dict[str, Any]:
+    terms = {
+        "used_by": "effect-1", "tenant_id": getattr(token, "tenant_id", "none"), "task_key": "T-1", "node_id": "n1", "policy": policy(),
+        "target": TARGET, "head_sha": SHA,
+    } | changes
+    return DecisionService(store).consume(token, **terms)
+
+
+def proof(current: dict[str, Any], overrides: PolicyOverrides = NO_OVERRIDES, table: ActionPolicyTable = DEFAULT_TABLE, **changes: Any) -> EvidenceRecord:
+    binding = EvidenceBinding(
+        tenant_id=current["tenant_id"], task_key="T-1", node_id="n1", attempt=current["attempt"],
+        lease_id=str(current["lease_id"]), repo="org/app", base_sha=OTHER_SHA, head_sha=changes.pop("head_sha", SHA),
+        contract_digest="sha256:" + "c" * 64, policy_digest="sha256:" + policy_digest(table, overrides),
+    )
+    fields = {
+        "binding": binding, "check_name": "tests", "outcome": EvidenceOutcome.PASSED, "source": EvidenceSource.TRUSTED_CI,
+        "run_id": "run-1", "verifier": "verifier", "artifact_digest": "sha256:" + "e" * 64,
+    } | changes
+    return EvidenceRecord(**fields)
+
+
+def request(current: dict[str, Any], **changes: Any) -> EffectRequest:
+    fields = {
+        "tenant_id": current["tenant_id"], "task_key": "T-1", "node_id": "n1", "lease_id": current["lease_id"],
+        "action": "deploy", "target": TARGET, "target_version": SHA, "payload": {"ref": "main"}, "base_sha": OTHER_SHA,
+        "contract_digest": "sha256:" + "c" * 64, "requirement": REQUIREMENT,
+    } | changes
+    if "records" not in fields:
+        fields["records"] = (proof(current, fields.get("overrides", NO_OVERRIDES), fields.get("table", DEFAULT_TABLE)),)
+    return EffectRequest(**fields)
+
+
+class External:
+    """외부 시스템 대역. 호출될 때마다 기록하고, 같은 영수증을 돌려준다."""
+
+    def __init__(self, fail: int = 0) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.fail = fail
+
+    def __call__(self, intent: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(intent)
+        if len(self.calls) <= self.fail:
+            raise TimeoutError("no answer from the external system")
+        return {"deployment": "d-1"}
+
+
+def effects_rows(dsn: str, tenant_id: str) -> list[dict[str, Any]]:
+    with session(dsn, tenant_id) as conn:
+        return conn.execute("SELECT * FROM public.task_execution_effects").fetchall()
+
+
+# 결정 증표: 신뢰 출처
+
+
+@pytest.mark.parametrize("source", UNTRUSTED)
+def test_approval_from_an_untrusted_source_issues_no_decision(store: PostgresExecutionStore, dsn: str, tenant: str, source: str) -> None:
+    node(store, tenant)
+    with pytest.raises(UntrustedApproval, match="user_direct"):
+        issue(store, tenant, answer=answer(source))
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions") == 0
+
+
+@pytest.mark.parametrize("given", [
+    replace(answer(), text="배포하지 마세요"),  # 기록된 해시와 다른 원문
+    replace(answer(), text_sha256="0" * 64),
+    answer(text="  "),
+    {"source": "user_direct", "text": "ok", "text_sha256": hashlib.sha256(b"ok").hexdigest()},  # 원답 객체가 아닌 주장
+])
+def test_answer_whose_text_does_not_match_its_recorded_hash_issues_no_decision(store: PostgresExecutionStore, dsn: str, tenant: str, given: Any) -> None:
+    node(store, tenant)
+    with pytest.raises(UntrustedApproval):
+        issue(store, tenant, answer=given)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions") == 0
+
+
+@pytest.mark.parametrize("source", ["user_direct", "approval_inbox"])
+def test_trusted_answer_issues_a_decision_bound_to_target_commit_policy_and_time(store: PostgresExecutionStore, dsn: str, tenant: str, source: str) -> None:
+    node(store, tenant)
+    given = answer(source)
+    token = issue(store, tenant, answer=given)
+    with session(dsn, tenant) as conn:
+        row = conn.execute("SELECT *, expires_at - created_at AS ttl FROM public.task_execution_decisions").fetchone()
+    assert (row["decision_id"], row["action"], row["target"], row["head_sha"]) == (token.decision_id, "deploy", TARGET, SHA)
+    assert row["policy_version"] == token.policy_binding and policy().policy_digest in row["policy_version"]
+    assert row["decided_by"] == f"{source}:sha256:{given.text_sha256}"  # 출처와 원문 해시가 원장에 남는다
+    assert timedelta(minutes=4) < row["ttl"] <= timedelta(minutes=6) and row["consumed_at"] is None
+    assert consume(store, token)["consumed_by_effect_key"] == "effect-1"
+
+
+@pytest.mark.parametrize("ttl", [timedelta(0), timedelta(seconds=-1), timedelta(days=2)])
+def test_decision_needs_a_bounded_lifetime_and_a_commit(store: PostgresExecutionStore, tenant: str, ttl: timedelta) -> None:
+    node(store, tenant)
+    with pytest.raises(ValueError, match="ttl"):
+        issue(store, tenant, ttl=ttl)
+    with pytest.raises(ValueError, match="head_sha"):
+        issue(store, tenant, head_sha="main")
+
+
+def test_denied_action_gets_no_decision(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    node(store, tenant)
+    killed = PolicyOverrides(kill_switches=frozenset({"deploy"}))
+    for denied in (policy("secret_commit"), policy(overrides=killed), policy("배포\u200b")):
+        with pytest.raises(DecisionRejected, match="denied"):
+            issue(store, tenant, policy=denied)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions") == 0
+
+
+# 결정 증표: 바인딩과 1회 소비
+
+
+@pytest.mark.parametrize(("changes", "differs"), [
+    ({"target": "org/app@staging"}, "target"),
+    ({"head_sha": OTHER_SHA}, "head_sha"),
+    ({"policy": policy(overrides=PolicyOverrides(raised={"read": PolicyFloor.HOTL}))}, "policy"),  # policy_digest만 다르다
+    ({"policy": policy("merge_main")}, "action"),
+    ({"node_id": "n2"}, "node_id"),
+])
+def test_decision_is_refused_for_anything_it_was_not_made_for(store: PostgresExecutionStore, dsn: str, tenant: str, changes: dict[str, Any], differs: str) -> None:
+    node(store, tenant)
+    token = issue(store, tenant)
+    with pytest.raises(DecisionRejected, match=f"different.*{differs}"):
+        consume(store, token, **changes)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+    assert consume(store, token)["consumed_at"] is not None  # 거부는 증표를 쓰지 않는다
+
+
+def test_decision_of_another_tenant_is_refused(store: PostgresExecutionStore, tenant: str) -> None:
+    node(store, tenant)
+    token = issue(store, tenant)
+    other = f"tenant-{uuid4().hex[:10]}"
+    node(store, other)
+    with pytest.raises(DecisionRejected, match="different.*tenant_id"):
+        consume(store, token, tenant_id=other)
+
+
+def test_altered_or_forged_token_is_refused(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    node(store, tenant)
+    token = issue(store, tenant, answer=answer("approval_inbox"))
+    altered = [
+        replace(token, answer_digest=hashlib.sha256(b"other answer").hexdigest()),
+        replace(token, target="org/app@staging"),
+        replace(token, source="tool_output"),
+        replace(token, decision_id=uuid4()),
+        {"decision_id": token.decision_id, "source": "user_direct"},
+    ]
+    for forged in altered:
+        with pytest.raises(DecisionRejected):
+            consume(store, forged, target=getattr(forged, "target", TARGET))
+    # 서비스를 거치지 않고 원장에 직접 넣은 승인 행은, 그 번호를 댄 증표로도 쓸 수 없다
+    direct = uuid4()
+    store.issue_decision(
+        tenant, "T-1", "n1", decision_id=direct, action="deploy", target=TARGET, head_sha=SHA,
+        policy_version=token.policy_binding, decided_by="delegated_agent", expires_at=token.expires_at,
+    )
+    with pytest.raises(DecisionRejected, match="does not match"):
+        consume(store, replace(token, decision_id=direct))
+    # 번호까지 맞춰 만든 증표와 원장 행이 있어도, 출처가 신뢰 출처가 아니면 쓸 수 없다
+    claimed = replace(token, source="delegated_agent")
+    claimed = replace(claimed, decision_id=_decision_id(vars(claimed)))
+    store.issue_decision(
+        tenant, "T-1", "n1", decision_id=claimed.decision_id, action="deploy", target=TARGET, head_sha=SHA,
+        policy_version=token.policy_binding, decided_by="delegated_agent", expires_at=token.expires_at,
+    )
+    with pytest.raises(UntrustedApproval):
+        consume(store, claimed)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+
+
+def test_consumed_decision_cannot_be_used_again(store: PostgresExecutionStore, tenant: str) -> None:
+    node(store, tenant)
+    token = issue(store, tenant)
+    consume(store, token)
+    for used_by in ("effect-1", "effect-2"):
+        with pytest.raises(DecisionRejected, match="already used"):
+            consume(store, token, used_by=used_by)
+
+
+@pytest.mark.parametrize("calls", [2, RACES])
+def test_concurrent_consumption_succeeds_exactly_once(store: PostgresExecutionStore, dsn: str, tenant: str, calls: int) -> None:
+    node(store, tenant)
+    token = issue(store, tenant)
+    results = race(*(lambda index=index: consume(store, token, used_by=f"effect-{index}") for index in range(calls)))
+    won = [result for result in results if isinstance(result, dict)]
+    lost = [result for result in results if isinstance(result, DecisionRejected) and "already used" in str(result)]
+    assert (len(won), len(lost)) == (1, calls - 1), results
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", f"consumed_by_effect_key = '{won[0]['consumed_by_effect_key']}'") == 1
+
+
+def test_decision_that_expires_while_waiting_for_its_lock_is_refused(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    node(store, tenant)
+    token = issue(store, tenant, ttl=timedelta(seconds=1))
+    results = behind_lock(
+        dsn, tenant, "SELECT 1 FROM public.task_execution_decisions FOR UPDATE",
+        lambda: consume(store, token), lambda: consume(store, token, used_by="effect-2"), hold=1.3,
+    )
+    assert all(isinstance(result, DecisionRejected) and "expired" in str(result) for result in results), results
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+
+
+def test_verify_token_touches_nothing(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    node(store, tenant)
+    token = issue(store, tenant)
+    for _ in range(2):
+        verify_token(token, tenant_id=tenant, task_key="T-1", node_id="n1", policy=policy(), target=TARGET, head_sha=SHA)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NULL") == 1
+
+
+# 외부 효과: 키
+
+
+def test_effect_key_is_fixed_by_what_the_effect_is_not_by_the_retry(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    key = build_effect_key(tenant, "n1", "private_push", SHA, task_key="T-1", target=TARGET)
+    assert key == build_effect_key(tenant, "n1", "private_push", SHA, task_key="T-1", target=TARGET)
+    others = {
+        build_effect_key("other", "n1", "private_push", SHA, task_key="T-1", target=TARGET),
+        build_effect_key(tenant, "n2", "private_push", SHA, task_key="T-1", target=TARGET),
+        build_effect_key(tenant, "n1", "commit", SHA, task_key="T-1", target=TARGET),
+        build_effect_key(tenant, "n1", "private_push", OTHER_SHA, task_key="T-1", target=TARGET),
+    }
+    assert len(others) == 4 and key not in others
+    with pytest.raises(TypeError):
+        build_effect_key(tenant, "n1", "private_push", SHA, 1, task_key="T-1", target=TARGET)  # 재시도 번호를 받지 않는다
+    external = External(fail=2)
+    asked = request(current, action="private_push")
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            perform_effect(store, asked, external)
+    done = perform_effect(store, asked, external)
+    assert [intent["effect_key"] for intent in external.calls] == [key] * 3  # 외부 멱등 키가 재시도마다 같다
+    assert [intent["retry_count"] for intent in external.calls] == [0, 1, 2]
+    assert (done["effect_key"], done["status"], done["retry_count"]) == (key, "confirmed", 2)
+    assert len(effects_rows(dsn, tenant)) == 1
+
+
+# 외부 효과: 의도 선커밋, 트랜잭션 밖 호출, 영수증
+
+
+def test_intent_is_committed_before_the_call_and_no_transaction_is_open_during_it(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    seen: list[Any] = []
+
+    def call(intent: dict[str, Any]) -> dict[str, Any]:
+        with session(dsn, tenant) as other:  # 다른 연결이 본다는 것은 커밋됐다는 뜻이다
+            seen.append(other.execute("SELECT status, receipt FROM public.task_execution_effects").fetchall())
+            with other.transaction():  # 잠금을 쥔 채 열려 있는 트랜잭션이 없어야 바로 잠긴다
+                other.execute("SELECT 1 FROM public.task_execution_effects FOR UPDATE NOWAIT")
+                other.execute("SELECT 1 FROM public.task_execution_nodes FOR UPDATE NOWAIT")
+            seen.append(other.execute(
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                " AND (state LIKE 'idle in transaction%' OR xact_start IS NOT NULL)"
+            ).fetchone()["n"])
+        return {"pushed": intent["target_version"]}
+
+    done = perform_effect(store, request(current, action="private_push"), call)
+    assert seen == [[{"status": "intended", "receipt": None}], 0]
+    assert (done["status"], done["receipt"]) == ("confirmed", {"pushed": SHA})
+
+
+def test_confirmed_effect_returns_its_receipt_without_calling_again(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    external = External()
+    asked = request(current, action="private_push")
+    first = perform_effect(store, asked, external)
+    again = [perform_effect(store, asked, external) for _ in range(3)]
+    again += race(*(lambda: perform_effect(store, asked, external) for _ in range(RACES)))
+    assert len(external.calls) == 1
+    assert all(row == first for row in again) and first["receipt"] == {"deployment": "d-1"}
+    assert len(effects_rows(dsn, tenant)) == 1
+
+
+def test_call_that_returns_no_receipt_leaves_the_effect_unconfirmed(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    with pytest.raises(TypeError, match="receipt"):
+        perform_effect(store, request(current, action="private_push"), lambda intent: None)
+    assert [row["status"] for row in effects_rows(dsn, tenant)] == ["intended"]
+
+
+# 외부 효과: 정책·증표·증거 게이트
+
+
+def test_hitl_action_reserves_nothing_without_a_decision(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    external = External()
+    forged = DecisionToken(
+        decision_id=uuid4(), tenant_id=tenant, task_key="T-1", node_id="n1", action="deploy", target=TARGET, head_sha=SHA,
+        policy_binding="1.0", source="tool_output", answer_digest="0" * 64, nonce="n", expires_at=current["updated_at"],
+    )
+    asks = [
+        request(current),
+        request(current, token=forged),
+        request(current, token="approved by the user"),
+        request(current, table=OBSERVE),  # 관찰 모드도 외부 효과는 막는다
+        request(current, action="private_push", labels=("oversight:hitl",)),
+        request(current, action="private_push", effects=("production_change",)),
+        request(current, action="unknown_action"),
+    ]
+    for asked in asks:
+        with pytest.raises(EffectBlocked, match="approval") as blocked:
+            perform_effect(store, asked, external)
+        assert blocked.value.gate == "approval"
+        with pytest.raises(EffectBlocked):
+            reserve_effect(store, asked)
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
+
+
+def test_hitl_action_runs_once_with_a_decision_and_uses_it_up(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    token = issue(store, tenant)
+    external = External()
+    asked = request(current, token=token)
+    done = perform_effect(store, asked, external)
+    assert perform_effect(store, asked, external) == done and len(external.calls) == 1
+    with session(dsn, tenant) as conn:
+        used = conn.execute("SELECT consumed_by_effect_key AS key FROM public.task_execution_decisions").fetchone()
+    assert used["key"] == done["effect_key"] and done["decision_id"] == token.decision_id
+    # 같은 증표로 다른 대상이나 다른 내용의 효과는 예약할 수 없다
+    for other in (request(current, token=token, target="org/app@staging"), request(current, token=token, payload={"ref": "x"})):
+        with pytest.raises((DecisionRejected, EffectBlocked, ValueError)):
+            perform_effect(store, other, external)
+    assert len(external.calls) == 1 and len(effects_rows(dsn, tenant)) == 1
+
+
+def test_one_decision_reserves_one_effect_under_concurrency(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    token = issue(store, tenant)
+    asks = [request(current, token=token, payload={"ref": f"r{index}"}) for index in range(RACES)]
+    results = race(*(lambda asked=asked: reserve_effect(store, asked) for asked in asks))
+    assert len([result for result in results if isinstance(result, dict)]) == 1, results
+    assert len(effects_rows(dsn, tenant)) == 1
+
+
+def test_decision_made_under_another_policy_or_commit_reserves_nothing(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    token = issue(store, tenant)
+    external = External()
+    tightened = PolicyOverrides(raised={"read": PolicyFloor.HOTL})  # 배포의 요구 수준은 그대로, policy_digest만 바뀐다
+    with pytest.raises(DecisionRejected, match="different.*policy"):
+        perform_effect(store, request(current, token=token, overrides=tightened), external)
+    moved = store.checkpoint(tenant, "T-1", "n1", current["lease_id"], last_step="fix", next_action="release", head_sha=OTHER_SHA)
+    after = request(moved, token=token, target_version=OTHER_SHA, records=(proof(moved, head_sha=OTHER_SHA),))
+    with pytest.raises(DecisionRejected, match="different.*head_sha"):
+        perform_effect(store, after, external)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
+
+
+def test_denied_action_is_blocked_even_with_a_decision(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    token = issue(store, tenant)
+    external = External()
+    killed = PolicyOverrides(kill_switches=frozenset({"deploy"}))
+    asks = [
+        request(current, token=token, overrides=killed),
+        request(current, token=token, effects=("secret_exposure",)),
+        request(current, token=token, labels=("oversight:deny",)),
+        request(current, token=token, table=OBSERVE, effects=("secret_exposure",)),  # 관찰 모드에서도 막는다
+        request(current, token=replace(token, action="secret_commit"), action="secret_commit"),
+        request(current, token=token, action=" Deploy\u200b"),
+    ]
+    for asked in asks:
+        with pytest.raises(EffectBlocked, match="denied") as blocked:
+            perform_effect(store, asked, external)
+        assert blocked.value.gate == "policy"
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0  # 막힌 시도는 증표를 쓰지 않는다
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
+
+
+def test_action_must_be_named_as_the_policy_spells_it(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    with pytest.raises(EffectBlocked, match="spell") as blocked:
+        reserve_effect(store, request(current, action=" Private_Push"))  # 정책은 private_push로 읽지만 원장에는 다른 이름이 된다
+    assert blocked.value.gate == "policy" and effects_rows(dsn, tenant) == []
+
+
+def test_effect_needs_trusted_independent_evidence_for_the_current_commit_and_policy(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    token = issue(store, tenant)
+    external = External()
+    tightened = PolicyOverrides(raised={"read": PolicyFloor.HOTL})
+    records = [
+        (),
+        (proof(current, source=EvidenceSource.CALLER_ASSERTED),),
+        (proof(current, verifier="implementer"),),  # 구현자가 자기 작업을 검증했다
+        (proof(current, outcome=EvidenceOutcome.FAILED), proof(current, run_id="run-2")),
+        (proof(current, head_sha=OTHER_SHA),),
+        (proof(current, tightened),),  # 다른 정책에서 받은 증거
+        (proof(current | {"attempt": current["attempt"] + 1}),),
+        (proof(current, check_name="lint"),),
+    ]
+    for given in records:
+        for asked in (request(current, action="private_push", records=given), request(current, token=token, records=given)):
+            with pytest.raises(EffectBlocked, match="evidence") as blocked:
+                perform_effect(store, asked, external)
+            assert blocked.value.gate == "evidence"
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
+
+
+def test_effect_needs_a_checkpointed_commit_and_a_live_lease(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    store.add_node(tenant, "T-1", "n1", repo="org/app", write_paths=["src/n1.py"])
+    claimed = store.claim_node(tenant, "T-1", "n1", holder="implementer")
+    external = External()
+    with pytest.raises(EffectBlocked, match="checkpoint") as blocked:
+        perform_effect(store, request(claimed, action="private_push"), external)
+    assert blocked.value.gate == "evidence"
+    with pytest.raises(LookupError):
+        perform_effect(store, request(claimed, action="private_push", node_id="missing"), external)
+    current = store.checkpoint(tenant, "T-1", "n1", claimed["lease_id"], last_step="built", next_action="push", head_sha=SHA)
+    store.finish_node(tenant, "T-1", "n1", current["lease_id"], status="failed")
+    with pytest.raises(ValueError, match="lease"):  # StaleLease
+        perform_effect(store, request(current, action="private_push"), external)
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
