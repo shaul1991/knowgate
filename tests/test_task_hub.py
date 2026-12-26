@@ -15,7 +15,7 @@ from knowgate.domain.models import Principal
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.tasks import InMemoryTaskStateStore, JiraClient, JiraClientError, PostgresTaskStateStore, TaskClaimConflict, TaskHubService
 from knowgate.tasks.jira_client import adf_to_text, text_to_adf
-from knowgate.tasks.models import ClaimTaskInput, CompleteTaskInput, CreateTaskInput, HandoffTaskInput, TaskComment, TaskItem
+from knowgate.tasks.models import ClaimTaskInput, CompleteTaskInput, CreateTaskInput, GetTaskContextInput, HandoffTaskInput, TaskComment, TaskItem
 from knowgate.tasks.service import TaskNotFinished
 
 
@@ -258,6 +258,8 @@ def test_mcp_task_hub_full_multidevice_lifecycle() -> None:
     assert ctx["task"]["hub_state"]["git_ref"] == "example-org/startup-web@feat/pricing#abc1234"
     assert len(ctx["task"]["comments"]) == 2
     assert ctx["related_knowledge"] is not None
+    assert ctx["related_knowledge_source"]["provenance"] == "retrieved_reference"
+    assert ctx["related_knowledge_source"]["grants_authority"] is False
 
     # 7. m1/claude claims and completes with follow-up task
     err, _ = _mcp_call(adapter, "claim_task", {"task_key": "HUB-1", "device": "m1", "agent": "claude"})
@@ -704,6 +706,8 @@ def test_session_lease_rejects_stale_and_legacy_writes(finish: Any) -> None:
     with pytest.raises(TaskClaimConflict):
         claim(second)
     _handoff(hub, lease_id=first)
+    with pytest.raises(TaskClaimConflict):
+        claim(first)
     claim(second)
     before = tracker.issues["HUB-1"].model_copy(deep=True)
     for args in ({"lease_id": first}, {}, {"force": True}):
@@ -711,6 +715,8 @@ def test_session_lease_rejects_stale_and_legacy_writes(finish: Any) -> None:
             finish(hub, **args)
         assert tracker.issues["HUB-1"] == before
     finish(hub, lease_id=second)
+    with pytest.raises(TaskClaimConflict):
+        claim(first)
 
 
 def test_in_flight_handoff_rejects_concurrent_takeover(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -726,6 +732,20 @@ def test_in_flight_handoff_rejects_concurrent_takeover(monkeypatch: pytest.Monke
 
     monkeypatch.setattr(tracker, "add_comment", comment_then_claim)
     assert _handoff(hub)["handed_off"]
+
+
+def test_session_claim_requires_confirmed_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker = FakeJiraTracker()
+    item = tracker.create_issue(project_key="HUB", summary="Synthetic task")
+    hub = TaskHubService(tracker, InMemoryTaskStateStore())
+    claim = ClaimTaskInput(task_key=item.key, device="m1", agent="codex", lease_id=uuid4())
+    transition = tracker.transition_issue
+    monkeypatch.setattr(tracker, "transition_issue", lambda *_: "진행 중")
+    with pytest.raises(TaskNotFinished, match="did not confirm In Progress"):
+        hub.claim_task(OWNER, claim)
+    assert item.comments == []
+    monkeypatch.setattr(tracker, "transition_issue", transition)
+    assert hub.claim_task(OWNER, claim)["transitioned_to"] == "진행 중"
 
 
 def test_reconcile_create_after_jira_response_loss(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -756,6 +776,56 @@ def test_reconcile_create_after_jira_response_loss(monkeypatch: pytest.MonkeyPat
         hub.create_task(OWNER, request.model_copy(update={"title": "Conflicting task"}))
 
 
+def test_pending_create_does_not_submit_another_jira_post(monkeypatch: pytest.MonkeyPatch) -> None:
+    tracker = FakeJiraTracker()
+    store = InMemoryTaskStateStore()
+    hub = TaskHubService(tracker, store)
+    request = CreateTaskInput(title="Synthetic task", request_id=uuid4())
+    create = tracker.create_issue
+
+    def create_with_concurrent_retry(**kwargs: Any) -> TaskItem:
+        retry = TaskHubService(tracker, store)
+        with pytest.raises(ValueError, match="creation is unconfirmed"):
+            retry.create_task(OWNER, request)
+        return create(**kwargs)
+
+    monkeypatch.setattr(tracker, "create_issue", create_with_concurrent_retry)
+    assert hub.create_task(OWNER, request)["replayed"] is False
+    assert hub.create_task(OWNER, request)["replayed"] is True
+    assert len(tracker.issues) == 1
+
+
+def test_completion_context_distinguishes_jira_done_from_recorded_verification() -> None:
+    hub, tracker = _claimed_hub()
+    tracker.issues["HUB-1"].status = "완료"
+    assert hub.get_task_context(OWNER, GetTaskContextInput(task_key="HUB-1", include_knowledge=False))[
+        "task"
+    ]["completion"] is None
+    result = _complete(hub, verification={"result": "passed", "check": "Test suite", "references": ["test-report.txt"]})
+    completion = result["completion"]
+    assert completion["verification"]["result"] == "passed"
+    assert completion["asserted_by"] == "caller"
+    assert hub.get_task_context(OWNER, GetTaskContextInput(task_key="HUB-1", include_knowledge=False))[
+        "task"
+    ]["completion"] == completion
+    tracker.no_transitions = True
+    with pytest.raises(TaskNotFinished, match="did not confirm In Progress"):
+        hub.claim_task(OWNER, ClaimTaskInput(task_key="HUB-1", device="m1", agent="claude", lease_id=uuid4()))
+    assert hub.get_task_context(OWNER, GetTaskContextInput(task_key="HUB-1", include_knowledge=False))[
+        "task"
+    ]["completion"] == completion
+
+
+@pytest.mark.parametrize("result", ["failed", "not_run"])
+def test_unverified_completion_leaves_task_and_lease_unchanged(result: str) -> None:
+    hub, tracker = _claimed_hub()
+    before = tracker.issues["HUB-1"].model_copy(deep=True)
+    with pytest.raises(ValueError, match="requires passing verification"):
+        _complete(hub, verification={"result": result, "check": "Regression", "references": ["report.txt"]})
+    assert tracker.issues["HUB-1"] == before
+    assert _holder(hub) == ("m1", "claude")
+
+
 def test_postgres_serializes_mutations_and_isolates_leases() -> None:
     dsn = os.getenv("KNOWGATE_TEST_TASK_HUB_PG_DSN")
     if not dsn:
@@ -784,6 +854,11 @@ def test_postgres_serializes_mutations_and_isolates_leases() -> None:
         assert store.handoff(
             tenant_id="tenant-a", task_key=key, summary="checkpoint", next_step="resume",
         ).lease_id is None
+        with pytest.raises(TaskClaimConflict, match="Lease ID already used"):
+            other_store.claim(
+                tenant_id="tenant-a", task_key=key, device="m1", agent="codex",
+                user_id="owner", lease_minutes=5, lease_id=lease_id, force=True,
+            )
         request_id = uuid4()
         assert store.reserve_creation("tenant-a", "user-a", request_id, "fingerprint") == (True, None)
         assert other_store.reserve_creation("tenant-a", "user-a", request_id, "fingerprint") == (False, None)
@@ -791,6 +866,15 @@ def test_postgres_serializes_mutations_and_isolates_leases() -> None:
         assert other_store.reserve_creation("tenant-b", "user-a", request_id, "fingerprint") == (True, None)
         store.record_creation("tenant-a", "user-a", request_id, key)
         assert other_store.reserve_creation("tenant-a", "user-a", request_id, "fingerprint") == (False, key)
+        with repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.tenant_id', 'tenant-b', true)")
+            cur.execute("SELECT count(*) AS rows FROM public.task_hub_state WHERE tenant_id = 'tenant-a'")
+            assert cur.fetchone()["rows"] == 0
+            cur.execute("SELECT count(*) AS rows FROM public.task_hub_create_requests WHERE tenant_id = 'tenant-a'")
+            assert cur.fetchone()["rows"] == 0
+        done = store.complete(tenant_id="tenant-a", task_key=key, summary="checked")
+        assert done.completion is not None and done.completion.verification is None
+        assert other_store.get_state("tenant-a", key).completion == done.completion
 
 
 @pytest.mark.parametrize("finish", [_complete, _handoff])

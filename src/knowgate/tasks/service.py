@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from hashlib import sha256
 from typing import Any, get_args
+from uuid import UUID
 
 from knowgate.adapters.ai.failure import describe
 from knowgate.domain.models import (
@@ -123,6 +124,7 @@ def _format_lease(state: TaskState | None) -> dict[str, Any] | None:
     active = state.lease_until is not None and state.lease_until > now
     return {
         "active": active,
+        "session_bound": active and state.lease_id is not None,
         "claimed_by_device": state.claimed_by_device if active else None,
         "claimed_by_agent": state.claimed_by_agent if active else None,
         "lease_until": state.lease_until.isoformat() if active and state.lease_until else None,
@@ -219,7 +221,9 @@ class TaskHubService:
             raise PermissionError("Task Hub access denied for this user")
 
     @contextmanager
-    def personal_claim(self, principal: Principal, task_key: str, device: str, agent: str) -> Iterator[datetime]:
+    def personal_claim(
+        self, principal: Principal, task_key: str, device: str, agent: str, lease_id: UUID | None = None,
+    ) -> Iterator[datetime]:
         """Verify a live, unambiguous personal claim without copying any tracker text."""
         self._authorize(principal)
         if task_key.split("-", 1)[0] != self.default_project:
@@ -227,7 +231,7 @@ class TaskHubService:
         state = self.state_store.get_state(principal.tenant_id, task_key)
         if (not state or not state.lease_until or state.lease_until <= datetime.now(timezone.utc)
                 or state.claimed_by_user != principal.user_id or state.claimed_by_device != device
-                or state.claimed_by_agent != agent):
+                or state.claimed_by_agent != agent or state.lease_id != lease_id):
             raise PermissionError("Active matching task claim required")
         try:
             issue = self.tracker.get_issue(task_key)
@@ -297,6 +301,8 @@ class TaskHubService:
                     "answer": None if rag_res.abstained else rag_res.answer,
                     "citations": [
                         {
+                            "document_id": str(c.document_id),
+                            "chunk_id": str(c.chunk_id),
                             "document_title": c.document_title,
                             "section_path": c.section_path,
                             "snippet": c.snippet[:300],
@@ -323,8 +329,13 @@ class TaskHubService:
                 "description": issue.description,
                 "created": issue.created,
                 "comments": [c.model_dump() for c in issue.comments],
+                "completion": state.completion.model_dump(mode="json") if state and state.completion else None,
             },
             "related_knowledge": related_knowledge,
+            "related_knowledge_source": (
+                {"provenance": "retrieved_reference", "grants_authority": False}
+                if related_knowledge is not None else None
+            ),
         }
 
     def create_task(self, principal: Principal, params: CreateTaskInput) -> dict[str, Any]:
@@ -417,8 +428,13 @@ class TaskHubService:
             force=params.force,
         )
         new_status = self.tracker.transition_issue(issue.key, _IN_PROGRESS_STATUSES)
-        if params.lease_id is not None and new_status is None and issue.status not in _IN_PROGRESS_STATUSES:
-            raise TaskNotFinished("Task is leased but Jira did not confirm In Progress. Check the task context before proceeding.")
+        if params.lease_id is not None:
+            confirmed = self.tracker.get_issue(issue.key)
+            if confirmed.status not in _IN_PROGRESS_STATUSES and confirmed.status_category != "indeterminate":
+                raise TaskNotFinished(
+                    "Task is leased but Jira did not confirm In Progress. Check the task context before proceeding."
+                )
+            new_status = confirmed.status
         self.tracker.add_comment(
             issue.key,
             f"[TaskHub Claim] device={params.device} agent={params.agent} lease_until={state.lease_until.isoformat() if state.lease_until else ''}",
@@ -442,16 +458,15 @@ class TaskHubService:
         """
         own = (params.device, params.agent)
         state = self.state_store.get_state(principal.tenant_id, task_key)
-        active = state and state.lease_until and state.lease_until > datetime.now(timezone.utc)
-        if params.lease_id is not None or (state and state.lease_id is not None):
-            if (active and state and params.lease_id is not None and state.lease_id == params.lease_id
-                    and state.claimed_by_user == principal.user_id
-                    and (state.claimed_by_device, state.claimed_by_agent) == own):
+        if state is None or state.lease_until is None or state.lease_until <= datetime.now(timezone.utc):
+            if params.lease_id is None and (state is None or state.lease_id is None):
                 return own, None
             raise TaskClaimConflict("No matching active session lease. Check the task context before retrying.")
-        if state is None or state.lease_until is None or state.lease_until <= datetime.now(timezone.utc):
-            return own, None
         current = (state.claimed_by_device or "", state.claimed_by_agent or "")
+        if params.lease_id is not None or state.lease_id is not None:
+            if current == own and state.lease_id == params.lease_id and state.claimed_by_user == principal.user_id:
+                return own, None
+            raise TaskClaimConflict("No matching active session lease. Check the task context before retrying.")
         if current == own:
             return own, None
         described = f"{current[0]}/{current[1]} until {state.lease_until.isoformat()}"
@@ -560,6 +575,8 @@ class TaskHubService:
         allowed_workspaces: list[str] | None = None,
     ) -> dict[str, Any]:
         self._authorize(principal)
+        if params.verification is not None and params.verification.result != "passed":
+            raise ValueError("Completion requires passing verification when provided. Keep the task open for further work.")
         issue = self.tracker.get_issue(params.task_key)
         with self.state_store.mutation(principal.tenant_id, issue.key):
             issue = self.tracker.get_issue(issue.key)
@@ -627,6 +644,9 @@ class TaskHubService:
             lines.append(f"Summary: {params.summary}")
             if params.artifacts:
                 lines.append("Artifacts: " + ", ".join(params.artifacts))
+            if params.verification:
+                lines.append(f"Caller-reported verification: {params.verification.check}")
+                lines.append("Verification references: " + ", ".join(params.verification.references))
             if overridden:
                 lines.append(f"Forced over lease: {overridden}")
             all_followups = existing_followups + created_followups
@@ -640,6 +660,7 @@ class TaskHubService:
                 task_key=issue.key,
                 summary=params.summary,
                 artifacts=params.artifacts,
+                verification=params.verification,
                 oversight=oversight,
                 holder=holder,
             )
@@ -659,6 +680,7 @@ class TaskHubService:
             "url": issue.url,
             "transitioned_to": new_status,
             "status": final_status,
+            "completion": state.completion.model_dump(mode="json") if state.completion else None,
             "followups_created": created_followups,
             "followups_existing": existing_followups,
             "hub_state": _format_lease(state),
@@ -751,6 +773,11 @@ class TaskHubService:
         body_lines.extend(["", "## 요약", params.summary.strip()])
         if params.artifacts:
             body_lines.extend(["", "## 산출물", *(f"- {a}" for a in params.artifacts)])
+        if params.verification:
+            body_lines.extend([
+                "", "## 호출자가 보고한 검증", params.verification.check,
+                *(f"- {reference}" for reference in params.verification.references),
+            ])
         if followups:
             body_lines.extend(
                 ["", "## 후속 작업", *(f"- {f['key']}: {f['summary']}" for f in followups)]

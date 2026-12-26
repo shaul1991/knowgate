@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -165,6 +165,16 @@ def test_claim_lost_during_tracker_read(monkeypatch, reclaim):
     monkeypatch.setattr(hub.tracker, "get_issue", transfer)
     assert "claim changed" in _call(client, args, error=True)
     assert len(store.history("personal")) == 1
+
+
+def test_learned_rule_needs_the_session_lease_when_bound():
+    client, hub, store = _client()
+    args = _proposal(_policy(store))
+    lease_id = uuid4()
+    _claim(hub, lease_id=lease_id)
+    for stale in (args, {**args, "lease_id": str(uuid4())}):
+        assert "Active matching task claim required" in _call(client, stale, error=True)
+    assert _call(client, {**args, "lease_id": str(lease_id)})["saved"] is False
 
 
 def test_revise_does_not_duplicate_other_or_deleted_rules():
