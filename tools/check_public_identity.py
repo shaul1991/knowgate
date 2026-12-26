@@ -145,7 +145,9 @@ def additions(commit, parent):
 
 def safe_place(place, is_sensitive):
     """Hide a file name that itself holds stopped text; keep the line number."""
-    if not is_sensitive(place):
+    # Git writes a name with a quote or backslash in it C-escaped inside double quotes, which
+    # a listed word would not match as written, so such a name is always hidden.
+    if not place.startswith('"') and not is_sensitive(place):
         return place
     line = place.rpartition(":")[2]
     return f"(file name hidden):{line}" if line.isdigit() and ":" in place else "(file name hidden)"

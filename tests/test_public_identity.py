@@ -316,3 +316,15 @@ def test_checker_holds_no_private_word_list_of_its_own():
     assert "check_private_words" in source
     assert "KNOWGATE_PRIVATE_WORDS" in source
     assert (TOOLS / "check_private_words.py").exists()
+
+
+@pytest.mark.parametrize("name", ['Zebra "Fake" Name', "Zebra\\Fake"])
+def test_file_name_that_git_quotes_is_hidden_in_both_kinds_of_finding(git, env, tmp_path, name):
+    words = tmp_path / "words.txt"
+    words.write_text(f"{name}\nLion Fakename\n", encoding="utf-8")
+    sha = commit(git, f"{name}/b.txt", f"ask {OTHER_EMAIL} about lion fakename\n")[:10]
+    result = check_range(git, env, KNOWGATE_PRIVATE_WORDS=str(words))
+    assert result.returncode == 1
+    assert f"{sha} (file name hidden):1: email address" in result.stderr
+    assert f"private word (list line 2) in {sha} (file name hidden):1" in result.stderr
+    assert "zebra" not in result.stderr.lower() and "fake" not in result.stderr.lower()
