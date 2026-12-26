@@ -520,49 +520,20 @@ def test_result_is_checked_against_the_registered_plan_only(store: PostgresExecu
     assert done(d, grant, added_lines=1, deleted_lines=0)["status"] == "done"
 
 
-@pytest.mark.parametrize("interference", ["hold", "fail", "revoke"])
-def test_delayed_dispatch_cannot_take_back_a_held_failed_or_revoked_node(
-    store: PostgresExecutionStore, dsn: str, tenant: str, monkeypatch: pytest.MonkeyPatch, interference: str,
-) -> None:
-    d, slow = dispatcher(store, tenant, node("n1")), dispatcher(store, tenant, node("n1"))
-    fresh_views = Scheduler.views
-
-    def stale_views(self: Scheduler, **options: Any) -> Any:
-        """ready라고 본 뒤, 선점하기 전에 다른 실행자가 그 노드를 실행하고 내려놓는다."""
-        views = fresh_views(self, **options)
-        if self is not slow.scheduler:
-            return views
-        grant = d.dispatch("n1", holder="exec-1")
-        {"hold": lambda: d.await_decision(grant, "which schema?"), "fail": lambda: d.fail(grant), "revoke": lambda: d.revoke("n1", "silent")}[interference]()
-        return views
-
-    monkeypatch.setattr(Scheduler, "views", stale_views)
-    with pytest.raises(NodeNotReady, match="changed while"):
-        slow.dispatch("n1", holder="exec-2")
-    monkeypatch.undo()
-    status, reason = {"hold": ("blocked", WAITING_PREFIX + "which schema?"), "fail": ("failed", None), "revoke": ("blocked", "revoked:silent")}[interference]
-    row = store.get_node(tenant, "T-1", "n1")
-    assert (row["status"], row["blocked_reason"], row["attempt"], row["holder"], row["held"]) == (status, reason, 1, "exec-1", False)
-    assert locks(dsn, tenant) == []
-    with pytest.raises(AwaitingDecision if interference == "hold" else NodeNotReady):  # 새로 보면 retry 없이는 나가지 않는다
-        slow.dispatch("n1", holder="exec-2")
-    assert slow.dispatch("n1", holder="exec-2", retry=True).attempt == 2
-
-
+@pytest.mark.parametrize("strict", [False, True])  # True: 같은 계획을 더 엄격한 정책으로 봐서 정책 대기로 세우려 한다
 @pytest.mark.parametrize("interference", ["hold", "fail", "revoke", "run"])
-def test_delayed_policy_park_cannot_overwrite_a_newer_state(
-    store: PostgresExecutionStore, dsn: str, tenant: str, monkeypatch: pytest.MonkeyPatch, interference: str,
+def test_decision_taken_before_a_node_changed_is_not_carried_out(
+    store: PostgresExecutionStore, dsn: str, tenant: str, monkeypatch: pytest.MonkeyPatch, strict: bool, interference: str,
 ) -> None:
-    d = dispatcher(store, tenant, node("n1"))
-    slow = dispatcher(store, tenant, node("n1"), labels=("oversight:hitl",))  # 같은 계획을 더 엄격한 정책으로 본다
+    d, slow = dispatcher(store, tenant, node("n1")), dispatcher(store, tenant, node("n1"), labels=("oversight:hitl",) if strict else ())
     fresh_views = Scheduler.views
 
     def stale_views(self: Scheduler, **options: Any) -> Any:
+        """slow가 노드를 본 뒤, 선점하거나 세우기 전에 다른 실행자가 그 노드를 실행하고 내려놓는다."""
         views = fresh_views(self, **options)
-        if self is not slow.scheduler:
-            return views
-        grant = d.dispatch("n1", holder="exec-1")
-        {"hold": lambda: d.await_decision(grant, "which schema?"), "fail": lambda: d.fail(grant), "revoke": lambda: d.revoke("n1", "silent"), "run": lambda: None}[interference]()
+        if self is slow.scheduler:
+            grant = d.dispatch("n1", holder="exec-1")
+            {"hold": lambda: d.await_decision(grant, "which schema?"), "fail": lambda: d.fail(grant), "revoke": lambda: d.revoke("n1", "silent"), "run": lambda: None}[interference]()
         return views
 
     def kept() -> tuple[Any, ...]:
@@ -570,21 +541,25 @@ def test_delayed_policy_park_cannot_overwrite_a_newer_state(
         return row["status"], row["blocked_reason"], row["attempt"], row["holder"]
 
     monkeypatch.setattr(Scheduler, "views", stale_views)
-    with pytest.raises(NodeNotReady, match="changed while"):  # 정책 대기로 세우려던 결정은 버려진다
+    with pytest.raises(NodeNotReady, match="changed while"):  # 예전에 본 것으로 내린 결정은 버려진다
         slow.dispatch("n1", holder="exec-2")
     monkeypatch.undo()
     expected = {
         "hold": ("blocked", WAITING_PREFIX + "which schema?", 1, "exec-1"), "fail": ("failed", None, 1, "exec-1"),
         "revoke": ("blocked", "revoked:silent", 1, "exec-1"), "run": ("running", None, 1, "exec-1"),
     }[interference]
+    assert kept() == expected and len(locks(dsn, tenant)) == (interference == "run")
+    if interference == "run":
+        return
+    with pytest.raises(AwaitingDecision if interference == "hold" else NodeNotReady):  # 새로 보면 retry 없이는 나가지 않는다
+        slow.dispatch("n1", holder="exec-2")
+    if not strict:
+        assert slow.dispatch("n1", holder="exec-2", retry=True).attempt == 2
+        return
+    with pytest.raises(AwaitingDecision):  # retry로 시켜도 정책이 막으면 수동 보류·실패·회수 기록은 그대로 남는다
+        slow.dispatch("n1", holder="exec-2", retry=True)
     assert kept() == expected
-    assert len(locks(dsn, tenant)) == (1 if interference == "run" else 0)
-    if interference != "run":
-        # 지금 상태를 보고 retry로 다시 시켜도, 정책이 막으면 수동 보류·실패·회수 기록은 그대로 남는다.
-        with pytest.raises(AwaitingDecision):
-            slow.dispatch("n1", holder="exec-2", retry=True)
-        assert kept() == expected
-        assert slow.scheduler.views()["n1"].state.value == {"hold": "waiting_decision", "fail": "failed", "revoke": "blocked"}[interference]
+    assert slow.scheduler.views()["n1"].state.value == {"hold": "waiting_decision", "fail": "failed", "revoke": "blocked"}[interference]
 
 
 def test_tenants_do_not_share_a_schedule(store: PostgresExecutionStore, tenant: str) -> None:
@@ -864,12 +839,16 @@ def test_inputs_must_be_plain_before_the_plan_and_the_ledger_are_read(store: Pos
 
     class Path(StrEnum):
         ONE = "src/n.py"
+        M = "m"
 
     d, grant = one_line_node_running(store, tenant)
     fresh, ok = dispatcher(store, tenant, node("m"), task_key="T-2"), [Approval("file_edit", "user_direct")]
     views = fresh.scheduler.views
     for call in (
-        lambda: done(d, grant, **(BIG | {"changed_paths": Path.ONE})), lambda: done(d, grant, **(BIG | {"changed_paths": "src/n.py"})),
+        lambda: done(d, grant, **(BIG | {"changed_paths": Path.ONE})), lambda: done(d, grant, **(BIG | {"changed_paths": ".env"})),
+        lambda: fresh.scheduler.policy.decide(node("m"), changed_paths=".env"), lambda: done(d, grant, **(BIG | {"approvals": ""})),
+        lambda: fresh.dispatch("m", holder="exec-1", retry="false"), lambda: fresh.dispatch("m", holder="exec-1", retry=1),
+        lambda: views(approvals=""), lambda: views(retry=""), lambda: views(retry=["m", Path.M]),
         lambda: done(d, grant, **(BIG | {"approvals": "ab"})), lambda: done(d, grant, **(BIG | {"approvals": ["approved"]})),
         lambda: fresh.dispatch(Key("m"), holder="exec-1"), lambda: fresh.dispatch("m", holder="exec-1", approvals={"m": ok}),
         lambda: views(retry="m"), lambda: views(retry=[Key("m")]), lambda: views(approvals={Key("m"): ok}),
@@ -880,3 +859,15 @@ def test_inputs_must_be_plain_before_the_plan_and_the_ledger_are_read(store: Pos
     issued = fresh.dispatch("m", holder="exec-1", approvals=ok)  # 거부된 호출은 아무것도 선점하지 않았다
     assert (issued.attempt, issued.plan_digest, issued.max_lines) == (1, fresh.scheduler.digest, 100)
     still_running_then_done(store, d, grant)
+
+
+def test_dispatch_uses_one_scheduler_from_start_to_finish(store: PostgresExecutionStore, tenant: str) -> None:
+    d, other = dispatcher(store, tenant, node("n", max_lines=1)), dispatcher(store, tenant, node("n"), task_key="T-2")
+
+    def swaps_the_scheduler() -> Any:  # 승인 목록이 읽히는 동안 디스패처의 스케줄러를 바꿔 끼운다
+        d._scheduler = other.scheduler
+        yield from []
+
+    grant = d.dispatch("n", holder="exec-1", approvals=swaps_the_scheduler())
+    assert (grant.task_key, grant.max_lines, grant.plan_digest) == ("T-2", 100, other.scheduler.digest)  # 한쪽 것으로만 이루어진다
+    assert store.get_node(tenant, "T-1", "n")["attempt"] == 0 and done(other, grant)["status"] == "done"

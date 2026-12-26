@@ -143,26 +143,28 @@ class Dispatcher:
         blocked and `retry` is not set. PathConflict: another running node holds one of its paths.
         AwaitingDecision and PolicyDenied: the policy stopped it, and the node is parked.
         """
-        s = self.scheduler
         node_id, approvals = _text(node_id, "node_id"), plain_approvals(approvals)
         if _text(holder, "holder").casefold() == self.coordinator.casefold():
             raise ValueError("A node is run by a separate executor, not under the main session's identity.")
+        if type(retry) is not bool:  # "false" is not False
+            raise TypeError("retry is True or False")
         seconds = _lease_seconds(lease_seconds)
+        s = self.scheduler  # read once, after every input: the whole dispatch is done with this one scheduler
         view = s.views(approvals={node_id: approvals}, retry=(node_id,) if retry else ())[node_id]
-        _, terms = self._terms(node_id)
+        _, terms = self._terms(s, node_id)
         s.registered()  # what the grant will say was read from the plan the ledger holds, after every input
         if view.state is NodeState.READY:
             with s.store._tx(s.tenant_id) as cur:
                 # Of several executors that all saw 'ready' exactly one gets the lease and the paths:
                 # the others find the node changed, and the claim checks the dependencies again.
-                self._unchanged(cur, view)
+                self._unchanged(s, cur, view)
                 row = _OpenTransaction(cur).claim_node(s.tenant_id, s.task_key, node_id, holder=holder.strip(), lease_seconds=seconds)
             return ExecutionGrant(
                 s.tenant_id, s.task_key, node_id, row["lease_id"], row["attempt"], row["holder"], row["lease_expires_at"],
                 terms[1], view.decision.policy_digest, view.decision.policy_version, terms[0], *terms[2:],
             )
         if view.decision is not None:
-            self._park(view)
+            self._park(s, view)
         if view.state is NodeState.WAITING_DECISION:
             raise AwaitingDecision(f"{s.task_key}/{node_id} waits for a decision: {view.reason}", view)
         if view.decision is not None:
@@ -170,14 +172,14 @@ class Dispatcher:
         again = "; dispatch it with retry=True to run it again" if view.state in (NodeState.FAILED, NodeState.BLOCKED) else ""
         raise NodeNotReady(f"{s.task_key}/{node_id} is {view.state.value}: {view.reason}{again}")
 
-    def _unchanged(self, cur: Any, view: NodeView) -> Row:
+    @staticmethod
+    def _unchanged(s: Scheduler, cur: Any, view: NodeView) -> Row:
         """Lock the node and refuse when it is no longer what `view` was decided on.
 
         Between the look and this lock another session may have run the node and failed it, put it
         on hold for the user or had it revoked. A dispatch decided before that must not take the
         node again, and a policy park decided before that must not replace the newer reason.
         """
-        s = self.scheduler
         node = s.store._locked_node(cur, s.tenant_id, s.task_key, view.node_id)
         # 'held' is read after the wait for the row: a lease that was renewed or made live meanwhile
         # is not parked over, and neither it nor its write paths are touched.
@@ -196,63 +198,63 @@ class Dispatcher:
         )
         cur.execute("DELETE FROM public.task_execution_path_locks WHERE tenant_id = %s AND task_key = %s AND node_id = %s", where)
 
-    def _park(self, view: NodeView) -> None:
+    def _park(self, s: Scheduler, view: NodeView) -> None:
         """Record that the policy stopped a node nobody holds. Its leftover write paths are freed.
 
         A node that failed, was revoked or was put on hold by its executor keeps that record: the
         policy's verdict is reported to the caller, not written over it.
         """
-        s = self.scheduler
         with s.store._tx(s.tenant_id) as cur:
-            node = self._unchanged(cur, view)
+            node = self._unchanged(s, cur, view)
             reason = node["blocked_reason"] or ""
             kept = node["status"] == "failed" or (node["status"] == "blocked" and not reason.startswith((POLICY_WAIT_PREFIX, DENIED_PREFIX)))
             if not kept:
                 self._block(cur, node, view.reason)
 
-    def _terms(self, node_id: str) -> tuple[PlanNode, tuple[Any, ...]]:
+    @staticmethod
+    def _terms(s: Scheduler, node_id: str) -> tuple[PlanNode, tuple[Any, ...]]:
         """The node, and what a grant for it is bound to: repo, plan digest, action, line budget and write paths."""
-        s, node = self.scheduler, self.scheduler.node(node_id)
+        node = s.node(node_id)
         return node, (s.repo, s.digest, node.action_kind, node.max_lines, s.write_paths(node_id))
 
-    def _held(self, grant: ExecutionGrant) -> tuple[PlanNode, tuple[str, str, str, UUID]]:
-        """The registered plan node the grant is for, and the grant's key in the ledger."""
+    def _held(self, grant: ExecutionGrant) -> tuple[Scheduler, PlanNode, tuple[str, str, str, UUID]]:
+        """The scheduler, read once, its registered plan node the grant is for, and the grant's key in the ledger."""
         s = self.scheduler
         if type(grant) is not ExecutionGrant:
             raise TypeError("A grant is an ExecutionGrant itself.")
         if (grant.tenant_id, grant.task_key) != (s.tenant_id, s.task_key):
             raise ExecutionError("The grant is for another task.")
-        node, terms = self._terms(grant.node_id)
+        node, terms = self._terms(s, grant.node_id)
         if (grant.repo, grant.plan_digest, grant.action_kind, grant.max_lines, grant.write_paths) != terms:
             raise ExecutionError("The grant was issued under a different plan, repo, action, line budget or write paths.")
         # The plan this node was just read from, digested as it is now, is the one the ledger holds.
         s.registered()
-        return node, (s.tenant_id, s.task_key, grant.node_id, grant.lease_id)
+        return s, node, (s.tenant_id, s.task_key, grant.node_id, grant.lease_id)
 
     def renew(self, grant: ExecutionGrant, *, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> ExecutionGrant:
         """Extend a live lease to `lease_seconds` from now. An expired one is not revived."""
-        _, held = self._held(grant)
-        row = self.scheduler.store.renew_lease(*held, lease_seconds=_lease_seconds(lease_seconds))
+        s, _, held = self._held(grant)
+        row = s.store.renew_lease(*held, lease_seconds=_lease_seconds(lease_seconds))
         return replace(grant, expires_at=row["lease_expires_at"])
 
     def checkpoint(self, grant: ExecutionGrant, *, last_step: str, next_action: str, head_sha: str | None = None) -> Row:
-        _, held = self._held(grant)
-        return self.scheduler.store.checkpoint(*held, last_step=last_step, next_action=next_action, head_sha=head_sha)
+        s, _, held = self._held(grant)
+        return s.store.checkpoint(*held, last_step=last_step, next_action=next_action, head_sha=head_sha)
 
     def fail(self, grant: ExecutionGrant) -> Row:
-        _, held = self._held(grant)
-        return self.scheduler.store.finish_node(*held, status="failed")
+        s, _, held = self._held(grant)
+        return s.store.finish_node(*held, status="failed")
 
     def await_decision(self, grant: ExecutionGrant, reason: str) -> Row:
         """Stop a running node until the user answers. The lease ends and the write paths are freed.
 
         The node goes out again only with `retry`, once someone has the answer.
         """
-        _, held = self._held(grant)
+        s, _, held = self._held(grant)
         reason = _text(reason, "reason")
         if reason.startswith(POLICY_WAIT_PREFIX.removeprefix(WAITING_PREFIX)):
             raise ValueError("Only the policy parks a node under a 'policy:' reason.")
-        return self.scheduler.store.finish_node(*held, status="blocked", blocked_reason=WAITING_PREFIX + reason)
+        return s.store.finish_node(*held, status="blocked", blocked_reason=WAITING_PREFIX + reason)
 
     def revoke(self, node_id: str, reason: str) -> Row:
         """Take a running node back from its executor, live lease or expired. The coordinator needs no grant."""
@@ -288,8 +290,7 @@ class Dispatcher:
         files = [path for entry in changed for path in (entry if type(entry) is tuple else (entry,))]
         if not all(type(path) is str for path in files):
             raise TypeError("changed_paths holds plain strings, or (old, new) pairs of them")
-        s = self.scheduler
-        node, held = self._held(grant)
+        s, node, held = self._held(grant)
         s.store.checkpoint(*held, last_step="result reported", next_action="verify the actual diff", head_sha=head_sha)
         result = validate_actual_diff(node, changed, added_lines, deleted_lines)
         if not result.ok:

@@ -101,6 +101,8 @@ class PolicyContext:
         if changed_paths is None:
             declared = [normalize_write_path(raw) for raw in node.write_paths]
             paths = declared + self._inside(declared)
+        elif isinstance(changed_paths, (str, bytes, bytearray)):
+            raise TypeError("changed_paths is a list of paths, not one string")
         else:
             paths = list(changed_paths)
         return decide(
@@ -317,9 +319,10 @@ class Scheduler:
     ) -> dict[str, NodeView]:
         """The state of every node. `approvals` are by node_id; `retry` names failed or blocked nodes to run again."""
         # The caller's collections are read here, once. Nothing of the caller's runs after the plan is checked.
-        given = {name: plain_approvals(found) for name, found in dict(approvals or {}).items()}
-        again = None if isinstance(retry, (str, bytes, bytearray)) else frozenset(retry)
-        if again is None or not all(type(name) is str for name in (*given, *again)):
+        texts = (str, bytes, bytearray)  # one string is not a collection, an empty one included
+        given = None if isinstance(approvals, texts) else {name: plain_approvals(found) for name, found in dict(approvals or {}).items()}
+        again = None if isinstance(retry, texts) else list(retry)  # a list: a set would drop a look-alike before it is checked
+        if given is None or again is None or not all(type(name) is str for name in (*given, *again)):
             raise TypeError("approvals are by node_id and retry lists node_ids, as plain strings")
         rows, nodes = self._rows(), self.nodes
         done = {name for name, row in rows.items() if row["status"] == "done"}
