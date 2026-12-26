@@ -5,7 +5,9 @@ An effect is reserved only when all of these hold, in this order:
 1. Policy (policy.py): the action's required floor is not DENY. Nothing lifts a DENY, a decision
    token included. Unlike `PolicyDecision.blocks`, this also holds in observe_only mode: an
    external effect cannot be observed without happening.
-2. Approval (decision.py): an action that needs HITL carries a token from a trusted answer.
+2. Approval (decision.py): an action that needs HITL carries a token from a trusted answer, with
+   the issuer's proof for exactly this effect. The proof is checked with `signing_key` before
+   anything is read from the ledger, on first use and on every retry.
 3. Evidence (evidence.py): trusted independent checks passed for the node's current attempt,
    lease, checkpointed commit and policy digest. The binding is built from the ledger row.
 
@@ -113,8 +115,11 @@ def build_effect_key(tenant_id: str, node_id: str, action: str, target_version: 
     return effect_key(tenant_id, task_key, node_id, action, target, target_version)
 
 
-def reserve_effect(store: PostgresExecutionStore, request: EffectRequest) -> Row:
-    """Pass the gates and commit the intent. Returns the ledger row; 'confirmed' means it already happened."""
+def reserve_effect(store: PostgresExecutionStore, request: EffectRequest, signing_key: bytes | None = None) -> Row:
+    """Pass the gates and commit the intent. Returns the ledger row; 'confirmed' means it already happened.
+
+    `signing_key` is the decision issuer's key; an action that needs a decision cannot pass without it.
+    """
     token = request.token
     gate = decide(
         request.table, request.action, effects=request.effects, paths=request.paths, labels=request.labels,
@@ -129,6 +134,11 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest) -> Row
     if needs_decision and not gate.approved:
         raise EffectBlocked("approval", f"{gate.action} needs the user's approval ({', '.join(gate.reasons)}) and has no trusted decision.")
 
+    if needs_decision:  # target_version is compared with the node's head_sha below, under its locks
+        verify_token(
+            token, signing_key=signing_key, tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id,
+            policy=gate, target=request.target, head_sha=request.target_version,
+        )
     key = build_effect_key(request.tenant_id, request.node_id, gate.action, request.target_version, task_key=request.task_key, target=request.target)
     intent = _digest(request.payload)
     with store._tx(request.tenant_id) as cur:
@@ -155,10 +165,6 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest) -> Row
         existing = store._locked_effect(cur, request.tenant_id, key)
         decision_id = decision = None
         if needs_decision:
-            verify_token(
-                token, tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id, policy=gate,
-                target=request.target, head_sha=node["head_sha"],
-            )
             decision_id, decision = token.decision_id, ledger_decision(cur, token)
         if existing is None:
             if needs_decision:
@@ -194,7 +200,10 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest) -> Row
         ).fetchone()
 
 
-def perform_effect(store: PostgresExecutionStore, request: EffectRequest, call: Callable[[Mapping[str, Any]], dict[str, Any]]) -> Row:
+def perform_effect(
+    store: PostgresExecutionStore, request: EffectRequest, call: Callable[[Mapping[str, Any]], dict[str, Any]],
+    signing_key: bytes | None = None,
+) -> Row:
     """Reserve the effect, make the external call, store its receipt. Returns the confirmed ledger row.
 
     `call` gets a read-only copy of the committed intent row and returns the receipt as a JSON
@@ -202,7 +211,7 @@ def perform_effect(store: PostgresExecutionStore, request: EffectRequest, call: 
     checked the gates, the lease and the decision. If it raises, the intent stays 'intended' and
     the error goes to the caller, who may retry with the same request.
     """
-    intent = reserve_effect(store, request)
+    intent = reserve_effect(store, request, signing_key)
     if intent["status"] == "confirmed":
         return intent
     key: str = intent["effect_key"]  # fixed before the call; nothing the call does can change what is confirmed

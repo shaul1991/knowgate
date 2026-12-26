@@ -11,6 +11,7 @@ import hashlib
 import time
 from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -18,21 +19,17 @@ import pytest
 import test_execution_1d as ledger
 from test_execution_1d import OTHER_SHA, RACES, SHA, behind_lock, count, race, session
 
+from knowgate.tasks import effects
 from knowgate.tasks.decision import (
     ApprovalAnswer,
     DecisionService,
     DecisionToken,
     UntrustedApproval,
     _decision_id,
+    _proof,
     verify_token,
 )
-from knowgate.tasks.effects import (
-    EffectBlocked,
-    EffectRequest,
-    build_effect_key,
-    perform_effect,
-    reserve_effect,
-)
+from knowgate.tasks.effects import EffectBlocked, EffectRequest, build_effect_key
 from knowgate.tasks.evidence import (
     EvidenceBinding,
     EvidenceOutcome,
@@ -58,6 +55,9 @@ from knowgate.tasks.policy import (
     policy_digest,
 )
 
+KEY, OTHER_KEY = hashlib.sha256(b"test issuer").digest(), hashlib.sha256(b"another issuer").digest()
+perform_effect = partial(effects.perform_effect, signing_key=KEY)
+reserve_effect = partial(effects.reserve_effect, signing_key=KEY)
 dsn, store, tenant = ledger.dsn, ledger.store, ledger.tenant  # 1D와 같은 픽스처를 쓴다
 TARGET = "org/app@production"
 UNTRUSTED = ("ticket_body", "ticket_comment", "search_result", "tool_output", "delegated_agent", "", "USER_DIRECT", " user_direct")
@@ -83,7 +83,7 @@ def node(store: PostgresExecutionStore, tenant_id: str) -> dict[str, Any]:
 
 def issue(store: PostgresExecutionStore, tenant_id: str, **changes: Any) -> DecisionToken:
     terms = {"policy": policy(), "target": TARGET, "head_sha": SHA, "answer": answer(), "ttl": timedelta(minutes=5)} | changes
-    return DecisionService(store).issue(tenant_id, "T-1", "n1", **terms)
+    return DecisionService(store, KEY).issue(tenant_id, "T-1", "n1", **terms)
 
 
 def consume(store: PostgresExecutionStore, token: DecisionToken, **changes: Any) -> dict[str, Any]:
@@ -91,7 +91,7 @@ def consume(store: PostgresExecutionStore, token: DecisionToken, **changes: Any)
         "used_by": "effect-1", "tenant_id": getattr(token, "tenant_id", "none"), "task_key": "T-1", "node_id": "n1", "policy": policy(),
         "target": TARGET, "head_sha": SHA,
     } | changes
-    return DecisionService(store).consume(token, **terms)
+    return DecisionService(store, KEY).consume(token, **terms)
 
 
 def proof(current: dict[str, Any], overrides: PolicyOverrides = NO_OVERRIDES, table: ActionPolicyTable = DEFAULT_TABLE, **changes: Any) -> EvidenceRecord:
@@ -249,6 +249,7 @@ def test_altered_or_forged_token_is_refused(store: PostgresExecutionStore, dsn: 
     # 번호까지 맞춰 만든 증표와 원장 행이 있어도, 출처가 신뢰 출처가 아니면 쓸 수 없다
     claimed = replace(token, source="delegated_agent")
     claimed = replace(claimed, decision_id=_decision_id(vars(claimed)))
+    claimed = replace(claimed, proof=_proof(KEY, claimed))  # 발급자 키로 서명까지 됐다고 해도
     store.issue_decision(
         tenant, "T-1", "n1", decision_id=claimed.decision_id, action="deploy", target=TARGET, head_sha=SHA,
         policy_version=token.policy_binding, decided_by="delegated_agent", expires_at=token.expires_at,
@@ -296,7 +297,7 @@ def test_verify_token_touches_nothing(store: PostgresExecutionStore, dsn: str, t
     node(store, tenant)
     token = issue(store, tenant)
     for _ in range(2):
-        verify_token(token, tenant_id=tenant, task_key="T-1", node_id="n1", policy=policy(), target=TARGET, head_sha=SHA)
+        verify_token(token, signing_key=KEY, tenant_id=tenant, task_key="T-1", node_id="n1", policy=policy(), target=TARGET, head_sha=SHA)
     with session(dsn, tenant) as conn:
         assert count(conn, "decisions", "consumed_at IS NULL") == 1
 
@@ -380,7 +381,7 @@ def test_hitl_action_reserves_nothing_without_a_decision(store: PostgresExecutio
     external = External()
     forged = DecisionToken(
         decision_id=uuid4(), tenant_id=tenant, task_key="T-1", node_id="n1", action="deploy", target=TARGET, head_sha=SHA,
-        policy_binding="1.0", source="tool_output", answer_digest="0" * 64, nonce="n", expires_at=current["updated_at"],
+        policy_binding="1.0", source="tool_output", answer_digest="0" * 64, nonce="n", expires_at=current["updated_at"], proof="0" * 64,
     )
     asks = [
         request(current),
@@ -518,7 +519,8 @@ def test_effect_needs_a_checkpointed_commit_and_a_live_lease(store: PostgresExec
 def claimed(token: DecisionToken, **changes: Any) -> DecisionToken:
     """발급된 증표와 조건이 같고 번호까지 맞춘, 서비스가 발급하지 않은 증표."""
     made = replace(token, nonce=uuid4().hex, **changes)
-    return replace(made, decision_id=_decision_id(vars(made)))
+    made = replace(made, decision_id=_decision_id(vars(made)))
+    return replace(made, proof=_proof(KEY, made))  # 원장 검사만 따로 보려고 발급자 키로 서명한다
 
 
 def ledger_row(store: PostgresExecutionStore, token: DecisionToken, decided_by: str) -> None:
@@ -747,3 +749,113 @@ def test_intended_row_is_not_resumed_after_a_lease_takeover(store: PostgresExecu
     # 새 lease에서 시작한 효과는 그 lease로 기록되고 끝난다
     done = perform_effect(store, request(taken, action="commit"), external)
     assert (done["status"], done["lease_id"]) == ("confirmed", taken["lease_id"])
+
+
+# 독립 감사 R2 회귀: 발급자 서명, 원문 해시 형식
+
+
+def altered(token: DecisionToken, **changes: Any) -> DecisionToken:
+    """필드를 바꾸고 번호까지 다시 맞춘 증표. sign을 주지 않으면 서명은 원래 것 그대로다."""
+    sign = changes.pop("sign", None)
+    made = replace(token)
+    for name, value in ({"nonce": uuid4().hex} | changes).items():
+        object.__setattr__(made, name, value)  # 생성자의 형식 검사를 거치지 않고 만든 증표도 막아야 한다
+    if "decision_id" not in changes:
+        object.__setattr__(made, "decision_id", _decision_id(vars(made)))
+    if sign is not None:
+        object.__setattr__(made, "proof", _proof(sign, made))
+    return made
+
+
+def refused_on_first_use_and_retry(store: PostgresExecutionStore, dsn: str, current: dict[str, Any], token: DecisionToken, match: str) -> None:
+    """앱 롤이 쓸 수 있는 행을 모두 맞춰 놓아도, 첫 사용과 intended 재시도가 외부 호출 없이 거부된다."""
+    tenant_id = current["tenant_id"]
+    ledger_row(store, token, f"{token.source}:sha256:{token.answer_digest}")
+    asked, external = request(current, token=token, target=token.target), External()
+    for _ in range(2):
+        with pytest.raises(DecisionRejected, match=match):
+            perform_effect(store, asked, external)
+        with pytest.raises(DecisionRejected, match=match):
+            consume(store, token, target=token.target)
+    assert effects_rows(dsn, tenant_id) == []
+    key = forged_effect(dsn, current, asked)
+    store.consume_decision(
+        tenant_id, token.decision_id, used_by=key, task_key="T-1", node_id="n1", action="deploy", target=token.target,
+        head_sha=SHA, policy_version=token.policy_binding,
+    )
+    for _ in range(2):
+        with pytest.raises(DecisionRejected, match=match):
+            perform_effect(store, asked, external)
+    assert external.calls == [] and [(row["status"], row["retry_count"]) for row in effects_rows(dsn, tenant_id)] == [("intended", 0)]
+
+
+@pytest.mark.parametrize("forge", [
+    {}, {"sign": OTHER_KEY}, {"proof": ""}, {"proof": "0" * 64}, {"proof": None}, {"proof": "upper"},
+], ids=["copied_proof", "other_key", "no_proof", "made_up_proof", "missing_proof", "uppercase_proof"])
+def test_unissued_token_with_an_app_written_row_is_refused(store: PostgresExecutionStore, dsn: str, tenant: str, forge: dict[str, Any]) -> None:
+    current = node(store, tenant)
+    staging = issue(store, tenant, target="org/app@staging")  # 사용자가 승인한 것은 스테이징뿐이다
+    made = altered(staging, target=TARGET, **forge)
+    if forge.get("proof") == "upper":
+        object.__setattr__(made, "proof", _proof(KEY, made).upper())
+    refused_on_first_use_and_retry(store, dsn, current, made, "proof")
+    assert consume(store, staging, target="org/app@staging")["consumed_at"] is not None
+
+
+@pytest.mark.parametrize("digest", ["", "  ", "g" * 64, "a" * 63, "A" * 64])
+def test_token_with_an_empty_or_malformed_answer_hash_is_refused(store: PostgresExecutionStore, dsn: str, tenant: str, digest: str) -> None:
+    current = node(store, tenant)
+    made = altered(issue(store, tenant), answer_digest=digest, sign=KEY)  # 서명이 맞아도 해시 형식이 틀리면 안 된다
+    refused_on_first_use_and_retry(store, dsn, current, made, "answer hash")
+    with pytest.raises(DecisionRejected, match="answer hash"):
+        replace(issue(store, tenant), answer_digest=digest)
+
+
+def test_token_is_bound_to_the_issuer_key_and_to_every_term(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    token = issue(store, tenant)
+    asked, external = request(current, token=token), External()
+    with pytest.raises(UntrustedApproval, match="proof"):  # 다른 발급자의 키로는 검증되지 않는다
+        DecisionService(store, OTHER_KEY).consume(
+            token, used_by="e", tenant_id=tenant, task_key="T-1", node_id="n1", policy=policy(), target=TARGET, head_sha=SHA
+        )
+    with pytest.raises(UntrustedApproval, match="proof"):
+        effects.perform_effect(store, asked, external, signing_key=OTHER_KEY)
+    for weak in (None, b"", b"short", KEY[:31], KEY.hex(), bytearray(KEY)):
+        with pytest.raises(ValueError, match="signing_key"):
+            DecisionService(store, weak)
+        with pytest.raises(ValueError, match="signing_key"):
+            effects.perform_effect(store, asked, external, signing_key=weak)
+    service = DecisionService(store, KEY)
+    assert not any(secret in repr(service) + repr(vars(service).keys()) for secret in (KEY.hex(), repr(KEY)))
+    changes = [
+        {"target": "org/app@staging"}, {"head_sha": OTHER_SHA}, {"policy_binding": "1.0+sha256:" + "0" * 64},
+        {"task_key": "T-2"}, {"node_id": "n2"}, {"action": "merge_main"}, {"tenant_id": "other"},
+        {"source": "approval_inbox"}, {"answer_digest": "0" * 64}, {"nonce": "n"},
+        {"expires_at": token.expires_at + timedelta(days=1)}, {"decision_id": uuid4()}, {"proof": "0" * 64},
+    ]
+    for change in changes:
+        for made in (replace(token, **change), altered(token, **change)):
+            with pytest.raises(UntrustedApproval, match="proof"):
+                verify_token(
+                    made, signing_key=KEY, tenant_id=made.tenant_id, task_key=made.task_key, node_id=made.node_id,
+                    policy=policy(made.action), target=made.target, head_sha=made.head_sha,
+                )
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
+    assert perform_effect(store, asked, external)["status"] == "confirmed" and len(external.calls) == 1
+
+
+def test_ledger_row_with_another_expiry_than_the_signed_one_is_refused(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    node(store, tenant)
+    token = claimed(issue(store, tenant))
+    store.issue_decision(  # 서명된 만료 시각보다 길게 넣은 행
+        tenant, "T-1", "n1", decision_id=token.decision_id, action="deploy", target=TARGET, head_sha=SHA,
+        policy_version=token.policy_binding, decided_by=f"user_direct:sha256:{token.answer_digest}",
+        expires_at=token.expires_at + timedelta(hours=1),
+    )
+    with pytest.raises(DecisionRejected, match="different expires_at"):
+        consume(store, token)
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
