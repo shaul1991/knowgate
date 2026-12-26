@@ -756,9 +756,10 @@ class PostgresOperatingRulesStore:
                 """SELECT 1 FROM public.task_hub_state
                    WHERE tenant_id = %s AND task_key = %s AND claimed_by_user = %s
                      AND claimed_by_device = %s AND claimed_by_agent = %s
+                     AND lease_id IS NOT DISTINCT FROM %s::uuid
                      AND lease_until = %s AND lease_until > clock_timestamp()
                    FOR SHARE""",
-                (tenant_id, request.task_key, user_id, request.device, request.agent, lease),
+                (tenant_id, request.task_key, user_id, request.device, request.agent, request.lease_id, lease),
             )
             if not cur.fetchone():
                 raise PermissionError("Active matching task claim required")

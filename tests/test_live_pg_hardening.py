@@ -90,6 +90,13 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "028_approval_mobile_binding.sql",
         "029_weekly_owner_confirmation.sql",
         "030_task_hub_oversight.sql",
+        "031_task_hub_lease_id.sql",
+        "032_task_hub_create_requests.sql",
+        "033_task_hub_completion_record.sql",
+        "034_task_hub_retired_leases.sql",
+        "035_task_hub_receipt_hardening.sql",
+        "036_task_hub_worklog_receipt.sql",
+        "037_task_hub_finish_receipt_context.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -311,6 +318,82 @@ def test_migrations_are_idempotent_and_app_role_is_unprivileged(live: LiveEnv) -
 
     # 001은 비밀번호 없이 앱 롤을 만든다(비밀번호는 별도 비밀값으로 설정)
     assert live.app_password_null_after_init is True
+
+
+def test_task_hub_receipt_upgrade_revokes_old_grants_and_retires_expired_ids(live: LiveEnv) -> None:
+    from knowgate.tasks.store import PostgresTaskStateStore, TaskClaimConflict
+
+    # Migrations up to 031–032 may have recorded IDs and inherited API-role grants.
+    lease_id = uuid4()
+    tenant, task_key = "task-hub-upgrade-fixture", "FIXTURE-562"
+    with _admin(live.supa_db) as c:
+        c.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+        _apply_all_twice(c)
+        c.execute("GRANT ALL ON TABLE public.task_hub_create_requests TO anon, authenticated, service_role")
+        c.execute(
+            """INSERT INTO public.task_hub_state
+               (tenant_id, task_key, claimed_by_device, claimed_by_agent, claimed_by_user, lease_id, lease_until)
+               VALUES (%s, %s, 'demo', 'codex', 'tester', %s, clock_timestamp() - interval '1 minute')""",
+            (tenant, task_key, lease_id),
+        )
+        assert c.execute(
+            "SELECT lease_ids FROM public.task_hub_state WHERE tenant_id=%s AND task_key=%s", (tenant, task_key),
+        ).fetchone()["lease_ids"] == []
+        for _ in range(2):
+            _apply(c, "035_task_hub_receipt_hardening.sql")
+        assert c.execute(
+            "SELECT lease_ids FROM public.task_hub_state WHERE tenant_id=%s AND task_key=%s", (tenant, task_key),
+        ).fetchone()["lease_ids"] == [lease_id]
+        for role in API_ROLES:
+            assert not c.execute(
+                "SELECT has_table_privilege(%s, 'public.task_hub_create_requests', %s) AS allowed",
+                (role, ALL_TABLE_PRIVS),
+            ).fetchone()["allowed"]
+    with PostgresKnowledgeRepository(live.app_url(live.supa_db), pool_max_size=1) as repo:
+        with pytest.raises(TaskClaimConflict, match="Lease ID already used"):
+            PostgresTaskStateStore(repo).claim(
+                tenant_id=tenant, task_key=task_key, device="demo", agent="codex",
+                user_id="tester", lease_minutes=10, lease_id=lease_id,
+            )
+
+
+def test_task_hub_backfill_rejects_partial_owner_visibility(live: LiveEnv) -> None:
+    lease_id = uuid4()
+    with _admin(live.plain_db) as c, c.transaction(force_rollback=True):
+        _apply_all_twice(c)
+        c.execute("CREATE ROLE task_fixture_owner NOSUPERUSER NOBYPASSRLS")
+        c.execute("ALTER TABLE public.task_hub_state OWNER TO task_fixture_owner")
+        c.execute("ALTER TABLE public.task_hub_create_requests OWNER TO task_fixture_owner")
+        c.execute(
+            """CREATE POLICY partial_owner ON public.task_hub_state TO task_fixture_owner
+               USING (tenant_id = 'visible') WITH CHECK (tenant_id = 'visible')"""
+        )
+        for tenant in ("visible", "hidden"):
+            c.execute(
+                """INSERT INTO public.task_hub_state (tenant_id, task_key, lease_id, lease_until)
+                   VALUES (%s, 'FIXTURE-519', %s, now() - interval '1 minute')""",
+                (tenant, lease_id),
+            )
+        with c.transaction():
+            c.execute("SET LOCAL ROLE task_fixture_owner")
+            _apply(c, "035_task_hub_receipt_hardening.sql")
+            c.execute("RESET ROLE")
+        before = c.execute(
+            "SELECT tenant_id, cardinality(lease_ids) AS n FROM public.task_hub_state "
+            "WHERE task_key = 'FIXTURE-519' ORDER BY tenant_id",
+        ).fetchall()
+        assert before == [{"tenant_id": "hidden", "n": 0}, {"tenant_id": "visible", "n": 1}]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="requires unfiltered access"):
+            with c.transaction():
+                c.execute("SET LOCAL ROLE task_fixture_owner")
+                assert c.execute("SELECT count(*) AS n FROM public.task_hub_state WHERE task_key = 'FIXTURE-519'").fetchone()["n"] == 1
+                _apply(c, "036_task_hub_worklog_receipt.sql")
+        for _ in range(2):
+            _apply(c, "036_task_hub_worklog_receipt.sql")
+        rows = c.execute(
+            "SELECT lease_ids FROM public.task_hub_state WHERE task_key = 'FIXTURE-519'",
+        ).fetchall()
+        assert rows == [{"lease_ids": [lease_id]}] * 2
 
 
 def test_002_runs_on_plain_postgres_without_supabase_roles(live: LiveEnv) -> None:

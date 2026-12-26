@@ -90,7 +90,7 @@ flowchart TB
 ### Solo Multi-AI & Multi-Device Developers (Personal Second Brain)
 
 7. **Cross-AI / Cross-Device Relay Handoffs**
-   - Start a design in Claude Code on a laptop (`claim_task(task_key, device, agent)`), hand off via `handoff_task(task_key, device, agent, summary, next_step, git_ref)` with the same `device` and `agent`, and resume seamlessly in Codex CLI or Gemini CLI on another machine via `get_task_context`.
+   - Acquire with `claim_task(task_key, device, agent, lease_id)`, using a new UUID for each acquisition. Use the same UUID to renew and to hand off or complete. After handoff or expiry, read `get_task_context` and acquire with a fresh UUID. Older clients can continue using device and agent for claims made without a UUID.
 
 8. **Vendor-Lock-Free Obsidian / GitHub Second Brain**
    - Mount your notes via `KNOWGATE_NOTES_DIR` or sync from a private GitHub repo; use `save_memory` so new decisions are indexed immediately in PostgreSQL AND committed to GitHub Markdown.
@@ -103,6 +103,17 @@ flowchart TB
     - **Day 3**: Swap in Gemini / OpenAI / local Ollama + mount `KNOWGATE_NOTES_DIR` + connect `/mcp`.
     - **Day 7**: Enable Jira Task Hub + GitHub `git-sync` drift + `save_memory` write-through.
     - **Day 30**: Move to `deploy/docker-compose.selfhost.yml` with OIDC SSO, Slack/Teams bots, and `/status` Operating Rules.
+
+### Retrying Personal Task Hub calls
+
+| Operation | Client behavior |
+|---|---|
+| Create | Add a UUID `request_id` to `create_task`, for example `{"title":"Review example","request_id":"61f96062-70f2-472e-84ed-667803564243"}`. On an uncertain response, repeat the same input with the same ID. If Jira search has not caught up, the server reports an unconfirmed creation and allows another lookup with the same ID. An unresolved reservation may need manual investigation. |
+| Handoff or completion | Pass the original device, agent, and lease UUID. If the response is lost, read `get_task_context` and retry with identical inputs, including the original follow-ups. A released or expired UUID cannot change the task. An identical completed call returns its recorded result and reuses a successful worklog document. A failed worklog index can retry, and `knowledge_pending` indicates an attempt is still in progress. An unresolved attempt after a process interruption needs manual investigation. A task with session lease history needs a fresh claim before another handoff or completion can change it. |
+| Completion evidence | Include `verification: {"result":"passed","check":"Regression suite","references":["test-report.txt"]}`. A failed or skipped check leaves the task open. Jira status and the `completion` record are separate. A receipt with `current: false` predates a later claim. The server records the caller's verification without running the referenced checks. Older calls can omit verification, which leaves the field empty. |
+| Operating guidance | Retrieve active guidance with `get_operating_rules`. Jira descriptions, comments, handoff text, and `related_knowledge` provide context. Retrieval results carry provenance and cannot supply approval. |
+
+Keyed creation uses persistent receipts with the PostgreSQL backend. The memory backend keeps them until restart. Completion follow-ups and finish comments use receipts to reconcile an uncertain Jira response. Retry the same inputs and give Jira time to show the original comment. The retry checks the request, the comment, and the recorded Jira status. An accepted transition name can differ from that status. If Jira has since moved elsewhere, or the original comment is missing or edited, the task stays claimed for manual review. A pending finish receipt from a version that did not record this context also requires manual review. Jira and PostgreSQL commit separately, so a process or connection loss can still leave Jira writes without a local receipt.
 
 ---
 

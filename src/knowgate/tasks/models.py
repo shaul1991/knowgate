@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Any, Literal
+from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 TASK_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}-[0-9]{1,8}$")
 PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,15}$")
@@ -50,11 +51,33 @@ def _validate_tag_list(values: list[str], *, max_items: int = 12) -> list[str]:
     return cleaned
 
 
+class CompletionVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    result: Literal["passed", "failed", "not_run"]
+    check: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1000)]
+    references: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]] = Field(
+        min_length=1, max_length=12, description="References to local test results, artifacts, or review receipts",
+    )
+
+
+class CompletionRecord(BaseModel):
+    recorded_at: datetime
+    asserted_by: Literal["caller"] = "caller"
+    verification: CompletionVerification | None = None
+    request_fingerprint: str | None = None
+    knowledge_document_id: str | None = None
+    knowledge_workspace: str | None = None
+    followups: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class TaskState(BaseModel):
     task_key: str
     claimed_by_device: str | None = None
     claimed_by_agent: str | None = None
     claimed_by_user: str | None = None
+    lease_id: UUID | None = None
+    has_lease_history: bool = False
     lease_until: datetime | None = None
     oversight: OversightType | None = None
     handoff_summary: str | None = None
@@ -62,6 +85,7 @@ class TaskState(BaseModel):
     git_ref: str | None = None
     artifacts: list[str] = Field(default_factory=list)
     blocked_reason: str | None = None
+    completion: CompletionRecord | None = None
     updated_at: datetime | None = None
 
 
@@ -151,6 +175,7 @@ class CreateTaskInput(BaseModel):
     priority: PriorityType | None = Field(default=None)
     issue_type: IssueTypeName = Field(default="Task")
     parent_key: str | None = Field(default=None, description="Optional parent Epic/Task key")
+    request_id: UUID | None = Field(default=None, description="Stable UUID for one logical creation. Reuse it with the same inputs after an uncertain response.")
 
     @field_validator("project_key")
     @classmethod
@@ -180,7 +205,8 @@ class ClaimTaskInput(BaseModel):
     device: str = Field(..., min_length=1, max_length=64, description="Device identifier, e.g. laptop-a, workstation-b, cloud-server")
     agent: str = Field(..., min_length=1, max_length=64, description="Agent name, e.g. agy, claude, codex, hermes")
     lease_minutes: int = Field(default=30, ge=1, le=240)
-    force: bool = Field(default=False, description="Force override an active lease held by another device/agent")
+    force: bool = Field(default=False, description="Force takeover. Taking over a session lease requires a new lease_id.")
+    lease_id: UUID | None = Field(default=None, description="New UUID per acquisition. Reuse it for retries and renewal of this lease.")
 
     @field_validator("task_key")
     @classmethod
@@ -200,7 +226,8 @@ class HandoffTaskInput(BaseModel):
     artifacts: list[str] = Field(default_factory=list, description="Links or paths to outputs (PR URL, knowledge/*.md, etc.)")
     blocked_reason: str | None = Field(default=None, max_length=1000)
     target_status: str | None = Field(default=None, max_length=64, description="Optional Jira status to transition to")
-    force: bool = Field(default=False, description="Force handoff over an active lease held by another device/agent")
+    force: bool = Field(default=False, description="Override a legacy lease. Session leases still require an exact match.")
+    lease_id: UUID | None = Field(default=None, description="UUID passed to claim_task for this lease")
 
     @field_validator("task_key")
     @classmethod
@@ -243,7 +270,11 @@ class CompleteTaskInput(BaseModel):
         max_length=10,
         description="Optional follow-up tasks to create automatically in Jira",
     )
-    force: bool = Field(default=False, description="Force completion over an active lease held by another device/agent")
+    force: bool = Field(default=False, description="Override a legacy lease. Session leases still require an exact match.")
+    lease_id: UUID | None = Field(default=None, description="UUID passed to claim_task for this lease")
+    verification: CompletionVerification | None = Field(
+        default=None, description="Caller-attested verification. Failed or skipped checks cannot close the task.",
+    )
 
     @field_validator("task_key")
     @classmethod

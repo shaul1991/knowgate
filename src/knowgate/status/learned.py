@@ -31,6 +31,7 @@ class LearnedRuleInput(BaseModel):
     task_key: str = Field(default_factory=str, pattern=r"^[A-Z][A-Z0-9_]{0,19}-[1-9][0-9]{0,11}$")
     device: str = Field(default_factory=str, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
     agent: str = Field(default_factory=str, pattern=r"^[A-Za-z-]{1,32}$")
+    lease_id: UUID | None = Field(default=None, description="UUID passed to claim_task if the claim used a session lease")
     policy_updated_at: AwareDatetime | None = Field(None, description="Active policy version returned by check.")
     rule_key: str = Field(default_factory=str, pattern=r"^learned-[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)
     title: str = Field(default_factory=str, max_length=140, description="Create only.")
