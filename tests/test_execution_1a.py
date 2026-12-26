@@ -51,7 +51,9 @@ class LooseApproval(Approval):
 UNTRUSTED_SOURCES = ["ticket_body", "ticket_comment", "search_output", "tool_output", "delegator", "agent", "USER_DIRECT ", "",
                      ["user_direct"], None, ANY, False, Text("user_direct"), "user_direct\u200b"]
 AUTOMATION_ACTORS = ["delegator", "agent", "automation", "", "User", "user ", None, ANY, False, 0, Text("user"), "user\u200b"]
-INVISIBLE = ["\u200b", "\u200d", "\u00ad", "\ufeff", "\u2060", "\x00", "\x1b", "\ufe0f", "\u0301", "\ud83d"]
+FILLERS = ["\u0345", "\u3164", "\u115f", "\u1160", "\uffa0", "\u2800"]  # casefold나 NFKC를 거치면 글자로 바뀌거나 빈칸처럼 보인다
+INVISIBLE = ["\u200b", "\u200d", "\u00ad", "\ufeff", "\u2060", "\x00", "\x1b", "\ufe0f", "\u0301", "\ud83d", *FILLERS]
+NOT_IDENTIFIERS = ["읽기", "🚀", "read;public_push", "réad", "secret_commitι", "_read", "read/x"]
 BAD_NAMES = ["", "   ", None, 7, False, ANY, b"read", Text("read"), "read; public_push", "secret commit", "\ud83d\ude80",
              *(f"secret_commit{char}" for char in INVISIBLE), *(f"re{char}ad" for char in INVISIBLE if char != "\u0301")]  # e + U+0301은 é 한 글자로 합쳐지는 정상 이름
 
@@ -77,14 +79,14 @@ def test_each_action_gets_its_table_floor(action: str, required: PolicyFloor, ou
     assert (decision.required, decision.outcome, decision.blocks, decision.classified) == (required, outcome, blocks, True)
 
 
-@pytest.mark.parametrize("action", ["rm_rf_everything", "read;public_push", "읽기", "🚀"])
+@pytest.mark.parametrize("action", ["rm_rf_everything", "read.public-push", "x:y_1", "ＮＥＷ＿ＡＣＴＩＯＮ"])
 def test_unclassified_action_waits_for_approval_and_is_not_a_denial(action: object) -> None:
     decision = decide(TABLE, action)
     assert (decision.required, decision.outcome, decision.classified, decision.blocks) == (HITL, "await_approval", False, True)
     assert decide(TABLE, "secret_commit").outcome == "deny"
 
 
-@pytest.mark.parametrize("action", BAD_NAMES)
+@pytest.mark.parametrize("action", [*BAD_NAMES, *NOT_IDENTIFIERS])
 def test_action_that_is_not_a_clean_exact_string_is_denied_even_with_an_approval(action: object) -> None:
     approvals = [Approval(action, "user_direct"), Approval("", "user_direct"), Approval(ANY, "approval_inbox")]
     for table in (TABLE, OBSERVE):
@@ -122,6 +124,41 @@ def test_oversight_label_with_hidden_characters_or_inner_spaces_is_denied_not_dr
     assert decide(TABLE, "read", labels=[" Oversight:HITL\n"]).required == HITL
 
 
+@pytest.mark.parametrize("char", FILLERS)
+def test_characters_that_change_or_vanish_in_normalization_cannot_hide_a_name(char: str) -> None:
+    for action in (f"secret_commit{char}", f"{char}secret_commit", f"secret{char}_commit", f" secret_commit{char} "):
+        decision = decide(TABLE, action, approvals=[Approval(action, "user_direct")])
+        assert (decision.required, decision.reasons) == (DENY, ("action:invalid=DENY",)), ascii(action)
+    killed = PolicyOverrides(kill_switches=frozenset({"read"}))
+    assert decide(TABLE, f"read{char}", overrides=killed).required == DENY
+    for label in (f"oversight{char}:hitl", f"oversight:{char}hitl", f"oversight:hitl{char}", f"{char}oversight:hitl", f"over{char}sight:hitl"):
+        for action in ACTIONS:
+            assert decide(TABLE, action, labels=[label, "oversight:hootl"]).required == DENY, ascii(label)
+    engaged = PolicyOverrides(kill_switches=frozenset({"commit"}))
+    for name in (f"commit{char}", f"{char}commit", f"com{char}mit"):
+        for build in (
+            lambda name=name: PolicyOverrides(kill_switches=frozenset({name})), lambda name=name: PolicyOverrides(raised={name: DENY}),
+            lambda name=name: engaged.changed(actor="user", kill=[name]), lambda name=name: engaged.changed(actor="user", release=[name]),
+            lambda name=name: ActionPolicyTable(version=PolicyVersion(1, 0), actions={name: DENY}),
+        ):
+            with pytest.raises(ValueError):
+                build()
+    assert decide(TABLE, "commit", paths=[f"db/migrations/9{char}.sql"]).required >= HITL
+
+
+@pytest.mark.parametrize("name", NOT_IDENTIFIERS)
+def test_table_and_override_names_must_be_ascii_identifiers(name: str) -> None:
+    for build in (
+        lambda: ActionPolicyTable(version=PolicyVersion(1, 0), actions={name: DENY}),
+        lambda: ActionPolicyTable(version=PolicyVersion(1, 0), actions={}, effects={name: DENY}),
+        lambda: PolicyOverrides(kill_switches=frozenset({name})), lambda: PolicyOverrides(raised={name: DENY}),
+    ):
+        with pytest.raises(ValueError):
+            build()
+    assert decide(TABLE, "read", effects=[name]).required == DENY
+    assert decide(TABLE, "read", labels=[name]).required == HOOTL  # 라벨은 한글 등 다른 글자를 쓸 수 있다
+
+
 @pytest.mark.parametrize("one", ["commit", "", b"commit", bytearray(b"commit"), {"commit": HITL}])
 def test_one_string_where_a_collection_is_expected_is_a_type_error(one: object) -> None:
     for call in (
@@ -136,9 +173,10 @@ def test_one_string_where_a_collection_is_expected_is_a_type_error(one: object) 
 
 
 def test_surrogates_cannot_make_two_policies_share_a_digest() -> None:
-    rocket = ActionPolicyTable(version=PolicyVersion(1, 0), actions={"🚀": DENY, "read": HOOTL})
+    rocket = ActionPolicyTable(version=PolicyVersion(1, 0), actions={"read": HOOTL}, paths={"docs/🚀/*": HITL})
     assert policy_digest(rocket) != policy_digest(ActionPolicyTable(version=PolicyVersion(1, 0), actions={"read": HOOTL}))
-    assert (decide(rocket, "🚀").required, decide(rocket, "\ud83d\ude80").required) == (DENY, DENY)
+    assert decide(rocket, "read", paths=["docs/🚀/a.md"]).required == HITL
+    assert decide(rocket, "read", paths=["docs/\ud83d\ude80/a.md"]).required == DENY
     for field in ("actions", "effects", "paths", "raised"):
         with pytest.raises(ValueError):
             if field == "raised":
@@ -370,5 +408,5 @@ def test_default_table_enforces_and_keeps_prohibitions_apart_from_unlisted_actio
 
 def test_engine_is_pure_and_needs_no_database_or_network() -> None:
     imported = {name.split(".")[0] for name in vars(policy) if isinstance(vars(policy)[name], type(os))}
-    assert imported <= {"hashlib", "json", "posixpath", "unicodedata"}
+    assert imported <= {"hashlib", "json", "posixpath", "re", "unicodedata"}
     assert decide(TABLE, "public_push", labels=["oversight:hootl"]) == decide(TABLE, "public_push", labels=["oversight:hootl"])

@@ -11,8 +11,9 @@ stops unattended runs, so everything needs approval. An approval lets a HITL act
 comes from the user directly or from the approval inbox, for that same action; text saying
 "approved" in a ticket, comment, search result or tool output is not one.
 
-Names are exact `str` values without control, format, surrogate or combining characters and
-without inner whitespace. A bad name in what is being decided (action, effect, label, path) gives
+Action, effect and kill switch names are exact `str` values that are ASCII identifiers. Labels and
+paths may hold other letters, but no control, format, surrogate, combining or blank-looking
+character, and a label no inner whitespace. A bad name in what is being decided (action, effect, label, path) gives
 DENY; a bad name in the table or the overrides, or one string where a collection is expected, is an
 error. So an invisible character can neither miss a DENY entry nor hide an oversight label.
 
@@ -24,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -37,6 +39,8 @@ Outcome = Literal["allow", "allow_and_report", "await_approval", "deny"]
 USER = "user"  # the only actor that may relax an override
 TRUSTED_APPROVAL_SOURCES = frozenset({"user_direct", "approval_inbox"})
 OVERSIGHT_PREFIX = "oversight:"
+IDENTIFIER = re.compile(r"[a-z0-9][a-z0-9_.:-]*")
+BLANK_LETTERS = frozenset("\u115f\u1160\u3164\uffa0\u2800")  # letters and symbols that show as nothing
 
 
 class PolicyFloor(IntEnum):
@@ -78,25 +82,38 @@ class PolicyVersion:
         return f"{self.major}.{self.minor}"
 
 
-def _clean(value: object, *, path: bool = False) -> str | None:
-    """One spelling per name (" Deploy" and "ｄｅｐｌｏｙ" are "deploy"), or None for a value that is not a usable name.
+def _usable(text: str, *, path: bool) -> bool:
+    for char in text:
+        kind = unicodedata.category(char)[0]
+        if kind == "C" or char in BLANK_LETTERS or (kind in "ZM" and not path) or (kind == "Z" and char != " "):
+            return False
+    return True
 
-    Not usable: anything but an exact str, an empty name, and a name holding a control, format, surrogate,
-    private-use or unassigned character (U+200B, U+0000, a lone surrogate), a combining mark or whitespace
-    other than at its ends. A path may hold plain spaces and marks, since file names do.
+
+def _clean(value: object, kind: Literal["name", "label", "path"] = "name") -> str | None:
+    """One spelling per name (" Deploy" and "ｄｅｐｌｏｙ" are "deploy"), or None for a value that is not usable.
+
+    Not usable: anything but an exact str, an empty value, and a value holding a control, format, surrogate,
+    private-use or unassigned character (U+200B, U+0000, a lone surrogate), a letter that shows as a blank
+    (U+3164), a combining mark or whitespace other than at its ends. This is checked on the value as given,
+    after NFKC and after casefold, because each step can turn a refused character into an accepted one
+    (casefold makes the mark U+0345 a letter). A name (action, effect, kill switch, raised floor, approval)
+    must also be an ASCII identifier after those steps. A path may hold plain spaces and marks.
     """
     if type(value) is not str:
         return None
-    name = unicodedata.normalize("NFKC", value).strip().casefold()
-    for char in name:
-        kind = unicodedata.category(char)[0]
-        if kind == "C" or (kind in "ZM" and not path) or (kind == "Z" and char != " "):
-            return None
+    given = value.strip()
+    composed = unicodedata.normalize("NFKC", given).strip()
+    name = composed.casefold()
+    if not all(_usable(text, path=kind == "path") for text in (given, composed, name)):
+        return None
+    if kind == "name" and not IDENTIFIER.fullmatch(name):
+        return None
     return name or None
 
 
-def _key(value: object, what: str, *, path: bool = False) -> str:
-    name = _clean(value, path=path)
+def _key(value: object, what: str) -> str:
+    name = _clean(value, "path" if what == "paths" else "name")
     if name is None:
         raise ValueError(f"{what} has an unusable name: {value!r}")
     return name
@@ -114,7 +131,7 @@ def _frozen_floors(entries: Mapping[str, PolicyFloor], what: str) -> Mapping[str
     for raw, floor in entries.items():
         if type(floor) is not PolicyFloor:
             raise TypeError(f"{what} {raw!r} needs a PolicyFloor, not {floor!r}")
-        key = _key(raw, what, path=what == "paths")
+        key = _key(raw, what)
         floors[key] = max(floor, floors.get(key, floor))
     return MappingProxyType(floors)
 
@@ -217,7 +234,7 @@ def policy_digest(table: ActionPolicyTable, overrides: PolicyOverrides | None = 
 def _path_floors(table: ActionPolicyTable, paths: Iterable[object]) -> list[tuple[PolicyFloor, str]]:
     found: list[tuple[PolicyFloor, str]] = []
     for raw in _items(paths, "paths"):
-        path = _clean(raw, path=True)
+        path = _clean(raw, "path")
         if path is None:
             found.append((PolicyFloor.DENY, "path:invalid"))
             continue
@@ -233,7 +250,7 @@ def _label_floor(labels: Iterable[object]) -> tuple[PolicyFloor, str] | None:
     """Strictest oversight:* label. One that names no level counts as HITL; an unusable label is DENY."""
     found: list[tuple[PolicyFloor, str]] = []
     for raw in _items(labels, "labels"):
-        label = _clean(raw)
+        label = _clean(raw, "label")
         if label is None:
             found.append((PolicyFloor.DENY, "label:invalid"))
         elif label.startswith(OVERSIGHT_PREFIX):
