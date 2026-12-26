@@ -390,6 +390,20 @@ def test_task_execution_ledger_reapplies_over_rows_and_keeps_api_roles_out(live:
         assert not c.execute(
             "SELECT has_table_privilege('knowgate_app', 'public.task_execution_evidence', 'UPDATE, DELETE') AS allowed"
         ).fetchone()["allowed"]
+        # A blank tenant is refused twice: by a constraint on every table and by every policy.
+        with pytest.raises(psycopg.errors.CheckViolation, match="tenant_id"):
+            c.execute("INSERT INTO public.task_execution_nodes (tenant_id, task_key, node_id, repo) VALUES ('  ', 'T', 'n', 'r')")
+        assert c.execute(
+            "SELECT count(*) AS n FROM pg_constraint WHERE conrelid = ANY(%s::regclass[])"
+            " AND pg_get_constraintdef(oid) = 'CHECK ((btrim(tenant_id) <> ''''::text))'", (tables,),
+        ).fetchone()["n"] == len(tables)
+        policies = c.execute(
+            "SELECT policyname, coalesce(qual, '') || coalesce(with_check, '') AS text FROM pg_policies"
+            " WHERE tablename LIKE 'task\\_execution\\_%'"
+        ).fetchall()
+        assert len(policies) == 9
+        for policy in policies:
+            assert policy["text"].count("NULLIF(current_setting('app.tenant_id'::text, true), ''::text)") >= 2, policy
     with psycopg.connect(live.app_url(live.supa_db), row_factory=dict_row) as app:
         seen = "SELECT count(*) AS n FROM public.task_execution_path_locks"
         assert app.execute(seen).fetchone()["n"] == 0  # app.tenant_id is not set

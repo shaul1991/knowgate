@@ -61,13 +61,22 @@ def _digest(value: Any) -> str:
 
 
 def normalize_path(path: str) -> str:
-    """Return the repo-relative path with '.' and empty segments removed. Case is kept, as git keeps it."""
-    if not isinstance(path, str) or path.startswith("/") or "\\" in path or "\x00" in path:
+    """Return the lock key for a repo-relative path: lowercase, without '.' and empty segments.
+
+    Lowercase, because README.md and readme.md are one file on a case-insensitive checkout.
+    """
+    if not isinstance(path, str) or path.startswith("/") or any(c in "\\:" or not c.isprintable() for c in path):
         raise ValueError(f"Write path must be a repo-relative POSIX path: {path!r}")
-    parts = [part for part in path.split("/") if part not in ("", ".")]
+    parts = [part for part in path.lower().split("/") if part not in ("", ".")]
     if not parts or ".." in parts:
         raise ValueError(f"Write path must name something inside the repo: {path!r}")
     return "/".join(parts)
+
+
+def _names(values: Sequence[str], what: str) -> Sequence[str]:
+    if isinstance(values, (str, bytes)):  # a bare "src" would otherwise be read as 's', 'r', 'c'
+        raise TypeError(f"{what} must be a list of strings, not one string")
+    return values
 
 
 def _overlaps(one: str, other: str) -> bool:
@@ -85,26 +94,57 @@ class PostgresExecutionStore:
 
     @contextmanager
     def _tx(self, tenant_id: str) -> Iterator[Any]:
-        if not tenant_id:
+        if not isinstance(tenant_id, str) or not tenant_id.strip():
             raise ValueError("tenant_id is required")
         with self.repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            # Every check below reads what other sessions committed while this one waited for a
+            # lock. A snapshot taken at the start of the transaction would hide exactly that.
+            isolation = cur.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
+            if isolation != "read committed":
+                raise ExecutionError(f"The execution ledger needs read committed isolation, not {isolation}.")
             yield cur
 
     @staticmethod
-    def _node(cur: Any, tenant_id: str, task_key: str, node_id: str, *, lock: bool = False) -> Row:
-        row = cur.execute(_NODE + (" FOR UPDATE" if lock else ""), (tenant_id, task_key, node_id)).fetchone()
+    def _node(cur: Any, tenant_id: str, task_key: str, node_id: str) -> Row:
+        row = cur.execute(_NODE, (tenant_id, task_key, node_id)).fetchone()
         if row is None:
             raise LookupError(f"Unknown execution node {task_key}/{node_id}")
         return row
 
+    def _locked_node(self, cur: Any, tenant_id: str, task_key: str, node_id: str, *, repo_lock: bool = True) -> Row:
+        """Lock the node, after its repo when repo_lock is set, and only then read it.
+
+        The read is a statement of its own: 'held' must compare with the clock after the wait for
+        the locks, not before it. The repo lock makes claims, renewals and every lease-guarded
+        write in one repo run one at a time. Without it, two claims on 'src' and 'src/a.py' would
+        each miss the other's rows; the primary key only catches identical paths.
+        """
+        if repo_lock:
+            repo = self._node(cur, tenant_id, task_key, node_id)["repo"]  # a node never changes repo
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"knowgate.task_execution:{tenant_id}:{repo}",)
+            )
+        cur.execute(
+            "SELECT 1 FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = %s AND node_id = %s FOR UPDATE",
+            (tenant_id, task_key, node_id),
+        )
+        return self._node(cur, tenant_id, task_key, node_id)
+
     def _held(self, cur: Any, tenant_id: str, task_key: str, node_id: str, lease_id: UUID) -> Row:
         """Lock the node and return it, or refuse when the caller's lease is not the live one."""
-        node = self._node(cur, tenant_id, task_key, node_id, lock=True)
+        node = self._locked_node(cur, tenant_id, task_key, node_id)
         if node["lease_id"] != lease_id:
             raise StaleLease(f"{task_key}/{node_id} is on a newer lease; this one can no longer write.")
         if not node["held"]:
             raise StaleLease(f"The lease on {task_key}/{node_id} has expired or was released; claim the node again.")
+        reserved = cur.execute(
+            """SELECT count(*) AS n FROM public.task_execution_path_locks
+               WHERE tenant_id = %s AND task_key = %s AND node_id = %s AND lease_id = %s""",
+            (tenant_id, task_key, node_id, lease_id),
+        ).fetchone()["n"]
+        if reserved != len(node["write_paths"]):
+            raise StaleLease(f"{task_key}/{node_id} no longer holds all of its write paths; claim the node again.")
         return node
 
     # Nodes and leases
@@ -114,7 +154,8 @@ class PostgresExecutionStore:
         depends_on: Sequence[str] = (),
     ) -> Row:
         """Record a plan node. Adding the same node again is a no-op; a different plan is refused."""
-        paths, deps = sorted({normalize_path(path) for path in write_paths}), sorted(set(depends_on))
+        paths = sorted({normalize_path(path) for path in _names(write_paths, "write_paths")})
+        deps = sorted(set(_names(depends_on, "depends_on")))
         if node_id in deps:
             raise ExecutionError("A node cannot depend on itself.")
         with self._tx(tenant_id) as cur:
@@ -141,13 +182,8 @@ class PostgresExecutionStore:
         if not holder or lease_seconds <= 0:
             raise ValueError("holder and a positive lease_seconds are required")
         with self._tx(tenant_id) as cur:
-            repo = self._node(cur, tenant_id, task_key, node_id)["repo"]
-            # Claims in one repo run one at a time. Without this, two claims on 'src' and 'src/a.py'
-            # would each miss the other's rows; the primary key only catches identical paths.
-            cur.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"knowgate.task_execution:{tenant_id}:{repo}",)
-            )
-            node = self._node(cur, tenant_id, task_key, node_id, lock=True)
+            node = self._locked_node(cur, tenant_id, task_key, node_id)
+            repo = node["repo"]
             if node["held"]:
                 raise NodeNotReady(f"{task_key}/{node_id} is held by {node['holder']} until {node['lease_expires_at']}.")
             if node["status"] == "done":
@@ -260,7 +296,7 @@ class PostgresExecutionStore:
         if result not in EVIDENCE_RESULTS:
             raise ValueError(f"result must be one of {EVIDENCE_RESULTS}")
         with self._tx(tenant_id) as cur:
-            node = self._node(cur, tenant_id, task_key, node_id, lock=True)
+            node = self._locked_node(cur, tenant_id, task_key, node_id, repo_lock=False)
             if (node["attempt"], node["lease_id"]) != (attempt, lease_id):
                 raise StaleLease(f"Evidence is for an attempt of {task_key}/{node_id} that is no longer the latest.")
             if node["head_sha"] is not None and node["head_sha"] != head_sha:
@@ -312,7 +348,12 @@ class PostgresExecutionStore:
 
     @staticmethod
     def _consume(cur: Any, tenant_id: str, decision_id: UUID, used_by: str, terms: dict[str, str]) -> Row:
-        # One statement: of two sessions racing here, the second waits on the row, then sees it consumed.
+        # Lock first, test afterwards: of two sessions racing here the second waits on the row, and
+        # the UPDATE below then compares expires_at with the clock as it is after that wait.
+        cur.execute(
+            "SELECT 1 FROM public.task_execution_decisions WHERE tenant_id = %s AND decision_id = %s FOR UPDATE",
+            (tenant_id, decision_id),
+        )
         row = cur.execute(
             """UPDATE public.task_execution_decisions SET consumed_at = clock_timestamp(), consumed_by_effect_key = %s
                WHERE tenant_id = %s AND decision_id = %s AND consumed_at IS NULL AND expires_at > clock_timestamp()
@@ -358,28 +399,36 @@ class PostgresExecutionStore:
 
         Calling again with the same intent returns the existing row: status 'confirmed' means the
         effect already happened and must not be repeated; 'intended' means the outcome is unknown,
-        and retry_count goes up. A decision, when given, is used up in the same transaction and has
-        to match the node's checkpointed head_sha.
+        and retry_count goes up. A decision, when given, is used up in the same transaction. It
+        has to be for the node's checkpointed head_sha, which target_version must equal, and a
+        retry is refused once that commit or the policy version has changed.
         """
         key, intent = effect_key(tenant_id, task_key, node_id, action, target, target_version), _digest(payload)
         with self._tx(tenant_id) as cur:
-            node = self._held(cur, tenant_id, task_key, node_id, lease_id)  # also serialises effects of this node
-            existing = cur.execute(
-                "SELECT * FROM public.task_execution_effects WHERE tenant_id = %s AND effect_key = %s", (tenant_id, key)
-            ).fetchone()
+            node = self._held(cur, tenant_id, task_key, node_id, lease_id)
+            if decision_id is not None and (policy_version is None or node["head_sha"] != target_version):
+                raise DecisionRejected(
+                    "Using a decision needs the policy version and a target_version equal to the checkpointed head_sha."
+                )
+            existing = self._locked_effect(cur, tenant_id, key)
             if existing is not None:
                 if (existing["intent_digest"], existing["decision_id"]) != (intent, decision_id):
                     raise EffectConflict(f"Effect {action} on {target}@{target_version} is recorded with another intent.")
                 if existing["status"] == "confirmed":
                     return existing
+                if decision_id is not None:  # consumed for this effect already; it must still cover the retry
+                    used = cur.execute(
+                        "SELECT * FROM public.task_execution_decisions WHERE tenant_id = %s AND decision_id = %s",
+                        (tenant_id, decision_id),
+                    ).fetchone()
+                    if (used["head_sha"], used["policy_version"]) != (node["head_sha"], policy_version):
+                        raise DecisionRejected(f"Decision {decision_id} was made for a different commit or policy.")
                 return cur.execute(
                     """UPDATE public.task_execution_effects SET retry_count = retry_count + 1
                        WHERE tenant_id = %s AND effect_key = %s RETURNING *""",
                     (tenant_id, key),
                 ).fetchone()
             if decision_id is not None:
-                if node["head_sha"] is None or policy_version is None:
-                    raise DecisionRejected("Using a decision needs a checkpointed head_sha and the policy version.")
                 self._consume(cur, tenant_id, decision_id, key, {
                     "task_key": task_key, "node_id": node_id, "action": action, "target": target,
                     "head_sha": node["head_sha"], "policy_version": policy_version,
@@ -392,25 +441,32 @@ class PostgresExecutionStore:
                 (tenant_id, key, task_key, node_id, action, target, target_version, intent, lease_id, decision_id),
             ).fetchone()
 
+    @staticmethod
+    def _locked_effect(cur: Any, tenant_id: str, key: str) -> Row | None:
+        """Lock the effect row, then read it, so a confirmation that was committing is seen, not missed.
+
+        The lock statement returns nothing for a confirmed row (row security hides it from writers),
+        which is why the read is separate.
+        """
+        where = "FROM public.task_execution_effects WHERE tenant_id = %s AND effect_key = %s"
+        cur.execute(f"SELECT 1 {where} FOR UPDATE", (tenant_id, key))
+        return cur.execute(f"SELECT * {where}", (tenant_id, key)).fetchone()
+
     def confirm_effect(self, tenant_id: str, effect_key: str, receipt: dict[str, Any]) -> Row:
         """Store the receipt of an effect that happened. No lease is asked for: the effect is a fact
         even if the lease ran out while it was in flight. The first receipt is final."""
         digest = _digest(receipt)
         with self._tx(tenant_id) as cur:
-            row = cur.execute(
+            row = self._locked_effect(cur, tenant_id, effect_key)
+            if row is None:
+                raise LookupError("Unknown effect; record the intent before the receipt.")
+            if row["status"] == "confirmed":
+                if row["receipt_digest"] != digest:
+                    raise EffectConflict("The effect is already confirmed with a different receipt.")
+                return row
+            return cur.execute(
                 """UPDATE public.task_execution_effects
                    SET status = 'confirmed', receipt = %s, receipt_digest = %s, confirmed_at = clock_timestamp()
-                   WHERE tenant_id = %s AND effect_key = %s AND status = 'intended' RETURNING *""",
+                   WHERE tenant_id = %s AND effect_key = %s RETURNING *""",
                 (Jsonb(receipt), digest, tenant_id, effect_key),
             ).fetchone()
-            if row is not None:
-                return row
-            row = cur.execute(
-                "SELECT * FROM public.task_execution_effects WHERE tenant_id = %s AND effect_key = %s",
-                (tenant_id, effect_key),
-            ).fetchone()
-        if row is None:
-            raise LookupError("Unknown effect; record the intent before the receipt.")
-        if row["receipt_digest"] != digest:
-            raise EffectConflict("The effect is already confirmed with a different receipt.")
-        return row

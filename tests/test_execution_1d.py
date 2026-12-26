@@ -108,6 +108,21 @@ def race(*calls: Callable[[], Any]) -> list[Any]:
     return results
 
 
+def behind_lock(dsn: str, tenant_id: str, lock_sql: str, *calls: Callable[[], Any], hold: float = 0.3, commit: bool = False) -> list[Any]:
+    """다른 세션이 lock_sql로 잠금을 쥔 동안 호출들을 시작한다. 모두 기다리는지 확인하고, hold초 뒤 잠금을 풀어 결과를 돌려준다."""
+    results: list[Any] = []
+    with psycopg.connect(dsn, row_factory=dict_row) as blocker:
+        blocker.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+        blocker.execute(lock_sql)
+        thread = threading.Thread(target=lambda: results.extend(race(*calls)))
+        thread.start()
+        thread.join(timeout=hold)
+        assert thread.is_alive() and not results, "the calls did not wait for the lock"
+        blocker.commit() if commit else blocker.rollback()
+    thread.join(timeout=30)
+    return results
+
+
 def running(store: PostgresExecutionStore, tenant_id: str, node_id: str = "n1", **plan: Any) -> dict[str, Any]:
     store.add_node(tenant_id, "T-1", node_id, repo="org/app", write_paths=plan.pop("write_paths", [f"src/{node_id}.py"]), **plan)
     return store.claim_node(tenant_id, "T-1", node_id, holder="implementer")
@@ -290,12 +305,83 @@ def test_expired_reservation_stops_blocking_other_nodes(store: PostgresExecution
         store.claim_node(tenant, "T-1", "n1", holder="implementer")
 
 
-@pytest.mark.parametrize(("raw", "expected"), [("src/a.py", "src/a.py"), ("./src//pkg/", "src/pkg"), ("a/./b", "a/b")])
+@pytest.mark.parametrize("lock", ["node", "repo"])
+def test_lease_that_expires_while_waiting_for_a_lock_cannot_write(store: PostgresExecutionStore, dsn: str, tenant: str, lock: str) -> None:
+    leases = {}
+    for node_id in ("n1", "n2", "n3", "n4"):
+        store.add_node(tenant, "T-1", node_id, repo="org/app", write_paths=[f"src/{node_id}.py"])
+        leases[node_id] = store.claim_node(tenant, "T-1", node_id, holder="implementer", lease_seconds=1)["lease_id"]
+    lock_sql = "SELECT 1 FROM public.task_execution_nodes FOR UPDATE" if lock == "node" else (
+        f"SELECT pg_advisory_xact_lock(hashtextextended('knowgate.task_execution:{tenant}:org/app', 0))"
+    )
+    results = behind_lock(
+        dsn, tenant, lock_sql,
+        lambda: store.renew_lease(tenant, "T-1", "n1", leases["n1"]),
+        lambda: store.checkpoint(tenant, "T-1", "n2", leases["n2"], last_step="late", next_action="late"),
+        lambda: store.record_intent(tenant, "T-1", "n3", leases["n3"], **INTENT),
+        lambda: store.finish_node(tenant, "T-1", "n4", leases["n4"], status="done"),
+        hold=1.3,
+    )
+    assert all(isinstance(result, StaleLease) and "expired" in str(result) for result in results), results
+    with session(dsn, tenant) as conn:
+        assert count(conn, "effects") == 0 and count(conn, "nodes", "status = 'running' AND last_step IS NULL") == 4
+
+
+def test_lease_without_its_reservations_cannot_write(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    lease = running(store, tenant, write_paths=["src/a.py", "src/b.py"])["lease_id"]
+    with session(dsn, tenant) as conn:  # 다른 claim이 만료로 보고 회수한 뒤의 상태
+        conn.execute("DELETE FROM public.task_execution_path_locks WHERE normalized_path = 'src/b.py'")
+    for write in (
+        lambda: store.renew_lease(tenant, "T-1", "n1", lease),
+        lambda: store.checkpoint(tenant, "T-1", "n1", lease, last_step="late", next_action="late"),
+        lambda: store.record_intent(tenant, "T-1", "n1", lease, **INTENT),
+    ):
+        with pytest.raises(StaleLease, match="write paths"):
+            write()
+
+
+def test_store_refuses_snapshot_isolation(dsn: str, tenant: str) -> None:
+    for level in ("repeatable read", "serializable"):
+        options = "-c default_transaction_isolation=" + level.replace(" ", "\\ ")
+        strict = PostgresKnowledgeRepository(make_conninfo(dsn, options=options), pool_max_size=1)
+        with strict as repo, pytest.raises(ExecutionError, match="read committed"):
+            PostgresExecutionStore(repo).add_node(tenant, "T-1", "n1", repo="org/app", write_paths=["src/a.py"])
+    with session(dsn, tenant) as conn:
+        assert count(conn, "nodes") == 0
+
+
+def test_path_list_must_be_a_list_and_case_does_not_split_a_path(store: PostgresExecutionStore, tenant: str) -> None:
+    for wrong in ({"write_paths": "src"}, {"write_paths": b"src"}, {"write_paths": ["src"], "depends_on": "n0"}):
+        with pytest.raises(TypeError, match="list of strings"):
+            store.add_node(tenant, "T-1", "n0", repo="org/app", **wrong)
+    assert running(store, tenant, write_paths=["README.md", "Docs/Guide"])["write_paths"] == ["docs/guide", "readme.md"]
+    for other, path in (("n2", "readme.md"), ("n3", "docs/GUIDE/intro.md")):
+        store.add_node(tenant, "T-1", other, repo="org/app", write_paths=[path])
+        with pytest.raises(PathConflict, match="reserved by T-1/n1"):
+            store.claim_node(tenant, "T-1", other, holder="second")
+
+
+def test_blank_tenant_is_no_tenant(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    running(store, tenant)
+    # 빈 값은 정책이 막고, 공백뿐인 값은 정책을 지나도 제약이 막는다
+    for blank, refusal in (("", errors.InsufficientPrivilege), ("  ", errors.CheckViolation)):
+        with pytest.raises(ValueError, match="tenant_id is required"):
+            store.get_node(blank, "T-1", "n1")
+        with session(dsn, blank) as conn:
+            assert count(conn, "nodes") == 0
+            with pytest.raises(refusal):
+                conn.execute(
+                    "INSERT INTO public.task_execution_nodes (tenant_id, task_key, node_id, repo) VALUES (%s, 'T-1', 'x', 'r')",
+                    (blank,),
+                )
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("src/a.py", "src/a.py"), ("./src//pkg/", "src/pkg"), ("a/./b", "a/b"), ("README.md", "readme.md")])
 def test_normalize_path(raw: str, expected: str) -> None:
     assert normalize_path(raw) == expected
 
 
-@pytest.mark.parametrize("raw", ["", ".", "/etc/passwd", "../x", "src/../../x", "src\\a.py", "a\x00b"])
+@pytest.mark.parametrize("raw", ["", ".", "/etc/passwd", "../x", "src/../../x", "src\\a.py", "a\x00b", "c:/x", "a\tb", "a\nb"])
 def test_normalize_path_refuses_paths_outside_the_repo(raw: str) -> None:
     with pytest.raises(ValueError, match="Write path"):
         normalize_path(raw)
@@ -356,6 +442,19 @@ def test_decision_is_consumed_exactly_once_under_a_race(store: PostgresExecution
             ).rowcount == 0
 
 
+def test_decision_that_expires_while_waiting_for_its_lock_is_refused(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    running(store, tenant)
+    short = decision(store, tenant, expires_at=datetime.now(UTC) + timedelta(seconds=1))
+    # 먼저 쓰려던 세션이 증표를 잠근 채 있다가 롤백한다. 기다린 쪽은 그사이 만료된 증표를 쓸 수 없다
+    results = behind_lock(
+        dsn, tenant, "SELECT 1 FROM public.task_execution_decisions FOR UPDATE",
+        lambda: store.consume_decision(tenant, short, used_by="late", **CONSUME), hold=1.3,
+    )
+    assert isinstance(results[0], DecisionRejected) and "expired" in str(results[0]), results
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+
+
 def test_decision_refuses_expiry_mismatch_and_tampering(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
     running(store, tenant)
     expired = decision(store, tenant, expires_at=datetime.now(UTC) - timedelta(seconds=1))
@@ -394,8 +493,10 @@ def test_effect_intent_is_committed_first_and_receipt_is_final(store: PostgresEx
     with pytest.raises(DecisionRejected, match="checkpointed head_sha"):
         intend()
     store.checkpoint(tenant, "T-1", "n1", lease, last_step="pushed", next_action="merge", head_sha=OTHER_SHA)
-    with pytest.raises(DecisionRejected, match="different head_sha"):  # 승인한 커밋과 지금 커밋이 다르다
+    with pytest.raises(DecisionRejected, match="checkpointed head_sha"):  # 지금 커밋과 다른 버전에는 쓸 수 없다
         intend()
+    with pytest.raises(DecisionRejected, match="different head_sha"):  # 승인한 커밋과 지금 커밋이 다르다
+        intend(target_version=OTHER_SHA)
     with session(dsn, tenant) as conn:
         assert count(conn, "effects") == 0 and count(conn, "decisions", "consumed_at IS NOT NULL") == 0
     store.checkpoint(tenant, "T-1", "n1", lease, last_step="pushed", next_action="merge", head_sha=SHA)
@@ -411,8 +512,14 @@ def test_effect_intent_is_committed_first_and_receipt_is_final(store: PostgresEx
         intend(payload={"method": "rebase"})
     with pytest.raises(EffectConflict):
         intend(decision_id=None)
-    with pytest.raises(DecisionRejected, match="already used"):  # 같은 증표로 다른 효과를 낼 수 없다
-        intend(target_version=OTHER_SHA)
+    with pytest.raises(DecisionRejected, match="different commit or policy"):  # 재시도 때도 정책이 같아야 한다
+        intend(policy_version="p2")
+    store.checkpoint(tenant, "T-1", "n1", lease, last_step="amended", next_action="merge", head_sha=OTHER_SHA)
+    for moved in ({}, {"target_version": OTHER_SHA}):  # 커밋이 바뀌면 재시도도, 같은 증표로 새 효과도 안 된다
+        with pytest.raises(DecisionRejected):
+            intend(**moved)
+    store.checkpoint(tenant, "T-1", "n1", lease, last_step="pushed", next_action="merge", head_sha=SHA)
+    assert intend(payload={"method": "squash"})["retry_count"] == 3
     with session(dsn, tenant) as conn:
         assert count(conn, "effects") == 1
 
@@ -420,7 +527,7 @@ def test_effect_intent_is_committed_first_and_receipt_is_final(store: PostgresEx
         store.confirm_effect(tenant, "0" * 64, {"merged": True})
     expire(dsn, tenant, "n1")  # 효과가 나가는 사이 lease가 끝나도 영수증은 남긴다
     confirmed = store.confirm_effect(tenant, key, {"merged": True, "sha": "c" * 40})
-    assert (confirmed["status"], confirmed["receipt"], confirmed["retry_count"]) == ("confirmed", {"merged": True, "sha": "c" * 40}, 2)
+    assert (confirmed["status"], confirmed["receipt"], confirmed["retry_count"]) == ("confirmed", {"merged": True, "sha": "c" * 40}, 3)
     assert store.confirm_effect(tenant, key, {"sha": "c" * 40, "merged": True}) == confirmed
     with pytest.raises(EffectConflict, match="different receipt"):
         store.confirm_effect(tenant, key, {"merged": False})
@@ -431,6 +538,26 @@ def test_effect_intent_is_committed_first_and_receipt_is_final(store: PostgresEx
     lease = store.claim_node(tenant, "T-1", "n1", holder="rescuer")["lease_id"]
     assert intend() == confirmed  # 새 시도도 이미 끝난 효과임을 보고 다시 실행하지 않는다
     assert store.record_intent(tenant, "T-1", "n1", lease, **(INTENT | {"action": "comment"}))["decision_id"] is None
+
+
+def test_retry_racing_a_confirmation_gets_the_confirmed_effect(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    lease = running(store, tenant)["lease_id"]
+    retry = lambda version: store.record_intent(tenant, "T-1", "n1", lease, **(INTENT | {"target_version": version}))
+    key = retry("v0")["effect_key"]
+    # 확정이 커밋되기 직전이다. 재시도는 기다렸다가 확정된 줄을 받아야 하고, 빈 값을 받아서는 안 된다
+    results = behind_lock(
+        dsn, tenant,
+        "UPDATE public.task_execution_effects SET status = 'confirmed', receipt_digest = 'r', confirmed_at = clock_timestamp()",
+        lambda: retry("v0"), lambda: store.confirm_effect(tenant, key, {"late": True}), commit=True,
+    )
+    assert (results[0]["status"], results[0]["retry_count"], results[0]["receipt_digest"]) == ("confirmed", 0, "r")
+    assert isinstance(results[1], EffectConflict)
+    for round_ in range(RACES):
+        version = f"v{round_ + 1}"
+        key = retry(version)["effect_key"]
+        results = race(lambda v=version: retry(v), lambda k=key: store.confirm_effect(tenant, k, {"ok": True}), lambda v=version: retry(v))
+        assert all(isinstance(result, dict) for result in results), results
+        assert results[1]["status"] == "confirmed" and store.confirm_effect(tenant, key, {"ok": True}) == results[1]
 
 
 def test_older_task_hub_store_works_after_038(dsn: str, tenant: str) -> None:

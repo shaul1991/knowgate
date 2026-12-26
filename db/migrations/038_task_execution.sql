@@ -5,7 +5,7 @@
 ALTER TABLE public.task_hub_state ADD COLUMN IF NOT EXISTS worklog_attempt_expires_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS public.task_execution_nodes (
-    tenant_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (btrim(tenant_id) <> ''),
     task_key TEXT NOT NULL,
     node_id TEXT NOT NULL,
     repo TEXT NOT NULL,
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS public.task_execution_nodes (
 -- One row per write path a running node has reserved. The primary key is what stops two nodes
 -- from reserving the same path at the same time.
 CREATE TABLE IF NOT EXISTS public.task_execution_path_locks (
-    tenant_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (btrim(tenant_id) <> ''),
     repo TEXT NOT NULL,
     normalized_path TEXT NOT NULL CHECK (normalized_path <> ''),
     task_key TEXT NOT NULL,
@@ -46,7 +46,7 @@ CREATE INDEX IF NOT EXISTS task_execution_path_locks_node
 
 -- Append-only: the app role can insert and read, never change or delete.
 CREATE TABLE IF NOT EXISTS public.task_execution_evidence (
-    tenant_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (btrim(tenant_id) <> ''),
     task_key TEXT NOT NULL,
     node_id TEXT NOT NULL,
     attempt INTEGER NOT NULL,
@@ -70,7 +70,7 @@ CREATE INDEX IF NOT EXISTS task_execution_evidence_node
     ON public.task_execution_evidence (tenant_id, task_key, node_id, recorded_at);
 
 CREATE TABLE IF NOT EXISTS public.task_execution_decisions (
-    tenant_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (btrim(tenant_id) <> ''),
     decision_id UUID NOT NULL,
     task_key TEXT NOT NULL,
     node_id TEXT NOT NULL,
@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS public.task_execution_decisions (
 -- effect_key is derived from tenant, node, action, target and target_version only. A retry keeps
 -- the key and raises retry_count, so one effect can never be recorded as two.
 CREATE TABLE IF NOT EXISTS public.task_execution_effects (
-    tenant_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL CHECK (btrim(tenant_id) <> ''),
     effect_key TEXT NOT NULL,
     task_key TEXT NOT NULL,
     node_id TEXT NOT NULL,
@@ -146,26 +146,33 @@ GRANT SELECT, INSERT ON TABLE public.task_execution_effects TO knowgate_app;
 GRANT UPDATE (status, retry_count, receipt, receipt_digest, confirmed_at)
     ON TABLE public.task_execution_effects TO knowgate_app;
 
+-- An empty app.tenant_id names no tenant: every policy refuses it, and no row may carry a blank tenant_id.
 ALTER TABLE public.task_execution_nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.task_execution_nodes FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS task_execution_nodes_tenant ON public.task_execution_nodes;
 CREATE POLICY task_execution_nodes_tenant ON public.task_execution_nodes FOR ALL TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 ALTER TABLE public.task_execution_path_locks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.task_execution_path_locks FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS task_execution_path_locks_tenant ON public.task_execution_path_locks;
 CREATE POLICY task_execution_path_locks_tenant ON public.task_execution_path_locks FOR ALL TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 ALTER TABLE public.task_execution_evidence ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.task_execution_evidence FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS task_execution_evidence_tenant ON public.task_execution_evidence;
 CREATE POLICY task_execution_evidence_tenant ON public.task_execution_evidence FOR ALL TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true))
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''))
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 
 -- A decision can be updated only while it is unconsumed, and the update must consume it. So the
 -- database itself refuses a second use and refuses to put a used decision back.
@@ -173,25 +180,33 @@ ALTER TABLE public.task_execution_decisions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.task_execution_decisions FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS task_execution_decisions_read ON public.task_execution_decisions;
 CREATE POLICY task_execution_decisions_read ON public.task_execution_decisions FOR SELECT TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true));
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 DROP POLICY IF EXISTS task_execution_decisions_issue ON public.task_execution_decisions;
 CREATE POLICY task_execution_decisions_issue ON public.task_execution_decisions FOR INSERT TO knowgate_app
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) AND consumed_at IS NULL);
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), '') AND consumed_at IS NULL);
 DROP POLICY IF EXISTS task_execution_decisions_consume ON public.task_execution_decisions;
 CREATE POLICY task_execution_decisions_consume ON public.task_execution_decisions FOR UPDATE TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true) AND consumed_at IS NULL)
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) AND consumed_at IS NOT NULL);
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), '') AND consumed_at IS NULL)
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), '') AND consumed_at IS NOT NULL);
 
 -- A confirmed effect is final: its receipt cannot be replaced.
 ALTER TABLE public.task_execution_effects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.task_execution_effects FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS task_execution_effects_read ON public.task_execution_effects;
 CREATE POLICY task_execution_effects_read ON public.task_execution_effects FOR SELECT TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true));
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
 DROP POLICY IF EXISTS task_execution_effects_intend ON public.task_execution_effects;
 CREATE POLICY task_execution_effects_intend ON public.task_execution_effects FOR INSERT TO knowgate_app
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true) AND status = 'intended');
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), '') AND status = 'intended');
 DROP POLICY IF EXISTS task_execution_effects_settle ON public.task_execution_effects;
 CREATE POLICY task_execution_effects_settle ON public.task_execution_effects FOR UPDATE TO knowgate_app
-    USING (tenant_id = current_setting('app.tenant_id', true) AND status = 'intended')
-    WITH CHECK (tenant_id = current_setting('app.tenant_id', true));
+    USING (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), '') AND status = 'intended')
+    WITH CHECK (NULLIF(current_setting('app.tenant_id', true), '') IS NOT NULL
+        AND tenant_id = NULLIF(current_setting('app.tenant_id', true), ''));
