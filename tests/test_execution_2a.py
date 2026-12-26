@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from enum import StrEnum
 from typing import Any
 from uuid import uuid4
 
@@ -348,7 +349,6 @@ def test_result_is_accepted_only_when_the_actual_diff_fits_the_node(store: Postg
         ({"changed_paths": ["src/pkg/a.py"], "added_lines": 40, "deleted_lines": 11}, "line_limit_exceeded"),
         ({"changed_paths": ["readme.md"]}, "undeclared_write"),
         ({"changed_paths": [], "added_lines": 3}, "invalid_diff"),
-        ({"changed_paths": "src/pkg/a.py"}, "invalid_changed_path"),
     )
     for changes, code in rejected:
         with pytest.raises(DiffRejected) as refused:
@@ -839,3 +839,44 @@ def test_inputs_are_read_before_the_plan_is_checked_and_never_after(store: Postg
         denied.scheduler.views(retry=edits_the_plan("action_kind", "file_edit", []))
     object.__setattr__(target, "action_kind", "secret_commit")
     assert store.get_node(tenant, "T-2", "x")["attempt"] == 0 and locks(dsn, tenant, "x") == []
+
+
+def test_scheduler_digests_its_own_copy_of_the_plan(store: PostgresExecutionStore, tenant: str) -> None:
+    d, grant = one_line_node_running(store, tenant)
+    wide, one_line = node("n", max_lines=100), node("n", max_lines=1).to_dict
+    object.__setattr__(wide, "to_dict", one_line)  # 다이제스트에는 1줄이라고 답하는 100줄 노드
+    other = Scheduler(store, tenant, "T-1", REPO, ExecutionPlan("plan-1", (wide,)))
+    assert other.digest != d.scheduler.digest and other.plan.nodes[0] is not wide
+    with pytest.raises(ExecutionError, match="different plan"):
+        Dispatcher(other, coordinator=MAIN).dispatch("n", holder="exec-2", retry=True)
+    target = d.scheduler.plan.nodes[0]
+    object.__setattr__(target, "to_dict", one_line)
+    object.__setattr__(target, "max_lines", 100)
+    with pytest.raises(ExecutionError, match="different plan"):
+        done(d, replace(grant, max_lines=100), **BIG)
+    object.__setattr__(target, "max_lines", 1)
+    still_running_then_done(store, d, grant)
+
+
+def test_inputs_must_be_plain_before_the_plan_and_the_ledger_are_read(store: PostgresExecutionStore, tenant: str) -> None:
+    class Key(str):
+        __slots__ = ()
+
+    class Path(StrEnum):
+        ONE = "src/n.py"
+
+    d, grant = one_line_node_running(store, tenant)
+    fresh, ok = dispatcher(store, tenant, node("m"), task_key="T-2"), [Approval("file_edit", "user_direct")]
+    views = fresh.scheduler.views
+    for call in (
+        lambda: done(d, grant, **(BIG | {"changed_paths": Path.ONE})), lambda: done(d, grant, **(BIG | {"changed_paths": "src/n.py"})),
+        lambda: done(d, grant, **(BIG | {"approvals": "ab"})), lambda: done(d, grant, **(BIG | {"approvals": ["approved"]})),
+        lambda: fresh.dispatch(Key("m"), holder="exec-1"), lambda: fresh.dispatch("m", holder="exec-1", approvals={"m": ok}),
+        lambda: views(retry="m"), lambda: views(retry=[Key("m")]), lambda: views(approvals={Key("m"): ok}),
+        lambda: views(approvals={"m": "ab"}), lambda: views(approvals={"m": [object()]}),
+    ):
+        with pytest.raises(TypeError):
+            call()
+    issued = fresh.dispatch("m", holder="exec-1", approvals=ok)  # 거부된 호출은 아무것도 선점하지 않았다
+    assert (issued.attempt, issued.plan_digest, issued.max_lines) == (1, fresh.scheduler.digest, 100)
+    still_running_then_done(store, d, grant)

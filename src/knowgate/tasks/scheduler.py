@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import posixpath
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from types import MappingProxyType
@@ -41,6 +41,7 @@ from knowgate.tasks.policy import (
     DEFAULT_TABLE,
     NO_OVERRIDES,
     ActionPolicyTable,
+    Approval,
     PolicyDecision,
     PolicyFloor,
     PolicyOverrides,
@@ -184,10 +185,19 @@ def _file_under(prefix: str, glob: str) -> str | None:
     return prefix + rest
 
 
-def _plain(plan: object) -> None:
-    """Refuse a plan that is not exactly an ExecutionPlan of PlanNodes with plain str, int and tuple fields.
+def plain_approvals(values: object) -> list[Approval]:
+    """Read the caller's approvals once. One string or mapping is not a collection of them, and only an Approval is one."""
+    found = None if isinstance(values, (str, bytes, bytearray, Mapping)) else list(values)
+    if found is None or not all(type(item) is Approval for item in found):
+        raise TypeError("approvals is a collection of Approval objects")
+    return found
 
-    A subclass can show one thing to plan_digest and another to whoever reads its attributes.
+
+def _plain(plan: object) -> ExecutionPlan:
+    """A fresh copy of the plan, or a refusal when it is not exactly an ExecutionPlan of PlanNodes with plain fields.
+
+    A subclass, or a to_dict set on one instance, can show plan_digest one thing and the reader of
+    its attributes another. The copy is built from the attributes, so it shows both the same.
     """
     texts, lists = ("node_id", "goal", "action_kind"), ("non_goals", "verification_contract", "write_paths", "depends_on")
     plain = type(plan) is ExecutionPlan and type(plan.plan_id) is str and type(plan.nodes) is tuple and all(
@@ -197,6 +207,7 @@ def _plain(plan: object) -> None:
     )
     if not plain:
         raise InvalidPlanError("A plan is an ExecutionPlan of PlanNodes whose fields are plain str, int and tuple values.")
+    return ExecutionPlan(plan.plan_id, tuple(PlanNode(**{f.name: getattr(node, f.name) for f in fields(PlanNode)}) for node in plan.nodes))
 
 
 class Scheduler:
@@ -214,7 +225,7 @@ class Scheduler:
         self, store: PostgresExecutionStore, tenant_id: str, task_key: str, repo: str, plan: ExecutionPlan,
         policy: PolicyContext | None = None,
     ) -> None:
-        _plain(plan)
+        plan = _plain(plan)
         plan_digest(plan)  # raises InvalidPlanError with every violation
         if not all(isinstance(value, str) and value.strip() for value in (tenant_id, task_key, repo)):
             raise ValueError("tenant_id, task_key and repo are required")
@@ -230,8 +241,7 @@ class Scheduler:
     def digest(self) -> str:
         """Covers every node's action, line budget, write paths, dependencies and contract."""
         try:
-            _plain(self._plan)
-            return plan_digest(self._plan)
+            return plan_digest(_plain(self._plan))
         except (InvalidPlanError, AttributeError, TypeError) as exc:
             raise ExecutionError(f"{self._task_key} no longer has a valid plan; it is a different plan now.") from exc
 
@@ -307,7 +317,10 @@ class Scheduler:
     ) -> dict[str, NodeView]:
         """The state of every node. `approvals` are by node_id; `retry` names failed or blocked nodes to run again."""
         # The caller's collections are read here, once. Nothing of the caller's runs after the plan is checked.
-        given, again = {name: list(found) for name, found in (approvals or {}).items()}, frozenset(retry)
+        given = {name: plain_approvals(found) for name, found in dict(approvals or {}).items()}
+        again = None if isinstance(retry, (str, bytes, bytearray)) else frozenset(retry)
+        if again is None or not all(type(name) is str for name in (*given, *again)):
+            raise TypeError("approvals are by node_id and retry lists node_ids, as plain strings")
         rows, nodes = self._rows(), self.nodes
         done = {name for name, row in rows.items() if row["status"] == "done"}
         return {name: self._view(nodes[name], rows[name], done, given.get(name, []), name in again) for name in sorted(rows)}

@@ -41,6 +41,7 @@ from knowgate.tasks.scheduler import (
     NodeState,
     NodeView,
     Scheduler,
+    plain_approvals,
     policy_reason,
 )
 
@@ -143,11 +144,13 @@ class Dispatcher:
         AwaitingDecision and PolicyDenied: the policy stopped it, and the node is parked.
         """
         s = self.scheduler
-        node = s.node(node_id)
+        node_id, approvals = _text(node_id, "node_id"), plain_approvals(approvals)
         if _text(holder, "holder").casefold() == self.coordinator.casefold():
             raise ValueError("A node is run by a separate executor, not under the main session's identity.")
         seconds = _lease_seconds(lease_seconds)
         view = s.views(approvals={node_id: approvals}, retry=(node_id,) if retry else ())[node_id]
+        _, terms = self._terms(node_id)
+        s.registered()  # what the grant will say was read from the plan the ledger holds, after every input
         if view.state is NodeState.READY:
             with s.store._tx(s.tenant_id) as cur:
                 # Of several executors that all saw 'ready' exactly one gets the lease and the paths:
@@ -156,8 +159,7 @@ class Dispatcher:
                 row = _OpenTransaction(cur).claim_node(s.tenant_id, s.task_key, node_id, holder=holder.strip(), lease_seconds=seconds)
             return ExecutionGrant(
                 s.tenant_id, s.task_key, node_id, row["lease_id"], row["attempt"], row["holder"], row["lease_expires_at"],
-                s.digest, view.decision.policy_digest, view.decision.policy_version, s.repo, node.action_kind, node.max_lines,
-                s.write_paths(node_id),
+                terms[1], view.decision.policy_digest, view.decision.policy_version, terms[0], *terms[2:],
             )
         if view.decision is not None:
             self._park(view)
@@ -208,6 +210,11 @@ class Dispatcher:
             if not kept:
                 self._block(cur, node, view.reason)
 
+    def _terms(self, node_id: str) -> tuple[PlanNode, tuple[Any, ...]]:
+        """The node, and what a grant for it is bound to: repo, plan digest, action, line budget and write paths."""
+        s, node = self.scheduler, self.scheduler.node(node_id)
+        return node, (s.repo, s.digest, node.action_kind, node.max_lines, s.write_paths(node_id))
+
     def _held(self, grant: ExecutionGrant) -> tuple[PlanNode, tuple[str, str, str, UUID]]:
         """The registered plan node the grant is for, and the grant's key in the ledger."""
         s = self.scheduler
@@ -215,9 +222,8 @@ class Dispatcher:
             raise TypeError("A grant is an ExecutionGrant itself.")
         if (grant.tenant_id, grant.task_key) != (s.tenant_id, s.task_key):
             raise ExecutionError("The grant is for another task.")
-        node = s.node(grant.node_id)
-        issued_for = (grant.repo, grant.plan_digest, grant.action_kind, grant.max_lines, grant.write_paths)
-        if issued_for != (s.repo, s.digest, node.action_kind, node.max_lines, s.write_paths(grant.node_id)):
+        node, terms = self._terms(grant.node_id)
+        if (grant.repo, grant.plan_digest, grant.action_kind, grant.max_lines, grant.write_paths) != terms:
             raise ExecutionError("The grant was issued under a different plan, repo, action, line budget or write paths.")
         # The plan this node was just read from, digested as it is now, is the one the ledger holds.
         s.registered()
@@ -275,11 +281,11 @@ class Dispatcher:
         are checked. From then on only those values are used, so reading an input cannot change
         what the result is measured against.
         """
-        head_sha, approvals = _text(head_sha, "head_sha"), list(approvals)
-        changed: Any = changed_paths
-        if type(changed_paths) not in (str, bytes):  # one string is refused below as not being a list
-            changed = tuple(tuple(entry) if type(entry) in (tuple, list) else entry for entry in changed_paths)
-        files = [path for entry in changed for path in (entry if type(entry) is tuple else (entry,))] if type(changed) is tuple else []
+        head_sha, approvals = _text(head_sha, "head_sha"), plain_approvals(approvals)
+        if isinstance(changed_paths, (str, bytes, bytearray)):  # a StrEnum too: one string is not a list of paths
+            raise TypeError("changed_paths is a list of paths, not one string")
+        changed = tuple(tuple(entry) if type(entry) in (tuple, list) else entry for entry in changed_paths)
+        files = [path for entry in changed for path in (entry if type(entry) is tuple else (entry,))]
         if not all(type(path) is str for path in files):
             raise TypeError("changed_paths holds plain strings, or (old, new) pairs of them")
         s = self.scheduler
