@@ -210,7 +210,7 @@ class CompletionGate:
     def check(
         self, cur: Any, tenant_id: str, task_keys: Iterable[str], resolved: Iterable[str], caller: Caller,
         report: CompletionVerification | None = None, *, resuming: bool = False,
-    ) -> TrustedVerification:
+    ) -> TrustedVerification | None:
         """The evidence that opens completion, stored as the pass of this request. Unmanaged or CompletionRefused otherwise.
 
         cur belongs to the transaction that will record the completion. task_keys are every key the issue goes by,
@@ -222,12 +222,15 @@ class CompletionGate:
         _read_committed(cur, keys)  # before anything is decided, "not managed" included
         # Everything that can wait, first. Nothing read before this point is used.
         cur.execute(_LOCK_CLAIM, (tenant_id, caller.claim_key))
-        cur.execute(_RESERVE, (*receipt, caller.fingerprint))
+        if not resuming:  # a resumed completion is never given a pass, so it leaves no receipt for one either
+            cur.execute(_RESERVE, (*receipt, caller.fingerprint))
         locked = {(row["task_key"], row["node_id"]) for row in cur.execute(_LOCK_NODES, (tenant_id, keys)).fetchall()}
         cur.execute(_LOCK_LEDGER)  # no node is added or changed from here on
         appeared = {row["task_key"] for row in cur.execute(_TASKS, (tenant_id,)).fetchall()} - set(resolved)
         nodes = cur.execute(_NODES, (tenant_id, keys)).fetchall()
         if not nodes and not appeared:
+            if resuming:  # None, not an exception: the ledger lock must outlive this savepoint, to the commit
+                return None
             raise Unmanaged
         refusals: list[str] = []
         if resuming:  # its Jira write was never checked, so no evidence found now can stand in for a pass

@@ -8,6 +8,7 @@ PostgreSQL 준비 규칙은 test_execution_1d와 같다. 연결 풀은 일부러
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -800,6 +801,42 @@ def test_lost_comment_of_an_unmanaged_task_is_not_confirmed_once_the_ledger_mana
     with pytest.raises(CompletionRefused, match="no stored pass"):  # 선점이 살아 있어도 통과 없이 이어 끝내지 못한다
         env.complete()
     assert env.observed() == before and before[4] is None
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_no_node_is_planned_before_an_unmanaged_recovery_has_ended(env: Env, monkeypatch: pytest.MonkeyPatch, alias: bool) -> None:
+    env.task(session_lease=False)
+    comment = env.tracker.add_comment
+
+    def posted_then_timed_out(*args: Any) -> None:
+        comment(*args)
+        raise JiraClientError("Jira network error on POST /rest/api/3/issue/X/comment: ReadTimeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(env.tracker, "add_comment", posted_then_timed_out)
+        with pytest.raises(TaskNotFinished):
+            env.complete()
+    key, done, planned = env.moved_from() if alias else env.key, [], []
+    receipts = "SELECT issue_key FROM public.task_hub_create_requests"
+    with PostgresKnowledgeRepository(env.dsn, pool_max_size=1, pool_timeout=5) as other, session(env.dsn, env.tenant) as blocker:
+        blocker.execute("BEGIN")
+        blocker.execute(f"{receipts} FOR UPDATE")  # 댓글 영수증을 확정하는 UPDATE가 이 행 잠금을 기다린다
+        finishing = threading.Thread(target=lambda: done.append(env.complete()))
+        planning = threading.Thread(target=lambda: planned.append(
+            PostgresExecutionStore(other).add_node(env.tenant, key, "n1", repo="org/app", write_paths=["src/n1.py"]),
+        ))
+        finishing.start()
+        finishing.join(timeout=0.6)  # 게이트는 지났고 영수증 확정에서 멈춰 있다
+        planning.start()
+        planning.join(timeout=0.6)
+        assert finishing.is_alive() and planning.is_alive() and not planned, "the first node did not wait for the completion"
+        blocker.execute("ROLLBACK")
+        finishing.join(timeout=30)
+        planning.join(timeout=30)
+    assert done[0]["completed"] and done[0]["completion"]["asserted_by"] == "caller"
+    assert planned  # 완료가 커밋된 뒤에야 계획된다
+    with session(env.dsn, env.tenant) as conn:
+        assert [row["issue_key"] for row in conn.execute(receipts).fetchall()] == [env.key]  # 빈 통과 영수증은 남지 않는다
 
 
 @pytest.mark.parametrize("isolation", ["repeatable read", "serializable"])
