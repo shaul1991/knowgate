@@ -5,7 +5,6 @@
 페이로드 모양은 rustsso `introspect.rs`의 응답과 `tokens.rs`의 `AccessClaims`·`ActClaim`을 따르고,
 도구의 읽기/쓰기 분류는 KnowGate `mcp_oauth.py`의 실제 분류를 그대로 쓴다.
 실제 어댑터를 구현하면 `effective_tools`를 그 구현으로 바꿔 같은 테스트를 통과시켜야 한다.
-
 2부 (로그인·세션): rustsso discovery·ID 토큰 프로필(`discovery.rs`, `IdClaims`)을 실제
 KnowGate OIDC 경로(`oidc.py`)에 넣어, 검증 조건을 낮추지 않는 한 로그인이 거부됨을 고정한다.
 """
@@ -82,13 +81,21 @@ class LocalPolicy:
 
 
 def _is_read_tool(tool: str) -> bool:
-    call = {"method": "tools/call", "params": {"name": tool}}
-    return required_scope_for_mcp_payload(call) == "mcp:read"
+    return required_scope_for_mcp_payload({"method": "tools/call", "params": {"name": tool}}) == "mcp:read"
+
+
+# rustsso scopes.rs SENSITIVE_SEGMENTS: 어느 자리에 있든 본인만 할 수 있는 일을 가리키는 조각.
+SENSITIVE_SEGMENTS = {"payout", "payouts", "payment", "payments", "admin", "role", "roles", "permission", "permissions"}
+SENSITIVE_SEGMENTS |= {"delete", "erase", "passkey", "passkeys", "recovery", "impersonation"}
 
 
 def _rustsso_read_only(scope: str) -> bool:
-    """rustsso scopes.rs `is_read_only_scope`의 조각 규칙."""
-    return re.split(r"[:./]", scope.lower())[-1] in {"read", "list", "view"}
+    """rustsso scopes.rs `is_read_only_scope`: 마지막 조각이 read·list·view이고 민감하지 않다."""
+    parts = re.split(r"[:./]", scope.lower())
+    # principal.rs is_sensitive_action: `auth`는 마지막 조각이거나 `policy`가 뒤따를 때 민감하다.
+    auth = any(part == "auth" and nxt in (None, "policy") for part, nxt in zip(parts, [*parts[1:], None]))
+    sensitive = "*" in scope or auth or not SENSITIVE_SEGMENTS.isdisjoint(parts)
+    return parts[-1] in {"read", "list", "view"} and not sensitive
 
 
 def _actor_chain(act: Any, policy: LocalPolicy) -> list[dict[str, Any]] | None:
@@ -203,9 +210,7 @@ WIDE_POLICY = LocalPolicy(
 )
 
 
-# --------------------------------------------------------------------------------------
 # 1부. NHI 단기 토큰
-# --------------------------------------------------------------------------------------
 
 
 def test_tool_classification_this_contract_relies_on() -> None:
@@ -304,9 +309,7 @@ def test_scopes_outside_the_local_table_grant_nothing(scope: str) -> None:
     assert effective_tools(_nhi(scope=f"list_tasks {scope}"), WIDE_POLICY) == {"list_tasks"}
 
 
-# --------------------------------------------------------------------------------------
 # 1부. 위임(`act`)과 읽기 전용 대리 접속(`imp_ro`)
-# --------------------------------------------------------------------------------------
 
 AGENT_ACT = _actor(AGENT_SUB, "ai_agent")
 # impersonation.rs: 대상 realm이 발급하고, 행위자는 admin realm의 운영자 한 명이다.
@@ -325,6 +328,21 @@ def test_read_only_impersonation_gets_exactly_the_read_tools_its_scope_names() -
     # rustsso가 읽기 전용으로 보지 않는 스코프가 하나라도 있으면 rustsso가 낸 대리 접속 토큰이 아니다.
     for scope in ("tasks:list create_task", "tasks:list list_tasks", "tasks:list openid", WIDE_SCOPE):
         assert effective_tools(_impersonation(scope=scope), WIDE_POLICY) == DENY, scope
+
+
+@pytest.mark.parametrize(
+    "mixed_in",
+    ["admin:read", "Admin:Read", "knowgate:admin:list", "payout:read", "payments.view", "billing.payments:view", "billing/admin:list", "passkey:list", "roles:list", "permission:view", "delete:list", "recovery:view", "impersonation:read", "auth:policy:read", "tasks:auth:policy:view", "tasks:*", "*:read", "tasks:write", "tasks:readwrite", "read:tasks"],
+)
+def test_read_only_impersonation_is_refused_whole_when_one_scope_is_sensitive_or_not_read_only(mixed_in: str) -> None:
+    # 민감 스코프를 읽기 도구에 이어 둔 로컬 표라도 열리지 않고, 함께 온 tasks:list도 열리지 않는다.
+    policy = replace(WIDE_POLICY, scope_tools={**WIDE_POLICY.scope_tools, mixed_in: "ask_knowgate"})
+    for scope in (mixed_in, f"tasks:list {mixed_in}", f"{mixed_in} tasks:list tasks:view"):
+        assert effective_tools(_impersonation(scope=scope), policy) == DENY, scope
+    # 대조군: 민감하지 않은 읽기 스코프(`auth` 뒤에 다른 조각이 오는 경우 포함)는 표에 이은 도구를 얻는다.
+    for harmless in ("docs:read", "Docs.Read", "tasks:auth:sessions:list"):
+        ok = replace(WIDE_POLICY, scope_tools={**WIDE_POLICY.scope_tools, harmless: "ask_knowgate"})
+        assert effective_tools(_impersonation(scope=f"tasks:list {harmless}"), ok) == {"list_tasks", "ask_knowgate"}
     assert effective_tools(_impersonation(iat=NOW - 1, exp=NOW + IMP_MAX_TTL), WIDE_POLICY) == DENY
 
 
@@ -456,9 +474,7 @@ def test_delegated_or_impersonating_token_is_refused_fail_closed(payload: dict[s
         assert effective_tools({**payload, "scope": scope}, WIDE_POLICY) == DENY, scope
 
 
-# --------------------------------------------------------------------------------------
 # 2부. 로그인/세션 비호환성 가드 (실제 KnowGate OIDC 경로)
-# --------------------------------------------------------------------------------------
 
 CLIENT_ID = "knowgate-web"
 CLIENT_SECRET = "knowgate-oidc-secret"
