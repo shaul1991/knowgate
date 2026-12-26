@@ -61,6 +61,7 @@ from knowgate.tasks.execution_store import (
     ExecutionError,
     PostgresExecutionStore,
     Row,
+    StaleLease,
 )
 from knowgate.tasks.plan import (
     ExecutionPlan,
@@ -245,6 +246,10 @@ class PlanAwareGate(CompletionGate):
 
 _OWN_EFFECT = """SELECT 1 FROM public.task_execution_effects WHERE tenant_id = %s AND effect_key = %s AND decision_id = %s
     AND task_key = %s AND node_id = %s AND action = %s AND target = %s AND target_version = %s AND lease_id = %s"""
+
+
+_STILL_HELD = """SELECT 1 FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = %s AND node_id = %s
+    AND lease_id = %s AND lease_expires_at > clock_timestamp() AND attempt = %s AND head_sha = %s"""
 
 
 def _live(cur: Any, tokens: Iterable[DecisionToken], done: tuple[str, Any] | None = None) -> None:
@@ -574,11 +579,15 @@ class ExecutionRunner:
         )
 
         def guarded(intent: Mapping[str, Any]) -> dict[str, Any]:
-            """The last look, after the intent is committed: no failure since, still enforcing, the same policy."""
+            """The last look, after the intent is committed: no failure since, the same lease, attempt and commit, still
+            enforcing, the same policy."""
             seen.rows = self.store.list_evidence(*held[:3])
             if not evaluate_evidence(requirement=REQUIREMENT, current=current, implementer=grant.holder, records=seen).satisfied:
                 raise EffectBlocked("evidence", "A check no longer passes for the node's attempt; nothing was called.")
-            with self._lock:  # after the read, which can wait: kill() and stop() until this moment are seen
+            with self.store._tx(plan.tenant_id) as cur:  # by the database clock, after the wait for the evidence
+                if cur.execute(_STILL_HELD, (*held, grant.attempt, head_sha)).fetchone() is None:
+                    raise StaleLease("The node's lease ran out or was taken over, or its commit changed, while the effect was under way; nothing was called.")
+            with self._lock:  # after the reads, which can wait: kill() and stop() until this moment are seen
                 recheck()
             return call(intent)
 

@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from test_execution_1d import OTHER_SHA, SHA, count, dsn, session  # noqa: F401 - dsn은 모듈 범위 fixture다
+from test_execution_1d import OTHER_SHA, SHA, count, dsn, expire, session  # noqa: F401 - dsn은 모듈 범위 fixture다
 from test_execution_2c import Env, env  # noqa: F401 - env는 fixture다
 from test_task_hub import OWNER, _mcp_call
 
@@ -47,6 +47,7 @@ from knowgate.tasks.execution_store import (
     ExecutionError,
     NodeNotReady,
     PostgresExecutionStore,
+    StaleLease,
 )
 from knowgate.tasks.models import CompleteTaskInput
 from knowgate.tasks.plan import ExecutionPlan, InvalidPlanError, PlanNode
@@ -539,6 +540,7 @@ def test_blank_plan_id_is_refused_in_observe_and_enforce(env: Env, plan_id: str)
     ("_held", "failure", 0), ("_held", "kill", 0), ("_held", "stop", 0),  # 잠금을 기다리는 동안: 의도도 남지 않는다
     ("_still_held", "kill", 1), ("_still_held", "stop", 1),  # 의도가 커밋되는 사이: 결과를 모르는 의도만 남는다
     ("list_evidence", "kill", 1), ("list_evidence", "stop", 1),  # 호출 직전 마지막 증거 읽기를 기다리는 사이
+    ("list_evidence", "expiry", 1), ("list_evidence", "takeover", 1),  # 그 사이 리스가 끝나거나 다른 실행자가 새 커밋을 올린다
 ])
 def test_failure_kill_or_stop_while_an_effect_waits_makes_no_external_call(
     env: Env, monkeypatch: pytest.MonkeyPatch, method: str, event: str, intents: int,  # noqa: F811
@@ -548,12 +550,17 @@ def test_failure_kill_or_stop_while_an_effect_waits_makes_no_external_call(
     runner.register(plan)
     grant = work(runner, plan, "n1")
     failed = proof(runner, plan, grant, run_id="run-2", outcome=EvidenceOutcome.FAILED)
+
+    def takeover() -> None:
+        expire(env.dsn, env.tenant, "n1")
+        runner.checkpoint(plan, runner.dispatch(plan, "n1", holder="executor-2"), last_step="rebuilt", next_action="verify", head_sha=OTHER_SHA)
+
     with PostgresKnowledgeRepository(env.dsn, pool_max_size=1) as other:
         before_lock(monkeypatch, method, {
             "failure": lambda: store_evidence(PostgresExecutionStore(other), failed), "kill": lambda: runner.kill("ci_test"),
-            "stop": runner.stop,
+            "stop": runner.stop, "expiry": lambda: expire(env.dsn, env.tenant, "n1"), "takeover": takeover,
         }[event])
-        with pytest.raises((EffectBlocked, RunnerRefused)):
+        with pytest.raises((EffectBlocked, RunnerRefused, StaleLease)):
             runner.perform_effect(plan, grant, target="org/app@wip", payload={}, base_sha=OTHER_SHA, call=call)
     with session(env.dsn, env.tenant) as conn:
         assert call.calls == [] and (count(conn, "effects"), count(conn, "effects", "status = 'confirmed'")) == (intents, 0)
@@ -666,4 +673,3 @@ def test_mcp_complete_task_stays_gated_for_managed_tasks_and_open_for_unmanaged(
     assert not error and result["completion"]["asserted_by"] == "trusted_evidence"
     noted = [seen.outcome for seen in runner.observations]
     assert noted[:2] == ["completed:caller", "refused:CompletionRefused"] and noted[-1] == "completed:trusted_evidence"
-
