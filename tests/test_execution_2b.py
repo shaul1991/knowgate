@@ -859,3 +859,34 @@ def test_ledger_row_with_another_expiry_than_the_signed_one_is_refused(store: Po
         consume(store, token)
     with session(dsn, tenant) as conn:
         assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0
+
+
+# 독립 감사 R3 회귀: 승인이 필요 없는 행동에 딸려 온 증표와 잘못된 서명 키
+
+
+def test_action_that_needs_no_decision_refuses_an_unexpected_token_or_a_bad_signing_key(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    current = node(store, tenant)
+    plain, external = request(current, action="private_push"), External()
+    issued = issue(store, tenant, policy=policy("private_push"))
+    unexpected = [issued, issue(store, tenant), altered(issued, target="org/app@staging"), "approved by the user", 0]
+
+    def refused() -> None:
+        for token in unexpected:
+            with pytest.raises(EffectBlocked, match="needs no decision") as blocked:
+                perform_effect(store, replace(plain, token=token), external)
+            assert blocked.value.gate == "approval"
+        for weak in (b"", b"short", KEY[:31], KEY.hex(), bytearray(KEY), 0):
+            with pytest.raises(ValueError, match="signing_key"):
+                effects.perform_effect(store, plain, external, signing_key=weak)
+
+    refused()  # 첫 사용
+    assert external.calls == [] and effects_rows(dsn, tenant) == []
+    assert reserve_effect(store, plain)["status"] == "intended"
+    refused()  # intended 재시도
+    assert external.calls == [] and [(row["status"], row["retry_count"]) for row in effects_rows(dsn, tenant)] == [("intended", 0)]
+    done = effects.perform_effect(store, plain, external)  # 증표도 키도 없는 정상 호출은 그대로 된다
+    assert (done["status"], done["retry_count"]) == ("confirmed", 1)
+    refused()  # 확정 뒤에도
+    assert perform_effect(store, plain, external) == done and len(external.calls) == 1
+    with session(dsn, tenant) as conn:
+        assert count(conn, "decisions", "consumed_at IS NOT NULL") == 0

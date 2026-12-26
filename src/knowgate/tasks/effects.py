@@ -40,6 +40,7 @@ from knowgate.tasks.decision import (
     require_text,
     verify_token,
 )
+from knowgate.tasks.decision import _signing_key as check_signing_key
 from knowgate.tasks.evidence import (
     EvidenceBinding,
     EvidenceRecord,
@@ -120,6 +121,8 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest, signin
 
     `signing_key` is the decision issuer's key; an action that needs a decision cannot pass without it.
     """
+    if signing_key is not None:
+        check_signing_key(signing_key)  # a bad key is refused even when this action turns out to need none
     token = request.token
     gate = decide(
         request.table, request.action, effects=request.effects, paths=request.paths, labels=request.labels,
@@ -134,6 +137,8 @@ def reserve_effect(store: PostgresExecutionStore, request: EffectRequest, signin
     if needs_decision and not gate.approved:
         raise EffectBlocked("approval", f"{gate.action} needs the user's approval ({', '.join(gate.reasons)}) and has no trusted decision.")
 
+    if not needs_decision and token is not None:
+        raise EffectBlocked("approval", f"{gate.action} needs no decision here; a token that nothing checks is refused, not ignored.")
     if needs_decision:  # target_version is compared with the node's head_sha below, under its locks
         verify_token(
             token, signing_key=signing_key, tenant_id=request.tenant_id, task_key=request.task_key, node_id=request.node_id,
