@@ -116,7 +116,7 @@ def _parse_body(raw: bytes | None) -> dict[str, Any]:
     if raw is None:
         raise _Refused(400, "body_too_large")
     body: Any = {}
-    if raw.strip():
+    if raw:  # 정말 빈 본문만 필터 없음이다. 공백·제어 바이트뿐인 본문도 JSON으로 읽어 거부한다
         try:
             body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         except (ValueError, RecursionError):
@@ -138,11 +138,13 @@ def _authorize(
     if any(name.startswith("x-") and any(word in name for word in _SCOPE_HEADER_WORDS) for name in request.headers):
         raise _Refused(403, "scope_expansion")
     query = set(request.query_params.keys())
-    if query:
-        raise _Refused(403 if query & _SCOPE_KEYS else 400, "scope_expansion" if query & _SCOPE_KEYS else "unknown_query_parameter")
+    if query & _SCOPE_KEYS:
+        raise _Refused(403, "scope_expansion")
     body = _parse_body(raw)
     if body.keys() & _SCOPE_KEYS:
         raise _Refused(403, "scope_expansion")
+    if query:  # 쿼리에는 아무 이름도 올 수 없다. 범위 이름(403)을 모두 본 뒤에 거부한다
+        raise _Refused(400, "unknown_query_parameter")
     if not body.keys() <= _FILTER_TYPES.keys() or any(type(value) is not _FILTER_TYPES[key] for key, value in body.items()):
         raise _Refused(400, "invalid_parameter")
     status = body.get("status")

@@ -320,6 +320,20 @@ def test_a_malformed_subject_map_entry_refuses_to_start(rustsso: FakeRustsso, en
         nhi_settings(rustsso, agent_nhi_subject_map_json=json.dumps([base, {**base, "client_id": OTHER_SUB, "sub": OTHER_SUB}]))
 
 
+@pytest.mark.parametrize("origin", ["https://:@sso.example.com", "https://@sso.example.com", "https://bad%", "https://-bad.example.com",
+                                    "https://sso..example.com", "https://sso_x.example.com", "https://[::zz]", "https://1.2.3.4.5:x"])
+def test_a_url_with_userinfo_or_a_malformed_host_refuses_to_start(rustsso: FakeRustsso, origin: str) -> None:
+    issuer = f"{origin}/realms/{REALM}"
+    matching = {"agent_nhi_expected_issuer": issuer, "agent_nhi_subject_map_json": subject_map(issuer)}  # 표가 맞아도 닫는다
+    good = f"https://sso.example.com/realms/{REALM}"
+    assert nhi_settings(rustsso, agent_nhi_expected_issuer=good, agent_nhi_subject_map_json=subject_map(good),
+                        agent_nhi_introspection_url=f"{good}/oauth2/introspect").agent_nhi_auth_config() is not None
+    for overrides in ({**matching, "agent_nhi_introspection_url": f"{good}/oauth2/introspect"},
+                      {"agent_nhi_introspection_url": f"{issuer}/oauth2/introspect"}):
+        with pytest.raises(AgentNhiConfigError):
+            nhi_settings(rustsso, **overrides)
+
+
 def test_secret_never_shows_in_settings_text_and_env_names_work(rustsso: FakeRustsso, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = nhi_settings(rustsso)
     assert SECRET not in repr(cfg) and SECRET not in str(cfg) and SECRET not in repr(cfg.agent_nhi_auth_config())
@@ -540,6 +554,8 @@ def test_missing_or_malformed_authorization_is_401_with_no_fallback(rustsso: Fak
         {"headers": {"X-Tool": "claim_task"}},
         {"headers": {"X-KnowGate-Device": "m1"}},
         {"headers": {"X-Agent": "x2"}},
+        {"params": {"limit": "5"}, "json": {"tenant_id": TENANT}},  # 모르는 쿼리(400)보다 범위 이름(403)이 먼저다
+        {"params": {"unknown": "1"}, "json": {"project_key": "OTHER"}},
     ],
 )
 def test_tenant_workspace_or_tool_expansion_is_403(rustsso: FakeRustsso, request_kwargs: dict[str, Any]) -> None:
@@ -602,6 +618,9 @@ def test_other_paths_and_methods_under_the_prefix_stay_closed(rustsso: FakeRusts
         ({"content": b'{"limit": Infinity}'}, 400),
         ({"content": b'{"limit": -Infinity}'}, 400),
         ({"content": b"\xff\xfe"}, 400),
+        ({"content": b"\x0b"}, 400),  # 비어 있지 않은 본문은 모두 JSON으로 읽는다
+        ({"content": b"\x0c"}, 400),
+        ({"content": b" \n"}, 400),
         ({"content": b"{not json"}, 400),
         ({"content": b'{"status": "' + b"x" * 5000 + b'"}'}, 400),
     ],

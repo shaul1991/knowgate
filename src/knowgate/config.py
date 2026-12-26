@@ -1,4 +1,5 @@
 import base64
+import ipaddress
 import json
 import os
 import re
@@ -401,9 +402,10 @@ class Settings(BaseSettings):
         if missing:
             raise AgentNhiConfigError("AGENT_NHI_READ_ENABLED requires " + ", ".join(missing))
         issuer, secret = str(self.agent_nhi_expected_issuer), self.agent_nhi_resource_secret
-        if not _is_agent_nhi_issuer(issuer):
+        if not _is_agent_nhi_url(issuer) or not _is_agent_nhi_url(str(self.agent_nhi_introspection_url)):
             raise AgentNhiConfigError(
-                "AGENT_NHI_EXPECTED_ISSUER must be an https URL (http only on loopback) with a host and no credentials, query or fragment"
+                "AGENT_NHI_EXPECTED_ISSUER and AGENT_NHI_INTROSPECTION_URL must be https URLs (http only on loopback)"
+                " with a valid host and no credentials, query or fragment"
             )
         tenants, workspace = self.agent_nhi_allowed_tenants, str(self.agent_nhi_bound_workspace)
         try:
@@ -546,11 +548,17 @@ def _is_agent_nhi_name(value: object) -> bool:
     )
 
 
-def _is_agent_nhi_issuer(value: str) -> bool:
-    """자격 증명·쿼리·프래그먼트·공백이 없는 https URL(루프백만 http). 파서 오류(원문 포함)는 삼킨다."""
+_HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOSTNAME = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
+
+
+def _is_agent_nhi_url(value: str) -> bool:
+    """자격 증명(빈 것 포함)·쿼리·프래그먼트·공백이 없는 https URL(루프백만 http). 호스트는 IP이거나 RFC 1123 이름이다."""
     try:
         url = urlsplit(value)
-        host, extras = url.hostname, bool(url.username or url.password or url.port == 0)
+        host, extras = url.hostname or "", "@" in url.netloc or url.port == 0
+        if not _HOSTNAME.fullmatch(host):
+            ipaddress.ip_address(host)  # 이름도 IP도 아니면 ValueError다. 파서 오류(원문 포함)와 함께 삼킨다
     except ValueError:
         return False
     clean = value.isascii() and all(ch.isprintable() and not ch.isspace() for ch in value) and "?" not in value and "#" not in value
