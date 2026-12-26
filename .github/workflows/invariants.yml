@@ -1,0 +1,63 @@
+name: Invariants
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  invariants:
+    name: Static invariants and public identity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (full history for the checked range)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install locked dependencies (the invariant check reads workflow YAML)
+        run: uv sync --frozen
+
+      - name: Work out the range to check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            # HEAD is the merge commit: its first parent is the base branch, its second the PR.
+            BASE_SHA=$(git rev-parse --verify --quiet 'HEAD^1^{commit}')
+            HEAD_SHA=$(git rev-parse --verify --quiet 'HEAD^2^{commit}')
+          else
+            BEFORE_SHA="${BEFORE_SHA:-}"
+            if [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ || "$BEFORE_SHA" =~ ^0+$ ]] \
+                || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              echo "The commit before this push is unknown, so the pushed range cannot be checked." >&2
+              exit 1
+            fi
+            BASE_SHA=$BEFORE_SHA
+            HEAD_SHA=$(git rev-parse --verify --quiet 'HEAD^{commit}')
+          fi
+          {
+            echo "BASE_SHA=$BASE_SHA"
+            echo "HEAD_SHA=$HEAD_SHA"
+          } >> "$GITHUB_ENV"
+
+      - name: Check migrations, tenant RLS, MCP tools and required CI steps
+        run: |
+          set -euo pipefail
+          uv run --frozen python tools/check_invariants.py --base "$BASE_SHA" --head HEAD
+
+      - name: Check every commit for personal emails, home paths and secrets
+        run: |
+          set -euo pipefail
+          uv run --frozen python tools/check_public_identity.py --range "$BASE_SHA..$HEAD_SHA"
