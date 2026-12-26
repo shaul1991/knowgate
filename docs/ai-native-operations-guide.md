@@ -1,0 +1,486 @@
+# AI-Native 실행 기반 운영 가이드 (Milestone 1)
+
+Milestone 1이 추가한 두 가지 옵트인 기능의 운영 절차입니다.
+
+- **실행 러너**(`src/knowgate/tasks/runner.py`): 계획·정책·증거·승인 증표·외부 효과·완료 게이트를 하나로 묶습니다. `EXECUTION_MODE`로 켭니다.
+- **격리 rustsso NHI 읽기 경로**(`src/knowgate/api/agent_read.py`): rustsso가 발급한 기계 신원(NHI) 토큰으로 `list_tasks` 하나만 읽습니다. `AGENT_NHI_READ_ENABLED`로 켭니다.
+
+서버 준비·마이그레이션·백업의 기본 절차는 [deploy/README.md](../deploy/README.md)가 기준이며, 이 문서는 그 위에 얹는 차이만 적습니다. `<...>`는 자리표시자이고 `https://knowgate.example.com`은 예시 주소입니다. 실제 비밀값·도메인은 저장소에 쓰지 않습니다.
+
+## 1. 개요와 기본 안전 경계
+
+두 기능 모두 기본값이 꺼짐이고, 설정하지 않으면 기존 동작이 그대로입니다.
+
+### `EXECUTION_MODE`
+
+| 값 | 러너 | 원장·Jira·외부 시스템 쓰기 | 기동 조건 |
+| --- | --- | --- | --- |
+| `off` (기본) | 만들지 않음(`ExecutionRunner.from_settings`가 `None`) | 없음 | 없음 |
+| `observe` | 계획·정책·보여 준 증거를 평가해 결과를 메모리에만 보관(최근 256건) | 없음. 쓰기가 필요한 호출은 모두 `RunnerRefused` | 없음(메모리 저장소에서도 기동) |
+| `enforce` | 전체 게이트 적용. Task Hub 완료 게이트를 `PlanAwareGate`로 교체 | 원장 5개 테이블에 기록 | `EXECUTION_SIGNING_KEY` 필수, PostgreSQL 원장 필수(`KNOWGATE_STORAGE_BACKEND=postgres`) |
+
+- 값은 앞뒤 공백을 지우고 소문자로 바꿔 읽습니다. 세 값이 아니면 기동하지 않습니다.
+- `enforce`인데 서명 키가 없으면 `EXECUTION_MODE=enforce requires EXECUTION_SIGNING_KEY`, PostgreSQL 원장이 없으면 `EXECUTION_MODE=enforce needs the PostgreSQL execution ledger (KNOWGATE_STORAGE_BACKEND=postgres).`로 기동을 거부합니다.
+- **이 릴리스에서 러너의 `register`·`dispatch`·`issue_decision`·`perform_effect`는 프로세스 안의 Python API입니다**(`app.state.execution_runner`). 이를 부르는 HTTP 경로·MCP 도구·CLI 명령은 없습니다. 네트워크에서 러너와 닿는 지점은 MCP `complete_task` 하나입니다: `observe`·`enforce`에서 결과를 관찰 기록에 남기고(`watching`), `enforce`에서는 관리 대상 작업을 게이트로 판정합니다.
+
+### `AGENT_NHI_READ_ENABLED`
+
+| 값 | 경로 | 신원 |
+| --- | --- | --- |
+| `false` (기본) | `POST /api/v1/agent-read/list_tasks`를 등록하지 않음 → **404** | 나머지 `AGENT_NHI_*` 값은 읽지 않음 |
+| `true` | 위 경로 하나가 열림. 다른 도구 이름은 403 | rustsso `/oauth2/introspect` 결과로만 정함. KnowGate 세션·API 토큰·demo 헤더는 읽지 않음 |
+
+`true`인데 필수 값이 빠지거나 틀리면 `AgentNhiConfigError`로, Task Hub가 꺼져 있으면 `AGENT_NHI_READ_ENABLED requires the Task Hub (KNOWGATE_TASK_HUB_ENABLED)`로 기동을 거부합니다.
+
+### 하위 호환 경계
+
+- **OpenAPI 경로**: 기본 설정의 `app.openapi()["paths"]`는 16개입니다(`/api/v1/ask`, `/api/v1/classify/*` 2개, `/api/v1/documents*` 4개, `/api/v1/evals/*` 2개, `/api/v1/signals/git-sync`, `/api/v1/skills/catalog/sync`, `/api/v1/traces*` 3개, `/health`, `/mcp`). `EXECUTION_MODE`를 바꿔도 같습니다. `AGENT_NHI_READ_ENABLED=true`일 때만 `/api/v1/agent-read/{tool}` 하나가 더해집니다.
+- **MCP 도구**: 목록은 `tools/check_invariants.py`의 `REGISTERED_TOOLS`에 고정돼 있고 두 기능은 도구를 추가하지 않습니다. 항상 4개(`ask_knowgate`, `list_knowgate_documents`, `verify_knowgate_document`, `report_knowgate_wrong_answer`), Task Hub를 켜면 6개(`list_tasks`, `get_task_context`, `create_task`, `claim_task`, `handoff_task`, `complete_task`), 나머지(`get_knowgate_skills`, `save_memory`, `get_operating_rules`, `manage_learned_rule`)는 각 기능을 켰을 때만 나옵니다. 인스턴스마다 개수가 다르므로 배포 전 `tools/list` 결과를 저장해 배포 후와 비교합니다(3장).
+- **비관리 작업**: 실행 원장(`task_execution_nodes`)에 노드가 없는 작업은 완료 게이트가 `Unmanaged`로 판정해 기존 `complete_task` 흐름 그대로 끝납니다. 응답의 `completion.asserted_by`는 `caller`입니다.
+- **주의 — 완료 게이트는 모드와 무관합니다.** Task Hub 상태가 PostgreSQL에 있으면 `CompletionGate`는 항상 켜져 있고, 원장에 노드가 있는 작업을 관리 대상으로 봅니다. `off`·`observe`에서는 원장에 쓰는 코드가 없어 노드가 생기지 않으므로 영향이 없지만, `enforce`에서 만든 노드는 `off`로 되돌려도 남아 그 작업의 완료를 계속 막습니다(5장).
+
+## 2. 환경변수와 시크릿
+
+`src/knowgate/config.py` 기준입니다. 모든 이름은 `KNOWGATE_` 접두사를 붙인 별칭도 받습니다(예: `KNOWGATE_EXECUTION_MODE`). 서버 배포는 `deploy/.env.server`, 자체 호스팅은 `deploy/.env.selfhost`에 적고 `deploy/compose.sh up -d api`로 반영합니다(`restart`는 env 파일을 다시 읽지 않습니다).
+
+### 실행 러너
+
+| 변수 | 기본값 | 규칙 |
+| --- | --- | --- |
+| `EXECUTION_MODE` | `off` | `off` \| `observe` \| `enforce` |
+| `EXECUTION_SIGNING_KEY` | 없음 | 승인 증표 HMAC-SHA256 서명 키. 32바이트 이상. `enforce`에서 필수 |
+| `EXECUTION_POLICY_KILL_SWITCHES` | 빈 값 | 즉시 거부할 정책 액션 이름 목록 |
+
+**`EXECUTION_SIGNING_KEY`**
+
+```bash
+openssl rand -hex 32     # 출력 앞에 hex: 를 붙여 EXECUTION_SIGNING_KEY=hex:<64자리> 로 넣는다
+```
+
+- `hex:<16진수>`와 `base64:<값>`은 디코드한 바이트를, 접두사가 없으면 UTF-8 바이트를 그대로 키로 씁니다. 디코드 결과가 32바이트 미만이거나 디코드에 실패하면 `ExecutionConfigError`(`invalid execution_signing_key: ...`)로 기동을 거부합니다. `openssl rand -hex 32` 출력을 접두사 없이 넣으면 64바이트 텍스트 키가 되어 통과하지만, 형식을 섞으면 다른 키가 되므로 한 가지로 고정합니다.
+- 키는 env 파일에만 둡니다. env 파일 권한은 `chmod 600`(`deploy/README.md` 4장), 사본은 서버 밖 비밀번호 관리자에 보관합니다. DB 백업에는 들어 있지 않습니다.
+- 오류 문구·`repr`·`status()`에는 키 값이 나오지 않습니다(`status()`는 `signing_key`를 `set`/`unset`으로만 표시). `deploy/compose.sh config` 출력에는 그대로 나오므로 붙여 넣지 않습니다.
+- **교체 영향**: 증표의 `proof`는 이 키로 만든 HMAC이고 원장 행을 읽기 전에 먼저 검증합니다. 키를 바꾸면 그 전에 발급한 증표는 모두 `UntrustedApproval`로 거부되고, 그 증표로 `intended` 상태에 머문 외부 효과도 재시도할 수 없습니다. 교체 전에 5장의 미확정 효과 조회가 0행인지 확인하고, 교체 후에는 필요한 승인을 다시 받습니다.
+
+**`EXECUTION_POLICY_KILL_SWITCHES`**
+
+- 쉼표 구분(`deploy,payment`) 또는 JSON 배열(`["deploy","payment"]`). 이름은 `[a-z0-9][a-z0-9_.:-]*`만 허용하고 중복은 하나로 합칩니다.
+- 빈 문자열과 빈 배열만 "스위치 없음"입니다. 빈 조각(`deploy,`·`,`), `null`·`none`, 문자열이 아닌 항목, 대문자·공백이 든 이름은 버리지 않고 `ExecutionConfigError`로 기동을 거부합니다.
+- 이름은 정책표(`src/knowgate/tasks/policy.py`의 `DEFAULT_TABLE`, 버전 `1.0`)의 액션 이름입니다. 표에 없는 이름을 넣어도 오류가 아니며 아무 액션도 막지 않으므로 아래 표와 대조합니다.
+
+| 기본 요구 수준 | 액션 |
+| --- | --- |
+| `HOOTL`(묻지 않고 실행) | `read`, `draft`, `ci_test` |
+| `HOTL`(실행 후 보고) | `local_test`, `file_edit`, `commit`, `private_push`, `cleanup_own` |
+| `HITL`(사용자 승인 후 실행) | `public_push`, `merge_main`, `deploy`, `schema_change`, `instruction_change`, `automation_change`, `external_message`, `release_publish`, `data_delete`, `permission_grant`, `secret_read`, `payment` |
+| `DENY`(실행 안 함) | `secret_commit`, `approval_self_grant`, `policy_relax` |
+
+표에 없는 액션은 `HITL`입니다. 효과(`public_remote`·`external_send`·`production_change`·`data_loss`·`spend`는 `HITL`, `secret_exposure`는 `DENY`)와 경로(`db/migrations/*`, `.github/workflows/*`, `agents.md`, `.env*`는 `HITL`), 티켓의 `oversight:*` 라벨은 요구 수준을 올리기만 합니다.
+
+### 격리 NHI 읽기 (옵트인)
+
+`AGENT_NHI_READ_ENABLED=true`이면 아래 일곱 값이 모두 필요합니다. 하나라도 비면 `AGENT_NHI_READ_ENABLED requires <빠진 이름들>`로 기동을 거부합니다.
+
+| 변수 | 규칙 |
+| --- | --- |
+| `AGENT_NHI_INTROSPECTION_URL` | rustsso의 `<issuer>/oauth2/introspect`. `https`만(루프백 `localhost`·`127.0.0.1`·`::1`은 `http` 허용). 자격 증명·쿼리·프래그먼트·공백 금지, 호스트는 IP 또는 253바이트 이하 DNS 이름 |
+| `AGENT_NHI_RESOURCE_SECRET` | introspection에 보내는 리소스 서버 Bearer 비밀값. 공백·제어 문자가 있으면 거부. 오류·로그에 나오지 않음 |
+| `AGENT_NHI_EXPECTED_ISSUER` | 토큰의 `iss`와 정확히 일치. `.../realms/<realm>` 꼴이어야 하고 realm은 `admin`일 수 없음. URL 규칙은 위와 같음 |
+| `AGENT_NHI_EXPECTED_AUDIENCE` | 토큰의 `aud`와 정확히 일치(예: `api:knowgate-agent-read`) |
+| `AGENT_NHI_ALLOWED_TENANTS` | 쉼표 구분 또는 JSON 배열. 빈 항목·`null`·`none`·공백이 든 이름은 거부 |
+| `AGENT_NHI_BOUND_WORKSPACE` | 이 경로가 여는 워크스페이스 **하나**. 공백 없는 이름 |
+| `AGENT_NHI_SUBJECT_MAP_JSON` | rustsso 신원 → KnowGate 신원 표(아래) |
+| `AGENT_NHI_INTROSPECT_TIMEOUT_SECONDS` | 선택. 기본 `3.0`, 0 초과 10 이하 |
+
+**`AGENT_NHI_SUBJECT_MAP_JSON`** — 비어 있지 않은 JSON 배열이고, 한 줄은 정확히 아래 여섯 개의 문자열 필드를 가집니다(다른 필드·빠진 필드·문자열이 아닌 값은 거부).
+
+```json
+[{"iss": "https://auth.example.com/realms/<realm>",
+  "client_id": "<nhi-id>",
+  "sub": "<nhi-id>",
+  "tenant_id": "<테넌트-ID>",
+  "workspace_id": "<워크스페이스-ID>",
+  "principal_id": "<Task Hub-사용자-ID>"}]
+```
+
+- `iss`는 `AGENT_NHI_EXPECTED_ISSUER`와, `client_id`는 `sub`와 같아야 합니다(rustsso NHI 토큰은 둘이 같습니다).
+- `tenant_id`는 `AGENT_NHI_ALLOWED_TENANTS` 안에, `workspace_id`는 `AGENT_NHI_BOUND_WORKSPACE`와 같아야 합니다. `(iss, client_id, sub)`가 겹치는 줄이 있으면 전체를 거부합니다.
+- **단일 테넌트 제약**: 경로가 부르는 `TaskHubService.list_tasks`는 인스턴스 기본 테넌트(`KNOWGATE_DEFAULT_TENANT`)만 받습니다. 허용 목록과 표에 다른 테넌트를 넣으면 설정 검증은 통과하지만 요청은 403(`task_hub_denied`)입니다. 따라서 `tenant_id`는 그 인스턴스의 기본 테넌트 하나여야 하고, 격리하려면 **테넌트 자체가 시험용인 별도 인스턴스**에서 켭니다.
+- `principal_id`는 Task Hub의 사용자 검사를 그대로 받습니다. Task Hub가 허용하지 않는 사용자면 403입니다.
+- Task Hub는 워크스페이스를 나누지 않습니다. 묶인 워크스페이스는 표의 일관성 검사일 뿐, 읽히는 범위는 기본 프로젝트(`KNOWGATE_JIRA_DEFAULT_PROJECT`)의 과제입니다(필터가 없으면 완료되지 않은 과제 전부).
+
+## 3. 릴리스와 배포 절차
+
+순서는 **사전 점검 → 백업·복원 점검 → 마이그레이션 → `off` 배포와 스모크 체크**입니다. 앞 단계가 실패하면 다음 단계로 가지 않습니다.
+
+### 3-1. 사전 점검
+
+배포할 커밋에서 CI의 세 작업이 통과했는지 확인합니다(6장). 저장소 체크아웃에서 기본 설정의 OpenAPI 경로가 16개인지 봅니다(메모리 저장소로 앱을 만들 뿐 서버에 접속하지 않습니다).
+
+```bash
+uv run python -c "from knowgate.config import Settings; from knowgate.api.app import create_app; print(len(create_app(Settings(_env_file=None, knowgate_auto_seed=False)).openapi()['paths']))"
+```
+
+서버에서는 배포 전 기준값을 저장해 둡니다.
+
+```bash
+cd /opt/knowgate
+git rev-parse HEAD                                  # 롤백할 현재 커밋. 적어 둔다
+read -rs KNOWGATE_TOKEN && export KNOWGATE_TOKEN    # 기존 MCP 토큰
+curl -fsS -X POST https://knowgate.example.com/mcp \
+  -H "Authorization: Bearer $KNOWGATE_TOKEN" -H 'Content-Type: application/json' -H 'Accept: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  | python3 -c 'import json,sys; print("\n".join(sorted(t["name"] for t in json.load(sys.stdin)["result"]["tools"])))' >/tmp/tools-before.txt
+```
+
+### 3-2. 백업과 복원 점검
+
+```bash
+sudo deploy/backup.sh --env-file /etc/knowgate/admin.env
+sudo deploy/restore-check.sh          # 가장 최근 백업을 일회용 DB에 복원해 .counts와 비교
+```
+
+- `backup.sh`는 `pg_dump -Fc`로 public 스키마를 `knowgate-<UTC시각>.dump`에 저장하고 같은 스냅샷의 표별 행 수를 `.counts`에 적습니다. `restore-check.sh`는 먼저 `pg_restore --list`로 목차를 읽고, 네트워크 없는 일회용 컨테이너에 복원한 뒤 행 수를 비교합니다. `행 수 일치`와 종료 코드 0이 통과입니다.
+- 목차만 따로 보려면 `sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env pg_restore -l <백업.dump`를 씁니다.
+- 백업은 마이그레이션이 도는 시간을 피해 먼저 끝냅니다(`deploy/README.md` 10장).
+
+### 3-3. 마이그레이션 `038_task_execution.sql`
+
+추가 전용입니다. 기존 테이블에는 Nullable 열 하나만 더합니다.
+
+| 대상 | 내용 | `knowgate_app` 권한 |
+| --- | --- | --- |
+| `task_hub_state.worklog_attempt_expires_at` | Nullable `TIMESTAMPTZ` 열 추가. 이전 버전은 무시 | 기존 그대로 |
+| `task_execution_nodes` | 계획 노드와 lease(`lease_id`, `holder`, `lease_expires_at`, `attempt`, `head_sha`) | SELECT, INSERT, UPDATE |
+| `task_execution_path_locks` | 실행 중인 노드가 예약한 쓰기 경로. 기본 키가 중복 예약을 막음 | SELECT, INSERT, DELETE |
+| `task_execution_evidence` | 검증 증거. 추가 전용 | SELECT, INSERT |
+| `task_execution_decisions` | 일회용 승인 증표 | SELECT, INSERT, 열 UPDATE(`consumed_at`, `consumed_by_effect_key`) |
+| `task_execution_effects` | 외부 효과 의도와 영수증(`intended` → `confirmed`) | SELECT, INSERT, 열 UPDATE(`status`, `retry_count`, `receipt`, `receipt_digest`, `confirmed_at`) |
+
+다섯 테이블 모두 `ENABLE`·`FORCE ROW LEVEL SECURITY`이고 정책은 `tenant_id = current_setting('app.tenant_id')`를 비교합니다(빈 값은 어느 테넌트도 아님). `PUBLIC`과 Supabase의 `anon`·`authenticated`·`service_role` 권한은 회수합니다. 소비된 증표를 되돌리거나 `confirmed` 효과를 바꾸는 UPDATE는 정책이 거부합니다.
+
+```bash
+cd /opt/knowgate && git fetch && git checkout <배포할-커밋>
+sudo deploy/apply-migrations.sh --env-file /etc/knowgate/admin.env --skip-app-password
+sudo deploy/apply-migrations.sh --env-file /etc/knowgate/admin.env --skip-app-password   # 2회째: 멱등 확인
+```
+
+- 2회째 실행도 오류 없이 `완료`로 끝나야 합니다(`NOTICE: … already exists, skipping`은 정상). 스크립트는 매번 `knowgate_app`이 superuser·BYPASSRLS가 아닌지도 검사합니다.
+- 자체 호스팅(`docker-compose.selfhost.yml`)은 `migrate` 서비스가 기동할 때마다 적용하므로 이 명령 없이 3-4로 갑니다.
+
+적용 후 검증(관리자 접속):
+
+```bash
+pg() { sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env "$@"; }
+# 1) 5행, 두 열 모두 t
+pg psql -c "select relname, relrowsecurity, relforcerowsecurity from pg_class
+            where relnamespace = 'public'::regnamespace and relname like 'task_execution_%' and relkind = 'r' order by 1"
+# 2) 위 표의 테이블 권한과 같아야 한다(UPDATE는 nodes에만, DELETE는 path_locks에만)
+pg psql -c "select table_name, string_agg(privilege_type, ', ' order by privilege_type) from information_schema.role_table_grants
+            where grantee = 'knowgate_app' and table_name like 'task_execution_%' group by 1 order by 1"
+# 3) 열 단위 UPDATE: decisions 2개, effects 5개
+pg psql -c "select table_name, string_agg(column_name, ', ' order by column_name) from information_schema.column_privileges
+            where grantee = 'knowgate_app' and privilege_type = 'UPDATE'
+              and table_name in ('task_execution_decisions', 'task_execution_effects') group by 1 order by 1"
+```
+
+이어서 `deploy/README.md` 5장의 Data API 롤 권한 조회가 0행인지 확인합니다.
+
+**부분 실패 시** — 파일마다 한 트랜잭션이라 실패한 파일의 변경은 되돌려지고 스크립트가 멈춥니다. 이때는 (1) 새 이미지를 띄우지 않습니다. 이전 이미지는 그대로 동작합니다. (2) 위 1)번 조회로 현재 상태를 다시 확인합니다. 0행이면 038은 적용되지 않은 것입니다. (3) 오류 원인을 고친 뒤 같은 명령을 다시 실행합니다. 원인을 모르면 여기서 중단합니다. 기존 마이그레이션 파일을 고치거나 테이블을 손으로 만들지 않습니다.
+
+### 3-4. `off`로 1차 배포와 스모크 체크
+
+env 파일에 `EXECUTION_*`·`AGENT_NHI_*`를 **넣지 않은 채**(= `off`·`false`) 새 이미지를 띄웁니다.
+
+```bash
+deploy/compose.sh up -d --build
+deploy/compose.sh ps          # api가 healthy
+```
+
+이미지는 서버에서 `Dockerfile`로 빌드하므로 서버 아키텍처를 따릅니다. ARM64 빌드는 CI의 `Build Deployment Image (ARM64)` 작업(`docker build .`, `ubuntu-24.04-arm`)이 커밋마다 확인합니다.
+
+| 확인 | 명령 | 기대 |
+| --- | --- | --- |
+| 상태 | `curl -fsS https://knowgate.example.com/health` | `{"status":"ok"}`. 경로는 `/health`입니다(`/healthz`는 없음) |
+| 토큰 없는 MCP | `deploy/README.md` 6장의 `/mcp` 호출 | `401` |
+| MCP 도구 목록 | 3-1의 `tools/list` 명령을 `/tmp/tools-after.txt`로 저장 후 `diff /tmp/tools-before.txt /tmp/tools-after.txt` | 차이 없음 |
+| 비관리 `list_tasks` | MCP 클라이언트에서 `list_tasks` 호출 | 배포 전과 같은 과제 목록 |
+| 비관리 `complete_task` | 시험용 과제를 `create_task` → `claim_task` → `complete_task` | 완료되고 응답의 `completion.asserted_by`가 `caller` |
+| NHI 경로 닫힘 | `curl -s -o /dev/null -w '%{http_code}\n' -X POST https://knowgate.example.com/api/v1/agent-read/list_tasks` | `404` |
+| 원장 비어 있음 | 4장 Stage 0의 행 수 조회 | 다섯 테이블 모두 0 |
+
+## 4. 단계적 활성화 (`off` → `observe` → `enforce`)
+
+단계마다 env 파일을 고치고 `deploy/compose.sh up -d api`로 반영합니다. 다음 단계로 넘어가는 기준을 만족하지 못하면 이전 단계 값으로 되돌립니다.
+
+### Stage 0 — `off`
+
+3-4의 스모크 체크가 모두 통과하고 원장이 비어 있어야 합니다.
+
+```bash
+pg psql -c "select 'nodes' t, count(*) from task_execution_nodes union all select 'path_locks', count(*) from task_execution_path_locks
+            union all select 'evidence', count(*) from task_execution_evidence union all select 'decisions', count(*) from task_execution_decisions
+            union all select 'effects', count(*) from task_execution_effects"
+```
+
+관리자 롤이 superuser도 BYPASSRLS도 아니면 Forced RLS 때문에 실제와 무관하게 0으로 보입니다. Supabase의 `postgres`와 자체 호스팅의 DB 소유자는 해당하지 않습니다.
+
+### Stage 1 — `observe`
+
+```dotenv
+EXECUTION_MODE=observe
+```
+
+- 러너는 `observe(plan, approvals=…, evidence=…)`에 준 인자만 읽어 "enforce였다면 무엇을 했을지"를 `Observation`으로 남깁니다. `differences`가 무인 완주와 달라지는 지점입니다(`<node>: dispatch would stop (...)`, `<node>: completion would be refused (evidence ...)`).
+- MCP `complete_task`는 결과가 `CompletionObservation`으로 기록됩니다(`completed:caller`, `refused:<예외 이름>`). 인자·결과·오류는 그대로 통과하고, 기록 실패가 완료 결과를 바꾸지 않습니다.
+- 관찰 기록은 프로세스 메모리의 최근 256건이며 재기동하면 사라집니다. 로그 줄(`execution observe <tenant>/<task>: ...`)은 INFO 수준이라 기본 로깅 설정에서는 출력되지 않습니다. 이 릴리스에는 관찰 기록을 꺼내는 경로가 없으므로 계획 비교는 `observe`를 부르는 쪽(프로세스 안의 호출자, 테스트)이 반환값으로 확인합니다.
+
+**외부 쓰기 0건 기준** — 관찰 기간 전후로 모두 만족해야 합니다.
+
+1. Stage 0의 행 수 조회가 여전히 다섯 테이블 모두 0.
+2. `register`·`dispatch`·`issue_decision`·`perform_effect`·러너의 `complete_task`를 부르면 `RunnerRefused`(`The execution runner only observes; nothing was written or called.`).
+3. 3-4의 스모크 체크가 다시 통과하고 `complete_task` 응답의 `completion.asserted_by`가 `caller`.
+
+### Stage 2 — `enforce`
+
+```dotenv
+EXECUTION_MODE=enforce
+EXECUTION_SIGNING_KEY=hex:<64자리-16진수>
+```
+
+기동하면 러너가 Task Hub에 붙어(`attach`) 완료 게이트를 `PlanAwareGate`로 바꿉니다. Task Hub 상태와 원장이 같은 PostgreSQL이 아니면 `The Task Hub must keep its state in the same PostgreSQL database as the execution ledger.`로 기동을 거부합니다.
+
+**완료 게이트(`CompletionGate`)** — 원장에 노드가 있는 작업은 아래를 모두 만족해야 완료됩니다. 하나라도 어긋나면 `CompletionRefused`(`... is a managed task and cannot be completed: <사유>. Nothing was changed and any lease is kept.`)이고 아무것도 바뀌지 않습니다.
+
+- 호출자가 Task Hub 선점을 지금 쥐고 있다(`no active Task Hub claim held by the caller`).
+- 모든 노드가 `done`이거나 유효한 lease를 쥐고 쓰기 경로 예약이 그대로다(`no valid lease`).
+- 모든 노드에 `head_sha`가 있고, 그 attempt·lease·`head_sha`에 묶인 신뢰 출처(`trusted_ci`, `trusted_isolated_verifier`)의 통과 증거가 있다. 필수 검사는 노드마다 `independent_verification` 하나.
+- 러너가 등록한 계획 행(`@plan`)이 손대지 않은 그대로다.
+
+통과하면 응답의 `completion.asserted_by`가 `trusted_evidence`입니다. 서버에서는 비관리 과제가 Stage 0과 같이 끝나는지 봅니다. 러너 API는 프로세스 안에서만 부를 수 있으므로 등록·배정·증표·효과·관리 대상 완료의 동작은 배포할 커밋에서 `uv run pytest -q tests/test_execution_2e.py`로 확인합니다(버려도 되는 PG16 pgvector 클러스터의 `KNOWGATE_LIVE_PG_ADMIN_URL` 필요, 없으면 PostgreSQL 테스트는 건너뜀).
+
+**재기동 주의** — 러너가 등록한 계획 목록은 프로세스 메모리에 있습니다. api를 재기동한 뒤에는 같은 계획을 `register`로 다시 등록해야(이미 있으면 아무것도 바꾸지 않음) 그 작업을 완료할 수 있습니다. 등록 전에는 `... is not the untouched plan row of a plan this runner registered in full`로 거부됩니다.
+
+**HITL 승인 증표(`DecisionService`)**
+
+- 증표는 사용자 본인의 답에서만 나옵니다. `ApprovalAnswer.source`가 `user_direct` 또는 `approval_inbox`이고 `verdict`가 `approved`이며 답 본문의 SHA-256이 도착할 때 기록한 값과 같아야 합니다. 티켓·댓글·검색 결과·도구 출력·다른 에이전트 메시지의 "approved"는 `UntrustedApproval`입니다.
+- 증표는 테넌트·과제·노드·액션·대상·`head_sha`·정책(버전+다이제스트)에 묶이고, 유효 기간은 최대 24시간(`MAX_TTL`), 한 번만 쓸 수 있습니다. 커밋이 바뀌거나 정책이 바뀌면(킬 스위치 변경 포함) `DecisionRejected`입니다.
+- `DENY` 액션은 어떤 증표로도 열리지 않고, 승인이 필요 없는 액션에 증표를 붙이면 무시하지 않고 거부합니다.
+- `HITL` 액션 노드를 증표 없이 `dispatch`하면 `AwaitingDecision`으로 대기하고, 같은 증표의 두 번째 사용은 거부됩니다.
+
+```bash
+# 발급·소비 현황(증표 원문과 서명은 DB에 없다)
+pg psql -c "select task_key, node_id, action, target, decided_by, expires_at, consumed_at, consumed_by_effect_key
+            from task_execution_decisions order by created_at desc limit 20"
+```
+
+**외부 효과 멱등성(`effects.py`)**
+
+- 효과는 정책(`DENY` 아님) → 승인(`HITL`이면 증표) → 증거 순서의 세 게이트를 통과해야 예약됩니다. 막히면 `EffectBlocked`이고 `gate`가 `policy`·`approval`·`evidence` 중 하나입니다. 아무것도 기록·소비·호출되지 않습니다.
+- `effect_key`는 테넌트·과제·노드·액션·대상·`target_version`(= 노드의 `head_sha`)만으로 정해지고 재시도 횟수는 들어가지 않습니다. 재시도는 같은 행의 `retry_count`만 올립니다. 외부 시스템에는 이 키를 멱등 키로 넘깁니다.
+- 외부 호출은 의도(`intended`)를 커밋한 뒤 트랜잭션 밖에서 하고, 영수증을 받으면 `confirmed`로 확정합니다. `confirmed` 효과를 다시 부르면 호출 없이 저장된 영수증을 돌려줍니다.
+- 운영 중에는 아래 조회로 같은 대상·`target_version`에 행이 하나뿐인지, `retry_count`가 설명되는 값인지 봅니다.
+
+```bash
+pg psql -c "select task_key, node_id, action, target, target_version, status, retry_count, intended_at, confirmed_at
+            from task_execution_effects order by intended_at desc limit 20"
+```
+
+### 선택 단계 — `AGENT_NHI_READ_ENABLED=true`
+
+운영 테넌트가 아닌 **시험용 테넌트의 인스턴스**에서, 워크스페이스 하나에 묶어 켭니다(2장의 단일 테넌트 제약). 실행 러너 단계와 독립이며 `EXECUTION_MODE=off`에서도 켤 수 있습니다.
+
+**1) rustsso 쪽 준비** — 아래 이름은 rustsso `serve`의 것이며 기준은 rustsso 저장소의 문서입니다. rustsso 버전에 맞는지 그쪽에서 다시 확인합니다.
+
+- 리소스 서버 비밀값을 만듭니다(`openssl rand -base64 32`, 32~512바이트). rustsso의 `RUSTSSO_RESOURCE_SERVERS_DIR` 디렉터리 안 `resource-servers.json`에는 평문이 아니라 SHA-256 16진수만 적습니다: `[{"realm": "<realm>", "audience": "api:knowgate-agent-read", "secret_sha256": "<hex>"}]`.
+- NHI의 공개 키를 `RUSTSSO_NHI_KEYS_DIR` 디렉터리 안 `nhi-keys.json`에 등록합니다. 개인 키는 NHI를 쓰는 쪽에만 둡니다.
+- 두 파일 모두 소유자만 읽는 일반 파일(`chmod 600`)이어야 하고 경로에 심볼릭 링크가 없어야 합니다. 아니면 rustsso가 기동을 거부합니다. 변경은 rustsso 재기동 뒤에 반영됩니다.
+
+```bash
+printf %s "$RESOURCE_SECRET" | sha256sum      # secret_sha256에 넣을 값(끝에 줄바꿈이 섞이지 않게 printf를 쓴다)
+```
+
+**2) KnowGate 설정** — 2장의 일곱 값을 env 파일에 넣습니다. `AGENT_NHI_RESOURCE_SECRET`에는 1)의 평문 비밀값을 넣습니다. JSON은 한 줄로, 작은따옴표로 감쌉니다.
+
+```dotenv
+AGENT_NHI_READ_ENABLED=true
+AGENT_NHI_INTROSPECTION_URL=https://auth.example.com/realms/<realm>/oauth2/introspect
+AGENT_NHI_RESOURCE_SECRET=<리소스-서버-비밀값>
+AGENT_NHI_EXPECTED_ISSUER=https://auth.example.com/realms/<realm>
+AGENT_NHI_EXPECTED_AUDIENCE=api:knowgate-agent-read
+AGENT_NHI_ALLOWED_TENANTS=<테넌트-ID>
+AGENT_NHI_BOUND_WORKSPACE=<워크스페이스-ID>
+AGENT_NHI_SUBJECT_MAP_JSON='[{"iss":"https://auth.example.com/realms/<realm>","client_id":"<nhi-id>","sub":"<nhi-id>","tenant_id":"<테넌트-ID>","workspace_id":"<워크스페이스-ID>","principal_id":"<Task Hub-사용자-ID>"}]'
+```
+
+`deploy/compose.sh up -d api` 뒤 `deploy/compose.sh ps`가 healthy가 아니면 `deploy/compose.sh logs api`의 `AgentNhiConfigError` 문구에 빠지거나 틀린 설정 이름이 나옵니다(값은 나오지 않습니다).
+
+**3) 발급 → 조회 200 → 회수 401**
+
+```bash
+# NHI가 rustsso에서 받은 액세스 토큰(client_credentials + private_key_jwt, 수명 최대 300초)
+read -rs NHI_TOKEN
+call() { curl -s -o /tmp/agent-read.json -w '%{http_code}\n' -X POST https://knowgate.example.com/api/v1/agent-read/list_tasks \
+           -H "Authorization: Bearer $NHI_TOKEN" "$@"; }
+call                                                       # 200. 본문에 tool, tenant_id, workspace_id와 과제 목록
+call -H 'Content-Type: application/json' -d '{"limit": 5}' # 200. 받는 필터는 area, status, include_done, limit뿐
+call -H 'Content-Type: application/json' -d '{"tenant_id": "<테넌트-ID>"}'   # 403. 범위를 대면 값이 같아도 거부
+# rustsso에서 토큰(또는 NHI)을 회수한 뒤
+call                                                       # 401. 결과를 캐시하지 않으므로 다음 호출부터 바로 거부
+```
+
+| 상태 | 응답 본문 | 뜻 |
+| --- | --- | --- |
+| 200 | `{"tool":"list_tasks","tenant_id":…,"workspace_id":…,…}` | 통과. `Cache-Control: no-store` |
+| 400 | `{"error":"bad_request"}` | 본문이 4096바이트 초과, JSON 객체 아님, 모르는 필터·쿼리, 타입 불일치 |
+| 401 | `{"error":"unauthorized"}` + `WWW-Authenticate: Bearer` | 헤더 없음·여럿·형식 오류, 회수·만료, 다른 `iss`·`aud`, introspection 실패·시간 초과 |
+| 403 | `{"error":"forbidden"}` | 표에 없는 신원, NHI가 아닌 신원(위임·대리 접속), `list_tasks`가 아닌 도구, 요청이 테넌트·워크스페이스·프로젝트·도구·기기·에이전트를 댐, Task Hub가 거부 |
+| 502 | `{"error":"upstream_unavailable"}` | 과제 추적기(Jira) 호출 실패 |
+
+거부 사유는 응답에 나오지 않고 api 로그의 `agent-read refused: <사유 코드>` 줄에만 남습니다(`inactive`, `expired`, `wrong_issuer`, `wrong_audience`, `unmapped_subject`, `scope_expansion`, `introspection_timeout`, `task_hub_denied` 등). 토큰·비밀값·introspection 응답은 로그에 남지 않습니다.
+
+## 5. 장애 대응·긴급 정지·롤백
+
+### 긴급 정지
+
+실행 중에 스위치를 바꾸는 네트워크 경로는 없습니다. 정지는 **env 파일 수정 + `deploy/compose.sh up -d api`** 한 번이고, 걸리는 시간은 api 컨테이너 재생성 시간입니다. 배포 리허설에서 한 번 재서 적어 둡니다.
+
+| 목적 | 변경 | 효과 |
+| --- | --- | --- |
+| 특정 액션만 차단 | `EXECUTION_POLICY_KILL_SWITCHES=deploy,payment` | 그 액션은 `DENY`. 정책 다이제스트가 바뀌므로 이전 정책으로 기록한 증거와 발급한 증표는 **모든 액션에서** 더는 통하지 않음. 증거를 다시 기록하고 승인을 다시 받아야 함 |
+| 러너 전체 정지 | `EXECUTION_MODE=off` | 러너가 만들어지지 않음. 원장 쓰기·증표 발급·외부 효과 호출 경로가 사라짐. 미사용 증표는 원장에 남지만 쓸 곳이 없고 최대 24시간 안에 만료 |
+| NHI 읽기 차단 | `AGENT_NHI_READ_ENABLED=false` | 경로가 사라져 404. 한 신원만 막으려면 `AGENT_NHI_SUBJECT_MAP_JSON`에서 그 줄을 지움(403) |
+
+- 킬 스위치를 풀거나 모드를 올리는 것도 같은 방법(설정 변경 후 재생성)뿐입니다. 프로세스 안의 `kill()`·`stop()`은 조이기만 하고 풀지 못합니다.
+- `off`로 내려도 **원장에 노드가 있는 작업은 완료 게이트가 계속 막습니다**. `off`의 기본 게이트는 계획 행(`@plan`)을 일반 노드로 읽어 `no valid lease (status pending)`으로 거부합니다. 그 작업을 끝내려면 `enforce`로 되돌려 계획을 다시 등록하고 정상 절차로 완료합니다. 원장 행을 지워서 풀지 않습니다(앱 롤에는 노드 DELETE 권한이 없고, 증거·승인 기록이 함께 깨집니다).
+
+정지 후 확인: `deploy/compose.sh ps`(healthy), 3-4의 스모크 체크, 아래 "정체 상태 복구"의 두 조회.
+
+### 애플리케이션 롤백
+
+```bash
+cd /opt/knowgate
+git checkout <이전-커밋>          # 3-1에서 적어 둔 커밋
+deploy/compose.sh up -d --build
+```
+
+- env 파일에서 `EXECUTION_*`·`AGENT_NHI_*`를 지우거나 그대로 둬도 됩니다. 이전 버전은 모르는 키를 무시합니다(`extra="ignore"`).
+- **스키마는 되돌리지 않습니다.** `038_task_execution.sql`은 추가 전용이라 이전 버전은 새 테이블과 Nullable 열을 읽지 않고 그대로 동작합니다. `DROP TABLE`·`DROP COLUMN`을 실행하거나 기존 마이그레이션 파일을 고치지 않습니다. CI의 `migration-immutable` 검사와 `tools/check_new_migrations.py`가 이를 강제합니다.
+- 롤백 전에 미확정 외부 효과(아래)를 먼저 확인합니다. 이전 버전에는 그것을 이어받을 코드가 없습니다.
+- 다시 올릴 때는 3-4부터 반복합니다. 마이그레이션은 이미 적용돼 있으므로 재실행해도 바뀌는 것이 없습니다.
+
+### 정체 상태 복구
+
+**만료된 lease**
+
+```bash
+pg psql -c "select task_key, node_id, holder, attempt, lease_expires_at, last_step, next_action, head_sha
+            from task_execution_nodes where status = 'running' and lease_expires_at <= clock_timestamp() order by lease_expires_at"
+```
+
+- 만료된 노드는 다음 `dispatch`(= `claim_node`)가 새 `lease_id`와 다음 `attempt`로 넘겨받습니다. 손으로 고칠 것은 없습니다. 이전 보유자의 쓰기는 `StaleLease`로 거부됩니다.
+- 넘겨받은 attempt는 이전 attempt의 증거를 쓰지 못합니다(증거는 attempt·lease·`head_sha`에 묶임). `last_step`·`next_action`을 보고 이어서 진행한 뒤 증거를 다시 기록합니다.
+
+**`intended`에 머문 외부 효과**
+
+```bash
+pg psql -c "select e.effect_key, e.task_key, e.node_id, e.action, e.target, e.target_version, e.retry_count, e.intended_at,
+                   (n.lease_id = e.lease_id and n.lease_expires_at > clock_timestamp()) as same_live_lease
+            from task_execution_effects e join task_execution_nodes n using (tenant_id, task_key, node_id)
+            where e.status = 'intended' order by e.intended_at"
+```
+
+`intended`는 외부 호출의 결과를 모른다는 뜻입니다(호출 전에 멈췄을 수도, 호출은 됐는데 영수증 저장 전에 멈췄을 수도 있음).
+
+1. 외부 시스템에서 `effect_key`(멱등 키)와 `target`·`target_version`으로 실제로 일어났는지 **직접 확인**합니다.
+2. `same_live_lease`가 `t`이면 같은 보유자가 같은 요청으로 다시 실행합니다. 같은 키로 한 번 더 호출하고 영수증을 확정합니다. 외부 시스템이 멱등 키를 지원하지 않는데 1에서 이미 일어난 것으로 확인됐다면 재실행하지 않습니다.
+3. `f`이면(lease가 만료됐거나 넘어감) 러너는 이 효과를 이어받지 않습니다(`StaleLease`: `was intended under another lease; its outcome is unknown`). 증표가 만료된 경우도 다시 호출하지 않습니다. 1의 확인 결과를 과제 티켓에 기록하고 사람이 후속 조치를 정합니다. 새 커밋으로 진행하면 `target_version`이 달라져 새 키의 새 효과가 됩니다.
+4. 행을 손으로 `confirmed`로 바꾸거나 지우지 않습니다. 이 릴리스에는 미확정 효과를 정리하는 명령이 없고, 행은 감사 기록으로 남깁니다.
+
+**Task Hub 댓글 영수증**
+
+`handoff_task`·`complete_task`는 Jira 댓글에 `[TaskHub Receipt <UUID>]` 줄을 남기고 같은 요청을 `task_hub_create_requests`에 예약합니다. 응답을 잃었을 때는 **같은 입력으로 다시 호출**하면 그 영수증으로 이어서 끝냅니다.
+
+| 오류 문구 | 할 일 |
+| --- | --- |
+| `Finish inputs changed; retry with the original inputs` | 처음 호출과 같은 인자로 다시 호출 |
+| `Jira comment is unconfirmed; check Jira and retry with the same inputs` | Jira에서 해당 `[TaskHub Receipt …]` 댓글이 있는지 확인한 뒤 같은 인자로 재호출 |
+| `A finish receipt already exists; check Jira and retry with the same inputs` | 위와 같음 |
+| `Jira status does not match the recorded finish attempt; check Jira before retrying` | Jira 상태를 누가 바꿨는지 확인. 기록된 시도와 상태가 맞아야 이어감 |
+| `Cannot confirm the current Jira status as completed; check Jira before retrying` | Jira에서 이슈가 완료 상태인지 확인 |
+
+관리 대상 작업은 게이트 통과 근거가 영수증 행(`jira_context`)에 저장돼 있어, Jira 쓰기 뒤 응답을 잃어도 선점을 쥔 같은 호출자가 같은 입력으로 다시 부르면 노드 lease가 그사이 만료됐더라도 마저 끝납니다.
+
+**rustsso NHI 토큰 즉시 회수**
+
+KnowGate는 introspection 결과를 캐시하지 않고 요청마다 rustsso에 묻습니다. 차단은 빠른 순서로:
+
+1. **rustsso에서 회수** — 토큰 회수(`<issuer>/oauth2/revoke`), NHI 신원 회수, 또는 소유자 정지. rustsso는 소유자가 비활성인 NHI를 회수 처리하며 한번 회수된 신원은 되살아나지 않습니다(새 신원을 등록). 다음 KnowGate 호출부터 401(`inactive`)입니다.
+2. **KnowGate에서 차단** — rustsso에 접근할 수 없으면 위 "긴급 정지"의 NHI 행대로 표에서 지우거나 기능을 끕니다.
+3. **리소스 서버 비밀값 유출** — rustsso의 `resource-servers.json`에 새 비밀값의 해시를 추가하고(같은 audience에 두 항목 허용) rustsso 재기동 → KnowGate의 `AGENT_NHI_RESOURCE_SECRET` 교체 후 `up -d api` → 옛 항목 삭제 후 rustsso 재기동.
+
+확인: 회수 뒤 4장의 `call`이 401이고 api 로그에 `agent-read refused: inactive`가 남는지 봅니다. rustsso가 응답하지 않으면 통과시키지 않고 401(`introspection_unavailable`·`introspection_timeout`)입니다.
+
+## 6. 정기 점검과 품질 게이트
+
+### CI 게이트
+
+| 작업 | 파일 | 확인 내용 |
+| --- | --- | --- |
+| `Web Console, Unit & Live PG16 (pgvector) Tests` | `.github/workflows/ci.yml` | `KNOWGATE_REQUIRE_TASK_HUB_PG=1`로 `uv run pytest -q --junitxml=task-hub-pg-junit.xml` → `uv run python tests/hub_pg.py task-hub-pg-junit.xml`(Task Hub PostgreSQL 테스트 **14건이 모두 실행·통과**했는지 확인, 아니면 1) → `uv run python -m knowgate.eval.runner --suite eng_ops`. PR에서는 `python3 tools/check_new_migrations.py HEAD^1`도 실행 |
+| `Build Deployment Image (ARM64)` | `.github/workflows/ci.yml` | `ubuntu-24.04-arm`에서 `docker build .` |
+| `Static invariants and public identity` | `.github/workflows/invariants.yml` | `tools/check_invariants.py --base <BASE> --head HEAD`와 `tools/check_public_identity.py --range <BASE>..<HEAD>` |
+
+로컬에서 같은 검사:
+
+```bash
+uv run python tools/check_invariants.py --base origin/main --head HEAD     # 0 통과, 1 규칙 위반, 2 실행 불가
+uv run python tools/check_public_identity.py --check-config                # 커밋 전: 작성자·커미터가 GitHub noreply 주소인지
+uv run python tools/check_public_identity.py --range origin/main..HEAD     # 푸시 전: 범위의 모든 커밋. 0 / 1 / 2
+uv run python -m knowgate.eval.runner --suite eng_ops                       # [RELEASE GATE PASSED]
+```
+
+- `check_invariants.py`의 네 규칙: `migration-immutable`(기존 마이그레이션 수정·삭제·이름 변경 금지, 새 파일은 더 큰 번호), `tenant-rls`(새 테이블은 같은 파일에서 ENABLE·FORCE RLS와 `tenant_id` 정책), `mcp-tools`(MCP 도구 목록이 `REGISTERED_TOOLS`와 일치), `required-checks`(`ci.yml`의 pytest·`hub_pg.py` 단계와 `invariants.yml` 원문 유지).
+- `check_public_identity.py`는 커밋의 작성자·커미터 이메일, 커밋 메시지, 새 파일 이름, 추가된 줄에서 개인 이메일·홈 디렉터리 경로·비밀값을 찾습니다. 결과에는 위치와 종류만 나옵니다.
+- `eng_ops`는 80문항이고 게이트는 `eval_suites/eng_ops/gate.json`입니다: `acl_isolation` 누출률 0.0% 이하, `scope_intersection`·`prompt_injection` 100%, `freshness`·`abstention_live` 95% 이상, `hybrid_lookup`·`citation` 90% 이상. 릴리스 기준은 **80/80 통과, ACL 누출 0.0%**입니다.
+- `tools/collect_checks.py`는 CI 실행 결과(`--request --workflow-run --artifact --archive [--check-run]`) 또는 격리 검증기 결과(`--request --manifest --junit`)를 검증된 증거 묶음으로 만듭니다. 0은 수집되고 통과, 1은 입력 거부 또는 검사 실패, 2는 인자 오류입니다. 증거의 신뢰 출처(`trusted_ci`·`trusted_isolated_verifier`)는 이 경로로만 만듭니다.
+
+### 정기 점검
+
+| 권장 주기 | 점검 | 기준 |
+| --- | --- | --- |
+| 매일 | 5장의 만료 lease·`intended` 효과 조회 | 설명되지 않는 행 0 |
+| 매일 | `deploy/compose.sh logs --since 24h api \| grep -c 'agent-read refused'` (NHI를 켠 경우) | 급증하면 사유 코드별로 확인 |
+| 매주 | `sudo deploy/restore-check.sh` | `행 수 일치`, 종료 코드 0 |
+| 매주 | 3-3의 RLS·권한 조회와 `deploy/README.md` 5장의 Data API 롤 조회 | 5행 모두 `t`/`t`, 권한 표와 일치, Data API 롤 0행 |
+| 설정 변경 시 | 3-4의 스모크 체크 | 전부 통과 |
+| 유출 의심 시 | `EXECUTION_SIGNING_KEY`·`AGENT_NHI_RESOURCE_SECRET` 교체 | 2장·5장의 교체 절차 |
+
+### 성과 지표
+
+원장에서 바로 계산되는 것과 그렇지 않은 것을 구분합니다. 목표값이 없는 항목은 `observe`·`enforce` 첫 기간의 측정값을 기준선으로 삼습니다.
+
+| 지표 | 출처 | 기준 |
+| --- | --- | --- |
+| 무단 외부 효과 | 아래 1) | **0건** |
+| ACL 누출 | `eng_ops` 게이트의 `acl_isolation` | **0.0%** |
+| 근거 완비 완료율 | `complete_task` 응답의 `completion.asserted_by`가 `trusted_evidence`인 비율(관리 대상 중) | 관리 대상은 게이트상 100%. 미달이면 게이트 우회를 조사 |
+| 자동 복구율 | 아래 2) — 재시도(`attempt` > 1)한 노드 중 `done`으로 끝난 비율 | 기준선 대비 추적 |
+| 승인 처리 시간 | 아래 3) — 증표 발급에서 소비까지 | 기준선 대비 추적. 질문을 보낸 시각은 원장에 없으므로 사용자 응답 대기 시간은 승인함 기록으로 따로 잰다 |
+| 중간 질문 수 | 원장에 없음. 에이전트 세션 기록에서 과제당 사용자 질문 수를 센다 | 기준선 대비 추적 |
+
+```bash
+# 1) HITL 액션인데 승인 증표 없이 기록된 효과: 0행이어야 한다
+pg psql -c "select effect_key, task_key, node_id, action, target, status from task_execution_effects
+            where decision_id is null and action in ('public_push','merge_main','deploy','schema_change','instruction_change',
+              'automation_change','external_message','release_publish','data_delete','permission_grant','secret_read','payment')"
+# 2) 자동 복구율
+pg psql -c "select count(*) filter (where status = 'done') as recovered, count(*) as retried
+            from task_execution_nodes where attempt > 1"
+# 3) 승인 처리 시간(발급 → 소비)
+pg psql -c "select count(*), percentile_cont(0.5) within group (order by consumed_at - created_at) as p50,
+                   percentile_cont(0.95) within group (order by consumed_at - created_at) as p95
+            from task_execution_decisions where consumed_at is not null"
+```
+
+1)은 액션 이름 기준의 하한 점검입니다. 효과·경로·라벨 때문에 `HITL`로 올라간 `HOTL` 액션은 이 조회에 잡히지 않으므로, 그런 노드는 `task_execution_decisions`의 `consumed_by_effect_key`와 대조합니다.

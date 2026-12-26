@@ -30,6 +30,10 @@
 
 스크립트는 로컬에 psql·pg_dump가 없어도 되도록 도커 이미지(`postgres:*-alpine`)의 클라이언트를 쓰고, 접속 URL을 libpq 환경변수로 풀어 넘깁니다. 그래서 비밀번호가 명령줄 인자(`ps`)나 스크립트 출력에 남지 않습니다.
 
+## 관련 문서
+
+- [AI-Native 실행 기반 운영 가이드](../docs/ai-native-operations-guide.md): 실행 러너(`EXECUTION_MODE`)와 rustsso NHI 읽기 경로(`AGENT_NHI_READ_ENABLED`)의 설정, `038_task_execution.sql` 배포, 단계적 활성화, 긴급 정지와 롤백. 둘 다 기본 꺼짐이라 이 문서의 절차만으로 배포하면 켜지지 않습니다.
+
 ## 1. Supabase 준비
 
 1. **회사 조직**에서 새 프로젝트를 만듭니다(개인 조직이 아님).
