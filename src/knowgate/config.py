@@ -1,5 +1,4 @@
 import base64
-import binascii
 import os
 import re
 from pathlib import Path
@@ -298,35 +297,29 @@ class Settings(BaseSettings):
     @field_validator("execution_policy_kill_switches", mode="before")
     @classmethod
     def _parse_kill_switches(cls, v: object) -> object:
-        names = [name.strip() for name in v.split(",") if name.strip()] if isinstance(v, str) else v
+        # 빈 문자열과 빈 목록만 "스위치 없음"이다. 빈 조각("a,", ",")이나 문자열이 아닌 항목은 버리지 않고 거부한다.
+        names = ([] if v == "" else [name.strip() for name in v.split(",")]) if isinstance(v, str) else v
         if not isinstance(names, (list, tuple)) or not all(isinstance(n, str) and _KILL_SWITCH_NAME.fullmatch(n) for n in names):
-            raise ValueError("kill switches are policy action names: lowercase ASCII letters, digits and _ . : -")
+            raise ExecutionConfigError("EXECUTION_POLICY_KILL_SWITCHES must list policy action names (a-z, 0-9, _ . : -) with no empty item")
         return tuple(dict.fromkeys(names))
+
+    @field_validator("execution_signing_key", mode="before")
+    @classmethod
+    def _check_signing_key(cls, v: object) -> object:
+        if v is not None and not isinstance(v, SecretStr):
+            _signing_key_bytes(v)  # 문자열이 아니거나 짧은 값은 pydantic이 입력값을 보여 주기 전에 여기서 거부한다
+        return v
 
     @model_validator(mode="after")
     def _require_execution_signing_key(self) -> "Settings":
         if self.execution_signing_key is None and self.execution_mode == "enforce":
             raise ExecutionConfigError("EXECUTION_MODE=enforce requires EXECUTION_SIGNING_KEY")
-        self.execution_signing_key_bytes()  # 주어진 키는 모드와 무관하게 기동 시점에 검사한다
         return self
 
     def execution_signing_key_bytes(self) -> bytes | None:
-        """서명 키의 바이트. 설정하지 않았으면 None. 오류 문구에는 키를 넣지 않는다."""
-        if self.execution_signing_key is None:
-            return None
-        raw = self.execution_signing_key.get_secret_value().strip()
-        try:
-            if raw.startswith("hex:"):
-                key = bytes.fromhex(raw[4:])
-            elif raw.startswith("base64:"):
-                key = base64.b64decode(raw[7:], validate=True)
-            else:
-                key = raw.encode("utf-8")
-        except (ValueError, binascii.Error):
-            raise ExecutionConfigError("EXECUTION_SIGNING_KEY is not valid hex or base64") from None
-        if len(key) < EXECUTION_SIGNING_KEY_MIN_BYTES:
-            raise ExecutionConfigError(f"EXECUTION_SIGNING_KEY must be at least {EXECUTION_SIGNING_KEY_MIN_BYTES} bytes")
-        return key
+        """서명 키의 바이트. 설정하지 않았으면 None."""
+        key = self.execution_signing_key
+        return None if key is None else _signing_key_bytes(key.get_secret_value())
 
     @field_validator(
         "knowgate_authz_mode",
@@ -390,6 +383,24 @@ class Settings(BaseSettings):
 
     def mcp_allowed_origins_list(self) -> list[str]:
         return [o for o in (normalize_origin(x) for x in self.knowgate_mcp_allowed_origins.split(",")) if o]
+
+
+def _signing_key_bytes(raw: object) -> bytes:
+    """서명 키 설정값의 바이트. 어떤 오류에도 값 자체는 문구·인자·원인 예외에 넣지 않는다."""
+    key = b""
+    if type(raw) is str:
+        text = raw.strip()
+        try:
+            key = bytes.fromhex(text[4:]) if text.startswith("hex:") else (
+                base64.b64decode(text[7:], validate=True) if text.startswith("base64:") else text.encode("utf-8")
+            )
+        except ValueError:  # binascii.Error도 ValueError다
+            key = b""
+    if len(key) < EXECUTION_SIGNING_KEY_MIN_BYTES:
+        raise ExecutionConfigError(
+            f"invalid execution_signing_key: it must be text of at least {EXECUTION_SIGNING_KEY_MIN_BYTES} bytes (hex: and base64: are decoded)"
+        ) from None
+    return key
 
 
 def normalize_origin(raw: str) -> str:

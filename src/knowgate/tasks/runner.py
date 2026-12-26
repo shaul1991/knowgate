@@ -18,7 +18,9 @@ can be undone in the process: only the configuration, read at start, relaxes any
 
 The scheduler keeps a task's plan digest in a ledger row of its own (scheduler.PLAN_NODE) that is
 never claimed. The completion gate reads every row of a task as a node, so `attach` gives the Task
-Hub a gate that leaves that one row out, as long as it is untouched and the task has other nodes.
+Hub a gate that leaves that row out for a task key only when this runner registered the key's plan
+and the ledger holds exactly that plan: its digest, its repo and every one of its nodes. A plan
+registered by another process is registered again here first; that changes nothing in the ledger.
 """
 
 from __future__ import annotations
@@ -26,7 +28,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from types import MappingProxyType
@@ -34,8 +36,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.tasks.collect import CollectError, store_evidence
+from knowgate.tasks.completion import _EVIDENCE as EVIDENCE_ROWS
 from knowgate.tasks.completion import _REQUIREMENT as REQUIREMENT
-from knowgate.tasks.completion import CompletionGate
+from knowgate.tasks.completion import CHECK, CompletionGate
 from knowgate.tasks.completion import _record as ledger_record
 from knowgate.tasks.decision import (
     ApprovalAnswer,
@@ -54,7 +57,12 @@ from knowgate.tasks.execution_store import (
     PostgresExecutionStore,
     Row,
 )
-from knowgate.tasks.plan import ExecutionPlan, plan_digest, validate_plan
+from knowgate.tasks.plan import (
+    ExecutionPlan,
+    normalize_write_path,
+    plan_digest,
+    validate_plan,
+)
 from knowgate.tasks.policy import (
     DEFAULT_TABLE,
     ActionPolicyTable,
@@ -165,15 +173,19 @@ class CompletionObservation:
         return asdict(self)
 
 
-class _WithoutPlanRow:
-    """A cursor as the completion gate reads it, minus the scheduler's plan row.
+Registered = dict[tuple[str, str], tuple[str, str, frozenset[str]]]  # (tenant, task key) -> repo, plan digest, node ids
 
-    Only a plan row nobody has touched is left out, and only next to real nodes: a task that has
-    nothing but its plan row is still being registered, and keeps the row so that the gate refuses it.
+
+class _WithoutPlanRow:
+    """A cursor as the completion gate reads it, minus the plan row of each task key whose plan is registered in full.
+
+    The row is left out only when the runner registered a plan for that very key, the row is untouched and holds
+    that plan's digest and repo, and the key's other rows are exactly the plan's nodes. A plan row someone else
+    wrote, one under an earlier key of the issue, or one whose nodes are not all there stays, and the gate refuses it.
     """
 
-    def __init__(self, cur: Any) -> None:
-        self._cur = cur
+    def __init__(self, cur: Any, plans: Registered) -> None:
+        self._cur, self._plans = cur, plans
 
     def execute(self, *args: Any) -> _WithoutPlanRow:
         self._cur.execute(*args)
@@ -184,25 +196,76 @@ class _WithoutPlanRow:
 
     def fetchall(self) -> list[Any]:
         rows = self._cur.fetchall()
-        return [row for row in rows if not self._plan_row(row)] or rows
+        there: dict[tuple[str, str], set[str]] = {}
+        for row in rows:
+            if "depends_on" in row:  # a node row; the gate's other reads pass through
+                there.setdefault((row["tenant_id"], row["task_key"]), set()).add(row["node_id"])
+        return [row for row in rows if not ("depends_on" in row and self._registered(row, there))]
 
-    @staticmethod
-    def _plan_row(row: Mapping[str, Any]) -> bool:
-        if row.get("node_id") != PLAN_NODE:
+    def _registered(self, row: Mapping[str, Any], there: Mapping[tuple[str, str], set[str]]) -> bool:
+        key = (row["tenant_id"], row["task_key"])
+        if row["node_id"] != PLAN_NODE or key not in self._plans:
             return False
-        untouched = ("pending", 0, None, [])
-        return "status" not in row or (row["status"], row["attempt"], row["lease_id"], row["write_paths"]) == untouched
+        repo, digest, planned = self._plans[key]
+        found = (row["repo"], row["depends_on"], there[key] - {PLAN_NODE}, row["status"], row["attempt"], row["lease_id"], row["write_paths"])
+        return found == (repo, [digest], planned, "pending", 0, None, [])
 
 
 class PlanAwareGate(CompletionGate):
     """The completion gate for tasks the scheduler registered. Every check on the real nodes is the gate's own."""
 
+    def __init__(self, *, policy_digest: str, plans: Registered) -> None:
+        super().__init__(policy_digest=policy_digest)
+        self._plans = plans
+
     def check(self, cur: Any, *args: Any, **options: Any) -> Any:
-        return super().check(_WithoutPlanRow(cur), *args, **options)
+        return super().check(_WithoutPlanRow(cur, self._plans), *args, **options)
+
+
+def _unused(cur: Any, tokens: Iterable[DecisionToken]) -> None:
+    """Refuse a token that is used up or has expired by the database clock, as it is now that `cur` got this far."""
+    for token in tokens:
+        row = ledger_decision(cur, token)
+        if row["consumed_at"] is not None or row["expired"]:
+            raise DecisionRejected(f"Decision {token.decision_id} is used up or expired; ask for a new one.")
+
+
+class _TokenDispatcher(Dispatcher):
+    """A dispatcher that checks the presented tokens once more under the node's locks, right before the lease is given."""
+
+    tokens: tuple[DecisionToken, ...] = ()
+
+    def _unchanged(self, s: Scheduler, cur: Any, view: NodeView) -> Row:
+        node = Dispatcher._unchanged(s, cur, view)
+        _unused(cur, self.tokens)  # a token that ran out while the locks were waited for starts nothing
+        return node
+
+
+class _UnderLock(PostgresExecutionStore):
+    """The ledger as one effect uses it, and the evidence that effect is judged on.
+
+    Once the node is locked it asks the runner again and reads the node's evidence in that transaction. So a
+    failure committed, a kill switch engaged or a stop while the lock was waited for is what the gates see.
+    """
+
+    def __init__(self, store: PostgresExecutionStore, recheck: Callable[[], None]) -> None:
+        self.repo, self._recheck, self.rows = store.repo, recheck, []
+
+    def _held(self, cur: Any, tenant_id: str, task_key: str, node_id: str, lease_id: Any) -> Row:
+        node = super()._held(cur, tenant_id, task_key, node_id, lease_id)
+        self._recheck()
+        self.rows = cur.execute(EVIDENCE_ROWS, (tenant_id, task_key, node_id)).fetchall()
+        return node
+
+    def __iter__(self) -> Iterator[EvidenceRecord]:
+        try:
+            return iter([ledger_record(row) for row in self.rows])
+        except ValueError:  # a row that cannot be read might be a failure, so it cannot be skipped
+            raise EffectBlocked("evidence", "The ledger holds evidence for the node that cannot be read.") from None
 
 
 class ExecutionRunner:
-    __slots__ = ("_hub", "_key", "_lock", "_mode", "_overrides", "coordinator", "observations", "store", "table")
+    __slots__ = ("_hub", "_key", "_lock", "_mode", "_overrides", "_plans", "coordinator", "observations", "store", "table")
 
     def __init__(
         self, store: PostgresExecutionStore | None, *, mode: str, signing_key: bytes | None = None,
@@ -225,7 +288,7 @@ class ExecutionRunner:
             raise ValueError("coordinator is required")
         self.store, self.table, self.coordinator = store, table, coordinator.strip()
         self._mode, self._key, self._hub, self._lock = mode, signing_key, None, threading.Lock()
-        self._overrides = PolicyOverrides(kill_switches=kill_switches)
+        self._overrides, self._plans = PolicyOverrides(kill_switches=kill_switches), {}
         self.observations: deque[Observation | CompletionObservation] = deque(maxlen=_KEPT_OBSERVATIONS)
 
     @classmethod
@@ -298,7 +361,7 @@ class ExecutionRunner:
 
     def _sync_gate(self) -> None:
         if self._hub is not None:
-            self._hub.completion_gate = PlanAwareGate(policy_digest=self.policy_digest)
+            self._hub.completion_gate = PlanAwareGate(policy_digest=self.policy_digest, plans=self._plans)
 
     def _on(self) -> str:
         mode = self._mode
@@ -322,41 +385,50 @@ class ExecutionRunner:
             raise TypeError("A grant is an ExecutionGrant itself.")
         return grant
 
-    def _dispatcher(self, plan: PlanBinding) -> Dispatcher:
+    def _dispatcher(self, plan: PlanBinding) -> _TokenDispatcher:
         """A dispatcher for the plan under the policy as it is now. The scheduler refuses an invalid plan."""
         context = PolicyContext(self.table, self._overrides, plan.labels, plan.delegation, plan.effects)
         scheduler = Scheduler(self.store, plan.tenant_id, plan.task_key, plan.repo, plan.plan, context)
-        return Dispatcher(scheduler, coordinator=self.coordinator)
+        return _TokenDispatcher(scheduler, coordinator=self.coordinator)
 
-    def _approvals(self, s: Scheduler, node_id: str, tokens: object, head_sha: str | None = None) -> list[Approval]:
+    @staticmethod
+    def _tokens(tokens: object) -> tuple[DecisionToken, ...]:
+        found = None if isinstance(tokens, _ONE_VALUE) else tuple(tokens)
+        if found is None or not all(type(token) is DecisionToken for token in found):
+            raise TypeError("tokens is a collection of DecisionToken objects")
+        return found
+
+    def _approvals(self, s: Scheduler, node_id: str, tokens: tuple[DecisionToken, ...], head_sha: str | None = None) -> list[Approval]:
         """The approvals the presented tokens prove. Only a token this runner's key issued for the node counts.
 
         To start a node the token must be unused and unexpired. To report its result the token must be for the
         reported commit, and may have been used meanwhile by the node's own effect.
         """
-        found = None if isinstance(tokens, _ONE_VALUE) else list(tokens)
-        if found is None or not all(type(token) is DecisionToken for token in found):
-            raise TypeError("tokens is a collection of DecisionToken objects")
-        if not found:
+        if not tokens:
             return []
         decision = s.policy.decide(s.node(node_id))
-        for token in found:
+        for token in tokens:
             verify_token(
                 token, signing_key=self._key, tenant_id=s.tenant_id, task_key=s.task_key, node_id=node_id, policy=decision,
                 target=token.target, head_sha=token.head_sha,
             )
             with self.store._tx(s.tenant_id) as cur:
-                row = ledger_decision(cur, token)
-            used = row["consumed_at"] is not None
-            if (used or row["expired"]) if head_sha is None else (token.head_sha != head_sha or (row["expired"] and not used)):
-                raise DecisionRejected(f"Decision {token.decision_id} is used up, expired or for another commit; ask for a new one.")
-        return [Approval(decision.action, token.source) for token in found]
+                if head_sha is None:
+                    _unused(cur, [token])
+                elif token.head_sha != head_sha or (row := ledger_decision(cur, token))["expired"] and row["consumed_at"] is None:
+                    raise DecisionRejected(f"Decision {token.decision_id} is expired or for another commit; ask for a new one.")
+        return [Approval(decision.action, token.source) for token in tokens]
 
     # Enforce: the ledger
 
     def register(self, plan: PlanBinding) -> list[Row]:
+        """Record the plan in the ledger and remember it as this task key's plan. Registering again changes nothing."""
         self._enforcing()
-        return self._dispatcher(self._binding(plan)).scheduler.register()
+        plan = self._binding(plan)
+        scheduler = self._dispatcher(plan).scheduler
+        rows = scheduler.register()  # raises before the plan is remembered unless every node is in the ledger
+        self._plans[(plan.tenant_id, plan.task_key)] = (plan.repo, scheduler.digest, frozenset(scheduler.nodes))
+        return rows
 
     def views(self, plan: PlanBinding) -> dict[str, NodeView]:
         self._enforcing()
@@ -369,7 +441,8 @@ class ExecutionRunner:
         """Give the node to `holder`. A node that needs approval is parked (AwaitingDecision) unless a token covers it."""
         self._enforcing()
         dispatcher = self._dispatcher(self._binding(plan))
-        approvals = self._approvals(dispatcher.scheduler, node_id, tokens)
+        dispatcher.tokens = self._tokens(tokens)
+        approvals = self._approvals(dispatcher.scheduler, node_id, dispatcher.tokens)
         return dispatcher.dispatch(node_id, holder=holder, approvals=approvals, lease_seconds=lease_seconds, retry=retry)
 
     def checkpoint(self, plan: PlanBinding, grant: ExecutionGrant, *, last_step: str, next_action: str, head_sha: str | None = None) -> Row:
@@ -382,7 +455,7 @@ class ExecutionRunner:
     ) -> Row:
         self._enforcing()
         dispatcher = self._dispatcher(self._binding(plan))
-        approvals = self._approvals(dispatcher.scheduler, self._grant(grant).node_id, tokens, head_sha)
+        approvals = self._approvals(dispatcher.scheduler, self._grant(grant).node_id, self._tokens(tokens), head_sha)
         return dispatcher.complete(
             grant, head_sha=head_sha, changed_paths=changed_paths, added_lines=added_lines, deleted_lines=deleted_lines,
             approvals=approvals,
@@ -409,6 +482,8 @@ class ExecutionRunner:
         self._enforcing()
         if type(record) is not EvidenceRecord or type(record.binding) is not EvidenceBinding:
             raise TypeError("record must be an EvidenceRecord")
+        if record.check_name != CHECK:  # the ledger keeps no check name: any row it holds counts as this one check
+            raise CollectError("check_name_invalid", f"only {CHECK} can be recorded")
         expected = self.evidence_binding(plan, grant, base_sha=record.binding.base_sha)
         if differs := expected.mismatched_fields(record.binding):
             raise CollectError("binding_mismatch", ",".join(differs))
@@ -433,7 +508,8 @@ class ExecutionRunner:
         """Perform the node's action on `target` at its checkpointed commit, once. Returns the confirmed ledger row.
 
         The policy, the token and the evidence are judged by effects.reserve_effect; the evidence is what the
-        ledger holds for the node. `call` runs only after the intent is committed and only while the runner enforces.
+        ledger holds for the node once it is locked. `call` runs only after the intent is committed, and only if the
+        runner still enforces the same policy and the evidence still passes.
         """
         self._enforcing()
         if not callable(call):
@@ -446,23 +522,33 @@ class ExecutionRunner:
         head_sha = self.store.get_node(*held[:3])["head_sha"]
         if not head_sha:
             raise EffectBlocked("evidence", "The node has no checkpointed commit, so no evidence can cover it; checkpoint first.")
-        try:
-            records = tuple(ledger_record(row) for row in self.store.list_evidence(*held[:3]))
-        except ValueError:  # a row that cannot be read might be a failure, so it cannot be skipped
-            raise EffectBlocked("evidence", "The ledger holds evidence for the node that cannot be read.") from None
+        digest, current = policy_digest(self.table, scheduler.policy.overrides), self.evidence_binding(plan, grant, base_sha=base_sha, head_sha=head_sha)
+
+        def recheck() -> None:
+            self._enforcing()
+            if self.policy_digest != digest:
+                raise EffectBlocked("policy", "The policy changed while the effect was under way; nothing was called.")
+
+        ledger = _UnderLock(self.store, recheck)
+        # The floor the node was dispatched and approved under: its declared paths and what the policy guards below them.
+        declared = [normalize_write_path(raw) for raw in node.write_paths]
         request = EffectRequest(
             tenant_id=plan.tenant_id, task_key=plan.task_key, node_id=grant.node_id, lease_id=grant.lease_id,
             action=decision.action, target=target, target_version=head_sha, payload=payload, base_sha=base_sha,
-            contract_digest=f"sha256:{grant.plan_digest}", requirement=REQUIREMENT, records=records,
-            effects=plan.effects.get(grant.node_id, ()), paths=scheduler.write_paths(grant.node_id), labels=plan.labels,
-            delegation=plan.delegation, table=self.table, overrides=scheduler.policy.overrides, token=token,
+            contract_digest=f"sha256:{grant.plan_digest}", requirement=REQUIREMENT, records=ledger,
+            effects=plan.effects.get(grant.node_id, ()), paths=(*declared, *scheduler.policy._inside(declared)),
+            labels=plan.labels, delegation=plan.delegation, table=self.table, overrides=scheduler.policy.overrides, token=token,
         )
 
         def guarded(intent: Mapping[str, Any]) -> dict[str, Any]:
-            self._enforcing()  # stopped since the reservation: the intent stays 'intended' and nothing goes out
+            """The last look, after the intent is committed: still enforcing, the same policy, no failure since."""
+            recheck()
+            ledger.rows = self.store.list_evidence(*held[:3])
+            if not evaluate_evidence(requirement=REQUIREMENT, current=current, implementer=grant.holder, records=ledger).satisfied:
+                raise EffectBlocked("evidence", "A check no longer passes for the node's attempt; nothing was called.")
             return call(intent)
 
-        return perform_effect(self.store, request, guarded, signing_key=self._key)
+        return perform_effect(ledger, request, guarded, signing_key=self._key)
 
     # Enforce: completion
 

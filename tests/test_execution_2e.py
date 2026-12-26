@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -23,13 +25,13 @@ from test_task_hub import OWNER, _mcp_call
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.api.app import create_app
-from knowgate.config import Settings
+from knowgate.config import ExecutionConfigError, Settings
 from knowgate.tasks import (
     InMemoryTaskStateStore,
     PostgresTaskStateStore,
     TaskHubService,
 )
-from knowgate.tasks.collect import CollectError
+from knowgate.tasks.collect import CollectError, store_evidence
 from knowgate.tasks.completion import CHECK, CompletionGate
 from knowgate.tasks.decision import (
     ApprovalAnswer,
@@ -40,12 +42,16 @@ from knowgate.tasks.decision import (
 from knowgate.tasks.dispatch import AwaitingDecision, ExecutionGrant, PolicyDenied
 from knowgate.tasks.effects import EffectBlocked
 from knowgate.tasks.evidence import EvidenceOutcome, EvidenceRecord, EvidenceSource
-from knowgate.tasks.execution_store import DecisionRejected, NodeNotReady
+from knowgate.tasks.execution_store import (
+    DecisionRejected,
+    NodeNotReady,
+    PostgresExecutionStore,
+)
 from knowgate.tasks.models import CompleteTaskInput
-from knowgate.tasks.plan import ExecutionPlan, InvalidPlanError, PlanNode
+from knowgate.tasks.plan import ExecutionPlan, InvalidPlanError, PlanNode, plan_digest
 from knowgate.tasks.policy import DEFAULT_TABLE, ActionPolicyTable, Approval, decide
 from knowgate.tasks.runner import ExecutionRunner, PlanBinding, RunnerRefused
-from knowgate.tasks.scheduler import NodeState
+from knowgate.tasks.scheduler import PLAN_NODE, NodeState
 
 KEY_HEX = hashlib.sha256(b"2e issuer").hexdigest()
 KEY, OTHER_KEY = bytes.fromhex(KEY_HEX), hashlib.sha256(b"another issuer").digest()
@@ -58,13 +64,13 @@ APP = {
 }
 
 
-def step(node_id: str, action: str, *, depends_on: tuple[str, ...] = ()) -> PlanNode:
-    return PlanNode(node_id, f"do {node_id}", ("nothing else",), ("pytest",), action, (f"src/{node_id}.py",), 50, depends_on)
+def step(node_id: str, action: str, *, depends_on: tuple[str, ...] = (), path: str = "") -> PlanNode:
+    return PlanNode(node_id, f"do {node_id}", ("nothing else",), ("pytest",), action, (path or f"src/{node_id}.py",), 50, depends_on)
 
 
 def bound(env_or_tenant: Any, *nodes: PlanNode, **extra: Any) -> PlanBinding:
     tenant, key = (env_or_tenant.tenant, env_or_tenant.key) if isinstance(env_or_tenant, Env) else (env_or_tenant, "T-1")
-    return PlanBinding(tenant, key, "org/app", ExecutionPlan("plan-2e", nodes), **extra)
+    return PlanBinding(tenant, key, extra.pop("repo", "org/app"), ExecutionPlan("plan-2e", nodes), **extra)
 
 
 def answer(source: str = "user_direct", text: str = "배포해도 됩니다") -> ApprovalAnswer:
@@ -161,6 +167,19 @@ def test_invalid_execution_settings_fail_closed_without_showing_the_key(given: d
         Settings(_env_file=None, **given)
     key = str(given.get("execution_signing_key", KEY_HEX)).removeprefix("hex:").removeprefix("base64:")
     assert key not in str(caught.value) and key not in repr(caught.value)
+
+
+@pytest.mark.parametrize("given", [
+    *({"execution_policy_kill_switches": value} for value in (",", " , ", "read,,write", "a,", ",a", ["deploy", None], None, 7)),
+    *({"execution_signing_key": value} for value in (
+        1234567890123, b"s3cret-bytes-0123456789abcdef0123456789", ["s3cret-list"], {"k": "s3cret-dict"}, True, "s3cret-short",
+    )),
+])
+def test_malformed_kill_switches_and_keys_raise_a_config_error_that_shows_no_value(given: dict[str, Any]) -> None:
+    with pytest.raises(ExecutionConfigError) as caught:
+        Settings(_env_file=None, **{"execution_mode": "enforce", "execution_signing_key": "hex:" + KEY_HEX} | given)
+    shown = str(caught.value) + repr(caught.value) + repr(caught.value.__cause__)
+    assert "s3cret" not in shown and "1234567890123" not in shown and caught.value.__cause__ is None
 
 
 def test_enforce_without_a_postgres_ledger_refuses_to_start() -> None:
@@ -316,6 +335,7 @@ def test_enforce_runs_a_plan_to_a_managed_completion(env: Env) -> None:  # noqa:
     env.refused(lambda: runner.complete_task(env.owner, done(env)), match="independent_verification")
     for bad, code in (
         ({"source": EvidenceSource.CALLER_ASSERTED}, "source_untrusted"),
+        ({"check_name": "lint"}, "check_name"), ({"check_name": ""}, "check_name"),  # 다른 검사가 필수 검사로 둔갑하지 못한다
         ({"binding": runner.evidence_binding(plan, grant, base_sha=OTHER_SHA).model_copy(update={"contract_digest": "sha256:" + "f" * 64})}, "binding_mismatch"),
         ({"binding": runner.evidence_binding(plan, grant, base_sha=OTHER_SHA).model_copy(update={"policy_digest": "sha256:" + "f" * 64})}, "binding_mismatch"),
     ):
@@ -438,26 +458,84 @@ def test_kill_switch_and_stop_take_effect_at_once(env: Env) -> None:  # noqa: F8
     env.refused()  # 러너가 꺼져도 관리 대상 작업의 직접 완료는 계속 닫혀 있다
 
 
-def test_stop_between_the_reservation_and_the_call_makes_no_external_call(env: Env) -> None:  # noqa: F811
+def before_lock(monkeypatch: pytest.MonkeyPatch, method: str, act: Callable[[], Any]) -> None:
+    """원장이 method로 잠금을 잡으러 가는 첫 순간에 act를 실행한다. 잠금을 기다리는 동안 일어난 일의 대역이다."""
+    original, pending = getattr(PostgresExecutionStore, method), [act]
+
+    def waited(*args: Any) -> Any:
+        if pending:
+            pending.pop()()
+        return original(*args)
+
+    static = isinstance(PostgresExecutionStore.__dict__[method], staticmethod)
+    monkeypatch.setattr(PostgresExecutionStore, method, staticmethod(waited) if static else waited)
+
+
+def test_token_that_expires_while_dispatch_waits_for_the_lock_gives_no_lease(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    env.task()
+    runner, plan = enforcing(env), bound(env, step("n1", "deploy"))
+    runner.register(plan)
+    token = runner.issue_decision(plan, "n1", target=TARGET, head_sha=SHA, answer=answer(), ttl=timedelta(seconds=1))
+    before_lock(monkeypatch, "_locked_node", lambda: time.sleep(1.1))
+    with pytest.raises(DecisionRejected):
+        runner.dispatch(plan, "n1", holder="executor-1", tokens=[token])
+    assert rows(env)["path_locks"] == 0 and runner.views(plan)["n1"].state is not NodeState.RUNNING
+
+
+@pytest.mark.parametrize(("method", "event", "intents"), [
+    ("_held", "failure", 0), ("_held", "kill", 0), ("_held", "stop", 0),  # 잠금을 기다리는 동안: 의도도 남지 않는다
+    ("_still_held", "kill", 1), ("_still_held", "stop", 1),  # 의도가 커밋되는 사이: 결과를 모르는 의도만 남는다
+])
+def test_failure_kill_or_stop_while_an_effect_waits_makes_no_external_call(
+    env: Env, monkeypatch: pytest.MonkeyPatch, method: str, event: str, intents: int,  # noqa: F811
+) -> None:
+    env.task()
+    runner, call, plan = enforcing(env), External(), bound(env, step("n1", "private_push"))
+    runner.register(plan)
+    grant = work(runner, plan, "n1")
+    failed = proof(runner, plan, grant, run_id="run-2", outcome=EvidenceOutcome.FAILED)
+    with PostgresKnowledgeRepository(env.dsn, pool_max_size=1) as other:
+        before_lock(monkeypatch, method, {
+            "failure": lambda: store_evidence(PostgresExecutionStore(other), failed), "kill": lambda: runner.kill("ci_test"),
+            "stop": runner.stop,
+        }[event])
+        with pytest.raises((EffectBlocked, RunnerRefused)):
+            runner.perform_effect(plan, grant, target="org/app@wip", payload={}, base_sha=OTHER_SHA, call=call)
+    with session(env.dsn, env.tenant) as conn:
+        assert call.calls == [] and (count(conn, "effects"), count(conn, "effects", "status = 'confirmed'")) == (intents, 0)
+
+
+def test_directory_over_guarded_paths_needs_the_token_for_its_effect_too(env: Env) -> None:  # noqa: F811
+    env.task()
+    runner, call, plan = enforcing(env), External(), bound(env, step("n1", "file_edit", path="db"))
+    runner.register(plan)
+    with pytest.raises(AwaitingDecision, match="HITL"):  # db 아래에는 db/migrations/* 규칙이 걸린다
+        runner.dispatch(plan, "n1", holder="executor-1")
+    token = runner.issue_decision(plan, "n1", target=TARGET, head_sha=SHA, answer=answer(), ttl=timedelta(minutes=5))
+    grant = work(runner, plan, "n1", tokens=[token])
+    effect = {"target": TARGET, "payload": {}, "base_sha": OTHER_SHA, "call": call}
+    with pytest.raises(EffectBlocked, match="approval"):
+        runner.perform_effect(plan, grant, **effect)
+    assert call.calls == []
+    assert runner.perform_effect(plan, grant, **effect, token=token)["status"] == "confirmed" and len(call.calls) == 1
+
+
+@pytest.mark.parametrize("case", ["fake", "alias", "partial"])
+def test_plan_row_without_a_complete_registered_plan_still_closes_completion(env: Env, case: str) -> None:  # noqa: F811
     env.task()
     runner = enforcing(env)
-    plan = bound(env, step("n1", "private_push"))
-    runner.register(plan)
-    grant, calls = work(runner, plan, "n1"), []
-    original = env.ledger._still_held
-
-    def stop_then_check(*args: Any) -> None:
-        runner.stop()  # 의도가 커밋되기 직전에 꺼진다
-        original(*args)
-
-    env.ledger._still_held = stop_then_check
-    try:
-        with pytest.raises(RunnerRefused):
-            runner.perform_effect(plan, grant, target="org/app@wip", payload={}, base_sha=OTHER_SHA, call=calls.append)
-    finally:
-        del env.ledger._still_held
-    with session(env.dsn, env.tenant) as conn:
-        assert calls == [] and count(conn, "effects", "status = 'intended'") == 1 and count(conn, "effects", "status = 'confirmed'") == 0
+    plan = bound(env, step("n1", "file_edit"), step("n2", "ci_test"), repo=f"org/{env.key.lower()}")
+    if case == "partial":  # 등록이 n2를 넣기 전에 끊겼다: 계획 행과 n1만 있다
+        add = env.ledger.add_node
+        env.ledger.add_node = lambda *args, **terms: add(*args, **terms) if args[2] != "n2" else 1 / 0
+        with pytest.raises(ZeroDivisionError):
+            runner.register(plan)
+        assert rows(env)["nodes"] == 2
+    else:  # 러너가 등록한 적 없는 계획 행. alias는 이슈의 옛 키 아래에 그 행만 있다
+        key = env.moved_from() if case == "alias" else env.key
+        env.ledger.add_node(env.tenant, key, PLAN_NODE, repo=plan.repo, write_paths=(), depends_on=[plan_digest(plan.plan)])
+    env.verify(env.node(), policy_digest=runner.policy_digest)  # n1만 보면 완료할 수 있는 상태다
+    env.refused(match="@plan")
 
 
 @pytest.mark.parametrize("hub", ["memory", "other_repo", "not_a_hub"])
