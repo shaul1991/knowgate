@@ -66,13 +66,15 @@ def task_hub_pg_problems(report: str | Path) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
+    total = len(TASK_HUB_PG_TESTS)
     try:
         problems = task_hub_pg_problems(argv[0])
     except (IndexError, OSError, ET.ParseError) as exc:
-        problems = [f"cannot read the JUnit report: {exc!r}"]
+        print(f"Task Hub PostgreSQL tests passed: 0/{total} (cannot read the JUnit report: {exc!r})", file=sys.stderr)
+        return 1
     for problem in problems:
         print(problem, file=sys.stderr)
-    print(f"Task Hub PostgreSQL tests passed: {len(TASK_HUB_PG_TESTS) - len(problems)}/{len(TASK_HUB_PG_TESTS)}")
+    print(f"Task Hub PostgreSQL tests passed: {total - len(problems)}/{total}")
     return 1 if problems else 0
 
 
@@ -93,15 +95,34 @@ def require_unprivileged_role(dsn: str) -> None:
         pytest.fail(f"Task Hub PostgreSQL tests need an unprivileged app role, got {user!r}", pytrace=False)
 
 
-def _cleanup(admin_url: str, database: str | None, roles: list[str]) -> None:
-    """설정에 쓴 연결이 끊겼어도 지울 수 있도록 매번 새 관리자 연결로 지운다. 직접 만든 것만 받는다."""
+_CATALOG = {
+    "database": ("pg_database", "datname", "DROP DATABASE {} WITH (FORCE)"),
+    "role": ("pg_roles", "rolname", "DROP ROLE {}"),
+}
+
+
+def _own(conn: psycopg.Connection, owned: list[tuple[str, str, int]], kind: str, name: str, create: sql.Composable) -> None:
+    """만들고, 만든 객체의 OID를 적는다. CREATE가 실패하면 적지 않는다."""
+    table, column, _ = _CATALOG[kind]
+    conn.execute(create)
+    owned.append((kind, name, conn.execute(f"SELECT oid FROM {table} WHERE {column} = %s", (name,)).fetchone()[0]))
+
+
+def _cleanup(admin_url: str, remaining: list[tuple[str, str, int]]) -> None:
+    """직접 만든 객체만 새 관리자 연결로 지운다.
+
+    연결이 끊기면 다시 연결해 남은 것만 이어서 지운다. 지운 것은 바로 목록에서 빼고, 지우기 직전에 이름과 OID가
+    만든 것과 같은지 확인한다. 그래서 그 사이에 같은 이름으로 새로 생긴 객체는 지우지 않는다.
+    """
     for attempt in range(3):
         try:
             with psycopg.connect(admin_url, autocommit=True) as admin:
-                if database:
-                    admin.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(database)))
-                for role in roles:
-                    admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+                while remaining:
+                    kind, name, oid = remaining[0]
+                    table, column, drop = _CATALOG[kind]
+                    if admin.execute(f"SELECT 1 FROM {table} WHERE {column} = %s AND oid = %s", (name, oid)).fetchone():
+                        admin.execute(sql.SQL(drop).format(sql.Identifier(name)))
+                    remaining.pop(0)
             return
         except psycopg.OperationalError:
             if attempt == 2:
@@ -112,31 +133,26 @@ def _cleanup(admin_url: str, database: str | None, roles: list[str]) -> None:
 def provisioned_dsn(admin_url: str, suffix: str | None = None) -> Iterator[str]:
     suffix = suffix or uuid4().hex[:8]
     database, role, password = f"kg_task_hub_{suffix}", f"kg_task_hub_app_{suffix}", secrets.token_urlsafe(18)
-    created_db: str | None = None
-    created_roles: list[str] = []  # CREATE가 성공한 것만. 지우는 순서대로 둔다.
-    app_role = "CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"  # 001_init.sql과 같다
+    owned: list[tuple[str, str, int]] = []
     try:
         with psycopg.connect(admin_url, autocommit=True) as admin:
-            admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
-            created_db = database
+            _own(admin, owned, "database", database, sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
             if admin.execute("SELECT 1 FROM pg_roles WHERE rolname = 'knowgate_app'").fetchone() is None:
-                admin.execute(app_role)
-                created_roles.append("knowgate_app")
+                # 001_init.sql이 만드는 것과 같은 롤이다. 여기서 만들어야 만든 쪽이 누구인지 알 수 있다.
+                _own(admin, owned, "role", "knowgate_app", sql.SQL("CREATE ROLE knowgate_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS"))
         with psycopg.connect(make_conninfo(admin_url, dbname=database), autocommit=True) as conn:
             for path in [MIGRATIONS / "001_init.sql", *sorted(MIGRATIONS.glob("*task_hub*.sql"))]:
                 conn.execute(path.read_text(encoding="utf-8"))
             # 정책과 권한은 knowgate_app에 걸려 있다. 그 비밀번호를 바꾸지 않도록 멤버 롤로 접속한다.
-            conn.execute(
-                sql.SQL(
-                    "CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD {} IN ROLE knowgate_app"
-                ).format(sql.Identifier(role), sql.Literal(password))
-            )
-            created_roles.insert(0, role)
+            _own(conn, owned, "role", role, sql.SQL(
+                "CREATE ROLE {} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE PASSWORD {} IN ROLE knowgate_app"
+            ).format(sql.Identifier(role), sql.Literal(password)))
         dsn = make_conninfo(admin_url, dbname=database, user=role, password=password)
         require_unprivileged_role(dsn)
         yield dsn
     finally:
-        _cleanup(admin_url, created_db, created_roles)
+        # 데이터베이스를 먼저 지워야 롤에 걸린 권한이 사라진다. 롤은 만든 순서의 반대로 지운다.
+        _cleanup(admin_url, [o for o in owned if o[0] == "database"] + [o for o in reversed(owned) if o[0] == "role"])
 
 
 @pytest.fixture(scope="module")

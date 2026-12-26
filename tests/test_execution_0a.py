@@ -91,10 +91,12 @@ def test_verifier_fails_when_the_shared_fixture_skips_or_fails_in_setup(tmp_path
     assert problems == [f"{node}: {outcome}" for node in sorted(TASK_HUB_PG_TESTS)] and exit_code == 1
 
 
-def test_verifier_fails_without_a_readable_report(tmp_path: Path) -> None:
-    assert hub_pg.main([]) == 1 and hub_pg.main([str(tmp_path / "absent.xml")]) == 1
+def test_verifier_fails_without_a_readable_report(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (tmp_path / "broken.xml").write_text("<testsuites>", encoding="utf-8")
-    assert hub_pg.main([str(tmp_path / "broken.xml")]) == 1
+    for argv in ([], [str(tmp_path / "absent.xml")], [str(tmp_path / "broken.xml")]):
+        assert hub_pg.main(argv) == 1
+        printed = capsys.readouterr()
+        assert "passed: 0/14 (cannot read the JUnit report" in printed.err and not printed.out
 
 
 @pytest.mark.parametrize(
@@ -156,9 +158,50 @@ def test_name_collision_keeps_resources_it_did_not_create(collision: str) -> Non
             survivors = _leftovers(admin_url, suffix)
             assert survivors - {"knowgate_app"} == {database if collision == "database" else role}
             assert ("knowgate_app" in survivors) == app_role_before
-        finally:
-            admin.execute(f"DROP DATABASE IF EXISTS {database} WITH (FORCE)")
-            admin.execute(f"DROP ROLE IF EXISTS {role}")
+        finally:  # 이 테스트가 방금 만든 것 하나만 지운다
+            admin.execute(f"DROP DATABASE {database} WITH (FORCE)" if collision == "database" else f"DROP ROLE {role}")
+
+
+def test_teardown_retry_keeps_same_named_objects_created_after_its_drop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DROP은 됐는데 응답 전에 연결이 끊기고, 그 사이 다른 쪽이 같은 이름으로 새로 만든 경우다."""
+    admin_url, suffix = _admin_url(), os.urandom(4).hex()
+    database, role = f"kg_task_hub_{suffix}", f"kg_task_hub_app_{suffix}"
+    recreate = {"DROP DATABASE": f"CREATE DATABASE {database}", "DROP ROLE": f"CREATE ROLE {role} NOLOGIN"}
+    connect, recreated = psycopg.connect, []
+
+    class LosesReplyAfterDrop:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self.conn.__exit__(*exc)
+
+        def execute(self, query, params=None):
+            result = self.conn.execute(query, params)
+            text = query if isinstance(query, str) else query.as_string(self.conn)
+            if text.startswith("DROP") and suffix in text:
+                with connect(admin_url, autocommit=True) as other:
+                    other.execute(recreate[text[: text.index(" ", 5)]])
+                recreated.append(text)
+                raise psycopg.OperationalError("synthetic: connection lost after the DROP finished")
+            return result
+
+    app_role_before = "knowgate_app" in _leftovers(admin_url, suffix)
+    with hub_pg.provisioned_dsn(admin_url, suffix):
+        monkeypatch.setattr(hub_pg.psycopg, "connect", lambda *a, **k: LosesReplyAfterDrop(connect(*a, **k)))
+    monkeypatch.undo()
+    try:
+        survivors = _leftovers(admin_url, suffix)
+        assert len(recreated) == 2, recreated  # 끝난 DROP을 다시 실행하지 않았다
+        assert survivors - {"knowgate_app"} == {database, role}
+        assert ("knowgate_app" in survivors) == app_role_before
+    finally:
+        with connect(admin_url, autocommit=True) as admin:
+            for text in recreated:  # 이 테스트가 다시 만든 것만 지운다
+                admin.execute(text)
 
 
 @pytest.mark.parametrize("privileged", [True, False])
