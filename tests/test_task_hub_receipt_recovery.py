@@ -1,11 +1,11 @@
 import json
-import os
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import httpx
 import pytest
 
+from hub_pg import task_hub_pg_dsn  # noqa: F401
 from test_task_hub import OWNER, FakeJiraTracker, _mcp_call
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
@@ -22,10 +22,7 @@ def store(request):
     if request.param == "memory":
         yield InMemoryTaskStateStore()
     else:
-        dsn = os.getenv("KNOWGATE_TEST_TASK_HUB_PG_DSN")
-        if not dsn:
-            pytest.skip("Requires disposable PostgreSQL with Task Hub migrations")
-        with PostgresKnowledgeRepository(dsn, pool_max_size=1) as repo:
+        with PostgresKnowledgeRepository(request.getfixturevalue("task_hub_pg_dsn"), pool_max_size=1) as repo:
             yield PostgresTaskStateStore(repo)
 
 
