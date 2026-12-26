@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -98,6 +99,7 @@ def workflow_run(repo: str = REPO, changes: dict[str, Any] | None = None) -> dic
     return patched({
         "id": 9001, "name": "pytest", "run_attempt": 3, "head_sha": HEAD, "status": "completed", "conclusion": "success",
         "url": f"{API}{repo}/actions/runs/9001", "html_url": f"{WEB}{repo}/actions/runs/9001", "check_suite_id": 300,
+        "created_at": "2026-12-01T09:00:00Z", "run_started_at": "2026-12-02T10:00:00Z",  # 세 번째 시도는 하루 뒤에 시작됐다
         "repository": owner, "head_repository": dict(owner), "pull_requests": [pull_request(repo)],
     }, changes)
 
@@ -106,7 +108,7 @@ def check_run(repo: str = REPO, changes: dict[str, Any] | None = None) -> dict[s
     page = f"{WEB}{repo}/actions/runs/9001/job/501"
     return patched({
         "id": 501, "name": "pytest", "head_sha": HEAD, "status": "completed", "conclusion": "success",
-        "url": f"{API}{repo}/check-runs/501", "html_url": page, "details_url": page, "check_suite": {"id": 300},
+        "url": f"{API}{repo}/check-runs/501", "html_url": page, "details_url": page, "check_suite": {"id": 300}, "started_at": "2026-12-02T10:00:05Z",
         "app": {"id": 15368, "slug": "github-actions"}, "pull_requests": [pull_request(repo)],
     }, changes)
 
@@ -128,7 +130,7 @@ def archive(changes: dict[str, Any] | None = None) -> bytes:
 def artifact(data: Any, repo: str = REPO, changes: dict[str, Any] | None = None) -> dict[str, Any]:
     digest = "sha256:" + hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else ARTIFACT
     return patched({
-        "id": 77, "name": "junit", "digest": digest, "expired": False, "url": f"{API}{repo}/actions/artifacts/77",
+        "id": 77, "name": "junit", "digest": digest, "expired": False, "url": f"{API}{repo}/actions/artifacts/77", "created_at": "2026-12-02T10:05:00Z",
         "workflow_run": {"id": 9001, "head_sha": HEAD, "repository_id": REPO_ID, "head_repository_id": REPO_ID},
     }, changes)
 
@@ -184,6 +186,8 @@ def test_ci_run_becomes_trusted_ci_evidence(check: bool, run_id: str, page: str)
     assert evidence_digest(ci(check, data=data)) == evidence_digest(record)  # 같은 입력은 같은 증거다
     assert satisfied(record)
     assert ci(check, run={"run_attempt": 4}, out={"run_attempt": 4}).run_id == run_id[:-1] + "4"
+    # 산출물은 이 시도(검사를 가리킬 때는 그 작업)가 시작된 때나 그 뒤에 만들어졌어야 한다
+    assert satisfied(ci(check, art={"created_at": "2026-12-02T10:00:05Z" if check else "2026-12-02T10:00:00Z"}))
     # 같은 head가 다른 base의 PR에도 걸려 있으면, 요청한 base와 정확히 맞는 PR이 하나 있어야 한다
     listed = {"pull_requests": [patched(pull_request(), {"base.sha": MERGE}), pull_request()]}
     assert ci(check, run=listed, job=listed).binding.base_sha == BASE
@@ -234,6 +238,15 @@ REFUSALS: list[tuple[str, dict[str, Any]]] = [
         zipped((CHECKOUT_FILE, b'{"run_id": 9001, "run_id": 9001}')), zipped((CHECKOUT_FILE, b" " * 65537)),
         zipped(("sub/" + CHECKOUT_FILE, b"{}")), zipped((CHECKOUT_FILE, b"{}")) + zipped((CHECKOUT_FILE, b"{}")),
     )],
+    # 재시도 번호는 맞지만 이 시도가 시작되기 전에 만들어진 산출물 (1초 전, 하루 전)
+    *[("artifact_stale", {"art": {"created_at": when}}) for when in ("2026-12-02T09:59:59Z", "2026-12-01T10:00:00Z", "2026-12-01T09:00:00Z", "2025-12-02T10:05:00Z")],
+    ("artifact_stale", {"check": True, "art": {"created_at": "2026-12-02T10:00:04Z"}}),  # 시도는 시작됐지만 이 작업은 아직이다
+    ("artifact_stale", {"run": {"created_at": "2026-12-03T00:00:00Z"}}),
+    *[("timestamp_invalid", {key: {field: value}}) for key, field in (("art", "created_at"), ("run", "run_started_at"), ("run", "created_at")) for value in (
+        ..., None, "", "2026-12-02T10:05:00", "2026-12-02T10:05:00+09:00", "2026-12-02 10:05:00Z", "2026-13-02T10:05:00Z", "2026-12-02T10:05:00Z\n",
+        "2026-12-02T10:05Z", "٢٠٢٦-12-02T10:05:00Z", 1796205900, True,
+    )],
+    *[("timestamp_invalid", {"check": True, "job": {"started_at": value}}) for value in (..., None, "2026-12-02T10:00:05")],
     # 병합 커밋과 PR head의 혼동
     *[("checked_out_sha_mismatch", {"out": {"checked_out_sha": sha}}) for sha in (MERGE, HEAD.upper(), HEAD[:7], "")],  # REST의 head_sha만 맞다
     *[("head_sha_mismatch", at(sha)) for sha in (MERGE, HEAD.upper(), HEAD[:7])],
@@ -379,6 +392,15 @@ def test_junit_outcome_is_exact(report: bytes, outcome: EvidenceOutcome) -> None
     f"<testsuite {CLEAN}><failure/><testcase/></testsuite>".encode(),
     f"<testsuite {CLEAN}><testcase><system-out><error/></system-out></testcase></testsuite>".encode(),
     f"<testsuite {CLEAN}><testcase><testcase><failure/></testcase></testcase></testsuite>".encode(),
+    # 네임스페이스가 붙은 표시는 합계와 맞지 않아도 세지 못한다. 네임스페이스 자체를 받지 않는다
+    *[f"<testsuite xmlns:j='urn:j' {CLEAN}><testcase><j:{mark}/></testcase></testsuite>".encode() for mark in ("failure", "error", "skipped")],
+    f"<testsuite {CLEAN}><testcase><j:failure xmlns:j='urn:j'/></testcase></testsuite>".encode(),
+    f"<testsuite {CLEAN}><testcase><j:error/></testcase></testsuite>".encode(),
+    f"<testsuite xmlns:j='urn:j' {CLEAN}><testcase/><j:testcase><failure/></j:testcase></testsuite>".encode("utf-16-le"),
+    f"<testsuite xmlns='urn:junit' {CLEAN}><testcase/></testsuite>".encode(),
+    f"<testsuites xmlns='urn:junit'><testsuite {CLEAN}><testcase/></testsuite></testsuites>".encode(),
+    f"<testsuite {CLEAN}><testcase xmlns='urn:junit'/></testsuite>".encode(),
+    f"<testsuite {CLEAN}><testcase xml:lang='en'/></testsuite>".encode(),
     # DTD와 엔티티 선언은 인코딩과 무관하게 거부한다
     *[ENTITY.encode(encoding) for encoding in ("utf-8", "utf-16", "utf-16-le", "utf-16-be")],
     f"<!DOCTYPE testsuite><testsuite {CLEAN}><testcase/></testsuite>".encode("utf-16-le"),
@@ -409,9 +431,13 @@ def test_ambiguous_json_is_refused(text: str | bytes) -> None:
     refused("json_invalid", load_json, text)
 
 
-def run_cli(root: Path, files: dict[str, Any], *flags: str) -> subprocess.CompletedProcess[str]:
+def write(root: Path, files: dict[str, Any]) -> None:
     for name, content in files.items():
         (root / name).write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+
+
+def run_cli(root: Path, files: dict[str, Any], *flags: str) -> subprocess.CompletedProcess[str]:
+    write(root, files)
     return subprocess.run([sys.executable, str(CLI), *flags], cwd=root, capture_output=True, text=True, timeout=60, check=False)
 
 
@@ -463,24 +489,61 @@ def test_cli_paths_stay_inside_the_root_and_follow_no_symlink(tmp_path: Path) ->
     (root / "sub").mkdir(parents=True)
     outside.mkdir()
     local = {"request.json": want(LOCAL_VERIFIER).model_dump(mode="json"), "manifest.json": manifest(), "junit.xml": JUNIT}
-    run_cli(outside, local)
+    write(outside, local)
+    write(root / "sub", local)
     (root / "link.json").symlink_to(outside / "manifest.json")
     (root / "linked").symlink_to(outside, target_is_directory=True)
     (root / "inner.xml").symlink_to(root / "junit.xml")  # 루트 안을 가리켜도 링크는 따라가지 않는다
+    os.mkfifo(root / "pipe")
     verify = ["--request", "request.json", "--manifest", "manifest.json", "--junit", "junit.xml"]
     assert run_cli(root, local, *verify).returncode == 0
-    assert run_cli(tmp_path, {}, "--root", "work", *verify).returncode == 0
-    assert run_cli(tmp_path, {}, "--root", str(root), "--request", str(root / "request.json"), *verify[2:]).returncode == 0
+    assert run_cli(tmp_path, {}, "--root", "work", "--request", "sub/request.json", "--manifest", "sub/manifest.json", "--junit", "sub/junit.xml").returncode == 0
     for code, position, path in (
-        ("path_outside_root", 3, "../outside/manifest.json"), ("path_outside_root", 3, "sub/../manifest.json"),
-        ("path_outside_root", 3, str(outside / "manifest.json")), ("path_outside_root", 1, "/etc/hosts"), ("path_outside_root", 5, ""),
-        ("path_outside_root", 5, "."), ("path_symlink", 3, "link.json"), ("path_symlink", 3, "linked/manifest.json"), ("path_symlink", 5, "inner.xml"),
+        ("path_outside_root", 3, "../outside/manifest.json"), ("path_outside_root", 3, "sub/../manifest.json"), ("path_outside_root", 3, "sub//manifest.json"),
+        ("path_outside_root", 3, "./manifest.json"), ("path_outside_root", 3, str(outside / "manifest.json")), ("path_outside_root", 3, str(root / "manifest.json")),
+        ("path_outside_root", 1, "/etc/hosts"), ("path_outside_root", 5, ""), ("path_outside_root", 5, "."), ("path_symlink", 3, "link.json"),
+        ("path_symlink", 3, "linked/manifest.json"), ("path_symlink", 5, "inner.xml"), ("path_symlink", 5, "junit.xml/x"),
+        ("path_not_regular", 5, "sub"), ("path_not_regular", 5, "pipe"), ("input_unreadable", 5, "sub/absent.xml"),
     ):
         cli_refuses(code, root, {}, *verify[:position], path, *verify[position + 1:])
     (root / "out.json").symlink_to(outside / "written.json")
-    for code, path in (("path_outside_root", "../outside/written.json"), ("path_outside_root", str(outside / "written.json")), ("path_symlink", "out.json"), ("path_symlink", "linked/written.json")):
+    for code, path in (
+        ("path_outside_root", "../outside/written.json"), ("path_outside_root", str(outside / "written.json")), ("path_symlink", "out.json"),
+        ("path_symlink", "linked/written.json"), ("input_unreadable", "pipe"), ("input_unreadable", "sub"),  # 읽는 쪽이 없는 FIFO와 디렉터리는 쓰기로 열리지 않는다
+    ):
         cli_refuses(code, root, {}, *verify, "--output", path)
     assert not (outside / "written.json").exists()
+
+
+@pytest.mark.parametrize("target", ["manifest.json", "bundle.json"])
+def test_cli_does_not_follow_a_directory_swapped_for_a_symlink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str) -> None:
+    root, outside = tmp_path / "work", tmp_path / "outside"
+    for folder, run_id in ((root / "sub", "local-run-42"), (outside, "local-run-outside")):
+        folder.mkdir(parents=True)
+        write(folder, {"manifest.json": manifest(run_id=run_id)})
+    write(root, {"request.json": want(LOCAL_VERIFIER).model_dump(mode="json"), "junit.xml": JUNIT})
+    spec = importlib.util.spec_from_file_location("collect_checks", CLI)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    real = os.open
+
+    def racing(path: Any, *args: Any, **kwargs: Any) -> int:
+        # 경로 확인이 끝나고 마지막 파일을 열기 직전에, 부모 디렉터리를 루트 밖을 가리키는 링크로 바꿔치기한다
+        if os.path.basename(path) == target and not (root / "sub").is_symlink():
+            (root / "sub").rename(root / "moved")
+            (root / "sub").symlink_to(outside, target_is_directory=True)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", racing)
+    argv = ["--root", str(root), "--request", "request.json", "--manifest", "sub/manifest.json", "--junit", "junit.xml"]
+    code = module.main(argv + (["--output", "sub/bundle.json"] if target == "bundle.json" else []))
+    monkeypatch.undo()
+    captured = capsys.readouterr()
+    assert code == 0 and (root / "sub").is_symlink(), captured.err
+    # 읽기도 쓰기도 처음 연 디렉터리 안에서 끝난다. 링크가 가리키는 바깥은 읽지도 쓰지도 않는다
+    written = (root / "moved" / "bundle.json").read_text() if target == "bundle.json" else captured.out
+    assert json.loads(written)["records"][0]["run_id"] == "local-run-42"
+    assert sorted(item.name for item in outside.iterdir()) == ["manifest.json"]
 
 
 # 실행 원장 저장 (1D)
