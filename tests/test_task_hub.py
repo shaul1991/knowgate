@@ -648,7 +648,7 @@ def test_retry_after_partial_failure_creates_each_followup_once() -> None:
     assert _holder(hub) == ("m1", "claude")
 
     tracker.comment_error = None
-    done = _complete(hub)  # leaving the existing ones out, as the message advises, still records them
+    done = _complete(hub, followups=followups)
     assert (done["transitioned_to"], done["status"]) == (None, "완료")
     assert done["followups_created"] == []
     assert [f["key"] for f in done["followups_existing"]] == ["HUB-3", "HUB-4"]
@@ -1086,11 +1086,11 @@ def test_transition_rejected_by_jira_returns_statuses_and_keeps_lease(
 def test_handoff_stopped_after_transition_says_how_to_resume() -> None:
     hub, tracker = _claimed_hub()
     tracker.comment_error = JiraWriteRejected("Jira rejected the synthetic comment")
-    with pytest.raises(TaskNotFinished, match="is '할 일' in Jira.*handoff comment.*without target_status"):
+    with pytest.raises(TaskNotFinished, match="is '할 일' in Jira.*handoff comment.*identical inputs"):
         _handoff(hub, target_status="To Do")
     assert _holder(hub) == ("m1", "claude")
     tracker.comment_error = None
-    assert _handoff(hub)["status"] == "할 일"
+    assert _handoff(hub, target_status="To Do")["status"] == "할 일"
 
 
 def _workflow_hub(transitions: list[tuple[str, str, str]]) -> tuple[TaskHubService, dict[str, str]]:

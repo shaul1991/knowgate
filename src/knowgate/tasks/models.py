@@ -66,6 +66,8 @@ class CompletionRecord(BaseModel):
     asserted_by: Literal["caller"] = "caller"
     verification: CompletionVerification | None = None
     request_fingerprint: str | None = None
+    knowledge_document_id: str | None = None
+    knowledge_workspace: str | None = None
     followups: list[dict[str, Any]] = Field(default_factory=list)
 
 

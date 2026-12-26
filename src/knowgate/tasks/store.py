@@ -55,6 +55,12 @@ class TaskStateStore(Protocol):
 
     def clear_rejected_creation(self, tenant_id: str, user_id: str, request_id: UUID) -> None: ...
 
+    def begin_worklog(self, tenant_id: str, task_key: str, recorded_at: datetime) -> bool: ...
+
+    def finish_worklog(
+        self, tenant_id: str, task_key: str, recorded_at: datetime, document_id: str | None, workspace: str,
+    ) -> None: ...
+
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]: ...
 
     def list_recent_states(self, tenant_id: str, *, limit: int = 12) -> list[TaskState]: ...
@@ -137,6 +143,7 @@ class InMemoryTaskStateStore:
         self._rows: dict[tuple[str, str], TaskState] = {}
         self._lease_ids: dict[tuple[str, str], set[UUID]] = {}
         self._mutations: set[tuple[str, str]] = set()
+        self._worklog_attempts: dict[tuple[str, str], datetime] = {}
         self._create_requests: dict[tuple[str, str, UUID], tuple[str, str | None]] = {}
 
     def reserve_creation(
@@ -193,6 +200,30 @@ class InMemoryTaskStateStore:
         with self._lock:
             row = self._rows.get((tenant_id, task_key))
             return row.model_copy(deep=True) if row else None
+
+    def begin_worklog(self, tenant_id: str, task_key: str, recorded_at: datetime) -> bool:
+        key = tenant_id, task_key
+        with self._lock:
+            state = self._rows.get(key)
+            if (key in self._worklog_attempts or not state or state.updated_at != recorded_at
+                    or not state.completion or state.completion.recorded_at != recorded_at
+                    or state.completion.knowledge_document_id is not None):
+                return False
+            self._worklog_attempts[key] = recorded_at
+            return True
+
+    def finish_worklog(
+        self, tenant_id: str, task_key: str, recorded_at: datetime, document_id: str | None, workspace: str,
+    ) -> None:
+        key = tenant_id, task_key
+        with self._lock:
+            if self._worklog_attempts.get(key) != recorded_at:
+                return
+            del self._worklog_attempts[key]
+            state = self._rows.get(key)
+            if state and state.completion and state.completion.recorded_at == recorded_at and document_id is not None:
+                state.completion.knowledge_document_id = document_id
+                state.completion.knowledge_workspace = workspace
 
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]:
         with self._lock:
@@ -488,6 +519,32 @@ class PostgresTaskStateStore:
             )
             row = cur.fetchone()
             return self._row_to_state(row) if row else None
+
+    def begin_worklog(self, tenant_id: str, task_key: str, recorded_at: datetime) -> bool:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """UPDATE public.task_hub_state SET worklog_attempt = %s
+                   WHERE tenant_id = %s AND task_key = %s AND updated_at = %s
+                     AND worklog_attempt IS NULL AND (completion->>'recorded_at')::timestamptz = %s
+                     AND completion->>'knowledge_document_id' IS NULL""",
+                (recorded_at, tenant_id, task_key, recorded_at, recorded_at),
+            )
+            return cur.rowcount == 1
+
+    def finish_worklog(
+        self, tenant_id: str, task_key: str, recorded_at: datetime, document_id: str | None, workspace: str,
+    ) -> None:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """UPDATE public.task_hub_state SET worklog_attempt = NULL,
+                       completion = CASE
+                           WHEN %s::text IS NOT NULL AND (completion->>'recorded_at')::timestamptz = %s
+                           THEN completion || jsonb_build_object('knowledge_document_id', %s::text, 'knowledge_workspace', %s::text)
+                           ELSE completion
+                       END
+                   WHERE tenant_id = %s AND task_key = %s AND worklog_attempt = %s""",
+                (document_id, recorded_at, document_id, workspace, tenant_id, task_key, recorded_at),
+            )
 
     def get_states(self, tenant_id: str, task_keys: list[str]) -> dict[str, TaskState]:
         if not task_keys:

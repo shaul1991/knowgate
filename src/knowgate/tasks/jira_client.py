@@ -139,10 +139,11 @@ class JiraClient:
                 detail = "; ".join(parts)[:300]
             except Exception:
                 detail = ""
-            if resp.status_code == 404:
+            is_write = method == "POST" and path != "/rest/api/3/search/jql"
+            if resp.status_code == 404 and not is_write:
                 raise LookupError(f"Jira resource not found ({path})")
             error = JiraClientError
-            if method == "POST" and resp.status_code < 500 and resp.status_code not in (408, 429):
+            if is_write and resp.status_code < 500 and resp.status_code not in (408, 429):
                 error = JiraWriteRejected
             raise error(f"Jira API {resp.status_code} on {method} {path}" + (f": {detail}" if detail else ""))
 

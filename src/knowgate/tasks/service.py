@@ -5,7 +5,7 @@ import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from hashlib import sha256
 from typing import Any, get_args
 from uuid import UUID, NAMESPACE_URL, uuid5
@@ -142,7 +142,7 @@ def _completion_payload(state: TaskState | None, *, jira_done: bool = True) -> d
     if state is None or state.completion is None:
         return None
     return {
-        **state.completion.model_dump(mode="json", exclude={"request_fingerprint", "followups"}),
+        **state.completion.model_dump(mode="json", exclude={"request_fingerprint", "followups", "knowledge_document_id", "knowledge_workspace"}),
         "current": jira_done and state.updated_at == state.completion.recorded_at,
     }
 
@@ -417,7 +417,8 @@ class TaskHubService:
                         raise ValueError(_UNCONFIRMED_CREATION)
                     task = exact[0]
             except JiraWriteRejected:
-                self.state_store.clear_rejected_creation(*scope)
+                if new:
+                    self.state_store.clear_rejected_creation(*scope)
                 raise
             except (JiraClientError, LookupError) as exc:
                 raise ValueError(_UNCONFIRMED_CREATION) from exc
@@ -526,7 +527,7 @@ class TaskHubService:
         request_id = uuid5(NAMESPACE_URL, f"knowgate:comment:{identity}")
         scope = principal.tenant_id, principal.user_id, request_id
         fingerprint = sha256(json.dumps(params.model_dump(
-            mode="json", exclude={"task_key", "target_status", "followups"},
+            mode="json", exclude={"task_key"},
         ), sort_keys=True).encode()).hexdigest()
         new, confirmed = self.state_store.reserve_creation(*scope, fingerprint)
         if confirmed:
@@ -602,7 +603,7 @@ class TaskHubService:
                 guard=guard,
             )
         except Exception as exc:
-            retry = "Call handoff_task again without target_status to finish the rest."
+            retry = "Check Jira, then retry handoff_task with identical inputs."
             raise self._stopped(issue.key, final_status, step, exc, retry) from None
 
         return {
@@ -631,28 +632,47 @@ class TaskHubService:
             issue = self.tracker.get_issue(issue.key)
             result = self._complete_task(principal, params, issue)
 
-        knowledge_indexed = False
-        knowledge_document_id: str | None = None
-        knowledge_error: dict[str, Any] | None = None
         can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
-        if self.knowledge_service is not None and self.record_to_knowledge and can_write_worklog:
-            try:
-                knowledge_document_id = self._index_completed_worklog(
-                    principal=principal,
-                    issue=issue,
-                    parent_area=_extract_area(issue.labels) or "personal",
-                    params=params,
-                    followups=result["followups_existing"] + result["followups_created"],
-                )
-                knowledge_indexed = True
-            except Exception as exc:
-                logger.warning("Failed to auto-index completed worklog for %s: %s", issue.key, type(exc).__name__)
-                knowledge_error = _knowledge_error(exc)
+        document_id = None
+        knowledge_error = None
+        pending = False
+        if result["completion"]:
+            recorded_at = datetime.fromisoformat(result["completion"]["recorded_at"])
+            tenant_id, task_key = principal.tenant_id, issue.key
+            can_index = can_write_worklog and self.knowledge_service is not None and self.record_to_knowledge
+            started = can_index and self.state_store.begin_worklog(tenant_id, task_key, recorded_at)
+            if started:
+                try:
+                    document_id = self._index_completed_worklog(
+                        principal=principal,
+                        issue=issue,
+                        parent_area=_extract_area(issue.labels) or "personal",
+                        params=params,
+                        followups=result["followups_existing"] + result["followups_created"],
+                        recorded_at=recorded_at,
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to auto-index completed worklog for %s: %s", task_key, type(exc).__name__)
+                    knowledge_error = _knowledge_error(exc)
+                finally:
+                    self.state_store.finish_worklog(
+                        tenant_id, task_key, recorded_at, document_id, self.worklog_workspace,
+                    )
+            observed = self.state_store.get_state(tenant_id, task_key)
+            result["hub_state"] = _format_lease(observed)
+            result["completion"]["current"] = bool(observed and observed.updated_at == recorded_at)
+            receipt = observed.completion if observed else None
+            if receipt and receipt.recorded_at == recorded_at:
+                if can_write_worklog and receipt.knowledge_workspace == self.worklog_workspace:
+                    document_id = receipt.knowledge_document_id
+                pending = bool(can_index and not started and not receipt.knowledge_document_id
+                               and result["completion"]["current"])
         return {
             **result,
-            "knowledge_indexed": knowledge_indexed,
-            "knowledge_document_id": knowledge_document_id,
+            "knowledge_indexed": document_id is not None,
+            "knowledge_document_id": document_id,
             "knowledge_error": knowledge_error,
+            "knowledge_pending": pending,
         }
 
     def _complete_task(self, principal: Principal, params: CompleteTaskInput, issue: TaskItem) -> dict[str, Any]:
@@ -738,7 +758,7 @@ class TaskHubService:
             done = f"Follow-ups that already exist: {keys or 'none known'}. "
             if creating:
                 done += "The one being created may exist too, so check Jira first. "
-            retry = "Call complete_task again to finish the rest, leaving out follow-ups that exist: Jira search may not list new ones yet."
+            retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
             raise self._stopped(issue.key, final_status, step, exc, retry, done) from None
 
         return {
@@ -828,9 +848,11 @@ class TaskHubService:
         parent_area: str,
         params: CompleteTaskInput,
         followups: list[dict[str, Any]],
+        recorded_at: datetime,
     ) -> str:
         assert self.knowledge_service is not None
-        today = date.today()
+        today = recorded_at.date()
+        version = recorded_at.isoformat()
         source_filename = f"worklog/{issue.key}.md"
 
         body_lines = [
@@ -874,27 +896,30 @@ class TaskHubService:
             and d.owner_id == principal.user_id
         ]
 
-        saved_doc, _ = self.knowledge_service.ingest_document(
-            DocumentCreateRequest(
-                title=f"[Worklog] {issue.key}: {issue.summary}",
-                content="\n".join(body_lines),
-                tier=KnowledgeTier.PERSONAL,
-                owner_id=principal.user_id,
-                allowed_roles=list(principal.roles),
-                scope_labels={},
-                tags=tags,
-                status=DocumentStatus.ACTIVE,
-                doc_version=today.isoformat(),
-                effective_date=today,
-                source_type="task_hub_worklog",
-                source_filename=source_filename,
-                workspace_id=self.worklog_workspace,
-                tenant_id=principal.tenant_id,
+        saved_doc = next((doc for doc in prev_docs if doc.doc_version == version), None)
+        if saved_doc is None:
+            saved_doc, _ = self.knowledge_service.ingest_document(
+                DocumentCreateRequest(
+                    title=f"[Worklog] {issue.key}: {issue.summary}",
+                    content="\n".join(body_lines),
+                    tier=KnowledgeTier.PERSONAL,
+                    owner_id=principal.user_id,
+                    allowed_roles=list(principal.roles),
+                    scope_labels={},
+                    tags=tags,
+                    status=DocumentStatus.ACTIVE,
+                    doc_version=version,
+                    effective_date=today,
+                    source_type="task_hub_worklog",
+                    source_filename=source_filename,
+                    workspace_id=self.worklog_workspace,
+                    tenant_id=principal.tenant_id,
+                )
             )
-        )
         for old_doc in prev_docs:
-            self.knowledge_service.patch_document(
-                old_doc.id,
-                DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
-            )
+            if old_doc.id != saved_doc.id:
+                self.knowledge_service.patch_document(
+                    old_doc.id,
+                    DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
+                )
         return str(saved_doc.id)
