@@ -20,6 +20,8 @@ from knowgate.domain.models import (
 )
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.tasks.completion import CompletionGate
+from knowgate.tasks.execution_store import PostgresExecutionStore
 from knowgate.tasks.jira_client import JiraClientError, JiraWriteRejected, TaskTrackerPort
 from knowgate.tasks.models import (
     AreaType,
@@ -191,7 +193,13 @@ class TaskHubService:
         area_field_map: dict[str, str] | None = None,
         allowed_tenant: str | None = None,
         allowed_users: frozenset[str] | None = None,
+        execution_store: PostgresExecutionStore | None = None,
+        execution_policy_digest: str | None = None,
     ) -> None:
+        # Without the ledger no task is managed, and complete_task behaves as it did before the ledger existed.
+        self.completion_gate = (
+            CompletionGate(execution_store, policy_digest=execution_policy_digest) if execution_store is not None else None
+        )
         self.tracker = tracker
         self.state_store = state_store
         self.ask_service = ask_service
@@ -745,6 +753,10 @@ class TaskHubService:
                 "followups_existing": observed.completion.followups, "hub_state": _format_lease(observed),
             }
         holder, overridden = self._check_holder(principal, issue.key, params, observed)
+        # Before any Jira write. Whether the task is managed comes from the ledger, under both names the task goes by.
+        trusted = self.completion_gate.check(principal.tenant_id, {params.task_key, issue.key}) if self.completion_gate else None
+        if trusted is not None:
+            trusted.caller = params.verification
         guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
         scope, comment_fingerprint = self._finish_receipt_key(principal, issue.key, "completion", guard, params)
         retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
@@ -794,6 +806,8 @@ class TaskHubService:
                 if params.verification:
                     lines.append(f"Caller-reported verification: {params.verification.check}")
                     lines.append("Verification references: " + ", ".join(params.verification.references))
+                if trusted:
+                    lines.append(f"Trusted verification ({', '.join(trusted.sources)}): " + ", ".join(trusted.evidence_digests))
                 if overridden:
                     lines.append(f"Forced over lease: {overridden}")
                 all_followups = existing_followups + created_followups
@@ -807,7 +821,7 @@ class TaskHubService:
                 task_key=issue.key,
                 summary=params.summary,
                 artifacts=params.artifacts,
-                verification=params.verification,
+                verification=trusted or params.verification,  # type: ignore[arg-type]
                 request_fingerprint=fingerprint,
                 followups=all_followups,
                 oversight=oversight,
