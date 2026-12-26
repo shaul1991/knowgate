@@ -10,27 +10,101 @@ jobs:
     # Public forks without these secrets skip cleanly without failing CI.
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (2 commits for diff)
+      - name: Checkout repository (full history for the pushed commit range)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Send changed paths to KnowGate (/api/v1/signals/git-sync)
+        id: drift
         env:
           KNOWGATE_URL: ${{ secrets.KNOWGATE_URL }}
           KNOWGATE_TOKEN: ${{ secrets.KNOWGATE_ADMIN_TOKEN }}
-          KNOWGATE_WORKSPACE: ${{ vars.KNOWGATE_WORKSPACE || 'main' }}
+          # Optional. Unset = the server's default workspace.
+          KNOWGATE_WORKSPACE: ${{ vars.KNOWGATE_WORKSPACE }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ -z "$KNOWGATE_URL" ] || [ -z "$KNOWGATE_TOKEN" ]; then
+          set -euo pipefail
+          if [ -z "${KNOWGATE_URL:-}" ] || [ -z "${KNOWGATE_TOKEN:-}" ]; then
             echo "KNOWGATE_URL or KNOWGATE_ADMIN_TOKEN not configured; skipping drift signal."
             exit 0
           fi
-          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | jq -R -s -c 'split("\n")[:-1]' || echo '[]')
-          if [ "$CHANGED" = "[]" ]; then
+          BEFORE_SHA="${BEFORE_SHA:-}"
+          WORK=$(mktemp -d)
+
+          # The base is unusable when it is empty or all-zero (new branch) or no longer
+          # reachable (force push); a force-pushed base can often still be fetched by SHA.
+          RANGE_STATUS=unknown
+          if [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && ! "$BEFORE_SHA" =~ ^0+$ ]]; then
+            git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null \
+              || git fetch --quiet --no-tags origin "$BEFORE_SHA" 2>/dev/null || true
+            if git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              RANGE_STATUS=exact
+            fi
+          fi
+
+          # Paths are NUL-separated throughout so quotes, backslashes, tabs and newlines survive.
+          if [ "$RANGE_STATUS" = exact ]; then
+            # Union of every pushed commit's own changes (a path added and later deleted inside
+            # the push shows in no end-to-end diff), plus the end-to-end diff for merge-only edits.
+            {
+              git rev-list "${BEFORE_SHA}..${GITHUB_SHA}" \
+                | git diff-tree --stdin --no-commit-id --name-only -r -z --root --no-renames \
+                    --diff-merges=first-parent
+              git diff --name-only -z --no-renames "$BEFORE_SHA" "$GITHUB_SHA"
+            } > "$WORK/paths.z"
+          else
+            # Never drop paths silently: say so, and report every tracked path instead.
+            # The base is escaped so it cannot start a workflow command of its own.
+            SAFE=${BEFORE_SHA//'%'/%25}
+            SAFE=${SAFE//$'\r'/%0D}
+            SAFE=${SAFE//$'\n'/%0A}
+            echo "::warning::Drift range unknown (before='${SAFE:0:80}'); reporting all tracked paths at ${GITHUB_SHA}."
+            git ls-tree -r --name-only -z "$GITHUB_SHA" > "$WORK/paths.z"
+          fi
+          echo "range_status=${RANGE_STATUS}" >> "$GITHUB_OUTPUT"
+
+          # Decode, de-duplicate, sort, and split into request bodies whose path list stays
+          # well under the server's upload limit.
+          python3 - "$WORK" "${KNOWGATE_DRIFT_MAX_PATH_BYTES:-1000000}" <<'PY'
+          import json, os, sys
+
+          work, limit = sys.argv[1], int(sys.argv[2])
+          with open(os.path.join(work, "paths.z"), "rb") as fh:
+              paths = sorted({p.decode("utf-8", "replace") for p in fh.read().split(b"\0") if p})
+          chunks, size = [], limit
+          for path in paths:
+              cost = len(json.dumps(path).encode()) + 2
+              if size + cost > limit:
+                  chunks.append([])
+                  size = 2
+              chunks[-1].append(path)
+              size += cost
+          for index, chunk in enumerate(chunks):
+              body = {"repo": os.environ["GITHUB_REPOSITORY"], "commit_sha": os.environ["GITHUB_SHA"], "changed_paths": chunk}
+              with open(os.path.join(work, f"chunk-{index:06d}.json"), "w", encoding="utf-8") as fh:
+                  json.dump(body, fh)
+          PY
+
+          shopt -s nullglob
+          CHUNKS=("$WORK"/chunk-*.json)
+          if [ "${#CHUNKS[@]}" -eq 0 ]; then
             echo "No changed files detected; skipping."
             exit 0
           fi
-          curl -fsS -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync" \
-            -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"repo\":\"${GITHUB_REPOSITORY}\",\"commit_sha\":\"${GITHUB_SHA}\",\"changed_paths\":${CHANGED},\"workspace_id\":\"${KNOWGATE_WORKSPACE}\"}"
+
+          # The API reads the workspace from the query string, not the JSON body.
+          QUERY=""
+          if [ -n "${KNOWGATE_WORKSPACE:-}" ]; then
+            QUERY="?workspace_id=$(jq -rn --arg v "$KNOWGATE_WORKSPACE" '$v | @uri')"
+          fi
+
+          for chunk in "${CHUNKS[@]}"; do
+            curl -fsS --connect-timeout 10 --max-time 60 \
+              -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync${QUERY}" \
+              -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data-binary "@${chunk}"
+            echo
+          done
+          echo "Sent ${#CHUNKS[@]} drift signal request(s)."
