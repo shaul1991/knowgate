@@ -311,3 +311,83 @@ def test_changed_completion_stops_before_any_extra_jira_write(store, monkeypatch
     assert parent.comments[-1].body.endswith(f"Follow-ups: {keys[0]}")
     assert store.get_state("personal", parent.key).completion.followups == receipt["followups_existing"]
     assert tracker.issues == before and tracker.links == links
+
+
+@pytest.mark.parametrize("uncertain_category", ["indeterminate", None])
+def test_completion_recovery_requires_current_done_category(store, uncertain_category, monkeypatch):
+    key = f"{_project()}-1"
+    status = "In Progress"
+    category = "indeterminate"
+    writes = []
+    comments = []
+
+    def route(request):
+        nonlocal status, category
+        path = request.url.path
+        if path.endswith("/transitions"):
+            if request.method == "GET":
+                transitions = [{"name": "Done", "id": "12", "to": {"name": "Resolved"}}] if status == "In Progress" else []
+                return httpx.Response(200, json={"transitions": transitions})
+            assert status == "In Progress"
+            assert json.loads(request.content)["transition"]["id"] == "12"
+            writes.append("transition")
+            status, category = "Resolved", "done"
+            return httpx.Response(204)
+        if path.endswith("/comment"):
+            body = json.loads(request.content)
+            comments.append(body)
+            writes.append("comment")
+            if "TaskHub Completed" in str(body):
+                raise httpx.ReadTimeout("Stored completion comment")
+            return httpx.Response(201, json={})
+        assert request.method == "GET" and path.endswith(f"/issue/{key}")
+        status_fields = {"name": status}
+        if category is not None:
+            status_fields["statusCategory"] = {"key": category}
+        return httpx.Response(200, json={"key": key, "fields": {
+            "summary": "Fixture", "status": status_fields, "comment": {"comments": comments},
+        }})
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as transport:
+        hub = TaskHubService(JiraClient("https://jira.invalid", "fixture", "fixture", client=transport), store)
+        cfg = Settings(knowgate_storage_backend="memory", knowgate_auth_mode="demo", knowgate_auto_seed=False,
+                       knowgate_default_tenant="personal", knowgate_default_user="owner_demo",
+                       knowgate_embed_provider="deterministic", knowgate_chat_provider="deterministic")
+        app = create_app(cfg, task_hub=hub, serve_http=False)
+        hub.knowledge_service = app.state.knowledge_service
+        adapter = app.state.mcp_adapter
+        claim = {"task_key": key, "device": "fixture", "agent": "codex", "lease_id": str(uuid4())}
+        assert not _mcp_call(adapter, "claim_task", claim)[0]
+        args = {**claim, "summary": "Verified"}
+        error, result = _mcp_call(adapter, "complete_task", args)
+        assert error and "identical inputs" in result
+        assert writes == ["comment", "transition", "comment"]
+        held = store.get_state("personal", key)
+        assert held.completion is None and str(held.lease_id) == claim["lease_id"]
+
+        local_writes = []
+        for owner, method in ((store, "record_creation"), (store, "complete"), (hub, "_index_completed_worklog")):
+            def measured(*args, original=getattr(owner, method), action=method, **kwargs):
+                local_writes.append(action)
+                return original(*args, **kwargs)
+            monkeypatch.setattr(owner, method, measured)
+
+        category = uncertain_category
+        error, result = _mcp_call(adapter, "complete_task", args)
+        assert error and "current Jira status as completed" in result
+        assert writes == ["comment", "transition", "comment"] and not local_writes
+        assert store.get_state("personal", key) == held
+
+        category = "done"
+        error, completed = _mcp_call(adapter, "complete_task", args)
+        assert not error, completed
+        assert completed["completed"] and completed["completion"]["current"]
+        assert completed["knowledge_indexed"]
+        assert not completed["hub_state"]["active"]
+        error, context = _mcp_call(adapter, "get_task_context", {"task_key": key, "include_knowledge": False})
+        assert not error and context["task"]["completion"] == completed["completion"]
+        error, replayed = _mcp_call(adapter, "complete_task", args)
+        assert not error and replayed["replayed"]
+        assert replayed["knowledge_document_id"] == completed["knowledge_document_id"]
+        assert writes == ["comment", "transition", "comment"]
+        assert local_writes == ["record_creation", "complete", "_index_completed_worklog"]

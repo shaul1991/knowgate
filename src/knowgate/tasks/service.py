@@ -533,6 +533,7 @@ class TaskHubService:
 
     def _resume_finish(
         self, issue: TaskItem, scope: tuple[str, str, UUID], fingerprint: str,
+        *, require_done: bool = False,
     ) -> dict[str, Any] | None:
         try:
             receipt = self.state_store.get_creation_receipt(*scope, fingerprint)
@@ -542,6 +543,8 @@ class TaskHubService:
             return None
         confirmed, context = receipt
         self._check_finish_status(issue, context)
+        if require_done and not _jira_is_done(issue):
+            raise JiraClientError("Cannot confirm the current Jira status as completed; check Jira before retrying")
         marker = f"[TaskHub Receipt {scope[2]}]"
         if not any(
             marker in comment.body.splitlines() and self._comment_digest(comment.body) == context.get("comment_digest")
@@ -746,7 +749,7 @@ class TaskHubService:
         scope, comment_fingerprint = self._finish_receipt_key(principal, issue.key, "completion", guard, params)
         retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
         try:
-            resumed = self._resume_finish(issue, scope, comment_fingerprint)
+            resumed = self._resume_finish(issue, scope, comment_fingerprint, require_done=True)
         except JiraClientError as exc:
             raise self._stopped(issue.key, issue.status, "checking the completion comment", exc, retry) from None
         new_status = self._finish_issue(issue) if resumed is None else None
