@@ -21,6 +21,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 from fnmatch import fnmatchcase
+from types import MappingProxyType
 from typing import Any
 
 from knowgate.tasks.execution_store import (
@@ -120,13 +121,21 @@ class PolicyContext:
             path = _clean(raw, "path")
             if path is None:
                 continue  # the policy denies the declared path itself
-            prefix = posixpath.normpath(path.replace("\\", "/")) + "/"
-            for glob, floor in self.table.paths.items():
+            # The policy's spelling, as in policy._path_floors: NFKC first, then '.' and '..' resolved.
+            # A full-width '．' is a '.', so '．/db' is 'db' and '．' alone is the whole repo.
+            path = posixpath.normpath(path.replace("\\", "/"))
+            if path == ".." or path.startswith(("../", "/")):
+                continue  # outside the repo: the policy asks for approval on the declared path itself
+            prefix = "" if path == "." else path + "/"
+            for glob in self.table.paths:
                 stand_in = _file_under(prefix, glob)
                 if stand_in is None:
                     continue
-                usable = floor is not PolicyFloor.DENY and fnmatchcase(posixpath.normpath(stand_in), glob)
-                found.append(stand_in if usable else f"../{glob}")
+                # The stand-in speaks for this glob only. Where it also matches a glob that denies,
+                # the stand-in would deny files nobody has touched, so approval is asked for instead.
+                name = posixpath.normpath(stand_in)
+                denied = any(floor is PolicyFloor.DENY and fnmatchcase(name, other) for other, floor in self.table.paths.items())
+                found.append(f"../{glob}" if denied or not fnmatchcase(name, glob) else stand_in)
         return found
 
 
@@ -176,7 +185,13 @@ def _file_under(prefix: str, glob: str) -> str | None:
 
 
 class Scheduler:
-    """One task's plan, bound to its tenant, repo and policy. Refuses a plan that fails validation."""
+    """One task's plan, bound to its tenant, repo and policy. Refuses a plan that fails validation.
+
+    The plan is the only thing kept. Its digest, the node lookup and what the ledger rows must hold
+    are worked out from it each time they are asked for, so they cannot drift apart: whatever is
+    done to the plan after construction changes the digest too, and the ledger's plan row then
+    refuses it.
+    """
 
     def __init__(
         self, store: PostgresExecutionStore, tenant_id: str, task_key: str, repo: str, plan: ExecutionPlan,
@@ -184,32 +199,50 @@ class Scheduler:
     ) -> None:
         if not isinstance(plan, ExecutionPlan):
             raise InvalidPlanError("A scheduler needs an ExecutionPlan.")
-        # Covers every node's action, line budget, write paths, dependencies and contract.
-        self.digest = plan_digest(plan)  # raises InvalidPlanError with every violation
+        plan_digest(plan)  # raises InvalidPlanError with every violation
         if not all(isinstance(value, str) and value.strip() for value in (tenant_id, task_key, repo)):
             raise ValueError("tenant_id, task_key and repo are required")
-        self.store, self.tenant_id, self.task_key, self.repo, self.plan = store, tenant_id, task_key, repo, plan
-        self.policy = PolicyContext() if policy is None else policy
-        self.nodes = {node.node_id: node for node in plan.nodes}
-        self._order = [node_id for wave in validate_plan(plan).waves for node_id in wave]
-        # What each ledger row must hold for this plan, in the store's own spelling of a path.
-        self._expected = {
-            node.node_id: (
-                repo, sorted({normalize_path(normalize_write_path(raw)) for raw in node.write_paths}),
-                sorted(set(node.depends_on)),
-            )
-            for node in plan.nodes
-        }
+        self.store, self.policy = store, PolicyContext() if policy is None else policy
+        self._tenant_id, self._task_key, self._repo, self._plan = tenant_id, task_key, repo, plan
+
+    tenant_id = property(lambda self: self._tenant_id)
+    task_key = property(lambda self: self._task_key)
+    repo = property(lambda self: self._repo)
+    plan = property(lambda self: self._plan)
+
+    @property
+    def digest(self) -> str:
+        """Covers every node's action, line budget, write paths, dependencies and contract."""
+        try:
+            return plan_digest(self._plan)
+        except (InvalidPlanError, AttributeError, TypeError) as exc:
+            raise ExecutionError(f"{self._task_key} no longer has a valid plan; it is a different plan now.") from exc
+
+    @property
+    def nodes(self) -> Mapping[str, PlanNode]:
+        """The plan's nodes by node_id, read-only."""
+        return MappingProxyType({node.node_id: node for node in self._plan.nodes})
 
     def node(self, node_id: str) -> PlanNode:
-        if node_id not in self.nodes:
-            raise LookupError(f"Plan {self.plan.plan_id} has no node {node_id!r}")
-        return self.nodes[node_id]
+        nodes = self.nodes
+        if node_id not in nodes:
+            raise LookupError(f"Plan {self._plan.plan_id} has no node {node_id!r}")
+        return nodes[node_id]
+
+    def _expected(self) -> dict[str, tuple[str, list[str], list[str]]]:
+        """What each ledger row must hold for this plan, in the store's own spelling of a path."""
+        return {
+            node.node_id: (
+                self._repo, sorted({normalize_path(normalize_write_path(raw)) for raw in node.write_paths}),
+                sorted(set(node.depends_on)),
+            )
+            for node in self._plan.nodes
+        }
 
     def write_paths(self, node_id: str) -> tuple[str, ...]:
         """The node's write paths as the ledger keeps them."""
         self.node(node_id)
-        return tuple(self._expected[node_id][1])
+        return tuple(self._expected()[node_id][1])
 
     def _rows(self, *, registered: bool = True) -> dict[str, Row]:
         """The task's ledger rows, after checking that they are this plan and nothing else.
@@ -217,18 +250,18 @@ class Scheduler:
         The plan row and each node's repo, paths and dependencies are written once and never
         updated, so a check that passed stays true: no lock has to be held from here to the write.
         """
+        digest, expected = self.digest, self._expected()  # from the plan as it is now, not as it was built
         with self.store._tx(self.tenant_id) as cur:
             rows = {row["node_id"]: row for row in cur.execute(_TASK_NODES, (self.tenant_id, self.task_key)).fetchall()}
         bound = rows.pop(PLAN_NODE, None)
-        if bound is not None and (bound["repo"], bound["depends_on"]) != (self.repo, [self.digest]):
+        if bound is not None and (bound["repo"], bound["depends_on"]) != (self.repo, [digest]):
             raise ExecutionError(f"{self.task_key} is registered with a different plan or repo.")
         differs = sorted(
-            name for name, row in rows.items()
-            if self._expected.get(name) != (row["repo"], row["write_paths"], row["depends_on"])
+            name for name, row in rows.items() if expected.get(name) != (row["repo"], row["write_paths"], row["depends_on"])
         )
         if differs:
             raise ExecutionError(f"{self.task_key} is registered with a different plan: {', '.join(differs)}.")
-        missing = sorted(set(self._expected) - set(rows)) or ([PLAN_NODE] if bound is None else [])
+        missing = sorted(set(expected) - set(rows)) or ([PLAN_NODE] if bound is None else [])
         if registered and missing:
             raise ExecutionError(f"{self.task_key} is not registered: {', '.join(missing)}. Register the plan first.")
         return rows
@@ -242,23 +275,24 @@ class Scheduler:
         self._rows(registered=False)  # refuse before writing anything when the task holds another plan
         # The plan row goes in first. Of two plans registered at once one gets it, and the other is
         # refused here ("already exists with a different plan") before it adds a node.
+        expected = self._expected()
         self.store.add_node(self.tenant_id, self.task_key, PLAN_NODE, repo=self.repo, write_paths=(), depends_on=[self.digest])
         return [
             self.store.add_node(
-                self.tenant_id, self.task_key, node_id, repo=self.repo, write_paths=self._expected[node_id][1],
-                depends_on=self._expected[node_id][2],
+                self.tenant_id, self.task_key, node_id, repo=self.repo, write_paths=expected[node_id][1],
+                depends_on=expected[node_id][2],
             )
-            for node_id in self._order
+            for wave in validate_plan(self._plan).waves for node_id in wave
         ]
 
     def views(
         self, *, approvals: Mapping[str, Iterable[object]] | None = None, retry: Collection[str] = (),
     ) -> dict[str, NodeView]:
         """The state of every node. `approvals` are by node_id; `retry` names failed or blocked nodes to run again."""
-        rows = self._rows()
+        rows, nodes = self._rows(), self.nodes
         done = {name for name, row in rows.items() if row["status"] == "done"}
         return {
-            name: self._view(self.nodes[name], rows[name], done, list((approvals or {}).get(name, ())), name in retry)
+            name: self._view(nodes[name], rows[name], done, list((approvals or {}).get(name, ())), name in retry)
             for name in sorted(rows)
         }
 

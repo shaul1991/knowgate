@@ -89,6 +89,7 @@ class ExecutionGrant:
     policy_digest: str
     policy_version: str
     repo: str
+    action_kind: str
     max_lines: int
     write_paths: tuple[str, ...]
 
@@ -119,6 +120,8 @@ def _text(value: object, what: str) -> str:
 class Dispatcher:
     def __init__(self, scheduler: Scheduler, *, coordinator: str) -> None:
         """`coordinator` is the main session's identity. It dispatches and revokes; it never executes a node."""
+        if type(scheduler) is not Scheduler:  # a subclass could answer for a plan it does not hold
+            raise TypeError("A dispatcher needs a Scheduler itself, not a subclass or a stand-in.")
         self.scheduler, self.coordinator = scheduler, _text(coordinator, "coordinator")
 
     def dispatch(
@@ -132,7 +135,7 @@ class Dispatcher:
         AwaitingDecision and PolicyDenied: the policy stopped it, and the node is parked.
         """
         s = self.scheduler
-        s.node(node_id)
+        node = s.node(node_id)
         if _text(holder, "holder").casefold() == self.coordinator.casefold():
             raise ValueError("A node is run by a separate executor, not under the main session's identity.")
         seconds = _lease_seconds(lease_seconds)
@@ -145,7 +148,7 @@ class Dispatcher:
                 row = _OpenTransaction(cur).claim_node(s.tenant_id, s.task_key, node_id, holder=holder.strip(), lease_seconds=seconds)
             return ExecutionGrant(
                 s.tenant_id, s.task_key, node_id, row["lease_id"], row["attempt"], row["holder"], row["lease_expires_at"],
-                s.digest, view.decision.policy_digest, view.decision.policy_version, s.repo, s.node(node_id).max_lines,
+                s.digest, view.decision.policy_digest, view.decision.policy_version, s.repo, node.action_kind, node.max_lines,
                 s.write_paths(node_id),
             )
         if view.decision is not None:
@@ -201,10 +204,11 @@ class Dispatcher:
         if (grant.tenant_id, grant.task_key) != (s.tenant_id, s.task_key):
             raise ExecutionError("The grant is for another task.")
         node = s.node(grant.node_id)
-        issued_for = (grant.repo, grant.plan_digest, grant.max_lines, grant.write_paths)
-        if issued_for != (s.repo, s.digest, node.max_lines, s.write_paths(grant.node_id)):
-            raise ExecutionError("The grant was issued under a different plan, repo, line budget or write paths.")
-        s.registered()  # this plan, and no other, is the one the ledger holds for the task
+        issued_for = (grant.repo, grant.plan_digest, grant.action_kind, grant.max_lines, grant.write_paths)
+        if issued_for != (s.repo, s.digest, node.action_kind, node.max_lines, s.write_paths(grant.node_id)):
+            raise ExecutionError("The grant was issued under a different plan, repo, action, line budget or write paths.")
+        # The plan this node was just read from, digested as it is now, is the one the ledger holds.
+        s.registered()
         return node, (s.tenant_id, s.task_key, grant.node_id, grant.lease_id)
 
     def renew(self, grant: ExecutionGrant, *, lease_seconds: int = DEFAULT_LEASE_SECONDS) -> ExecutionGrant:

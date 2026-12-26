@@ -593,3 +593,116 @@ def test_tenants_do_not_share_a_schedule(store: PostgresExecutionStore, tenant: 
         theirs.checkpoint(replace(grant, tenant_id=theirs.scheduler.tenant_id), last_step="x", next_action="y")
     assert isinstance(theirs.dispatch("n1", holder="exec-2"), ExecutionGrant)
     assert mine.checkpoint(grant, last_step="x", next_action="y")["holder"] == "exec-1"
+
+
+def test_plan_of_a_scheduler_cannot_be_changed_after_it_is_built(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    d = dispatcher(store, tenant, node("n1", action="secret_commit", max_lines=1), node("child", deps=("n1",)))
+    s = d.scheduler
+    honest, digest = s.plan, s.digest
+    loose = replace(s.nodes["n1"], action_kind="file_edit", max_lines=100, write_paths=("src",))
+    with pytest.raises(TypeError):
+        s.nodes["n1"] = loose
+    with pytest.raises(TypeError):
+        del s.nodes["n1"]
+    for name, value in (("nodes", {"n1": loose}), ("plan", honest), ("digest", "0" * 64), ("repo", "org/other"), ("task_key", "T-2"), ("tenant_id", "x")):
+        with pytest.raises(AttributeError):
+            setattr(s, name, value)
+
+    class Lying(Scheduler):  # 원장의 다이제스트를 그대로 읊는 스케줄러
+        digest = property(lambda self: digest)
+
+    with pytest.raises(TypeError, match="Scheduler"):
+        Dispatcher(Lying(store, tenant, "T-1", REPO, ExecutionPlan("plan-1", (loose, s.nodes["child"]))), coordinator=MAIN)
+
+    def refused_everywhere() -> None:
+        assert s.digest != digest
+        for call in (
+            lambda: d.dispatch("n1", holder="exec-1"), lambda: d.dispatch("n1", holder="exec-1", retry=True),
+            lambda: d.dispatch("child", holder="exec-1"), lambda: d.revoke("n1", "x"), s.views, s.ready, s.register,
+        ):
+            with pytest.raises(ExecutionError, match="different plan"):
+                call()
+
+    # 안쪽 속성을 직접 바꿔치거나 노드를 제자리에서 고쳐도, 다이제스트가 원장의 계획 행과 달라져 막힌다.
+    s._plan = ExecutionPlan("plan-1", (loose, s.nodes["child"]))
+    refused_everywhere()
+    s._plan = honest
+    for name, value in (("action_kind", "file_edit"), ("max_lines", 100)):
+        original = getattr(honest.nodes[0], name)
+        object.__setattr__(honest.nodes[0], name, value)
+        refused_everywhere()
+        object.__setattr__(honest.nodes[0], name, original)
+    assert s.digest == digest == store.get_node(tenant, "T-1", PLAN_NODE)["depends_on"][0]
+    with pytest.raises(PolicyDenied):
+        d.dispatch("n1", holder="exec-1")
+    assert states(d) == {"n1": "blocked", "child": "pending"} and locks(dsn, tenant) == []
+
+
+def test_grant_cannot_be_widened_by_changing_the_plan_after_it_was_issued(store: PostgresExecutionStore, dsn: str, tenant: str) -> None:
+    d = dispatcher(store, tenant, node("n", max_lines=1))
+    s, grant = d.scheduler, d.dispatch("n", holder="exec-1")
+    assert (grant.action_kind, grant.max_lines, grant.write_paths) == ("file_edit", 1, ("src/n.py",))
+    big = {"changed_paths": ["src/other.py"], "added_lines": 100, "deleted_lines": 0}
+    target = s.plan.nodes[0]
+    for changes in ({"write_paths": ("src",), "max_lines": 100}, {"max_lines": 100}, {"write_paths": ("src",)}, {"action_kind": "read"}):
+        original = {name: getattr(target, name) for name in changes}
+        for name, value in changes.items():
+            object.__setattr__(target, name, value)
+        forged = replace(grant, plan_digest=s.digest, **changes)
+        for presented, message in ((grant, "issued under a different plan"), (forged, "different plan")):
+            with pytest.raises(ExecutionError, match=message):
+                done(d, presented, **big)
+            with pytest.raises(ExecutionError, match=message):
+                d.checkpoint(presented, last_step="x", next_action="y", head_sha="b" * 40)
+        for name, value in original.items():
+            object.__setattr__(target, name, value)
+    with pytest.raises(ExecutionError, match="issued under a different plan"):
+        done(d, replace(grant, action_kind="read"), **big)
+
+    row = store.get_node(tenant, "T-1", "n")
+    assert (row["status"], row["held"], row["last_step"], row["head_sha"]) == ("running", True, None, None)
+    assert [lock["normalized_path"] for lock in locks(dsn, tenant)] == ["src/n.py"]
+    with pytest.raises(DiffRejected):
+        done(d, grant, **big)
+    assert done(d, grant, changed_paths=["src/n.py"], added_lines=1, deleted_lines=0)["status"] == "done"
+
+
+@pytest.mark.parametrize("declared", [
+    "db/migrations/001.sql", "\uff0e/db/migrations/001.sql", "\uff0e/\uff0e/db/migrations/001.sql", "\uff0e/db",
+    "\uff0e", "\uff0e/\uff0e", "docs/\uff0e\uff0e", "\uff0e/docs/\uff0e\uff0e/db/\uff0e",
+])
+def test_full_width_dots_in_a_declared_path_do_not_hide_it_from_the_policy(store: PostgresExecutionStore, dsn: str, tenant: str, declared: str) -> None:
+    # 정책은 전각 점을 '.'으로 읽는다: '．/db/…'는 db/…이고, '．' 하나는 저장소 전체다.
+    plain = dispatcher(store, tenant, node("n1", paths=("db/migrations/001.sql",)), task_key="T-plain")
+    d = dispatcher(store, tenant, node("n1", paths=(declared,)))
+    expected, view = plain.scheduler.views()["n1"], d.scheduler.views()["n1"]
+    assert (view.state, view.decision.outcome, view.decision.required) == (expected.state, "await_approval", PolicyFloor.HITL)
+    assert "path:db/migrations/*=HITL" in view.decision.reasons
+    with pytest.raises(AwaitingDecision):
+        d.dispatch("n1", holder="exec-1")
+    with pytest.raises(AwaitingDecision):
+        d.dispatch("n1", holder="exec-1", approvals=[Approval("file_edit", "ticket_comment")])
+    assert locks(dsn, tenant) == [] and store.get_node(tenant, "T-1", "n1")["attempt"] == 0
+
+    # 승인받고 나간 뒤에도 결과 보고는 같은 철자로 같은 정책을 만난다.
+    approved = [Approval("file_edit", "user_direct")]
+    grant = d.dispatch("n1", holder="exec-1", approvals=approved)
+    changed = declared if declared.endswith(".sql") else f"{declared}/migrations/001.sql" if "db" in declared else f"{declared}/db/migrations/001.sql"
+    with pytest.raises(AwaitingDecision):
+        done(d, grant, changed_paths=[changed])
+    assert done(d, d.dispatch("n1", holder="exec-1", approvals=approved), changed_paths=[changed], approvals=approved)["status"] == "done"
+
+
+def test_stand_in_file_does_not_borrow_another_rule(store: PostgresExecutionStore, tenant: str) -> None:
+    # src/?.py를 대신 세운 src/x.py가 마침 금지된 파일이라고 해서 src 전체가 금지되지는 않는다.
+    table = ActionPolicyTable(PolicyVersion(1, 0), {"file_edit": PolicyFloor.HOTL}, paths={"src/?.py": PolicyFloor.HITL, "src/x.py": PolicyFloor.DENY})
+    approved = [Approval("file_edit", "user_direct")]
+    d = dispatcher(store, tenant, node("wide", paths=("src",)), node("exact", paths=("lib/x.py",)), table=table)
+    assert states(d) == {"wide": "waiting_decision", "exact": "ready"}
+    grant = d.dispatch("wide", holder="exec-1", approvals=approved)
+    with pytest.raises(PolicyDenied):  # 금지된 파일을 실제로 바꿨다면 결과 보고에서 막힌다
+        done(d, grant, changed_paths=["src/x.py"], approvals=approved)
+    again = d.dispatch("wide", holder="exec-1", approvals=approved)
+    assert done(d, again, changed_paths=["src/a.py"], approvals=approved)["status"] == "done"
+    denied = dispatcher(store, tenant, node("n1", paths=("src/x.py",)), task_key="T-2", table=table)
+    assert states(denied, approvals={"n1": approved}) == {"n1": "blocked"}  # 금지된 파일 자체를 선언하면 그대로 금지다
