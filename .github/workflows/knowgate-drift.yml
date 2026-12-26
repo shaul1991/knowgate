@@ -10,27 +10,63 @@ jobs:
     # Public forks without these secrets skip cleanly without failing CI.
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository (2 commits for diff)
+      - name: Checkout repository (full history for the pushed commit range)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Send changed paths to KnowGate (/api/v1/signals/git-sync)
+        id: drift
         env:
           KNOWGATE_URL: ${{ secrets.KNOWGATE_URL }}
           KNOWGATE_TOKEN: ${{ secrets.KNOWGATE_ADMIN_TOKEN }}
-          KNOWGATE_WORKSPACE: ${{ vars.KNOWGATE_WORKSPACE || 'main' }}
+          # Optional. Unset = the server's default workspace.
+          KNOWGATE_WORKSPACE: ${{ vars.KNOWGATE_WORKSPACE }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           if [ -z "$KNOWGATE_URL" ] || [ -z "$KNOWGATE_TOKEN" ]; then
             echo "KNOWGATE_URL or KNOWGATE_ADMIN_TOKEN not configured; skipping drift signal."
             exit 0
           fi
-          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null | jq -R -s -c 'split("\n")[:-1]' || echo '[]')
-          if [ "$CHANGED" = "[]" ]; then
+
+          # A push can carry many commits: diff the whole pushed range, not just the last commit.
+          # The base is unusable when it is empty or all-zero (new branch) or no longer
+          # reachable (force push); a force-pushed base can often still be fetched by SHA.
+          RANGE_STATUS=unknown
+          if [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ && ! "$BEFORE_SHA" =~ ^0+$ ]]; then
+            git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null \
+              || git fetch --quiet --no-tags origin "$BEFORE_SHA" 2>/dev/null || true
+            if git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              RANGE_STATUS=exact
+            fi
+          fi
+
+          if [ "$RANGE_STATUS" = exact ]; then
+            PATHS=$(git -c core.quotePath=false diff --name-only --no-renames "$BEFORE_SHA" "$GITHUB_SHA")
+          else
+            # Never drop paths silently: say so, and report every tracked path instead.
+            echo "::warning::Drift range unknown (before='${BEFORE_SHA}'); reporting all tracked paths at ${GITHUB_SHA}."
+            PATHS=$(git -c core.quotePath=false ls-tree -r --name-only "$GITHUB_SHA")
+          fi
+          echo "range_status=${RANGE_STATUS}" >> "$GITHUB_OUTPUT"
+
+          if [ -z "$PATHS" ]; then
             echo "No changed files detected; skipping."
             exit 0
           fi
-          curl -fsS -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync" \
-            -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "{\"repo\":\"${GITHUB_REPOSITORY}\",\"commit_sha\":\"${GITHUB_SHA}\",\"changed_paths\":${CHANGED},\"workspace_id\":\"${KNOWGATE_WORKSPACE}\"}"
+
+          # The API reads the workspace from the query string, not the JSON body.
+          QUERY=""
+          if [ -n "$KNOWGATE_WORKSPACE" ]; then
+            QUERY="?workspace_id=$(jq -rn --arg v "$KNOWGATE_WORKSPACE" '$v | @uri')"
+          fi
+
+          # Body goes over stdin so a long path list cannot exceed the argument size limit.
+          printf '%s\n' "$PATHS" \
+            | jq -R -s -c --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+                '{repo: $repo, commit_sha: $sha, changed_paths: (split("\n") | map(select(length > 0)))}' \
+            | curl -fsS --connect-timeout 10 --max-time 60 \
+                -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync${QUERY}" \
+                -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
+                -H "Content-Type: application/json" \
+                --data-binary @-
