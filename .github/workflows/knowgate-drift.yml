@@ -24,12 +24,14 @@ jobs:
           KNOWGATE_WORKSPACE: ${{ vars.KNOWGATE_WORKSPACE }}
           BEFORE_SHA: ${{ github.event.before }}
         run: |
-          if [ -z "$KNOWGATE_URL" ] || [ -z "$KNOWGATE_TOKEN" ]; then
+          set -euo pipefail
+          if [ -z "${KNOWGATE_URL:-}" ] || [ -z "${KNOWGATE_TOKEN:-}" ]; then
             echo "KNOWGATE_URL or KNOWGATE_ADMIN_TOKEN not configured; skipping drift signal."
             exit 0
           fi
+          BEFORE_SHA="${BEFORE_SHA:-}"
+          WORK=$(mktemp -d)
 
-          # A push can carry many commits: diff the whole pushed range, not just the last commit.
           # The base is unusable when it is empty or all-zero (new branch) or no longer
           # reachable (force push); a force-pushed base can often still be fetched by SHA.
           RANGE_STATUS=unknown
@@ -41,32 +43,67 @@ jobs:
             fi
           fi
 
+          # Paths are NUL-separated throughout so quotes, backslashes, tabs and newlines survive.
           if [ "$RANGE_STATUS" = exact ]; then
-            PATHS=$(git -c core.quotePath=false diff --name-only --no-renames "$BEFORE_SHA" "$GITHUB_SHA")
+            # Union of every pushed commit's own changes (a path added and later deleted inside
+            # the push shows in no end-to-end diff), plus the end-to-end diff for merge-only edits.
+            {
+              git rev-list "${BEFORE_SHA}..${GITHUB_SHA}" \
+                | git diff-tree --stdin --no-commit-id --name-only -r -z --root --no-renames
+              git diff --name-only -z --no-renames "$BEFORE_SHA" "$GITHUB_SHA"
+            } > "$WORK/paths.z"
           else
             # Never drop paths silently: say so, and report every tracked path instead.
-            echo "::warning::Drift range unknown (before='${BEFORE_SHA}'); reporting all tracked paths at ${GITHUB_SHA}."
-            PATHS=$(git -c core.quotePath=false ls-tree -r --name-only "$GITHUB_SHA")
+            # The base is escaped so it cannot start a workflow command of its own.
+            SAFE=${BEFORE_SHA//'%'/%25}
+            SAFE=${SAFE//$'\r'/%0D}
+            SAFE=${SAFE//$'\n'/%0A}
+            echo "::warning::Drift range unknown (before='${SAFE:0:80}'); reporting all tracked paths at ${GITHUB_SHA}."
+            git ls-tree -r --name-only -z "$GITHUB_SHA" > "$WORK/paths.z"
           fi
           echo "range_status=${RANGE_STATUS}" >> "$GITHUB_OUTPUT"
 
-          if [ -z "$PATHS" ]; then
+          # Decode, de-duplicate, sort, and split into request bodies whose path list stays
+          # well under the server's upload limit.
+          python3 - "$WORK" "${KNOWGATE_DRIFT_MAX_PATH_BYTES:-1000000}" <<'PY'
+          import json, os, sys
+
+          work, limit = sys.argv[1], int(sys.argv[2])
+          with open(os.path.join(work, "paths.z"), "rb") as fh:
+              paths = sorted({p.decode("utf-8", "replace") for p in fh.read().split(b"\0") if p})
+          chunks, size = [], limit
+          for path in paths:
+              cost = len(json.dumps(path).encode()) + 2
+              if size + cost > limit:
+                  chunks.append([])
+                  size = 2
+              chunks[-1].append(path)
+              size += cost
+          for index, chunk in enumerate(chunks):
+              body = {"repo": os.environ["GITHUB_REPOSITORY"], "commit_sha": os.environ["GITHUB_SHA"], "changed_paths": chunk}
+              with open(os.path.join(work, f"chunk-{index:06d}.json"), "w", encoding="utf-8") as fh:
+                  json.dump(body, fh)
+          PY
+
+          shopt -s nullglob
+          CHUNKS=("$WORK"/chunk-*.json)
+          if [ "${#CHUNKS[@]}" -eq 0 ]; then
             echo "No changed files detected; skipping."
             exit 0
           fi
 
           # The API reads the workspace from the query string, not the JSON body.
           QUERY=""
-          if [ -n "$KNOWGATE_WORKSPACE" ]; then
+          if [ -n "${KNOWGATE_WORKSPACE:-}" ]; then
             QUERY="?workspace_id=$(jq -rn --arg v "$KNOWGATE_WORKSPACE" '$v | @uri')"
           fi
 
-          # Body goes over stdin so a long path list cannot exceed the argument size limit.
-          printf '%s\n' "$PATHS" \
-            | jq -R -s -c --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
-                '{repo: $repo, commit_sha: $sha, changed_paths: (split("\n") | map(select(length > 0)))}' \
-            | curl -fsS --connect-timeout 10 --max-time 60 \
-                -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync${QUERY}" \
-                -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
-                -H "Content-Type: application/json" \
-                --data-binary @-
+          for chunk in "${CHUNKS[@]}"; do
+            curl -fsS --connect-timeout 10 --max-time 60 \
+              -X POST "${KNOWGATE_URL%/}/api/v1/signals/git-sync${QUERY}" \
+              -H "Authorization: Bearer ${KNOWGATE_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data-binary "@${chunk}"
+            echo
+          done
+          echo "Sent ${#CHUNKS[@]} drift signal request(s)."

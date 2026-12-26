@@ -25,7 +25,16 @@ ROUTE = "/api/v1/signals/git-sync"
 ADMIN_HEADERS = {"X-Demo-User": "sec_lead", "X-Demo-Roles": "sec_admin"}
 REFUND_PATH = "src/refund/RefundCalculator.kt"  # linked to a seeded eng-ops document
 ZERO_SHA = "0" * 40
-FAKE_CURL = '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$CURL_LOG.args"\ncat > "$CURL_LOG.body"\n'
+SPECIAL_NAMES = ['quo"te.md', "back\\slash.md", "tab\there.md", "new\nline.md"]
+FAKE_CURL = """#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+src = args[args.index("--data-binary") + 1]
+body = sys.stdin.read() if src == "@-" else open(src[1:], encoding="utf-8").read()
+with open(os.environ["CURL_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"args": args, "body": body}) + "\\n")
+sys.exit(int(os.environ.get("CURL_EXIT", "0")))
+"""
 
 
 def _steps() -> list[dict]:
@@ -77,7 +86,10 @@ def repo(tmp_path: Path) -> tuple[Path, list[str]]:
     return root, shas
 
 
-def _run(repo: Path, tmp_path: Path, *, before: str, after: str, workspace: str = "") -> dict:
+def _run(
+    repo: Path, tmp_path: Path, *, before: str, after: str, workspace: str = "",
+    extra_env: dict[str, str] | None = None, expect_ok: bool = True,
+) -> dict:
     """Run the workflow script the way the runner does (`bash -e`), resolving its env block."""
     step = _signal_step()
     script = step["run"]
@@ -96,7 +108,8 @@ def _run(repo: Path, tmp_path: Path, *, before: str, after: str, workspace: str 
         "GITHUB_SHA": after,
         "GITHUB_REPOSITORY": "org/pricing-api",
         "GITHUB_OUTPUT": str(tmp_path / "gh_output"),
-        "CURL_LOG": str(tmp_path / "curl"),
+        "CURL_LOG": str(tmp_path / "curl.jsonl"),
+        **(extra_env or {}),
     }
     for key, expr in step["env"].items():
         match = re.fullmatch(r"\$\{\{\s*(.+?)\s*\}\}", expr)
@@ -107,6 +120,7 @@ def _run(repo: Path, tmp_path: Path, *, before: str, after: str, workspace: str 
     fake = tmp_path / "bin" / "curl"
     fake.write_text(FAKE_CURL, encoding="utf-8")
     fake.chmod(0o755)
+    Path(env["CURL_LOG"]).unlink(missing_ok=True)
     script_file = tmp_path / "step.sh"
     script_file.write_text(script, encoding="utf-8")
 
@@ -114,19 +128,20 @@ def _run(repo: Path, tmp_path: Path, *, before: str, after: str, workspace: str 
         ["bash", "-e", str(script_file)],
         cwd=repo, env=env, check=False, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert (proc.returncode == 0) is expect_ok, proc.stderr
     result: dict = {"stdout": proc.stdout, "sent": False}
     output_file = Path(env["GITHUB_OUTPUT"])
     result["outputs"] = dict(
         line.split("=", 1) for line in output_file.read_text().splitlines()
     ) if output_file.exists() else {}
-    args_file = Path(env["CURL_LOG"] + ".args")
-    if args_file.exists():
-        args = args_file.read_text(encoding="utf-8").splitlines()
-        (url,) = [a for a in args if a.startswith("http")]
-        data_arg = args[max(i for i, a in enumerate(args) if a in ("-d", "--data", "--data-binary")) + 1]
-        body = Path(env["CURL_LOG"] + ".body").read_text(encoding="utf-8") if data_arg == "@-" else data_arg
-        result.update(sent=True, args=args, url=url, body=body, payload=json.loads(body))
+    log = Path(env["CURL_LOG"])
+    requests = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+    for req in requests:
+        (req["url"],) = [a for a in req["args"] if a.startswith("http")]
+        req["payload"] = json.loads(req["body"])
+    if requests:
+        result.update(requests[0], sent=True, requests=requests)
+        result["paths"] = [p for req in requests for p in req["payload"]["changed_paths"]]
     return result
 
 
@@ -211,15 +226,18 @@ def test_unset_workspace_leaves_the_server_default_in_charge(repo, tmp_path) -> 
 
 @pytest.mark.parametrize(
     "before",
-    ["", ZERO_SHA, "0" * 64, "deadbeef" * 5, "HEAD~1", "--output=/tmp/x"],
-    ids=["empty", "zero-sha1", "zero-sha256", "unreachable", "not-a-sha", "option-like"],
+    ["", ZERO_SHA, "0" * 64, "deadbeef" * 5, "HEAD~1", "--output=/tmp/x", "x%0A\n::error::pwned\r::notice::y"],
+    ids=["empty", "zero-sha1", "zero-sha256", "unreachable", "not-a-sha", "option-like", "command-injection"],
 )
 def test_unknown_base_is_signalled_and_falls_back_to_every_tracked_path(repo, tmp_path, before) -> None:
     root, (_first, _middle, last) = repo
     sent = _run(root, tmp_path, before=before, after=last)
 
     assert sent["outputs"]["range_status"] == "unknown"
-    assert re.search(r"^::warning::.*range unknown", sent["stdout"], re.MULTILINE | re.IGNORECASE)
+    # Exactly one workflow command, however hostile the base value is.
+    (command,) = [ln for ln in re.split(r"[\r\n]", sent["stdout"]) if ln.startswith("::")]
+    assert re.match(r"::warning::.*range unknown", command, re.IGNORECASE)
+    assert "x%0A" not in command  # a literal % is escaped, so it cannot decode into a newline
     # Nothing is silently dropped: even the oldest commit's file is reported.
     assert sent["sent"]
     assert sent["payload"]["changed_paths"] == ["base.txt", "docs/한글 노트.md", REFUND_PATH]
@@ -238,3 +256,53 @@ def test_missing_secrets_skip_cleanly(repo) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "skipping" in proc.stdout
+
+
+def test_path_added_then_deleted_inside_the_push_is_still_reported(repo, tmp_path) -> None:
+    root, (_first, _middle, last) = repo
+    _commit(root, "web/Gone.tsx", "export {}")
+    _git(root, "rm", "-q", "web/Gone.tsx")
+    _git(root, "commit", "-q", "-m", "remove")
+    head = _git(root, "rev-parse", "HEAD")
+    assert _git(root, "diff", "--name-only", last, head) == ""  # invisible to an end-to-end diff
+
+    sent = _run(root, tmp_path, before=last, after=head)
+    assert sent["paths"] == ["web/Gone.tsx"]
+
+
+@pytest.mark.parametrize("known_base", [True, False], ids=["exact-range", "unknown-fallback"])
+def test_special_characters_in_paths_survive_verbatim(repo, tmp_path, known_base) -> None:
+    root, (_first, _middle, last) = repo
+    for name in SPECIAL_NAMES:
+        (root / name).write_text("x", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "special")
+    head = _git(root, "rev-parse", "HEAD")
+
+    sent = _run(root, tmp_path, before=last if known_base else "", after=head)
+    assert sent["outputs"]["range_status"] == ("exact" if known_base else "unknown")
+    expected = SPECIAL_NAMES if known_base else [*SPECIAL_NAMES, "base.txt", "docs/한글 노트.md", REFUND_PATH]
+    assert sent["paths"] == sorted(expected)
+
+
+def test_long_path_lists_are_split_into_bounded_requests(repo, tmp_path) -> None:
+    root, (_first, _middle, last) = repo
+    limit = 45
+    sent = _run(
+        root, tmp_path, before="", after=last, workspace="eng-ops",
+        extra_env={"KNOWGATE_DRIFT_MAX_PATH_BYTES": str(limit)},
+    )
+    assert len(sent["requests"]) == 3  # one path per request at this limit
+    assert sent["paths"] == ["base.txt", "docs/한글 노트.md", REFUND_PATH]
+    client = _client()
+    for req in sent["requests"]:
+        assert len(json.dumps(req["payload"]["changed_paths"]).encode()) <= limit
+        assert req["payload"]["commit_sha"] == last
+        assert urlsplit(req["url"]).query == "workspace_id=eng-ops"
+        _replay(client, req)
+
+
+def test_failed_delivery_fails_the_step(repo, tmp_path) -> None:
+    root, (first, _middle, last) = repo
+    assert _signal_step()["run"].startswith("set -euo pipefail\n")
+    _run(root, tmp_path, before=first, after=last, extra_env={"CURL_EXIT": "22"}, expect_ok=False)
