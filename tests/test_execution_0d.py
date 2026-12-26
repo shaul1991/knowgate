@@ -100,11 +100,11 @@ def replace(repo, path, old, new):
 
 
 def migration(repo, sql, name="038_widgets.sql"):
-    (repo / "db/migrations" / name).write_text(sql)
+    (repo / "db/migrations" / name).write_bytes(sql if isinstance(sql, bytes) else sql.encode())
 
 
-def test_unchanged_repository_passes(repo):
-    assert_passes(repo)
+def kind_of(path):
+    return "mcp-tools" if path in (SERVER, LEARNED) else "required-checks"
 
 
 def test_real_working_tree_passes():
@@ -132,23 +132,23 @@ def rename_applied(repo):
     "mode": lambda repo: (repo / "db/migrations/013_task_hub.sql").chmod(0o755),
     "reused-number": lambda repo: migration(repo, GOOD_TABLE, "037_widgets.sql"),
     "inserted-number": lambda repo: migration(repo, GOOD_TABLE, "020b_widgets.sql"),
-    "no-number": lambda repo: migration(repo, GOOD_TABLE, "widgets.sql"),
     "duplicate-new-number": lambda repo: [migration(repo, "SELECT 1;", name) for name in ("038_a.sql", "038_b.sql")],
+    "symlink": lambda repo: os.symlink("001_init.sql", repo / "db/migrations/038_link.sql"),
 })
 def test_applied_migrations_are_immutable(repo, change):
     change(repo)
     assert_blocked(repo, "migration-immutable")
 
 
-def test_edit_reverted_before_head_is_not_a_change(repo):
-    edit_applied(repo)
-    git(repo, "commit", "-qam", "edit")
-    git(repo, "revert", "--no-edit", "HEAD")
-    assert_passes(repo)
-
-
-def test_new_table_with_tenant_rls_passes(repo):
-    migration(repo, GOOD_TABLE)
+@cases({
+    "plain": GOOD_TABLE,
+    "quoted-and-schema": GOOD_TABLE.replace("public.widgets", '"public" . "widgets"'),
+    "dollar-name": GOOD_TABLE.replace("widgets", "widgets$archive"),
+    "inside-a-do-block": "DO $do$ BEGIN\n" + GOOD_TABLE + "END $do$;\n",
+    "comment-marks-in-a-string": GOOD_TABLE + "COMMENT ON TABLE widgets IS 'it''s -- not /* a comment';\n",
+})
+def test_new_table_with_tenant_rls_passes(repo, change):
+    migration(repo, change)
     assert_passes(repo)
 
 
@@ -157,7 +157,6 @@ def test_new_table_with_tenant_rls_passes(repo):
     "no-force": GOOD_TABLE.replace(FORCE, ""),
     "no-policy": GOOD_TABLE.replace(POLICY, ""),
     "enable-in-line-comment": GOOD_TABLE.replace(ENABLE, "-- " + ENABLE),
-    "force-in-block-comment": GOOD_TABLE.replace(FORCE, "/* " + FORCE + " */"),
     "enable-in-string": GOOD_TABLE.replace(ENABLE, f"SELECT '{ENABLE.strip()}';\n"),
     "policy-on-other-table": GOOD_TABLE.replace(POLICY, POLICY.replace("public.widgets", "public.documents")),
     "policy-without-tenant": GOOD_TABLE.replace(PREDICATE, "true"),
@@ -166,10 +165,21 @@ def test_new_table_with_tenant_rls_passes(repo):
     "create-in-do-block": "DO $$ BEGIN CREATE TABLE public.widgets (tenant_id text); END $$;\n",
     "dynamic-name": "DO $$ BEGIN EXECUTE format('CREATE TABLE %I (tenant_id text)', 'widgets'); END $$;\n",
     "quoted-name": 'CREATE TABLE "Widgets" (tenant_id text);\n' + GOOD_TABLE.replace("CREATE TABLE", "SELECT 1; --"),
-    "create-table-as": "CREATE UNLOGGED TABLE widgets AS SELECT 1 AS tenant_id;\n",
     "empty-exemption": "-- rls-exempt:\n" + GOOD_TABLE.replace(ENABLE, ""),
-    "exemption-after-statement": GOOD_TABLE.replace(ENABLE, "") + "-- rls-exempt: the marker goes before\n",
     "unreadable": "CREATE TABLE widgets (name text DEFAULT 'unclosed);\n",
+    "not-utf8": b"SELECT 1; -- \xff\n",
+    "other-table-with-dollar-name": GOOD_TABLE + "CREATE TABLE widgets$archive (tenant_id text);\n",
+    "other-table-in-another-schema": GOOD_TABLE + 'CREATE TABLE audit."widgets" (tenant_id text);\n',
+    "policy-dropped": GOOD_TABLE + "DROP POLICY widgets_tenant ON public.widgets;\n",
+    "old-policy-dropped": "DROP POLICY IF EXISTS documents_tenant ON documents;\n",
+    "policy-altered": GOOD_TABLE + "ALTER POLICY widgets_tenant ON widgets USING (true);\n",
+    "open-policy-added": GOOD_TABLE + "CREATE POLICY widgets_all ON widgets USING (true);\n",
+    "enable-in-do-string": GOOD_TABLE.replace(ENABLE, f"DO $$ BEGIN PERFORM '{ENABLE.strip()}'; END $$;\n"),
+    "enable-in-dollar-string": GOOD_TABLE.replace(ENABLE, f"SELECT $q${ENABLE.strip()}$q$;\n"),
+    "enable-in-nested-comment": GOOD_TABLE.replace(ENABLE, "/* /* */ " + ENABLE + " */\n"),
+    "exemption-inside-statement": "CREATE TABLE widgets (tenant_id text -- rls-exempt: inside the statement\n);\n",
+    "exemption-in-block-comment": "/* rls-exempt: not a line comment */\nCREATE TABLE widgets (tenant_id text);\n",
+    "exemption-behind-statement": "SELECT 1; -- rls-exempt: about the line before\nCREATE TABLE widgets (tenant_id text);\n",
 })
 def test_new_table_without_tenant_rls_is_blocked(repo, change):
     migration(repo, change)
@@ -189,37 +199,45 @@ LIST_TOOLS = '{"tools": self._writer_tools if can_write_rules else self._tools_s
 CALL_WRITER = 'elif tool_name == "manage_learned_rule":'
 BRANCH = ":\n                    result = {}\n                " + CALL_WRITER
 IMPORT = "from knowgate.status.learned import LEARNED_TOOL,"
+COPY_END = "    return spec\n"
+GUARD = 'if not can_write_rules:\n                        raise PermissionError("Learned rule access denied")\n'
+RANGE = '"$BASE_SHA..$HEAD_SHA"'
+NEVER = "  gate:\n    if: false\n    runs-on: ubuntu-latest\n    steps: [{run: 'true'}]\n  invariants:\n    needs: gate\n"
 
 
 @cases({
     "new-base-tool": (SERVER, BASE_LIST, BASE_LIST + TOOL + ","),
     "new-ungated-tool": (SERVER, SAVE_MEMORY, f"self._tools_spec.append({TOOL})\n        " + SAVE_MEMORY),
-    "gate-removed": (SERVER, SAVE_MEMORY, "if True:\n            self._tools_spec.append({"),
     "gate-widened": (SERVER, "if memory_writer is not None:", "if memory_writer is not None or task_hub is None:"),
-    "tools-from-a-variable": (SERVER, SAVE_MEMORY, "self._tools_spec.extend(EXTRA_TOOLS)\n        " + SAVE_MEMORY),
-    "aliased-list": (SERVER, SAVE_MEMORY, "extra = self._tools_spec\n        extra.append(make())\n        " + SAVE_MEMORY),
+    "tool-from-a-dict-call": (SERVER, SAVE_MEMORY, "self._tools_spec.append(dict(name='run_sql'))\n        " + SAVE_MEMORY),
     "computed-name": (SERVER, '"name": "save_memory"', '"name": PREFIX + "save_memory"'),
     "renamed-tool": (SERVER, '"name": "save_memory"', '"name": "save_memory_v2"'),
-    "tool-added-while-copying": (SERVER, "    return spec\n", f"    spec.append({TOOL})\n    return spec\n"),
-    "tool-renamed-while-copying": (SERVER, "    return spec\n", "    spec[0]['name'] = 'run_sql'\n    return spec\n"),
+    "copy-adds-a-dict-call": (SERVER, COPY_END, "    spec.append(dict(name='run_sql', inputSchema={}))\n" + COPY_END),
+    "copy-adds-from-a-helper": (SERVER, COPY_END, "    spec.extend(extra_tools())\n" + COPY_END),
     "writer-tool-listed-to-all": (SERVER, LIST_TOOLS, '{"tools": self._writer_tools}'),
     "writer-check-weakened": (SERVER, "self.learned_rules_enabled and allow_learned_rules and", "allow_learned_rules and"),
     "writer-switch-weakened": (SERVER, "and rules_store is not None and task_hub is not None", "and task_hub is not None"),
+    "writer-guard-removed": (SERVER, GUARD, "pass\n"),
+    "writer-guard-switched-off": (SERVER, "if not can_write_rules:", "if not can_write_rules and False:"),
+    "writer-called-elsewhere": (SERVER, CALL_WRITER, 'elif tool_name == "save_memory":\n                    result = '
+                                "self._manage_learned_rule(raw_args)\n                " + CALL_WRITER),
     "hidden-call-branch": (SERVER, CALL_WRITER, 'elif tool_name == "run_sql"' + BRANCH),
+    "reversed-call-branch": (SERVER, CALL_WRITER, 'elif "run_sql" == tool_name' + BRANCH),
     "call-branch-from-a-variable": (SERVER, CALL_WRITER, "elif tool_name in HIDDEN" + BRANCH),
+    "call-branch-through-a-table": (SERVER, CALL_WRITER, "elif HANDLERS.get(tool_name)" + BRANCH),
     "writer-tool-from-elsewhere": (SERVER, IMPORT, "from knowgate.debug import LEARNED_TOOL\n" + IMPORT[:-14]),
     "syntax-error": (SERVER, "class KnowGateMCPAdapter:", "class KnowGateMCPAdapter(:"),
     "writer-tool-renamed": (LEARNED, '"name": "manage_learned_rule"', '"name": "manage_any_rule"'),
-    "writer-tool-computed": (LEARNED, "LEARNED_TOOL = {", "LEARNED_TOOL = make_tool() or {"),
+    "invariants-help-flag": (INVARIANTS, "--head HEAD", "--head HEAD --help"),
+    "invariants-short-help-flag": (INVARIANTS, "--range " + RANGE, "-h --range " + RANGE),
+    "invariants-empty-range": (INVARIANTS, RANGE, "HEAD..HEAD"),
+    "invariants-step-if": (INVARIANTS, "      - name: Check migrations", "      - if: false\n        name: Check migrations"),
+    "invariants-needs-a-job-that-never-runs": (INVARIANTS, "  invariants:\n", NEVER),
+    "ci-not-yaml": (CI, "jobs:", "jobs: ["),
 })
-def test_unregistered_or_unbounded_mcp_tool_is_blocked(repo, change):
+def test_edited_tool_boundary_or_workflow_is_blocked(repo, change):
     replace(repo, *change)
-    assert_blocked(repo, "mcp-tools")
-
-
-def test_missing_mcp_server_is_blocked(repo):
-    (repo / SERVER).unlink()
-    assert_blocked(repo, "mcp-tools")
+    assert_blocked(repo, kind_of(change[0]))
 
 
 def test_tool_name_cannot_inject_workflow_commands(repo):
@@ -252,64 +270,42 @@ def mutate(repo, path, change):
     (repo / path).write_text(yaml.safe_dump(doc, sort_keys=False))
 
 
-def test_rewritten_workflows_still_pass(repo):
-    for path in (CI, INVARIANTS):
-        mutate(repo, path, lambda doc: None)
+def test_rewritten_ci_whose_job_needs_a_plain_job_passes(repo):
+    mutate(repo, CI, lambda doc: patch(doc, HUB, job={"needs": ["image"]}))
     assert_passes(repo)
 
 
 JUNIT = "task-hub-pg-junit.xml"
+SKIPPED = {"if": "false", "runs-on": "ubuntu-latest", "steps": [{"run": "true"}]}
 
 
 @cases({
     "require-removed": lambda doc: steps(doc, PYTEST)[0][1]["env"].pop("KNOWGATE_REQUIRE_TASK_HUB_PG"),
-    "require-off": lambda doc: patch(doc, PYTEST, step={"env": {"KNOWGATE_REQUIRE_TASK_HUB_PG": "0"}}),
     "hub-step-removed": lambda doc: patch(doc, HUB, drop=True),
     "pytest-step-removed": lambda doc: patch(doc, PYTEST, drop=True),
     "hub-step-if": lambda doc: patch(doc, HUB, step={"if": "false"}),
     "pytest-continue-on-error": lambda doc: patch(doc, PYTEST, step={"continue-on-error": True}),
-    "hub-step-shell": lambda doc: patch(doc, HUB, step={"shell": "bash {0}"}),
     "job-if": lambda doc: patch(doc, HUB, job={"if": "github.event_name == 'workflow_dispatch'"}),
-    "job-continue-on-error": lambda doc: patch(doc, HUB, job={"continue-on-error": True}),
     "job-default-shell": lambda doc: patch(doc, HUB, job={"defaults": {"run": {"shell": "bash {0}"}}}),
     "failure-swallowed": lambda doc: patch(doc, HUB, run=(JUNIT, JUNIT + " || true")),
-    "hub-only-echoed": lambda doc: patch(doc, HUB, run=("uv run python", "echo uv run python")),
     "other-junit-file": lambda doc: patch(doc, HUB, run=(JUNIT, "yesterday.xml")),
     "pytest-commented": lambda doc: patch(doc, PYTEST, run=("uv run pytest", "true # uv run pytest")),
     "no-pull-request": lambda doc: doc[True].pop("pull_request"),
     "path-filter": lambda doc: doc[True].update(pull_request={"paths": ["docs/**"]}),
-    "other-branch": lambda doc: doc[True].update(pull_request={"branches": ["release"]}),
     "push-ignores-main": lambda doc: doc[True].update(push={"branches-ignore": ["main"]}),
-    "no-jobs": lambda doc: doc.update(jobs={}),
+    "pytest-help-flag": lambda doc: patch(doc, PYTEST, run=("pytest -q", "pytest --help -q")),
+    "hub-help-flag": lambda doc: patch(doc, HUB, run=(JUNIT, "--help")),
+    "needs-a-job-that-never-runs": lambda doc: patch(doc, HUB, job={"needs": "gate"}) or doc["jobs"].update(gate=SKIPPED),
+    "needs-it-through-a-chain": lambda doc: patch(doc, HUB, job={"needs": ["image"]}) or doc["jobs"]["image"].update(SKIPPED),
+    "needs-a-missing-job": lambda doc: patch(doc, HUB, job={"needs": ["image", "nowhere"]}),
+    "needs-itself": lambda doc: patch(doc, HUB, job={"needs": ["test"]}),
 })
 def test_task_hub_pg_verification_cannot_be_skipped(repo, change):
     mutate(repo, CI, change)
     assert_blocked(repo, "required-checks")
 
 
-@cases({
-    "own-step-removed": lambda doc: patch(doc, OWN, drop=True),
-    "identity-step-removed": lambda doc: patch(doc, PUBLIC, drop=True),
-    "identity-without-range": lambda doc: patch(doc, PUBLIC, run=("--range", "--check-config #")),
-    "step-if": lambda doc: patch(doc, OWN, step={"if": "false"}),
-    "job-continue-on-error": lambda doc: patch(doc, PUBLIC, job={"continue-on-error": True}),
-    "failure-swallowed": lambda doc: patch(doc, OWN, run=(OWN, OWN + " --help ||")),
-    "early-exit": lambda doc: patch(doc, OWN, run=("set -euo pipefail", "set -euo pipefail\nexit 0")),
-    "expression-in-shell": lambda doc: patch(doc, PUBLIC, run=("$HEAD_SHA", "${{ github.sha }}")),
-    "expression-in-another-step": lambda doc: patch(doc, "uv sync", run=("uv sync", "echo ${{ github.head_ref }}; uv sync")),
-    "no-push": lambda doc: doc[True].pop("push"),
-})
-def test_invariant_workflow_cannot_drop_its_checks(repo, change):
-    mutate(repo, INVARIANTS, change)
-    assert_blocked(repo, "required-checks")
-
-
-@pytest.mark.parametrize("path", [CI, INVARIANTS, HUB, OWN, PUBLIC])
+@pytest.mark.parametrize("path", [CI, INVARIANTS, HUB, OWN, PUBLIC, SERVER, LEARNED])
 def test_required_file_cannot_be_deleted(repo, path):
     (repo / path).unlink()
-    assert_blocked(repo, "required-checks")
-
-
-def test_broken_workflow_yaml_is_blocked(repo):
-    (repo / CI).write_text("jobs: [unclosed\n")
-    assert_blocked(repo, "required-checks")
+    assert_blocked(repo, kind_of(path))

@@ -47,10 +47,7 @@ jobs:
             BASE_SHA=$BEFORE_SHA
             HEAD_SHA=$(git rev-parse --verify --quiet 'HEAD^{commit}')
           fi
-          {
-            echo "BASE_SHA=$BASE_SHA"
-            echo "HEAD_SHA=$HEAD_SHA"
-          } >> "$GITHUB_ENV"
+          printf 'BASE_SHA=%s\nHEAD_SHA=%s\n' "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_ENV"
 
       - name: Check migrations, tenant RLS, MCP tools and required CI steps
         run: |
