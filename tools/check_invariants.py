@@ -8,8 +8,8 @@
 [tenant-rls] A table created by a new migration gets, in the same file, ENABLE and FORCE ROW LEVEL
   SECURITY and a policy that compares tenant_id with current_setting(...). A new migration does
   not turn row security off, drop a policy without creating it again, add a policy without that
-  comparison, or keep statements in strings or EXECUTE. A real exception passes with a reason on
-  its own line right before the statement, and is listed for the owner to confirm:
+  comparison, keep statements in strings or EXECUTE, or set row security or a policy inside a DO
+  block. A real exception passes with a reason on its own line right before the statement:
       -- rls-exempt: global lookup table without tenant rows
 [mcp-tools] src/knowgate/mcp/server.py declares exactly the tools in REGISTERED_TOOLS below, each
   under its registered condition. Its tool lists, the writer switch and the writer call appear
@@ -19,7 +19,6 @@
   this check and check_public_identity.py --range, is byte for byte the registered file.
 
 This reads text and runs nothing. It does not see SELECT ... INTO or tool lists in other modules.
-Changing a registered value means editing this file, and a reviewer has to look at that edit.
 
 Exit status: 0 nothing found, 1 a rule is broken, 2 the check could not run.
 """
@@ -51,6 +50,7 @@ RLS_PARTS = {
     "ENABLE ROW LEVEL SECURITY": re.compile(r"\benable row level security\b"),
     "FORCE ROW LEVEL SECURITY": re.compile(r"(?<!no )\bforce row level security\b"),
 }
+IN_DO = re.compile(r"\benable row level security\b|(?<!no )\bforce row level security\b|\bcreate policy\b")
 TENANT_POLICY = "a policy comparing tenant_id with current_setting(...)"
 FORBIDDEN = [(re.compile(pattern), problem) for pattern, problem in (
     (r"\b(?:disable|no force) row level security\b", "turns row level security off"),
@@ -58,6 +58,7 @@ FORBIDDEN = [(re.compile(pattern), problem) for pattern, problem in (
     (r"\bexecute\b(?! on\b| function\b| procedure\b)", "runs SQL built at run time, which cannot be checked"),
     ("\x01", "keeps a table, policy or EXECUTE statement in a string, which cannot be checked"),
     ("\x02", "names something in quotes with capitals or symbols; use a plain lowercase name"),
+    ("\x03", "sets row security or a policy inside a DO block, where it may never run; make it a statement of its own"),
 )]
 
 SERVER = "src/knowgate/mcp/server.py"
@@ -74,8 +75,9 @@ REGISTERED_TOOLS = {
     "get_operating_rules": "rules_store is not None",
 }
 WRITER_TOOL = "manage_learned_rule"  # LEARNED_TOOL, listed and called only as WIRING and WRITER_BRANCH allow
-TOOL_LISTS = {"_BASE_TOOLS_SPEC", "TOOLS_SPEC", "_tools_spec", "_writer_tools", "LEARNED_TOOL"}
-TOOL_LISTS |= {"learned_rules_enabled", "can_write_rules", "_manage_learned_rule"}  # who may see and call the writer
+WRITER_SWITCHES = ("learned_rules_enabled", "allow_learned_rules")  # parameters; both must default to False
+TOOL_LISTS = {"_BASE_TOOLS_SPEC", "TOOLS_SPEC", "_tools_spec", "_writer_tools", "LEARNED_TOOL",  # and who may see or call it:
+              *WRITER_SWITCHES, "can_write_rules", "_manage_learned_rule"}
 # Every other statement that touches one of those, as ast.unparse prints it. Each has to be there exactly once.
 WIRING = {
     "spec = copy.deepcopy(_BASE_TOOLS_SPEC)",
@@ -185,13 +187,13 @@ def read_sql(sql, top=True):
                 raise ValueError(f"{text} is not closed")
             body, position = sql[position:close], close + len(text)
             if re.search(r"\bdo(?:\s+language\s+\w+)?\s*$", "".join(code), re.IGNORECASE):
-                text = " ".join(inner for _, inner, _ in read_sql(body, top=False))
+                text = IN_DO.sub("\x03", " ".join(inner for _, inner, _ in read_sql(body, top=False)))
             else:
                 text = "\x01" if HIDDEN_SQL.search(body) else "''"
         elif kind == "string":
             text = "\x01" if HIDDEN_SQL.search(text) else "''"
         elif kind == "name":
-            text = text[1:-1] if re.fullmatch(r'"[a-z_][a-z0-9_$]*"', text) else "\x02"
+            text = f" {text[1:-1]} " if re.fullmatch(r'"[a-z_][a-z0-9_$]*"', text) else " \x02 "  # TABLE"x"(...) is valid
         if kind == "end" and (top or not match):
             if line is not None:
                 statements.append((line, re.sub(r"\s*\.\s*", ".", " ".join("".join(code).lower().split())), reason))
@@ -250,7 +252,7 @@ def is_tool(node):
 
 def tool_name(node):
     names = [value for key, value in zip(node.keys, node.values, strict=True) if getattr(key, "value", None) == "name"]
-    plain = len(names) == 1 and isinstance(names[0], ast.Constant) and isinstance(names[0].value, str)
+    plain = None not in node.keys and len(names) == 1 and isinstance(names[0], ast.Constant) and isinstance(names[0].value, str)
     return names[0].value if plain else None
 
 
@@ -321,7 +323,7 @@ def check_mcp(head):
                 accepted.add(tool)
                 name = tool_name(tool)
                 if name is None:
-                    add(tool, "a tool name must be a plain string")
+                    add(tool, "a tool needs one name, written as a plain string, and no ** unpacking")
                 elif name in declared:
                     add(tool, f"tool {name} is declared twice")
                 else:
@@ -335,6 +337,11 @@ def check_mcp(head):
     found += [(SERVER, f"WIRING statement has to be there exactly once: {text[:90]}") for text in sorted(WIRING)
               if wired.count(text) != 1]
     nodes = list(ast.walk(tree))
+    signatures = [ast.unparse(node) for node in nodes if isinstance(node, ast.arguments)]
+    for name in WRITER_SWITCHES:
+        using = [text for text in signatures if re.search(rf"\b{name}\b", text)]
+        if not using or not all(re.search(rf"\b{name}: bool=False(?:,|$)", text) for text in using):
+            found.append((SERVER, f"the parameter {name} has to be there and default to False"))
     if not any(isinstance(node, ast.If) and ast.unparse(node).startswith(WRITER_BRANCH) for node in nodes):
         found.append((SERVER, f"{WRITER_TOOL} must be called only right after its `if not can_write_rules: raise`"))
     builders = [hashlib.sha256(ast.unparse(node).encode()).hexdigest()[:16] for node in tree.body if getattr(node, "name", None) == "build_tools_spec"]
@@ -445,10 +452,6 @@ def check(base, head):
     return found, notes
 
 
-def printable(text):  # one finding on one line, so text from the change cannot start a workflow command
-    return re.sub(r"[\x00-\x1f\x7f\u2028\u2029]", lambda match: f"\\x{ord(match[0]):02x}", text)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", default="origin/main", metavar="REV")
@@ -462,10 +465,9 @@ def main():
     except (CannotCheck, ImportError, ValueError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
-    for kind, path, note in notes:
-        print(printable(f"NOTE [{kind}] {path}: {note}"))
-    for kind, path, problem in found:
-        print(printable(f"[{kind}] {path}: {problem}"))
+    lines = [f"NOTE [{kind}] {path}: {text}" for kind, path, text in notes]
+    for line in lines + [f"[{kind}] {path}: {text}" for kind, path, text in found]:  # one finding stays on one line
+        print(re.sub(r"[\x00-\x1f\x7f\u2028\u2029]", lambda match: f"\\x{ord(match[0]):02x}", line))
     if found:
         print(f"{len(found)} invariant violation(s). See the top of {OWN} for each rule.")
         return 1
