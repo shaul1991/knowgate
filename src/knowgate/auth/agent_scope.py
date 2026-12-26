@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from knowgate.auth.mcp_oauth import MCP_READ_TOOLS
@@ -65,18 +65,23 @@ def is_read_only_scope(scope: str) -> bool:
 
 def effective_tools(
     kind: str,
-    scopes: Iterable[str],
+    scopes: Sequence[str],
     *,
     scope_tools: Mapping[str, str],
-    grants: Iterable[frozenset[str]],
+    grants: Sequence[frozenset[str]],
     audience_tools: frozenset[str],
 ) -> frozenset[str]:
     """신원 종류·스코프·로컬 허용의 교집합. 빈 집합은 거부다.
 
-    `grants`는 주체와 체인의 모든 행위자에게 로컬로 허용한 도구 집합이며 하나 이상이어야 한다.
+    `scopes`와 `grants`는 튜플이나 리스트다. `grants`는 주체와 체인의 모든 행위자에게 로컬로 허용한
+    도구 집합이며 하나 이상이어야 한다.
     """
     ceiling = KIND_CEILINGS.get(kind) if type(kind) is str else None
-    scopes, grants = tuple(scopes), tuple(grants)
+    # 문자열 하나를 글자 단위로 읽거나 집합 하나를 허용 목록으로 읽지 않는다: 모양이 다르면 닫는다.
+    if not isinstance(scopes, (tuple, list)) or not isinstance(grants, (tuple, list)):
+        return frozenset()
+    if not isinstance(scope_tools, Mapping) or not isinstance(audience_tools, frozenset):
+        return frozenset()
     if ceiling is None or not scopes or not grants or not all(is_clean_text(scope) for scope in scopes):
         return frozenset()
     if kind == KIND_IMP_RO and not all(is_read_only_scope(scope) for scope in scopes):
@@ -120,11 +125,10 @@ class ToolGrant:
         `tenant_id`·`workspace_id`는 요청이 향하는 대상이다. 매핑된 값과 정확히 같지 않으면 거부한다.
         `live=False`는 위임·대리 접속을 모의로 평가할 때만 쓴다.
         """
-        if live is not False and not (self.live and tool in NHI_TOOL_CEILING):
+        if type(tool) is not str or (live is not False and not (self.live and tool in NHI_TOOL_CEILING)):
             return False
         return (
-            type(tool) is str
-            and tool in self.tools
+            tool in self.tools
             and type(tenant_id) is str
             and tenant_id == self.tenant_id
             and type(workspace_id) is str

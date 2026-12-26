@@ -23,7 +23,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import SplitResult, urlsplit
 
 import httpx
 
@@ -81,6 +81,19 @@ def _is_key(key: object, size: int) -> bool:
     return type(key) is tuple and len(key) == size and all(is_clean_text(part) for part in key)
 
 
+def _split_url(value: object) -> SplitResult | None:
+    """자격 증명·쿼리·프래그먼트가 없는 절대 URL만 돌려준다. 파서가 던지는 오류(원문 포함)는 삼킨다."""
+    if not is_clean_text(value):
+        return None
+    try:
+        url = urlsplit(value)  # type: ignore[type-var]
+        if not url.hostname or url.port == 0 or url.username or url.password or url.query or url.fragment:
+            return None
+    except ValueError:
+        return None
+    return url  # type: ignore[return-value]
+
+
 @dataclass(frozen=True, kw_only=True)
 class AgentAuthConfig:
     """rustsso introspection 검증 설정. 만들 때 검증하고, 이후에는 바뀌지 않는다."""
@@ -102,8 +115,9 @@ class AgentAuthConfig:
     timeout_seconds: float = 2.0
 
     def __post_init__(self) -> None:
-        url = urlsplit(self.introspection_url) if is_clean_text(self.introspection_url) else None
-        if url is None or not url.hostname or url.username or url.password or url.query or url.fragment:
+        url = _split_url(self.introspection_url)
+        # 오류 문구는 고정이다. URL 원문이나 그 안의 자격 증명을 싣지 않는다.
+        if url is None:
             raise ValueError("introspection_url must be an absolute URL without credentials, query or fragment")
         if url.scheme != "https" and not (url.scheme == "http" and url.hostname in _LOOPBACK_HOSTS):
             raise ValueError("introspection_url must use https")
@@ -251,6 +265,10 @@ def _checked_token(token: object) -> str:
     return token  # type: ignore[return-value]
 
 
+def _reject_json_constant(name: str) -> Any:
+    raise ValueError("NaN and Infinity are not JSON")
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -310,7 +328,9 @@ class RustssoIntrospectionClient:
         payload: Any = None
         if len(response.content) <= MAX_RESPONSE_BYTES:
             try:
-                payload = json.loads(response.content.decode("utf-8"), object_pairs_hook=_unique_object)
+                payload = json.loads(
+                    response.content.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_json_constant
+                )
             except (ValueError, RecursionError):
                 payload = None
         if type(payload) is not dict:

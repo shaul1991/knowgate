@@ -153,6 +153,10 @@ def test_valid_nhi_token_grants_only_list_tasks_on_the_mapped_workspace() -> Non
     for tenant, workspace in [("tenant-b", "workspace-a"), ("tenant-a", "workspace-b"), ("", ""), (None, None), ("*", "*")]:
         assert not grant.permits("list_tasks", tenant_id=tenant, workspace_id=workspace)
     assert not grant.permits("list_tasks", tenant_id="TENANT-A", workspace_id="workspace-a")
+    for unhashable in (["list_tasks"], {"list_tasks": 1}, {"list_tasks"}, bytearray(b"list_tasks")):
+        assert not grant.permits(unhashable, tenant_id="tenant-a", workspace_id="workspace-a")
+        assert not grant.permits(unhashable, tenant_id="tenant-a", workspace_id="workspace-a", live=False)
+        assert not grant.permits("list_tasks", tenant_id=unhashable, workspace_id=unhashable)
 
 
 # 2. introspection 호출 실패는 모두 닫힌다
@@ -188,6 +192,14 @@ def _raises(error: Exception) -> Handler:
             id="duplicate-key",
         ),
         pytest.param(lambda r: httpx.Response(200, json=_nhi(pad="x" * 70_000)), "introspection_malformed", id="oversized"),
+        *(
+            pytest.param(
+                lambda r, c=constant: httpx.Response(200, text=json.dumps(_nhi(extra=0)).replace('"extra": 0', f'"extra": {c}')),
+                "introspection_malformed",
+                id=f"json-{constant}",
+            )
+            for constant in ("NaN", "Infinity", "-Infinity")
+        ),
     ],
 )
 def test_introspection_failure_is_refused_fail_closed(handler: Handler, reason: str) -> None:
@@ -421,6 +433,13 @@ def test_scope_to_tool_mapping_is_an_intersection_under_the_kind_ceiling() -> No
         assert _tools(kind, "list_tasks") == frozenset()  # type: ignore[arg-type]
     for scopes in ((), ("",), ("list_tasks", " "), ("list_tasks\n",), (None,)):
         assert effective_tools(KIND_NHI, scopes, scope_tools=TABLE, grants=(EVERYTHING,), audience_tools=EVERYTHING) == frozenset()
+    # 스코프 하나를 문자열째 넘겨도 글자 단위로 읽히지 않고, 모양이 다른 인자는 닫힌다.
+    chars: dict[Any, str] = {**{ch: "list_tasks" for ch in "list_tasks"}, **{byte: "list_tasks" for byte in b"list_tasks"}}
+    for scalar in ("list_tasks", "l", b"list_tasks", bytearray(b"l"), None, 7):
+        assert effective_tools(KIND_NHI, scalar, scope_tools=chars, grants=(EVERYTHING,), audience_tools=EVERYTHING) == frozenset()  # type: ignore[arg-type]
+    for bad in [{"grants": EVERYTHING}, {"grants": "list_tasks"}, {"grants": None}, {"scope_tools": "list_tasks"}, {"scope_tools": None}, {"audience_tools": {"list_tasks"}}, {"audience_tools": "list_tasks"}]:
+        kwargs: dict[str, Any] = {"scope_tools": TABLE, "grants": (EVERYTHING,), "audience_tools": EVERYTHING, **bad}
+        assert effective_tools(KIND_NHI, ("list_tasks",), **kwargs) == frozenset(), bad
     for scope in ("*", "mcp:write", "mcp:read", "admin:all", "openid", "LIST_TASKS", "list_tasks,create_task"):
         assert _tools(KIND_NHI, scope) == frozenset(), scope
         assert _tools(KIND_NHI, f"list_tasks {scope}") == {"list_tasks"}, scope
@@ -483,6 +502,10 @@ def test_secret_and_raw_token_never_appear_in_repr_or_errors() -> None:
         {"introspection_url": f"https://user:{SECRET}@auth.example.com/oauth2/introspect"},
         {"introspection_url": INTROSPECT_URL + "?token=x"},
         {"introspection_url": "auth.example.com/oauth2/introspect"},
+        {"introspection_url": f"https://user:{SECRET}@auth.example.com：8443/oauth2/introspect"},
+        {"introspection_url": f"https://user:{SECRET}@[auth.example.com/oauth2/introspect"},
+        {"introspection_url": "https://auth.example.com:99999/oauth2/introspect"},
+        {"introspection_url": "https://auth.example.com:port/oauth2/introspect"},
         {"issuer": "https://auth.example.com/realms/admin"},
         {"issuer": ISSUER + "/"},
         {"realm": ""},
@@ -510,7 +533,9 @@ def test_secret_and_raw_token_never_appear_in_repr_or_errors() -> None:
 def test_invalid_configuration_is_refused_without_echoing_the_secret(overrides: dict[str, Any]) -> None:
     with pytest.raises(ValueError) as caught:
         _config(**overrides)
-    assert SECRET not in str(caught.value) and SECRET not in repr(caught.value)
+    error = caught.value
+    for text in (str(error), repr(error), repr(error.__cause__), repr(error.__context__)):
+        assert SECRET not in text and "user:" not in text and "auth.example.com" not in text
 
 
 def test_principal_must_name_one_isolated_tenant_workspace_and_principal() -> None:
