@@ -334,6 +334,25 @@ def test_a_url_with_userinfo_or_a_malformed_host_refuses_to_start(rustsso: FakeR
             nhi_settings(rustsso, **overrides)
 
 
+def test_a_host_name_longer_than_253_bytes_refuses_to_start(rustsso: FakeRustsso) -> None:
+    def overrides(last_label: int) -> list[dict[str, str]]:
+        host = ".".join("a" * size for size in (63, 63, 63, last_label))
+        assert len(host) == 192 + last_label
+        long, good = f"https://{host}/realms/{REALM}", f"https://sso.example.com/realms/{REALM}"
+        return [  # 긴 이름을 발급자에만, 그리고 introspection 주소에만 둔다. 표는 발급자와 맞다
+            {"agent_nhi_expected_issuer": long, "agent_nhi_subject_map_json": subject_map(long),
+             "agent_nhi_introspection_url": f"{good}/oauth2/introspect"},
+            {"agent_nhi_expected_issuer": good, "agent_nhi_subject_map_json": subject_map(good),
+             "agent_nhi_introspection_url": f"{long}/oauth2/introspect"},
+        ]
+
+    for accepted in overrides(61):  # 253바이트
+        assert nhi_settings(rustsso, **accepted).agent_nhi_auth_config() is not None
+    for refused in overrides(62):  # 254바이트
+        with pytest.raises(AgentNhiConfigError):
+            nhi_settings(rustsso, **refused)
+
+
 def test_secret_never_shows_in_settings_text_and_env_names_work(rustsso: FakeRustsso, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = nhi_settings(rustsso)
     assert SECRET not in repr(cfg) and SECRET not in str(cfg) and SECRET not in repr(cfg.agent_nhi_auth_config())

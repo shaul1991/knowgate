@@ -557,7 +557,7 @@ def _is_agent_nhi_url(value: str) -> bool:
     try:
         url = urlsplit(value)
         host, extras = url.hostname or "", "@" in url.netloc or url.port == 0
-        if not _HOSTNAME.fullmatch(host):
+        if len(host) > 253 or not _HOSTNAME.fullmatch(host):  # DNS 이름은 전체 253바이트까지다
             ipaddress.ip_address(host)  # 이름도 IP도 아니면 ValueError다. 파서 오류(원문 포함)와 함께 삼킨다
     except ValueError:
         return False
