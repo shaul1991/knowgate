@@ -5,6 +5,7 @@ import threading
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
@@ -49,7 +50,12 @@ class TaskStateStore(Protocol):
 
     def reserve_creation(
         self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+        jira_context: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None]: ...
+
+    def get_creation_receipt(
+        self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+    ) -> tuple[str | None, dict[str, Any] | None] | None: ...
 
     def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None: ...
 
@@ -144,28 +150,40 @@ class InMemoryTaskStateStore:
         self._lease_ids: dict[tuple[str, str], set[UUID]] = {}
         self._mutations: set[tuple[str, str]] = set()
         self._worklog_attempts: dict[tuple[str, str], datetime] = {}
-        self._create_requests: dict[tuple[str, str, UUID], tuple[str, str | None]] = {}
+        self._create_requests: dict[tuple[str, str, UUID], tuple[str, str | None, dict[str, Any] | None]] = {}
 
     def reserve_creation(
         self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+        jira_context: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None]:
         key = tenant_id, user_id, request_id
         with self._lock:
             earlier = self._create_requests.get(key)
             if earlier is None:
-                self._create_requests[key] = fingerprint, None
+                self._create_requests[key] = fingerprint, None, deepcopy(jira_context)
                 return True, None
             if earlier[0] != fingerprint:
                 raise ValueError("request_id was already used with different creation inputs")
             return False, earlier[1]
 
+    def get_creation_receipt(
+        self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+    ) -> tuple[str | None, dict[str, Any] | None] | None:
+        with self._lock:
+            entry = self._create_requests.get((tenant_id, user_id, request_id))
+            if entry is None:
+                return None
+            if entry[0] != fingerprint:
+                raise ValueError("request_id was already used with different creation inputs")
+            return entry[1], deepcopy(entry[2])
+
     def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None:
         key = tenant_id, user_id, request_id
         with self._lock:
-            fingerprint, earlier = self._create_requests[key]
+            fingerprint, earlier, jira_context = self._create_requests[key]
             if earlier is not None and earlier != issue_key:
                 raise ValueError("Creation request resolved to multiple Jira issues")
-            self._create_requests[key] = fingerprint, issue_key
+            self._create_requests[key] = fingerprint, issue_key, jira_context
 
     def clear_rejected_creation(self, tenant_id: str, user_id: str, request_id: UUID) -> None:
         key = tenant_id, user_id, request_id
@@ -389,13 +407,14 @@ class PostgresTaskStateStore:
 
     def reserve_creation(
         self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+        jira_context: dict[str, Any] | None = None,
     ) -> tuple[bool, str | None]:
         key = tenant_id, user_id, request_id
         with self._cursor(tenant_id) as cur:
             cur.execute(
-                """INSERT INTO public.task_hub_create_requests (tenant_id, user_id, request_id, fingerprint)
-                   VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
-                (*key, fingerprint),
+                """INSERT INTO public.task_hub_create_requests (tenant_id, user_id, request_id, fingerprint, jira_context)
+                   VALUES (%s, %s, %s, %s, %s::jsonb) ON CONFLICT DO NOTHING""",
+                (*key, fingerprint, json.dumps(jira_context) if jira_context is not None else None),
             )
             if cur.rowcount:
                 return True, None
@@ -408,6 +427,22 @@ class PostgresTaskStateStore:
             if row["fingerprint"] != fingerprint:
                 raise ValueError("request_id was already used with different creation inputs")
             return False, row["issue_key"]
+
+    def get_creation_receipt(
+        self, tenant_id: str, user_id: str, request_id: UUID, fingerprint: str,
+    ) -> tuple[str | None, dict[str, Any] | None] | None:
+        with self._cursor(tenant_id) as cur:
+            cur.execute(
+                """SELECT fingerprint, issue_key, jira_context FROM public.task_hub_create_requests
+                   WHERE tenant_id = %s AND user_id = %s AND request_id = %s""",
+                (tenant_id, user_id, request_id),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            if row["fingerprint"] != fingerprint:
+                raise ValueError("request_id was already used with different creation inputs")
+            return row["issue_key"], row["jira_context"]
 
     def record_creation(self, tenant_id: str, user_id: str, request_id: UUID, issue_key: str) -> None:
         with self._cursor(tenant_id) as cur:

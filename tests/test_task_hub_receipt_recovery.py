@@ -185,3 +185,129 @@ def test_worklog_finishing_after_reclaim_preserves_new_lease(store, monkeypatch)
     assert not done["completion"]["current"]
     assert done["hub_state"]["active"]
     assert store.get_state("personal", parent.key).lease_id == second.lease_id
+
+
+@pytest.mark.parametrize("comment_failure", ["timeout", "reject", "external_change", "edited_comment"])
+def test_alias_handoff_repairs_lost_comment_without_repeating_transition(store, comment_failure, monkeypatch):
+    key = f"{_project()}-1"
+    status = "In Progress"
+    writes = []
+    comments = []
+
+    release = store.handoff
+    releases = 0
+
+    def count_release(**kwargs):
+        nonlocal releases
+        releases += 1
+        return release(**kwargs)
+
+    monkeypatch.setattr(store, "handoff", count_release)
+
+    def route(request):
+        nonlocal status
+        path = request.url.path
+        if path.endswith("/transitions"):
+            if request.method == "GET":
+                transition = ("12", "Pause", "On Hold") if status == "In Progress" else ("13", "Resume", "In Progress")
+                return httpx.Response(200, json={"transitions": [
+                    {"id": transition[0], "name": transition[1], "to": {"name": transition[2]}}
+                ]})
+            assert status == "In Progress"
+            assert json.loads(request.content)["transition"]["id"] == "12"
+            writes.append("transition")
+            status = "On Hold"
+            return httpx.Response(204)
+        if path.endswith("/comment"):
+            body = json.loads(request.content)
+            if "Handoff" in str(body):
+                writes.append("comment")
+                if writes.count("comment") == 1:
+                    if comment_failure == "reject":
+                        return httpx.Response(400)
+                    comments.append(body)
+                    raise httpx.ReadTimeout("Stored Jira comment")
+            comments.append(body)
+            return httpx.Response(201, json={})
+        assert request.method == "GET" and path.endswith(f"/issue/{key}")
+        return httpx.Response(200, json={"key": key, "fields": {
+            "summary": "Fixture", "status": {"name": status}, "comment": {"comments": comments},
+        }})
+
+    with httpx.Client(transport=httpx.MockTransport(route)) as transport:
+        hub = TaskHubService(JiraClient("https://jira.invalid", "fixture", "fixture", client=transport), store)
+        cfg = Settings(knowgate_storage_backend="memory", knowgate_auth_mode="demo", knowgate_auto_seed=False, knowgate_default_tenant="personal", knowgate_default_user="owner_demo")
+        adapter = create_app(cfg, task_hub=hub, serve_http=False).state.mcp_adapter
+        claim = {"task_key": key, "device": "fixture", "agent": "codex", "lease_id": str(uuid4())}
+        assert not _mcp_call(adapter, "claim_task", claim)[0]
+        args = {**claim, "target_status": "Pause", "summary": "Saved", "next_step": "Resume"}
+        assert _mcp_call(adapter, "handoff_task", {**args, "target_status": "Typo"})[0]
+        assert writes == []
+        error, result = _mcp_call(adapter, "handoff_task", args)
+        assert error and "identical inputs" in result
+        assert writes == ["transition", "comment"]
+        if comment_failure == "external_change":
+            status = "External"
+            assert _mcp_call(adapter, "handoff_task", args)[0]
+            assert store.get_state("personal", key).lease_id is not None
+            assert writes == ["transition", "comment"]
+            return
+        if comment_failure == "edited_comment":
+            comments[-1]["body"]["content"][-1]["content"][0]["text"] = "Edited after posting"
+            assert _mcp_call(adapter, "handoff_task", args)[0]
+            assert store.get_state("personal", key).lease_id is not None
+            assert writes == ["transition", "comment"]
+            return
+        if comment_failure == "timeout":
+            assert _mcp_call(adapter, "handoff_task", {**args, "target_status": "Resume"})[0]
+            assert writes == ["transition", "comment"]
+        error, result = _mcp_call(adapter, "handoff_task", args)
+        assert not error, result
+        assert result["status"] == "On Hold" and not result["hub_state"]["active"]
+        expected = ["transition", "comment"]
+        if comment_failure == "reject":
+            expected.append("comment")
+        assert writes == expected
+        assert _mcp_call(adapter, "handoff_task", args)[0]
+        assert writes == expected
+        assert releases == 1
+
+
+def test_changed_completion_stops_before_any_extra_jira_write(store, monkeypatch):
+    tracker = FakeJiraTracker()
+    parent = tracker.create_issue(project_key=_project(), summary="Parent")
+    hub = TaskHubService(tracker, store)
+    cfg = Settings(knowgate_storage_backend="memory", knowgate_auth_mode="demo", knowgate_auto_seed=False, knowgate_default_tenant="personal", knowgate_default_user="owner_demo")
+    adapter = create_app(cfg, task_hub=hub, serve_http=False).state.mcp_adapter
+    claim = {"task_key": parent.key, "device": "fixture", "agent": "codex", "lease_id": str(uuid4())}
+    assert not _mcp_call(adapter, "claim_task", claim)[0]
+    args = {**claim, "summary": "Done", "followups": [{"title": "A"}]}
+    add = tracker.add_comment
+
+    def lose_response(*args):
+        add(*args)
+        raise httpx.ReadTimeout("Stored Jira comment")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tracker, "add_comment", lose_response)
+        assert _mcp_call(adapter, "complete_task", args)[0]
+    before = {key: issue.model_copy(deep=True) for key, issue in tracker.issues.items()}
+    links = list(tracker.links)
+    held = store.get_state("personal", parent.key)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Retried completion performed another Jira write")
+
+    with monkeypatch.context() as patch:
+        for method in ("create_issue", "link_issues", "transition_issue", "add_comment"):
+            patch.setattr(tracker, method, unexpected)
+        assert _mcp_call(adapter, "complete_task", {**args, "followups": [{"title": "B"}]})[0]
+        assert tracker.issues == before and tracker.links == links
+        assert store.get_state("personal", parent.key) == held
+        error, receipt = _mcp_call(adapter, "complete_task", args)
+        assert not error, receipt
+    keys = [item["key"] for item in receipt["followups_existing"]]
+    assert keys == [key for key in before if key != parent.key]
+    assert parent.comments[-1].body.endswith(f"Follow-ups: {keys[0]}")
+    assert store.get_state("personal", parent.key).completion.followups == receipt["followups_existing"]
+    assert tracker.issues == before and tracker.links == links

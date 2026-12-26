@@ -823,9 +823,9 @@ def test_finish_comment_response_loss_never_reposts(finish: Any, monkeypatch: py
         return item if visible else item.model_copy(update={"comments": []})
 
     monkeypatch.setattr(tracker, "add_comment", persist_then_timeout)
-    monkeypatch.setattr(tracker, "get_issue", read_issue)
     with pytest.raises(TaskNotFinished, match="synthetic comment timeout"):
         finish(hub)
+    monkeypatch.setattr(tracker, "get_issue", read_issue)
     with pytest.raises(TaskNotFinished, match="comment is unconfirmed"):
         finish(hub)
     visible = True

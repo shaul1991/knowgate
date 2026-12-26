@@ -519,30 +519,65 @@ class TaskHubService:
         except (JiraClientError, LookupError):
             return "could not be read"
 
-    def _comment_once(
-        self, principal: Principal, issue: TaskItem, kind: str, guard: ReleaseGuard,
-        params: HandoffTaskInput | CompleteTaskInput, lines: list[str],
-    ) -> None:
-        identity = f"{principal.tenant_id}:{principal.user_id}:{issue.key}:{kind}:{guard.lease_id or guard.updated_at}"
+    @staticmethod
+    def _finish_receipt_key(
+        principal: Principal, task_key: str, kind: str, guard: ReleaseGuard,
+        params: HandoffTaskInput | CompleteTaskInput,
+    ) -> tuple[tuple[str, str, UUID], str]:
+        identity = f"{principal.tenant_id}:{principal.user_id}:{task_key}:{kind}:{guard.lease_id or guard.updated_at}"
         request_id = uuid5(NAMESPACE_URL, f"knowgate:comment:{identity}")
-        scope = principal.tenant_id, principal.user_id, request_id
         fingerprint = sha256(json.dumps(params.model_dump(
             mode="json", exclude={"task_key"},
         ), sort_keys=True).encode()).hexdigest()
-        new, confirmed = self.state_store.reserve_creation(*scope, fingerprint)
-        if confirmed:
-            return
-        marker = f"[TaskHub Receipt {request_id}]"
-        if new:
-            try:
-                self.tracker.add_comment(issue.key, "\n".join([lines[0], marker, *lines[1:]]))
-            except JiraWriteRejected:
-                self.state_store.clear_rejected_creation(*scope)
-                raise
-        else:
-            latest = self.tracker.get_issue(issue.key)
-            if not any(marker in comment.body.splitlines() for comment in latest.comments):
-                raise JiraClientError("Jira comment is unconfirmed; check Jira and retry with the same inputs")
+        return (principal.tenant_id, principal.user_id, request_id), fingerprint
+
+    def _resume_finish(
+        self, issue: TaskItem, scope: tuple[str, str, UUID], fingerprint: str,
+    ) -> dict[str, Any] | None:
+        try:
+            receipt = self.state_store.get_creation_receipt(*scope, fingerprint)
+        except ValueError as exc:
+            raise JiraClientError("Finish inputs changed; retry with the original inputs") from exc
+        if receipt is None:
+            return None
+        confirmed, context = receipt
+        self._check_finish_status(issue, context)
+        marker = f"[TaskHub Receipt {scope[2]}]"
+        if not any(
+            marker in comment.body.splitlines() and self._comment_digest(comment.body) == context.get("comment_digest")
+            for comment in issue.comments
+        ):
+            raise JiraClientError("Jira comment is unconfirmed; check Jira and retry with the same inputs")
+        if not confirmed:
+            self.state_store.record_creation(*scope, issue.key)
+        return context
+
+    @staticmethod
+    def _comment_digest(body: str) -> str:
+        # Jira's plain-text to ADF adapter omits blank paragraphs.
+        canonical = "\n".join(line for line in body.splitlines() if line.strip())
+        return sha256(canonical.encode()).hexdigest()
+
+    @staticmethod
+    def _check_finish_status(issue: TaskItem, context: dict[str, Any] | None) -> None:
+        if context is None or context["status"].strip().casefold() != issue.status.strip().casefold():
+            raise JiraClientError("Jira status does not match the recorded finish attempt; check Jira before retrying")
+
+    def _post_finish_comment(
+        self, issue: TaskItem, scope: tuple[str, str, UUID], fingerprint: str,
+        lines: list[str], context: dict[str, Any],
+    ) -> None:
+        marker = f"[TaskHub Receipt {scope[2]}]"
+        body = "\n".join([lines[0], marker, *lines[1:]])
+        context = {**context, "comment_digest": self._comment_digest(body)}
+        new, _ = self.state_store.reserve_creation(*scope, fingerprint, context)
+        if not new:
+            raise JiraClientError("A finish receipt already exists; check Jira and retry with the same inputs")
+        try:
+            self.tracker.add_comment(issue.key, body)
+        except JiraWriteRejected:
+            self.state_store.clear_rejected_creation(*scope)
+            raise
         self.state_store.record_creation(*scope, issue.key)
 
     @staticmethod
@@ -565,11 +600,25 @@ class TaskHubService:
         holder, overridden = self._check_holder(principal, issue.key, params, observed)
         guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
 
+        scope, fingerprint = self._finish_receipt_key(principal, issue.key, "handoff", guard, params)
+        retry = "Check Jira, then retry handoff_task with identical inputs."
+        try:
+            resumed = self._resume_finish(issue, scope, fingerprint)
+        except JiraClientError as exc:
+            raise self._stopped(issue.key, issue.status, "checking the handoff comment", exc, retry) from None
         new_status = None
         target = (params.target_status or "").strip()
-        # Jira는 보통 현재 상태로 가는 전환을 주지 않으므로, 이미 그 상태면 전환할 것이 없다.
-        if target and target.lower() != issue.status.strip().lower():
-            new_status = self._transition_or_fail(issue, (target,))
+        if resumed is None and target:
+            transition_scope = (*scope[:2], uuid5(scope[2], f"handoff-transition:{target.casefold()}"))
+            earlier = self.state_store.get_creation_receipt(*transition_scope, target.casefold())
+            if earlier is not None:
+                try:
+                    self._check_finish_status(issue, earlier[1])
+                except JiraClientError as exc:
+                    raise self._stopped(issue.key, issue.status, "checking the handoff transition", exc, retry) from None
+            elif target.casefold() != issue.status.strip().casefold():
+                new_status = self._transition_or_fail(issue, (target,))
+                self.state_store.reserve_creation(*transition_scope, target.casefold(), {"status": new_status})
 
         lines = ["[TaskHub Handoff]"]
         if params.device or params.agent:
@@ -588,7 +637,8 @@ class TaskHubService:
         oversight = extract_oversight(issue.labels)
         step = "adding the handoff comment"
         try:
-            self._comment_once(principal, issue, "handoff", guard, params, lines)
+            if resumed is None:
+                self._post_finish_comment(issue, scope, fingerprint, lines, {"status": final_status})
             step = "releasing the lease"
             state = self.state_store.handoff(
                 tenant_id=principal.tenant_id,
@@ -603,7 +653,6 @@ class TaskHubService:
                 guard=guard,
             )
         except Exception as exc:
-            retry = "Check Jira, then retry handoff_task with identical inputs."
             raise self._stopped(issue.key, final_status, step, exc, retry) from None
 
         return {
@@ -694,7 +743,13 @@ class TaskHubService:
             }
         holder, overridden = self._check_holder(principal, issue.key, params, observed)
         guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
-        new_status = self._finish_issue(issue)
+        scope, comment_fingerprint = self._finish_receipt_key(principal, issue.key, "completion", guard, params)
+        retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
+        try:
+            resumed = self._resume_finish(issue, scope, comment_fingerprint)
+        except JiraClientError as exc:
+            raise self._stopped(issue.key, issue.status, "checking the completion comment", exc, retry) from None
+        new_status = self._finish_issue(issue) if resumed is None else None
         final_status = new_status or issue.status
 
         parent_area = _extract_area(issue.labels) or "personal"
@@ -703,42 +758,45 @@ class TaskHubService:
         creating = False
         step = "looking up earlier follow-ups"
         try:
-            # 앞선 시도가 중간에 멈췄을 수 있으므로 같은 제목의 후속이 이미 있으면 다시 만들지 않는다.
-            earlier: list[TaskItem] = []
-            if params.followups or new_status is None:
-                try:
-                    earlier = self._find_followups(issue.key)
-                except (JiraClientError, LookupError) as exc:
-                    if params.followups:
-                        raise  # 확인하지 못한 채 만들면 중복될 수 있다.
-                    logger.warning("Earlier follow-ups of %s could not be listed: %s", issue.key, type(exc).__name__)
-            existing_followups = [_issue_summary_dict(item, None) for item in earlier]
-            for fu in params.followups:
-                match = next((item for item in earlier if _same_title(item.summary, fu.title)), None)
-                if match is not None:
-                    earlier.remove(match)
-                    continue
-                step, creating = f"creating follow-up '{fu.title}'", True
-                task, replayed = self._create_followup(principal, issue, fu, parent_area)
-                (existing_followups if replayed else created_followups).append(task)
-                creating = False
+            if resumed is not None:
+                existing_followups = all_followups = resumed["followups"]
+            else:
+                # 앞선 시도가 중간에 멈췄을 수 있으므로 같은 제목의 후속이 이미 있으면 다시 만들지 않는다.
+                earlier: list[TaskItem] = []
+                if params.followups or new_status is None:
+                    try:
+                        earlier = self._find_followups(issue.key)
+                    except (JiraClientError, LookupError) as exc:
+                        if params.followups:
+                            raise  # 확인하지 못한 채 만들면 중복될 수 있다.
+                        logger.warning("Earlier follow-ups of %s could not be listed: %s", issue.key, type(exc).__name__)
+                existing_followups = [_issue_summary_dict(item, None) for item in earlier]
+                for fu in params.followups:
+                    match = next((item for item in earlier if _same_title(item.summary, fu.title)), None)
+                    if match is not None:
+                        earlier.remove(match)
+                        continue
+                    step, creating = f"creating follow-up '{fu.title}'", True
+                    task, replayed = self._create_followup(principal, issue, fu, parent_area)
+                    (existing_followups if replayed else created_followups).append(task)
+                    creating = False
 
-            step = "adding the completion comment"
-            lines = ["[TaskHub Completed]"]
-            if params.device or params.agent:
-                lines.append(f"By: {params.device or '-'} / {params.agent or '-'}")
-            lines.append(f"Summary: {params.summary}")
-            if params.artifacts:
-                lines.append("Artifacts: " + ", ".join(params.artifacts))
-            if params.verification:
-                lines.append(f"Caller-reported verification: {params.verification.check}")
-                lines.append("Verification references: " + ", ".join(params.verification.references))
-            if overridden:
-                lines.append(f"Forced over lease: {overridden}")
-            all_followups = existing_followups + created_followups
-            if all_followups:
-                lines.append("Follow-ups: " + ", ".join(f["key"] for f in all_followups))
-            self._comment_once(principal, issue, "completion", guard, params, lines)
+                step = "adding the completion comment"
+                lines = ["[TaskHub Completed]"]
+                if params.device or params.agent:
+                    lines.append(f"By: {params.device or '-'} / {params.agent or '-'}")
+                lines.append(f"Summary: {params.summary}")
+                if params.artifacts:
+                    lines.append("Artifacts: " + ", ".join(params.artifacts))
+                if params.verification:
+                    lines.append(f"Caller-reported verification: {params.verification.check}")
+                    lines.append("Verification references: " + ", ".join(params.verification.references))
+                if overridden:
+                    lines.append(f"Forced over lease: {overridden}")
+                all_followups = existing_followups + created_followups
+                if all_followups:
+                    lines.append("Follow-ups: " + ", ".join(f["key"] for f in all_followups))
+                self._post_finish_comment(issue, scope, comment_fingerprint, lines, {"status": final_status, "followups": all_followups})
 
             step = "releasing the lease"
             state = self.state_store.complete(
@@ -758,7 +816,6 @@ class TaskHubService:
             done = f"Follow-ups that already exist: {keys or 'none known'}. "
             if creating:
                 done += "The one being created may exist too, so check Jira first. "
-            retry = "Check Jira, then retry complete_task with identical inputs, including all follow-ups."
             raise self._stopped(issue.key, final_status, step, exc, retry, done) from None
 
         return {

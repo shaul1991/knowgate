@@ -96,6 +96,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "034_task_hub_retired_leases.sql",
         "035_task_hub_receipt_hardening.sql",
         "036_task_hub_worklog_receipt.sql",
+        "037_task_hub_finish_receipt_context.sql",
     )
     for name in order + order:
         _apply(conn, name)
