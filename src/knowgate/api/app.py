@@ -25,6 +25,7 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.api.agent_read import mount_agent_read
 from knowgate.approvals import (
     ApprovalRelayService,
     ExpoPushNotifier,
@@ -1644,6 +1645,10 @@ def create_app(
     if getattr(app.state, "status_service", None) is not None:
         app.state.status_service.approval_problem = approval_problem
     app.state.approval_relay = approval_relay_service
+
+    if serve_http:
+        # 기본 꺼짐이면 아무 경로도 걸지 않는다. 켜면 rustsso NHI 전용 읽기 경로 하나가 열린다.
+        mount_agent_read(app, cfg, task_hub_svc)
 
     return app
 
