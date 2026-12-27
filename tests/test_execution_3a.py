@@ -287,7 +287,7 @@ def test_cycle_pg_3a(make: Callable[..., Cycle]) -> None:
 def test_killed_after_the_move_was_reserved_is_never_sent_again(make: Callable[..., Cycle]) -> None:
     cycle = make()
     with pytest.raises(Killed):
-        cycle.resume(None, Killed())  # 첫 확인은 예약, 둘째는 보내기 직전이다
+        cycle.resume(None, None, Killed())  # 예약의 앞과 뒤, 그다음이 보내기 직전이다
     assert set(cycle.intents()) == {"move"} and cycle.receipts() == {} and cycle.sent() == (0, 0)
     again = cycle.restarted()
     assert again.inspect().reason is R.MOVE_UNCONFIRMED

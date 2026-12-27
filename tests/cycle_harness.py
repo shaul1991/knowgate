@@ -183,7 +183,7 @@ class World:
     def rows(self, table: str, key: str = "") -> list[dict[str, Any]]:
         """원장의 한 표. `nodes`에서는 계획 자체의 행을 뺀다."""
         found = self.query(f"SELECT * FROM public.task_execution_{table} ORDER BY task_key, node_id")
-        return [row for row in found if row["node_id"] != "@plan" and key in ("", row["task_key"])]
+        return [row for row in found if (table, row["node_id"]) != ("nodes", "@plan") and key in ("", row["task_key"])]
 
     def nodes(self, key: str = "") -> dict[str, tuple[str, int]]:
         return {row["node_id"]: (row["status"], row["attempt"]) for row in self.rows("nodes", key)}
@@ -193,7 +193,7 @@ class World:
         tables = ("nodes", "evidence", "decisions", "effects", "faults", "jira_intents")
         order = {"task_hub_state": "tenant_id, task_key", "task_hub_create_requests": "tenant_id, user_id, request_id"}  # 기본 키 전체
         hub = [self.query(f"SELECT * FROM public.{name} ORDER BY {keys}") for name, keys in order.items()]
-        return *(self.rows(table) for table in tables), *hub, dict(self.jira.writes), {k: dict(v) for k, v in self.jira.issues.items()}
+        return *(sorted(self.rows(table), key=repr) for table in tables), *hub, dict(self.jira.writes), {k: dict(v) for k, v in self.jira.issues.items()}
 
     def expire(self, key: str) -> None:
         """죽은 실행기의 lease가 시간이 지나 풀린 것."""

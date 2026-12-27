@@ -254,12 +254,33 @@ class _WithoutPlanRow:
 class PlanAwareGate(CompletionGate):
     """The completion gate for tasks the scheduler registered. Every check on the real nodes is the gate's own."""
 
-    def __init__(self, *, policy_digest: str, plans: Registered, resolve: Callable[[str], str] | None = None) -> None:
+    def __init__(
+        self, *, policy_digest: str, plans: Registered, resolve: Callable[[str], str] | None = None, managed: bool = False,
+    ) -> None:
         super().__init__(policy_digest=policy_digest, resolve=resolve)
-        self._plans = plans
+        self._plans, self._managed = plans, managed
 
     def check(self, cur: Any, *args: Any, **options: Any) -> Any:
         return super().check(_WithoutPlanRow(cur, self._plans), *args, **options)
+
+    def refuse_ordinary(self, cur: Any, tenant_id: str, trusted: Any) -> None:
+        """Under an execution cycle a planned task is completed by the cycle alone.
+
+        Evidence says that the work was verified, not that its nodes are done and its effects have happened. Only the
+        cycle knows which effects it was given. The plan is read from the ledger: anyone may have registered it here.
+        """
+        if not self._managed:
+            return
+        keys = sorted({name.rpartition("/")[0] for name in trusted.nodes})
+        if planned := cur.execute(_PLANNED, (tenant_id, keys, PLAN_NODE)).fetchall():
+            raise CompletionRefused(
+                f"{planned[0]['task_key']} has a plan of the execution cycle and is completed only by run_once with that plan. "
+                "Nothing was changed and any lease is kept."
+            )
+
+
+_PLANNED = """SELECT task_key FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = ANY(%s) AND node_id = %s
+              ORDER BY task_key LIMIT 1"""
 
 
 _OWN_EFFECT = """SELECT 1 FROM public.task_execution_effects WHERE tenant_id = %s AND effect_key = %s AND decision_id = %s
@@ -332,6 +353,14 @@ class _Checked(PostgresExecutionStore):
         self._entered = True
         return node
 
+    def issue_decision(self, tenant_id: str, task_key: str, *args: Any, **terms: Any) -> Row:
+        """An approval locks no node, so the claim is locked and looked at here, and again after the write."""
+        with self._tx(tenant_id) as cur:
+            cur.execute(LOCK_CLAIM, (tenant_id, task_key))
+            self._settled(cur)
+            self._entered = True
+            return PostgresExecutionStore.issue_decision(_OpenTransaction(cur), tenant_id, task_key, *args, **terms)
+
 
 def _may_go_out(cur: Any, node: Row) -> None:
     """Refuse to dispatch the locked node unless its last attempt ended in a way that allows another one.
@@ -372,7 +401,7 @@ class _LedgerEvidence:
 
 
 class ExecutionRunner:
-    __slots__ = ("_guard", "_hub", "_key", "_lock", "_mode", "_overrides", "_plans", "coordinator", "observations", "store", "table")
+    __slots__ = ("_guard", "_hub", "_key", "_lock", "_managed", "_mode", "_overrides", "_plans", "coordinator", "observations", "store", "table")
 
     def __init__(
         self, store: PostgresExecutionStore | None, *, mode: str, signing_key: bytes | None = None,
@@ -397,6 +426,7 @@ class ExecutionRunner:
         self._mode, self._key, self._hub, self._lock = mode, signing_key, None, threading.Lock()
         self._overrides, self._plans = PolicyOverrides(kill_switches=kill_switches), {}
         self._guard: CycleGuard | None = None
+        self._managed = False
         self.observations: deque[Observation | CompletionObservation] = deque(maxlen=_KEPT_OBSERVATIONS)
 
     @classmethod
@@ -467,9 +497,10 @@ class ExecutionRunner:
             self._hub = hub
             self._sync_gate()
 
-    def enable_cycle(self, guard: CycleGuard) -> None:
+    def enable_cycle(self, guard: CycleGuard, *, managed: bool = False) -> None:
         """Ask `guard` before every dispatch, effect and node completion from now on, and close completion on a stop.
 
+        With `managed` a planned task has no ordinary completion any more: the caller completes it with resume_completion.
         It cannot be replaced or removed. Refused unless the ledger has migration 041.
         """
         self._enforcing()
@@ -480,13 +511,13 @@ class ExecutionRunner:
         with self._lock:
             if self._guard is not None and self._guard is not guard:
                 raise RunnerRefused("The runner already has a cycle guard; it is not replaced.")
-            self._guard = guard
+            self._guard, self._managed = guard, self._managed or managed
             self._sync_gate()
 
     def _sync_gate(self) -> None:
         if (hub := self._hub) is not None:
             resolve = None if self._guard is None else lambda key: hub.tracker.get_issue(key).key
-            hub.completion_gate = PlanAwareGate(policy_digest=self.policy_digest, plans=self._plans, resolve=resolve)
+            hub.completion_gate = PlanAwareGate(policy_digest=self.policy_digest, plans=self._plans, resolve=resolve, managed=self._managed)
 
     def _cycle(self, plan: PlanBinding, claim: object, operation: CycleOperation, run: RunRef | None = None) -> Callable[[Any], None] | None:
         """The guard's question about this operation, asked once here before anything else is done. None without a guard."""
@@ -515,6 +546,11 @@ class ExecutionRunner:
         """The guard's last look before a commit. Without a run: the write may just have ended or started it."""
         guard = self._guard
         return None if guard is None else lambda cur: guard.check(cur, claim, None, operation="finish")
+
+    def _recorder(self, plan: PlanBinding, claim: ClaimRef | None) -> PostgresExecutionStore:
+        """The ledger for a checkpoint, evidence or an approval: under a cycle guard only for the task's live claim."""
+        cycle = self._cycle(plan, claim, "finish")
+        return self.store if cycle is None else _Checked(self.store, lambda cur, _: cycle(cur), self._settled(claim))
 
     @staticmethod
     def run_ref(grant: ExecutionGrant, *, base_sha: str, head_sha: str) -> RunRef:
@@ -626,9 +662,14 @@ class ExecutionRunner:
         approvals = self._approvals(dispatcher.scheduler, node_id, tokens)
         return dispatcher.dispatch(node_id, holder=holder, approvals=approvals, lease_seconds=lease_seconds, retry=retry)
 
-    def checkpoint(self, plan: PlanBinding, grant: ExecutionGrant, *, last_step: str, next_action: str, head_sha: str | None = None) -> Row:
+    def checkpoint(
+        self, plan: PlanBinding, grant: ExecutionGrant, *, last_step: str, next_action: str, head_sha: str | None = None,
+        claim: ClaimRef | None = None,
+    ) -> Row:
+        """Save where the work stands. A cycle guard also needs the claim, as for evidence and approvals."""
         self._enforcing()
-        return self._dispatcher(self._binding(plan)).checkpoint(grant, last_step=last_step, next_action=next_action, head_sha=head_sha)
+        store = self._recorder(self._binding(plan), claim)
+        return self._dispatcher(plan, store=store).checkpoint(grant, last_step=last_step, next_action=next_action, head_sha=head_sha)
 
     def complete_node(
         self, plan: PlanBinding, grant: ExecutionGrant, *, head_sha: str, changed_paths: Iterable[object], added_lines: int,
@@ -668,7 +709,7 @@ class ExecutionRunner:
             contract_digest=f"sha256:{grant.plan_digest}", policy_digest=f"sha256:{self.policy_digest}",
         )
 
-    def record_evidence(self, plan: PlanBinding, grant: ExecutionGrant, record: EvidenceRecord) -> Row:
+    def record_evidence(self, plan: PlanBinding, grant: ExecutionGrant, record: EvidenceRecord, *, claim: ClaimRef | None = None) -> Row:
         """Keep a trusted verifier's result for the grant's attempt at its checkpointed commit, under the current policy."""
         self._enforcing()
         if type(record) is not EvidenceRecord or type(record.binding) is not EvidenceBinding:
@@ -678,17 +719,18 @@ class ExecutionRunner:
         expected = self.evidence_binding(plan, grant, base_sha=record.binding.base_sha)
         if differs := expected.mismatched_fields(record.binding):
             raise CollectError("binding_mismatch", ",".join(differs))
-        return store_evidence(self.store, record)
+        return store_evidence(self._recorder(plan, claim), record)
 
     def issue_decision(
         self, plan: PlanBinding, node_id: str, *, target: str, head_sha: str, answer: ApprovalAnswer, ttl: timedelta,
+        claim: ClaimRef | None = None,
     ) -> DecisionToken:
         """Turn the user's own answer into a single-use token for the node's action on `target` at `head_sha`."""
         self._enforcing()
         scheduler = self._dispatcher(self._binding(plan)).scheduler
         scheduler.registered()
         decision = scheduler.policy.decide(scheduler.node(node_id))
-        return DecisionService(self.store, self._key).issue(
+        return DecisionService(self._recorder(plan, claim), self._key).issue(
             plan.tenant_id, plan.task_key, node_id, policy=decision, target=target, head_sha=head_sha, answer=answer, ttl=ttl,
         )
 

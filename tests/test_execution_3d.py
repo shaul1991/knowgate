@@ -149,8 +149,8 @@ class Host(Env):
 
     def verified(self, node_id: str = "n1", **extra: Any) -> Any:
         grant = self.dispatch(node_id, **extra)
-        self.runner.checkpoint(self.plan, grant, last_step="built", next_action="verify", head_sha=SHA)
-        self.runner.record_evidence(self.plan, grant, proof(self.runner, self.plan, grant))
+        self.runner.checkpoint(self.plan, grant, last_step="built", next_action="verify", head_sha=SHA, claim=self.ref)
+        self.runner.record_evidence(self.plan, grant, proof(self.runner, self.plan, grant), claim=self.ref)
         return grant
 
     def fail(self, grant: Any, failure: Failure = TIMEOUT, **extra: Any) -> Any:
@@ -419,7 +419,7 @@ def test_policy_wait_uses_no_retry(host: Host) -> None:
         with pytest.raises(AwaitingDecision):
             host.dispatch(retry=retry)
     assert host.nodes()["n1"][:2] == ("blocked", 0) and host.faults() == []
-    token = host.runner.issue_decision(host.plan, "n1", **decision)
+    token = host.runner.issue_decision(host.plan, "n1", **decision, claim=host.ref)
     assert host.fail(host.dispatch(tokens=[token], retry=True)).retries_left == 3
     for _ in range(2):  # 실패한 뒤 승인을 기다리는 동안에도 남은 재시도는 그대로다
         with unchanged(host, AwaitingDecision):
@@ -608,7 +608,7 @@ class Followup:
 
     def token(self, **changes: Any) -> Any:
         terms = {"target": self.target, "head_sha": SHA, "answer": answer(), "ttl": timedelta(minutes=5)} | changes
-        return self.control.runner.issue_decision(self.control.plan, self.control.plan.plan.nodes[0].node_id, **terms)
+        return self.control.runner.issue_decision(self.control.plan, self.control.plan.plan.nodes[0].node_id, **terms, claim=self.control.ref)
 
     def ready(self) -> FollowupAuthority:
         token = self.token()
@@ -690,7 +690,7 @@ def test_followup_needs_a_live_controller(hosts: Callable[..., Host], stale: str
     case = Followup(hosts)
     authority, control = case.ready(), case.control
     if stale == "evidence":
-        control.runner.checkpoint(control.plan, authority.grant, last_step="x", next_action="y", head_sha=OTHER_SHA)
+        control.runner.checkpoint(control.plan, authority.grant, last_step="x", next_action="y", head_sha=OTHER_SHA, claim=control.ref)
     elif stale == "claim":
         control.sql("UPDATE public.task_hub_state SET lease_until = clock_timestamp() WHERE task_key = %s", control.key)
     elif stale == "lease":

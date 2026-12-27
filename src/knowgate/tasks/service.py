@@ -1006,7 +1006,8 @@ class TaskHubService:
         The gate stores a pass before the Jira write. When Jira already shows the issue finished, a retry with the
         same inputs by the same live holder gets that pass back: the node lease may have run out or the commit moved
         on since, and neither may strand the completion or replace what was verified. `reserved` is the managed path,
-        which has reserved the Jira write itself; anyone else is refused once it has.
+        which has reserved the Jira write itself; anyone else is refused once it has, and always when the gate leaves
+        the task's plan to the managed path.
         """
         gate, store, tenant_id = self.completion_gate, self.state_store, principal.tenant_id
         if gate is None or not isinstance(store, PostgresTaskStateStore):
@@ -1023,6 +1024,7 @@ class TaskHubService:
                     with store._cursor(tenant_id) as cur:
                         trusted = gate.stored_pass(cur, tenant_id, caller)
                         if not reserved:
+                            gate.refuse_ordinary(cur, tenant_id, trusted)
                             self._refuse_reserved(cur, tenant_id, caller)
                         return trusted
                 except Unmanaged:
@@ -1040,6 +1042,7 @@ class TaskHubService:
                     cur, tenant_id, names, {*names, *others}, caller, params.verification, resuming=resumed,
                 )
                 if trusted is not None and not reserved:
+                    gate.refuse_ordinary(cur, tenant_id, trusted)
                     self._refuse_reserved(cur, tenant_id, caller)  # a refusal undoes the pass with the locks
                 return trusted
         except Unmanaged:

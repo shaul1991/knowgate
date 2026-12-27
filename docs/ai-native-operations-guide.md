@@ -513,6 +513,8 @@ KNOWGATE_EXECUTION_CYCLE_ENABLED=true
 
 4장의 Stage 2까지 통과한 뒤 켭니다. 범위는 인스턴스 기본 테넌트와 기본 Jira 프로젝트 하나입니다. 켠 뒤 비관리 과제의 `complete_task`가 여전히 `asserted_by: caller`로 끝나는지 봅니다.
 
+켜져 있는 동안 계획이 등록된 과제는 `run_once`로만 끝냅니다. 러너에 `register`만 한 프로세스나 재시작한 프로세스에서 `complete_task`를 바로 부르면 `CompletionRefused`(`completed only by run_once`)입니다. 러너의 `checkpoint`·`record_evidence`·`issue_decision`을 직접 부를 때도 그 과제의 살아 있는 선점(`claim`)을 줘야 합니다.
+
 상태 화면은 **따로 켜는 기능**이고 사이클의 전제가 아닙니다. `KNOWGATE_STATUS_PAGE_ENABLED=true`와 Cloudflare Access 설정으로 이미 열어 둔 경우에만 기기·세션 탭에 "작업 실행 현황"이 나타나고 `GET /status/api/execution`이 생깁니다. 꺼져 있으면 두 가지 모두 없고 사이클은 그대로 동작합니다.
 
 ### 7-3. 승인은 세 갈래이고 서로 대신하지 않는다
@@ -554,7 +556,7 @@ pg psql -c "select tenant_id, task_key, node_id, count(*) as faults, max(severit
 | `reason` | 뜻 | 할 일 |
 | --- | --- | --- |
 | `effect_unconfirmed`·`effect_pending` | 외부 효과의 영수증이 없음 | 5장 "`intended`에 머문 외부 효과"대로 외부 시스템을 직접 확인. 자동으로 다시 보내지 않음 |
-| `nodes_unfinished`·`effect_missing` | 끝나지 않은 노드가 있거나, 끝난 노드의 필수 외부 효과에 그 커밋의 영수증이 없음 | Jira에는 아무것도 보내지 않은 상태. 같은 입력으로 `run_once`를 다시 불러 남은 일을 끝냄 |
+| `nodes_unfinished`·`effect_missing` | 끝나지 않은 노드가 있거나, 끝난 노드의 필수 외부 효과에 그 커밋·대상·내용이 모두 같은 영수증이 없음 | Jira에는 아무것도 보내지 않은 상태. 같은 입력으로 `run_once`를 다시 불러 남은 일을 끝냄 |
 | `move_unconfirmed`·`comment_unconfirmed` | Jira에 보내기로 예약했지만 결과가 보이지 않음 | Jira에서 상태와 `[TaskHub Receipt …]` 댓글을 확인하고 같은 입력으로 재호출. 보이면 이어서 끝나고, 없으면 그 선점으로는 다시 보내지 않으므로 사람이 정함 |
 | `comment_edited`·`comment_duplicated`·`status_changed`·`reopened` | Jira가 기록과 다름 | 누가 바꿨는지 확인. 자동으로 덮어쓰지 않음 |
 | `jira_unavailable`·`ledger_unavailable`·`unavailable`·`busy` | 지금 읽을 수 없음 | 복구된 뒤 같은 입력으로 재호출 |

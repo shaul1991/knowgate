@@ -101,9 +101,9 @@ def test_p0_stop(world: World) -> None:  # noqa: F811
         busy = second.run(task)
         assert (busy.status, busy.reason, busy.node_id) == (HELD, "node_running", "n1")
         grant = second.runner.dispatch(task.plan, "n2", holder="agent:second", claim=task.claim)
-        second.runner.checkpoint(task.plan, grant, last_step="built", next_action="send", head_sha=HEAD)
+        second.runner.checkpoint(task.plan, grant, last_step="built", next_action="send", head_sha=HEAD, claim=task.claim)
         checked = second.runner.evidence_binding(task.plan, grant, base_sha=BASE)
-        second.runner.record_evidence(task.plan, grant, _Pass.collect(Verifier()(checked), checked))
+        second.runner.record_evidence(task.plan, grant, _Pass.collect(Verifier()(checked), checked), claim=task.claim)
         sibling.append(grant)
         raise StepFailed(Failure(FaultCode.SCOPE))
 
@@ -316,14 +316,14 @@ class Controller:
 
     def token(self, **changes: Any) -> Any:
         terms = {"target": self.target, "head_sha": HEAD, "answer": answer(), "ttl": self.control.inputs().decision_ttl}
-        return self.process.runner.issue_decision(self.control.plan, FOLLOWUP_NODE, **terms | changes)
+        return self.process.runner.issue_decision(self.control.plan, FOLLOWUP_NODE, **terms | changes, claim=self.control.claim)
 
     def ready(self) -> FollowupAuthority:
         runner, control, token = self.process.runner, self.control, self.token()
         grant = runner.dispatch(control.plan, FOLLOWUP_NODE, holder="controller", tokens=[token], claim=control.claim)
-        runner.checkpoint(control.plan, grant, last_step="built", next_action="send", head_sha=HEAD)
+        runner.checkpoint(control.plan, grant, last_step="built", next_action="send", head_sha=HEAD, claim=control.claim)
         checked = runner.evidence_binding(control.plan, grant, base_sha=BASE)
-        runner.record_evidence(control.plan, grant, _Pass.collect(control.verifier(checked), checked))
+        runner.record_evidence(control.plan, grant, _Pass.collect(control.verifier(checked), checked), claim=control.claim)
         return FollowupAuthority(runner, control.plan, grant, control.claim, BASE, "personal", token)
 
     def restarted(self, authority: FollowupAuthority) -> tuple[Process, FollowupAuthority]:

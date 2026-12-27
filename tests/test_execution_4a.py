@@ -115,7 +115,7 @@ def test_each_missing_prerequisite_is_refused(world: World, monkeypatch: pytest.
     refused("one PostgreSQL repository", runner=ExecutionRunner(PostgresExecutionStore(world.open()), mode="enforce", signing_key=KEY))
     refused("attached", hub=TaskHubService(world.jira.client, state))
     with monkeypatch.context() as patch:
-        patch.setattr(ExecutionRunner, "enable_cycle", lambda *_: None)
+        patch.setattr(ExecutionRunner, "enable_cycle", lambda *_, **__: None)
         refused("guard on the runner")
 
 
@@ -260,11 +260,12 @@ def test_a_fault_stops_the_task_and_its_followup_needs_a_controller(world: World
     with pytest.raises(AwaitingDecision):
         process.runner.dispatch(control.plan, FOLLOWUP_NODE, holder="controller", claim=control.claim)
     token = process.runner.issue_decision(
-        control.plan, FOLLOWUP_NODE, target=target, head_sha=HEAD, answer=answer(), ttl=control.inputs().decision_ttl)
+        control.plan, FOLLOWUP_NODE, target=target, head_sha=HEAD, answer=answer(), ttl=control.inputs().decision_ttl,
+        claim=control.claim)
     grant = process.runner.dispatch(control.plan, FOLLOWUP_NODE, holder="controller", tokens=[token], claim=control.claim)
-    process.runner.checkpoint(control.plan, grant, last_step="built", next_action="send", head_sha=HEAD)
+    process.runner.checkpoint(control.plan, grant, last_step="built", next_action="send", head_sha=HEAD, claim=control.claim)
     bound = process.runner.evidence_binding(control.plan, grant, base_sha=BASE)
-    process.runner.record_evidence(control.plan, grant, cycle_module._Pass.collect(control.verifier(bound), bound))
+    process.runner.record_evidence(control.plan, grant, cycle_module._Pass.collect(control.verifier(bound), bound), claim=control.claim)
     authority = FollowupAuthority(process.runner, control.plan, grant, control.claim, BASE, "personal", token)
     created = world.jira.writes["create"]
     first = process.run(task, controller=authority)

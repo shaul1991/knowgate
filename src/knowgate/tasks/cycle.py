@@ -64,6 +64,7 @@ from knowgate.tasks.models import CompleteTaskInput
 from knowgate.tasks.plan import plan_digest, validate_actual_diff, validate_plan
 from knowgate.tasks.reconcile import (
     EXTERNAL_EFFECTS,
+    EffectTerms,
     FollowupEffect,
     ReconcileReason,
     ReconcileResult,
@@ -294,12 +295,12 @@ class ExecutionCycle:
             require_control_ledger(cur)
         self.projects = frozenset(projects)
         self.guard = TaskCycleGuard(runner, tenant_id=tenant_id, projects=self.projects)
-        runner.enable_cycle(self.guard)
+        runner.enable_cycle(self.guard, managed=True)
         if runner._guard is not self.guard:
             raise RuntimeError("The execution cycle needs its guard on the runner.")
         self.runner, self.hub, self.repo, self.tenant_id, self.profile = runner, hub, repo, tenant_id, profile
         self.port = ExecutionReadPort(repo, mode=runner.mode)
-        self._enrolled: dict[str, tuple[PlanBinding, frozenset[str]]] = {}  # and its nodes that make an external call
+        self._enrolled: dict[str, tuple[PlanBinding, Mapping[str, EffectTerms]]] = {}  # and the external effects it was given
         self._ordinary = hub.complete_task
         hub.complete_task = self.complete_task  # type: ignore[method-assign]
 
@@ -317,8 +318,8 @@ class ExecutionCycle:
     ) -> dict[str, Any]:
         """TaskHubService.complete_task, with an enrolled task completed in the managed way.
 
-        After a restart nothing is enrolled until `run_once` registers the plan again. Until then the completion gate
-        refuses the task: it does not know the plan, and a phase reserved in 041 closes the ordinary path as well.
+        A plan is enrolled only by a `run_once` of this process. Until then, after a restart or when the plan was only
+        registered with the runner, the completion gate refuses the task: a planned task has no ordinary completion.
         """
         key = params.task_key
         if self._enrolled and principal.tenant_id == self.tenant_id and key not in self._enrolled:
@@ -414,7 +415,9 @@ class _Pass:
         self.cycle, self.runner, self.hub, self.store = cycle, cycle.runner, cycle.hub, cycle.runner.store
         self.principal, self.claim, self.binding, self.inputs, self.nodes = principal, claim, binding, inputs, nodes
         self.task = (claim.tenant_id, claim.task_key)
-        self.calls = frozenset(name for name, step in inputs.nodes.items() if step.call is not None)
+        self.calls: dict[str, EffectTerms] = {
+            name: (step.target, _digest(step.payload)) for name, step in inputs.nodes.items() if step.call is not None
+        }
         self.node_id: str | None = None
         self.retried: str | None = None  # the one node whose failures this call has retried
         self.notes: list[DriftNote] = []
@@ -588,6 +591,7 @@ class _Pass:
             raise _End(_S.WAITING_APPROVAL, "awaiting_decision", node_id)
         token = self.runner.issue_decision(
             self.binding, node_id, target=step.target, head_sha=step.approval_head, answer=answer, ttl=self.inputs.decision_ttl,
+            claim=self.claim,
         )
         return send(token), token
 
@@ -604,10 +608,10 @@ class _Pass:
         diff = validate_actual_diff(self.nodes[node_id], made.changed_paths, made.added_lines, made.deleted_lines)
         if not diff.ok:
             raise DiffRejected(node_id, diff)
-        runner.checkpoint(binding, grant, last_step="built", next_action="verify", head_sha=made.head_sha)
+        runner.checkpoint(binding, grant, last_step="built", next_action="verify", head_sha=made.head_sha, claim=self.claim)
         bound = runner.evidence_binding(binding, grant, base_sha=base)
         record = self.collect(_adapter(self.inputs.verify, bound), bound)
-        runner.record_evidence(binding, grant, record)
+        runner.record_evidence(binding, grant, record, claim=self.claim)
         if record.outcome is not EvidenceOutcome.PASSED:
             raise StepFailed(Failure(None))
         self.under_checkpoint(run)
@@ -645,14 +649,13 @@ class _Pass:
             # The intent is committed and nobody knows whether the effect happened: neither a failure nor a retry.
             raise _held("effect_unconfirmed", grant.node_id) from None
 
-    def confirmed(self, node_id: str, head_sha: str | None = None) -> bool:
-        """Whether the ledger has the receipt of the node's effect: this very one, or any when no commit is given."""
-        step = self.inputs.nodes[node_id]
+    def confirmed(self, node_id: str, head_sha: str | None) -> bool:
+        """Whether the ledger has the receipt of the node's very effect: the same target, payload and commit."""
         with self.store._tx(self.claim.tenant_id) as cur:
             rows = cur.execute(_EFFECTS, (*self.task, node_id)).fetchall()
         return any(
-            (row["status"], row["target"], row["intent_digest"]) == ("confirmed", step.target, _digest(step.payload))
-            and head_sha in (None, row["target_version"]) for row in rows
+            (row["status"], row["target_version"], row["target"], row["intent_digest"]) == ("confirmed", head_sha, *self.calls[node_id])
+            for row in rows
         )
 
     # 5. The end
@@ -661,7 +664,7 @@ class _Pass:
         for node_id, view in self.runner.views(self.binding).items():
             if view.state is not NodeState.DONE:
                 raise _held(_R.NODES_UNFINISHED.value, node_id)
-            if node_id in self.calls and not self.confirmed(node_id):
+            if node_id in self.calls and not self.confirmed(node_id, self.store.get_node(*self.task, node_id)["head_sha"]):
                 raise _held(_R.EFFECT_MISSING.value, node_id)
 
     def complete(self) -> _End:

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -48,6 +48,7 @@ _BACKOFF = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
 FOLLOWUP_ACTION = "external_message"
 # Declared effects outside this machine. A node that has one is not finished before the effect's receipt is stored.
 EXTERNAL_EFFECTS = frozenset({"private_remote", "public_remote", "external_send", "production_change", "spend"})
+EffectTerms = tuple[str, str]  # the target and the payload digest an effect was asked for with
 
 _STATE = """SELECT *, cardinality(lease_ids) > 0 AS has_lease_history, COALESCE(
     lease_until > clock_timestamp() AND claimed_by_user = %s AND claimed_by_device = %s AND claimed_by_agent = %s
@@ -56,7 +57,7 @@ _NODES = """SELECT task_key, node_id, repo, status, depends_on, write_paths, att
     FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = %s"""
 _PENDING = """SELECT effect_key FROM public.task_execution_effects
     WHERE tenant_id = %s AND task_key = ANY(%s) AND status = 'intended' ORDER BY effect_key LIMIT 20"""
-_CONFIRMED = """SELECT node_id, target_version FROM public.task_execution_effects
+_CONFIRMED = """SELECT node_id, target_version, target, intent_digest FROM public.task_execution_effects
     WHERE tenant_id = %s AND task_key = %s AND status = 'confirmed'"""
 _STOPPED = """SELECT EXISTS (SELECT 1 FROM public.task_execution_faults
     WHERE tenant_id = %s AND task_key = ANY(%s) AND (severity = 'P0' OR seq >= %s)) AS stopped"""
@@ -87,7 +88,7 @@ class ReconcileReason(StrEnum):
     EFFECT_PENDING = "effect_pending"
     EFFECT_MISMATCH = "effect_mismatch"
     NODES_UNFINISHED = "nodes_unfinished"
-    EFFECT_MISSING = "effect_missing"  # a finished node's required external effect has no receipt at its commit
+    EFFECT_MISSING = "effect_missing"  # a finished node's required external effect has no receipt with its commit, target and payload
     GATE_REFUSED = "gate_refused"
     GUARD_REFUSED = "guard_refused"
     MOVED_KEY = "moved_key"
@@ -141,7 +142,7 @@ class _Ledger:
     worklog_open: bool
     nodes: list[dict[str, Any]]
     pending: tuple[str, ...]
-    confirmed: frozenset[tuple[str, str]]  # node_id, commit
+    confirmed: frozenset[tuple[Any, ...]]  # node_id, commit, target, payload digest
     stopped: bool
     intents: list[dict[str, Any]]
     receipt: dict[str, Any] | None  # of the completion comment
@@ -206,7 +207,7 @@ class _Task:
 
     def __init__(
         self, hub: TaskHubService, principal: Principal, claim: ClaimRef, binding: PlanBinding,
-        params: CompleteTaskInput | None = None, guard: CycleGuard | None = None, required: Iterable[str] = (),
+        params: CompleteTaskInput | None = None, guard: CycleGuard | None = None, required: Mapping[str, EffectTerms] | None = None,
     ) -> None:
         from knowgate.tasks.runner import PlanBinding  # the runner imports the service; a sibling must stay importable alone
 
@@ -220,7 +221,8 @@ class _Task:
         self.hub, self.store, self.principal, self.claim, self.binding = hub, hub.state_store, principal, claim, binding
         self.tenant, self.key, self.names = claim.tenant_id, claim.task_key, sorted({claim.task_key, binding.task_key})
         self.plan = plan_digest(binding.bound)
-        self.required = {*required, *(name for name, kinds in binding.effects.items() if EXTERNAL_EFFECTS & set(kinds))}
+        # A declared effect whose terms were not given matches no receipt: nobody can say that the right thing happened.
+        self.required = {name: (None, None) for name, kinds in binding.effects.items() if EXTERNAL_EFFECTS & set(kinds)} | dict(required or {})
         self.policy = (hub.completion_gate.policy_digest or "").removeprefix("sha256:")
         release = ReleaseGuard(None, claim.hub_lease_id)
         self.request_id = hub._finish_request_id(principal, self.key, "completion", release)
@@ -258,7 +260,7 @@ class _Task:
             nodes=cur.execute(_NODES, (self.tenant, self.binding.task_key)).fetchall(),
             pending=tuple(row["effect_key"] for row in cur.execute(_PENDING, (self.tenant, self.names)).fetchall()),
             confirmed=frozenset(
-                (row["node_id"], row["target_version"])
+                (row["node_id"], row["target_version"], row["target"], row["intent_digest"])
                 for row in cur.execute(_CONFIRMED, (self.tenant, self.binding.task_key)).fetchall()
             ),
             stopped=cur.execute(_STOPPED, (self.tenant, self.names, MAX_FAULTS)).fetchone()["stopped"],
@@ -300,7 +302,7 @@ class _Task:
         work = [row for row in seen.nodes if row["node_id"] != PLAN_NODE]
         if not all(row["status"] == "done" for row in work):  # the gate alone would let a verified running node pass
             raise _Stop(_R.NODES_UNFINISHED)
-        if any(row["node_id"] in self.required and (row["node_id"], row["head_sha"]) not in seen.confirmed for row in work):
+        if any(row["node_id"] in self.required and (row["node_id"], row["head_sha"], *self.required[row["node_id"]]) not in seen.confirmed for row in work):
             raise _Stop(_R.EFFECT_MISSING)
 
     @staticmethod
@@ -372,29 +374,40 @@ class _Task:
 
     def cleared(self, issue: TaskItem) -> tuple[TrustedVerification, _Ledger]:
         """Pass the gate and then the guard. The caller runs it in a savepoint, so a refusal leaves no stored pass."""
+        with self.store._cursor(self.tenant) as cur:  # the receipt of the comment is written next, right before the call
+            cur.execute("LOCK TABLE public.task_hub_create_requests IN ROW EXCLUSIVE MODE")
         trusted = self.hub._trusted_evidence(
             self.principal, self.params, issue, self.gate_receipt[2], self.fingerprint, resumed=False, reserved=True,
         )
         if trusted is None:
             raise _Stop(_R.NOT_ENROLLED)
         with self.store._cursor(self.tenant) as cur:
-            try:
-                self.guard.check(cur, self.claim, None, operation="finish")
-            except Exception as exc:  # noqa: BLE001 - the host's guard says no with whatever error it has
-                logger.info("The cycle guard refused a completion: %s", type(exc).__name__)
-                raise _Stop(_R.GUARD_REFUSED) from None
-            seen = self.ledger(cur)  # last: the claim is compared with the clock after every wait
-            self.allowed(seen)
-        return trusted, seen
+            return trusted, self.guarded(cur)
+
+    def guarded(self, cur: Any) -> _Ledger:
+        """Ask the guard, and then the ledger last: the claim is compared with the database clock after every wait."""
+        try:
+            self.guard.check(cur, self.claim, None, operation="finish")
+        except Exception as exc:  # noqa: BLE001 - the host's guard says no with whatever error it has
+            logger.info("The cycle guard refused a completion: %s", type(exc).__name__)
+            raise _Stop(_R.GUARD_REFUSED) from None
+        seen = self.ledger(cur)
+        self.allowed(seen)
+        return seen
 
     def reserve(self, phase: str, issue: TaskItem, comment_digest: str | None = None) -> bool:
-        """Insert the phase's intent. False when it is there already: then someone else sends it, or has."""
+        """Insert the phase's intent. False when it is there already: then someone else sends it, or has.
+
+        The insert can wait for a table lock, so everything is looked at once more before the caller commits.
+        """
         with self.store._cursor(self.tenant) as cur:
             cur.execute(_INSERT, (
                 self.tenant, self.binding.task_key, self.claim.hub_lease_id, self.principal.user_id, self.request_id, phase,
                 self.fingerprint, self.plan, self.policy, issue.status, comment_digest,
             ))
-            return cur.rowcount == 1
+            mine = cur.rowcount == 1
+            self.guarded(cur)
+            return mine
 
     def lines(self, trusted: TrustedVerification) -> list[str]:
         return self.hub._completion_lines(self.params, trusted)
@@ -516,13 +529,14 @@ def check_completion(
 
 def resume_completion(
     hub: TaskHubService, principal: Principal, claim: ClaimRef, binding: PlanBinding, params: CompleteTaskInput,
-    guard: CycleGuard, *, allowed_workspaces: list[str] | None = None, required: Iterable[str] = (),
+    guard: CycleGuard, *, allowed_workspaces: list[str] | None = None, required: Mapping[str, EffectTerms] | None = None,
 ) -> ReconcileResult:
     """Complete an enrolled task, or go on with the completion where an earlier call with the same inputs stopped.
 
     CONSISTENT/COMPLETED is the only success. Any other result left the task held, and repeating the call is safe.
-    Nothing is sent before every node is done and has the receipt of its external effect at its commit: each node
-    that declares one, and each named in `required`.
+    Nothing is sent before every node is done and has the receipt of its external effect. `required` gives the target
+    and the payload digest by node, and the receipt must be for these and the node's commit. A node that declares an
+    external effect is held without them.
     `allowed_workspaces` limits where the worklog may be written, as for TaskHubService.complete_task.
     """
     if type(params) is not CompleteTaskInput or not callable(getattr(guard, "check", None)):

@@ -243,6 +243,9 @@ class CompletionGate:
             raise _refused([claim_key], [f"stopped by a recorded fault ({', '.join(hit)})"])
         task_faults(cur, tenant_id, known)  # a broken sequence is a stop as well
 
+    def refuse_ordinary(self, cur: Any, tenant_id: str, trusted: TrustedVerification) -> None:
+        """Refuse a pass to a completion outside the managed path. This gate gives it to either."""
+
     def stored_pass(self, cur: Any, tenant_id: str, caller: Caller) -> TrustedVerification:
         """The pass stored for this exact request, for a retry after Jira may already have been written. Unmanaged if none.
 
