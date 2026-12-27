@@ -24,6 +24,12 @@ is another plan and is refused. The completion gate reads every row of a task as
 runner registered the key's plan and the ledger holds exactly that plan: its digest, its repo and
 every one of its nodes. Any other plan row closes completion, whatever lease or evidence it has.
 A plan registered by another process is registered again here first; that changes nothing.
+
+`enable_cycle` adds a cycle guard (cycle_types.CycleGuard), once and for good. From then on a dispatch, an effect
+and a node completion each need the caller's Task Hub claim, and the guard is asked before anything else, again
+under the node's locks, and for an effect once more right before the call. A failed node goes out again only on the
+fault recorded for exactly its last attempt, and the completion gate refuses a stopped task. Without a guard
+nothing of this applies.
 """
 
 from __future__ import annotations
@@ -43,8 +49,16 @@ from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.tasks.collect import CollectError, store_evidence
 from knowgate.tasks.completion import _EVIDENCE as EVIDENCE_ROWS
 from knowgate.tasks.completion import _REQUIREMENT as REQUIREMENT
-from knowgate.tasks.completion import CHECK, CompletionGate, CompletionRefused
+from knowgate.tasks.completion import _LOCK_CLAIM as LOCK_CLAIM
+from knowgate.tasks.completion import (
+    CHECK,
+    CompletionGate,
+    CompletionRefused,
+    require_control_ledger,
+    task_faults,
+)
 from knowgate.tasks.completion import _record as ledger_record
+from knowgate.tasks.cycle_types import ClaimRef, CycleGuard, CycleOperation, RunRef
 from knowgate.tasks.decision import (
     ApprovalAnswer,
     DecisionService,
@@ -59,6 +73,7 @@ from knowgate.tasks.evidence import EvidenceBinding, EvidenceRecord, evaluate_ev
 from knowgate.tasks.execution_store import (
     DecisionRejected,
     ExecutionError,
+    NodeNotReady,
     PostgresExecutionStore,
     Row,
     StaleLease,
@@ -78,7 +93,9 @@ from knowgate.tasks.policy import (
     policy_digest,
 )
 from knowgate.tasks.scheduler import (
+    DENIED_PREFIX,
     PLAN_NODE,
+    WAITING_PREFIX,
     NodeView,
     PolicyContext,
     Scheduler,
@@ -236,8 +253,8 @@ class _WithoutPlanRow:
 class PlanAwareGate(CompletionGate):
     """The completion gate for tasks the scheduler registered. Every check on the real nodes is the gate's own."""
 
-    def __init__(self, *, policy_digest: str, plans: Registered) -> None:
-        super().__init__(policy_digest=policy_digest)
+    def __init__(self, *, policy_digest: str, plans: Registered, resolve: Callable[[str], str] | None = None) -> None:
+        super().__init__(policy_digest=policy_digest, resolve=resolve)
         self._plans = plans
 
     def check(self, cur: Any, *args: Any, **options: Any) -> Any:
@@ -270,19 +287,61 @@ def _live(cur: Any, tokens: Iterable[DecisionToken], done: tuple[str, Any] | Non
             raise DecisionRejected(f"Decision {token.decision_id} is used up, expired or for another commit; ask for a new one.")
 
 
+UNRESOLVED = """SELECT 1 FROM public.task_execution_effects
+                WHERE tenant_id = %s AND task_key = %s AND node_id = %s AND status = 'intended' LIMIT 1"""
+
+
+def lock_for_cycle(store: PostgresExecutionStore, cur: Any, tenant_id: str, task_key: str, node_id: str) -> Row:
+    """Lock the task's claim, then the node, then the right to write nodes, and only then read the node.
+
+    The claim comes first, as in the completion gate, so the two cannot wait for each other. The table lock is the
+    one the UPDATE will need; a completion holds it off while it writes to Jira, and that wait has to be over
+    before any lease is compared with the clock.
+    """
+    cur.execute(LOCK_CLAIM, (tenant_id, task_key))
+    PostgresExecutionStore._locked_node(store, cur, tenant_id, task_key, node_id)
+    cur.execute("LOCK TABLE public.task_execution_nodes IN ROW EXCLUSIVE MODE")
+    return store._node(cur, tenant_id, task_key, node_id)
+
+
 class _Checked(PostgresExecutionStore):
-    """The ledger with one more look each time a node is locked: `check(cur)` runs under the lock, before any write.
+    """The ledger with one more look each time a node is locked: `check(cur, node)` runs under the lock, before any write.
 
     What ran out, was committed or was switched off while the lock was waited for is then what the caller sees.
     """
 
-    def __init__(self, store: PostgresExecutionStore, check: Callable[[Any], None]) -> None:
-        self.repo, self._check = store.repo, check
+    def __init__(self, store: PostgresExecutionStore, check: Callable[[Any, Row], None], *, cycle: bool = False) -> None:
+        self.repo, self._check, self._cycle = store.repo, check, cycle
 
     def _locked_node(self, cur: Any, *args: Any, **options: Any) -> Row:
-        node = super()._locked_node(cur, *args, **options)
-        self._check(cur)
+        node = lock_for_cycle(self, cur, *args) if self._cycle else super()._locked_node(cur, *args, **options)
+        self._check(cur, node)
         return node
+
+
+def _may_go_out(cur: Any, node: Row) -> None:
+    """Refuse to dispatch the locked node unless its last attempt ended in a way that allows another one.
+
+    A failed attempt needs a fault recorded for that very attempt, so each fault allows one dispatch: the claim
+    raises the attempt. A wait for the policy or the user is not a failure and uses none up. A lease that ran out
+    without a report is taken over only from the first attempt; after that nobody knows what the retry did.
+    Whether the task is stopped is the guard's question.
+    """
+    if node["attempt"] == 0:
+        return
+    where = (node["tenant_id"], node["task_key"], node["node_id"])
+    faults = [row for row in task_faults(cur, where[0], [where[1]]) if row["node_id"] == where[2]]
+    latest = max((row["attempt"] for row in faults), default=0)
+    allowed = {
+        "failed": latest == node["attempt"],
+        "blocked": latest < node["attempt"] and (node["blocked_reason"] or "").startswith((WAITING_PREFIX, DENIED_PREFIX)),
+        "running": node["attempt"] == 1 and not faults,
+    }.get(node["status"], False)
+    if not allowed or cur.execute(UNRESOLVED, where).fetchone() is not None:
+        raise NodeNotReady(
+            f"{where[1]}/{where[2]} is not dispatched again: attempt {node['attempt']} ended without a recorded fault, or an "
+            "external effect of the node is unconfirmed. Reconcile it first."
+        )
 
 
 class _LedgerEvidence:
@@ -299,7 +358,7 @@ class _LedgerEvidence:
 
 
 class ExecutionRunner:
-    __slots__ = ("_hub", "_key", "_lock", "_mode", "_overrides", "_plans", "coordinator", "observations", "store", "table")
+    __slots__ = ("_guard", "_hub", "_key", "_lock", "_mode", "_overrides", "_plans", "coordinator", "observations", "store", "table")
 
     def __init__(
         self, store: PostgresExecutionStore | None, *, mode: str, signing_key: bytes | None = None,
@@ -323,6 +382,7 @@ class ExecutionRunner:
         self.store, self.table, self.coordinator = store, table, coordinator.strip()
         self._mode, self._key, self._hub, self._lock = mode, signing_key, None, threading.Lock()
         self._overrides, self._plans = PolicyOverrides(kill_switches=kill_switches), {}
+        self._guard: CycleGuard | None = None
         self.observations: deque[Observation | CompletionObservation] = deque(maxlen=_KEPT_OBSERVATIONS)
 
     @classmethod
@@ -393,9 +453,51 @@ class ExecutionRunner:
             self._hub = hub
             self._sync_gate()
 
+    def enable_cycle(self, guard: CycleGuard) -> None:
+        """Ask `guard` before every dispatch, effect and node completion from now on, and close completion on a stop.
+
+        It cannot be replaced or removed. Refused unless the ledger has migration 041.
+        """
+        self._enforcing()
+        if not callable(getattr(guard, "check", None)):
+            raise TypeError("enable_cycle needs a CycleGuard")
+        with self.store._tx(self.coordinator) as cur:  # reads the catalog only
+            require_control_ledger(cur)
+        with self._lock:
+            if self._guard is not None and self._guard is not guard:
+                raise RunnerRefused("The runner already has a cycle guard; it is not replaced.")
+            self._guard = guard
+            self._sync_gate()
+
     def _sync_gate(self) -> None:
-        if self._hub is not None:
-            self._hub.completion_gate = PlanAwareGate(policy_digest=self.policy_digest, plans=self._plans)
+        if (hub := self._hub) is not None:
+            resolve = None if self._guard is None else lambda key: hub.tracker.get_issue(key).key
+            hub.completion_gate = PlanAwareGate(policy_digest=self.policy_digest, plans=self._plans, resolve=resolve)
+
+    def _cycle(self, plan: PlanBinding, claim: object, operation: CycleOperation, run: RunRef | None = None) -> Callable[[Any], None] | None:
+        """The guard's question about this operation, asked once here before anything else is done. None without a guard."""
+        guard = self._guard
+        if guard is None:
+            if claim is not None:  # nothing would check it
+                raise TypeError("A claim is given only to a runner with a cycle guard.")
+            return None
+        if type(claim) is not ClaimRef or (claim.tenant_id, claim.task_key) != (plan.tenant_id, plan.task_key):
+            raise RunnerRefused("The execution cycle needs the ClaimRef of the plan's own task; nothing was written or called.")
+
+        def ask(cur: Any) -> None:
+            guard.check(cur, claim, run, operation=operation)
+
+        with self.store._tx(plan.tenant_id) as cur:
+            ask(cur)
+        return ask
+
+    @staticmethod
+    def run_ref(grant: ExecutionGrant, *, base_sha: str, head_sha: str) -> RunRef:
+        """The grant's attempt at a commit, under the policy the grant was given out under."""
+        return RunRef(
+            grant.tenant_id, grant.task_key, grant.node_id, grant.repo, grant.attempt, grant.lease_id, base_sha, head_sha,
+            grant.plan_digest, grant.policy_digest,
+        )
 
     def _on(self) -> str:
         mode = self._mode
@@ -419,10 +521,10 @@ class ExecutionRunner:
             raise TypeError("A grant is an ExecutionGrant itself.")
         return grant
 
-    def _dispatcher(self, plan: PlanBinding, check: Callable[[Any], None] | None = None) -> Dispatcher:
+    def _dispatcher(self, plan: PlanBinding, check: Callable[[Any, Row], None] | None = None) -> Dispatcher:
         """A dispatcher for the plan under the policy as it is now. `check` runs under each node lock it takes."""
         context = PolicyContext(self.table, self._overrides, plan.labels, plan.delegation, plan.effects)
-        store = self.store if check is None else _Checked(self.store, check)
+        store = self.store if check is None else _Checked(self.store, check, cycle=self._guard is not None)
         scheduler = Scheduler(store, plan.tenant_id, plan.task_key, plan.repo, plan.bound, context)  # refuses an invalid plan
         return Dispatcher(scheduler, coordinator=self.coordinator)
 
@@ -467,12 +569,20 @@ class ExecutionRunner:
 
     def dispatch(
         self, plan: PlanBinding, node_id: str, *, holder: str, tokens: Iterable[DecisionToken] = (),
-        lease_seconds: int = DEFAULT_LEASE_SECONDS, retry: bool = False,
+        lease_seconds: int = DEFAULT_LEASE_SECONDS, retry: bool = False, claim: ClaimRef | None = None,
     ) -> ExecutionGrant:
         """Give the node to `holder`. A node that needs approval is parked (AwaitingDecision) unless a token covers it."""
         self._enforcing()
-        tokens = self._tokens(tokens)  # a token that runs out while the locks are waited for starts nothing
-        dispatcher = self._dispatcher(self._binding(plan), lambda cur: _live(cur, tokens))
+        plan, tokens = self._binding(plan), self._tokens(tokens)  # a token that runs out while the locks are waited for starts nothing
+        cycle = self._cycle(plan, claim, "dispatch")
+
+        def under_lock(cur: Any, node: Row) -> None:
+            _live(cur, tokens)
+            if cycle is not None:  # last: reading a token can wait
+                _may_go_out(cur, node)
+                cycle(cur)
+
+        dispatcher = self._dispatcher(plan, under_lock)
         approvals = self._approvals(dispatcher.scheduler, node_id, tokens)
         return dispatcher.dispatch(node_id, holder=holder, approvals=approvals, lease_seconds=lease_seconds, retry=retry)
 
@@ -482,11 +592,20 @@ class ExecutionRunner:
 
     def complete_node(
         self, plan: PlanBinding, grant: ExecutionGrant, *, head_sha: str, changed_paths: Iterable[object], added_lines: int,
-        deleted_lines: int, tokens: Iterable[DecisionToken] = (),
+        deleted_lines: int, tokens: Iterable[DecisionToken] = (), claim: ClaimRef | None = None, base_sha: str | None = None,
     ) -> Row:
+        """Report the node's result. A cycle guard also needs the claim and `base_sha`, and `head_sha` checkpointed before."""
         self._enforcing()
-        tokens, done = self._tokens(tokens), (head_sha, self._grant(grant).lease_id)
-        dispatcher = self._dispatcher(self._binding(plan), lambda cur: _live(cur, tokens, done))
+        plan, tokens, done = self._binding(plan), self._tokens(tokens), (head_sha, self._grant(grant).lease_id)
+        run = None if self._guard is None else self.run_ref(grant, base_sha=base_sha, head_sha=head_sha)
+        cycle = self._cycle(plan, claim, "finish", run)
+
+        def under_lock(cur: Any, node: Row) -> None:
+            _live(cur, tokens, done)
+            if cycle is not None:
+                cycle(cur)
+
+        dispatcher = self._dispatcher(plan, under_lock)
         approvals = self._approvals(dispatcher.scheduler, grant.node_id, tokens, done)
         return dispatcher.complete(
             grant, head_sha=head_sha, changed_paths=changed_paths, added_lines=added_lines, deleted_lines=deleted_lines,
@@ -535,7 +654,7 @@ class ExecutionRunner:
 
     def perform_effect(
         self, plan: PlanBinding, grant: ExecutionGrant, *, target: str, payload: Any, base_sha: str,
-        call: Callable[[Mapping[str, Any]], dict[str, Any]], token: DecisionToken | None = None,
+        call: Callable[[Mapping[str, Any]], dict[str, Any]], token: DecisionToken | None = None, claim: ClaimRef | None = None,
     ) -> Row:
         """Perform the node's action on `target` at its checkpointed commit, once. Returns the confirmed ledger row.
 
@@ -554,6 +673,8 @@ class ExecutionRunner:
         head_sha = self.store.get_node(*held[:3])["head_sha"]
         if not head_sha:
             raise EffectBlocked("evidence", "The node has no checkpointed commit, so no evidence can cover it; checkpoint first.")
+        run = None if self._guard is None else self.run_ref(grant, base_sha=base_sha, head_sha=head_sha)
+        cycle = self._cycle(plan, claim, "effect", run)
         digest, current = policy_digest(self.table, scheduler.policy.overrides), self.evidence_binding(plan, grant, base_sha=base_sha, head_sha=head_sha)
 
         def recheck() -> None:
@@ -563,11 +684,13 @@ class ExecutionRunner:
 
         seen = _LedgerEvidence()
 
-        def under_lock(cur: Any) -> None:
+        def under_lock(cur: Any, _: Row) -> None:
             recheck()
             seen.rows = cur.execute(EVIDENCE_ROWS, held[:3]).fetchall()
+            if cycle is not None:
+                cycle(cur)
 
-        ledger = _Checked(self.store, under_lock)
+        ledger = _Checked(self.store, under_lock, cycle=cycle is not None)
         # The floor the node was dispatched and approved under: its declared paths and what the policy guards below them.
         declared = [normalize_write_path(raw) for raw in node.write_paths]
         request = EffectRequest(
@@ -587,6 +710,8 @@ class ExecutionRunner:
             with self.store._tx(plan.tenant_id) as cur:  # by the database clock, after the wait for the evidence
                 if cur.execute(_STILL_HELD, (*held, grant.attempt, head_sha)).fetchone() is None:
                     raise StaleLease("The node's lease ran out or was taken over, or its commit changed, while the effect was under way; nothing was called.")
+                if cycle is not None:  # the claim, and a stop another instance has recorded since
+                    cycle(cur)
             with self._lock:  # after the reads, which can wait: kill() and stop() until this moment are seen
                 recheck()
             return call(intent)
