@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { ViewportMode } from "../hooks/useViewportMode";
 import type { OversightLevel, StatusApiResponse } from "../types/status";
 import { formatCount, formatDateTime, formatRelativeAge, shortCommit } from "../utils/format";
+import { ExecutionStatus } from "../components/ExecutionStatus";
 import { StatusPill } from "../components/StatusPill";
 
 type OversightFilter = "all" | OversightLevel;
@@ -164,6 +165,8 @@ export function ClientsTab({
           </div>
         )}
       </section>
+
+      <ExecutionStatus refreshKey={status} />
 
       <section className="section-block" id="task-sessions-section">
         <div className="section-header">
