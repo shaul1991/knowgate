@@ -6,6 +6,8 @@ import httpx
 
 from knowgate.tasks.models import TaskComment, TaskItem
 
+COMMENT_PAGE, MAX_COMMENTS = 100, 1000  # read_comments gives up beyond this, rather than reading without end
+
 
 class JiraClientError(RuntimeError):
     """Sanitized Jira API error without exposing credentials or tokens."""
@@ -13,6 +15,10 @@ class JiraClientError(RuntimeError):
 
 class JiraWriteRejected(JiraClientError):
     """Jira returned a client error that confirms the write was rejected."""
+
+
+class JiraCommentsIncomplete(JiraClientError):
+    """Not every comment of the issue could be read as one consistent list, so nothing may be concluded from it."""
 
 
 class TaskTrackerPort(Protocol):
@@ -42,6 +48,12 @@ class TaskTrackerPort(Protocol):
     def available_statuses(self, issue_key: str) -> list[str]: ...
 
     def link_issues(self, source_key: str, target_key: str, link_type: str) -> None: ...
+
+
+class CommentReader(Protocol):
+    """Optional: a tracker that can read every comment of an issue. Only the recovery of a lost comment asks for it."""
+
+    def read_comments(self, issue_key: str) -> list[TaskComment]: ...
 
 
 def text_to_adf(text: str) -> dict[str, Any]:
@@ -152,6 +164,14 @@ class JiraClient:
         except ValueError:
             return {}
 
+    @staticmethod
+    def _parse_comment(raw: dict[str, Any]) -> TaskComment:
+        return TaskComment(
+            author=str(((raw.get("author") or {}).get("displayName") or "")),
+            body=adf_to_text(raw.get("body")),
+            created=raw.get("created"),
+        )
+
     def _parse_issue(self, raw: dict[str, Any]) -> TaskItem:
         key = str(raw.get("key", ""))
         fields = raw.get("fields") or {}
@@ -160,15 +180,7 @@ class JiraClient:
         issuetype_obj = fields.get("issuetype") or {}
         parent_obj = fields.get("parent") or {}
         comments_raw = ((fields.get("comment") or {}).get("comments") or [])[-10:]
-        comments = [
-            TaskComment(
-                author=str(((c.get("author") or {}).get("displayName") or "")),
-                body=adf_to_text(c.get("body")),
-                created=c.get("created"),
-            )
-            for c in comments_raw
-            if isinstance(c, dict)
-        ]
+        comments = [self._parse_comment(c) for c in comments_raw if isinstance(c, dict)]
         return TaskItem(
             key=key,
             url=f"{self.base_url}/browse/{key}" if key else "",
@@ -249,6 +261,45 @@ class JiraClient:
 
     def add_comment(self, issue_key: str, body_text: str) -> None:
         self._request("POST", f"/rest/api/3/issue/{issue_key}/comment", json_body={"body": text_to_adf(body_text)})
+
+    def _identity(self, issue_key: str) -> tuple[str, str]:
+        """The issue's permanent id and when it last changed. Refused when Jira answers with another key."""
+        raw = self._request("GET", f"/rest/api/3/issue/{issue_key}", params={"fields": "updated"})
+        identity, updated = (raw.get("id"), (raw.get("fields") or {}).get("updated")) if isinstance(raw, dict) else (None, None)
+        if not isinstance(identity, str) or not identity.isdigit() or not isinstance(updated, str) or raw.get("key") != issue_key:
+            raise JiraCommentsIncomplete("Jira did not identify the issue whose comments were asked for")
+        return identity, updated
+
+    def read_comments(self, issue_key: str) -> list[TaskComment]:
+        """Every comment of the issue, oldest first, or JiraCommentsIncomplete.
+
+        get_issue shows only the latest ten. The pages must join up, agree on the total and hold each comment once,
+        and the issue must not have changed between the first page and the last.
+        """
+        before = self._identity(issue_key)
+        found: dict[str, TaskComment] = {}
+        total = None
+        while total is None or len(found) < total:
+            start = len(found)
+            page = self._request(
+                "GET", f"/rest/api/3/issue/{before[0]}/comment",
+                params={"startAt": start, "maxResults": COMMENT_PAGE, "orderBy": "created"},
+            )
+            rows = page.get("comments") if isinstance(page, dict) else None
+            count = page.get("total") if isinstance(page, dict) else None
+            if type(count) is not int or not 0 <= count <= MAX_COMMENTS or total not in (None, count) or page.get("startAt") != start:
+                raise JiraCommentsIncomplete("The pages of comments do not belong together or are too many")
+            total = count
+            if not isinstance(rows, list) or (not rows and start < total):
+                raise JiraCommentsIncomplete("A page of comments is missing")
+            for row in rows:
+                identity = row.get("id") if isinstance(row, dict) else None
+                if not isinstance(identity, str) or not identity or identity in found:
+                    raise JiraCommentsIncomplete("A comment is repeated or has no id")
+                found[identity] = self._parse_comment(row)
+        if len(found) != total or self._identity(issue_key) != before:
+            raise JiraCommentsIncomplete("The issue changed while its comments were read")
+        return list(found.values())
 
     def link_issues(self, source_key: str, target_key: str, link_type: str) -> None:
         """Link two issues so the source shows the type's outward text and the target its inward text."""
