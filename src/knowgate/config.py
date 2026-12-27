@@ -1,14 +1,17 @@
 import base64
 import ipaddress
 import json
+import logging
 import os
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
 
 UsageRate = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False, strict=True)]
 
@@ -238,6 +241,15 @@ class Settings(BaseSettings):
     knowgate_auth_oidc_token_url: str = ""
     knowgate_auth_oidc_jwks_url: str = ""
 
+    # Opt-in RustSSO 읽기 전용 콘솔(api/rustsso_console.py, 기본 꺼짐). 값이 틀려도 기동은 막지 않고 이 라우트만 꺼진다.
+    # 상태 페이지(KNOWGATE_STATUS_PAGE_ENABLED와 Cloudflare Access 설정)와 PostgreSQL이 함께 있어야 열린다.
+    # 콜백은 KNOWGATE_PUBLIC_BASE_URL + /auth/oidc/callback이다.
+    knowgate_rustsso_console_enabled: bool = False
+    knowgate_rustsso_issuer: str = ""
+    knowgate_rustsso_client_id: str = ""
+    # JSON 배열이고 한 줄은 {"iss","sub","tenant_id","user_id","local_email","permissions","version"}이다.
+    knowgate_rustsso_subject_map_json: str = "[]"
+
     # Opt-in Fail-Closed MCP OAuth 2.1 Authorization (RFC 9728 + RFC 8414 + PKCE S256 + RFC 8707)
     # 기본 꺼짐: 미설정·설정 미비 시 모든 /.well-known/oauth-* 및 /oauth/* 경로는 HTTP 404 Fail-Closed 유지
     knowgate_mcp_oauth_enabled: bool = False
@@ -337,6 +349,32 @@ class Settings(BaseSettings):
     agent_nhi_introspect_timeout_seconds: float = Field(
         default=3.0, validation_alias=_nhi_alias("agent_nhi_introspect_timeout_seconds"),
     )
+    # Opt-in 읽기 전용 MCP 경로 POST /mcp/nhi(api/agent_mcp_read.py — 기본 꺼짐). 위 공통 값을 함께 쓰지만
+    # agent_nhi_read_enabled와는 따로 켠다.
+    agent_nhi_mcp_read_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_mcp_read_enabled"))
+    # 로컬 권한 표. JSON 배열이고 한 줄은 {"principal_id","nhi_kind","project","scopes"}이다. 켰는데 비어 있으면 기동을 거부한다.
+    agent_nhi_mcp_grants_json: str = Field(default="[]", validation_alias=_nhi_alias("agent_nhi_mcp_grants_json"))
+    # 위 표의 이전 이름. 둘 다 설정했는데 값이 다르면 기동을 거부한다.
+    agent_nhi_grants_json: str = Field(default="[]", validation_alias=_nhi_alias("agent_nhi_grants_json"))
+    # 쓰기 경로는 아직 없다. 켜면 기동을 거부한다.
+    agent_nhi_mcp_write_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_mcp_write_enabled"))
+
+    @field_validator("knowgate_rustsso_console_enabled", mode="before")
+    @classmethod
+    def _parse_rustsso_enabled(cls, v: object) -> bool:
+        # 이 스위치의 오타가 기존 로그인까지 멈추지 않게, 읽을 수 없는 값은 꺼짐으로 본다.
+        try:
+            return TypeAdapter(bool).validate_python(v)
+        except ValueError:
+            logger.warning("KNOWGATE_RUSTSSO_CONSOLE_ENABLED is not a boolean; the RustSSO console stays disabled")
+            return False
+
+    @field_validator("agent_nhi_mcp_write_enabled")
+    @classmethod
+    def _refuse_agent_nhi_writes(cls, v: bool) -> bool:
+        if v:
+            raise ValueError("AGENT_NHI_MCP_WRITE_ENABLED is not supported: the NHI MCP route is read-only")
+        return v
 
     @field_validator("agent_nhi_introspect_timeout_seconds", mode="before")
     @classmethod
@@ -389,18 +427,41 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _require_agent_nhi_settings(self) -> "Settings":
         self.agent_nhi_auth_config()  # 켜져 있을 때만 검사한다. 꺼져 있으면 나머지 값은 읽지 않는다
+        self.agent_nhi_mcp_read_config()
         return self
 
     def agent_nhi_auth_config(self) -> Any:
         """rustsso NHI 검증 설정(`AgentAuthConfig`). 꺼져 있으면 None, 켰는데 빠지거나 틀린 값이 있으면 `AgentNhiConfigError`."""
-        if not self.agent_nhi_read_enabled:
+        return self._agent_nhi_config("AGENT_NHI_READ_ENABLED") if self.agent_nhi_read_enabled else None
+
+    def agent_nhi_mcp_read_config(self) -> Any:
+        """읽기 전용 MCP 경로의 `(AgentAuthConfig, 권한 표)`. 꺼져 있으면 None, 틀린 값이 있으면 `AgentNhiConfigError`."""
+        if not self.agent_nhi_mcp_read_enabled:
             return None
+        from knowgate.auth.agent_mcp_grants import parse_agent_mcp_grants
+
+        config = self._agent_nhi_config("AGENT_NHI_MCP_READ_ENABLED")
+        names = [
+            name for name in ("agent_nhi_mcp_grants_json", "agent_nhi_grants_json")
+            if name in self.model_fields_set and getattr(self, name).strip()
+        ]
+        if len({getattr(self, name) for name in names}) > 1:
+            raise AgentNhiConfigError("AGENT_NHI_MCP_GRANTS_JSON and AGENT_NHI_GRANTS_JSON are both set and differ; keep the first")
+        source = names[0] if names else "agent_nhi_mcp_grants_json"
+        try:
+            return config, parse_agent_mcp_grants(getattr(self, source), config.principals.values())
+        except ValueError as exc:  # 문구는 고정이며 설정값을 싣지 않는다
+            reason = str(exc)
+        raise AgentNhiConfigError(f"invalid {source.upper()}: {reason}")
+
+    def _agent_nhi_config(self, switch: str) -> Any:
+        """두 NHI 경로가 함께 쓰는 검증 설정. `switch`는 오류 문구에 쓸 스위치 이름이다."""
         # 지연 import: auth 패키지가 이 모듈을 읽는다.
         from knowgate.auth.agent_identity import AgentAuthConfig
 
         missing = [name.upper() for name in _AGENT_NHI_REQUIRED if not getattr(self, name)]
         if missing:
-            raise AgentNhiConfigError("AGENT_NHI_READ_ENABLED requires " + ", ".join(missing))
+            raise AgentNhiConfigError(f"{switch} requires " + ", ".join(missing))
         issuer, secret = str(self.agent_nhi_expected_issuer), self.agent_nhi_resource_secret
         if not _is_agent_nhi_url(issuer) or not _is_agent_nhi_url(str(self.agent_nhi_introspection_url)):
             raise AgentNhiConfigError(
