@@ -149,7 +149,7 @@ def test_lost_transition(world: World) -> None:  # noqa: F811
 
     # 예약은 통과를 대신하지 못한다. 증거가 지금 커밋이나 정책의 것이 아니면 다시 확인할 때까지 멈춘다.
     set_head(world, task, BASE)
-    held(world, task, "gate_refused")
+    held(world, task, "effect_missing")  # 외부 효과도 지금 커밋의 것이 아니다
     set_head(world, task, HEAD)
     other = world.process()
     other.runner.kill("payment")
@@ -217,7 +217,7 @@ def test_lost_comment(world: World) -> None:  # noqa: F811
     # 통과 기록도 잃고 증거도 지금 커밋의 것이 아니면, 댓글이 온전해도 완료로 적지 않는다.
     world.query("DELETE FROM public.task_hub_create_requests WHERE request_id = %s", stored["request_id"])
     set_head(world, task, BASE)
-    held(world, task, "gate_refused")
+    held(world, task, "effect_missing")  # 외부 효과도 지금 커밋의 것이 아니다
     assert receipts(world) == []
     set_head(world, task, HEAD)
 

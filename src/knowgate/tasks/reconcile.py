@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID, uuid5
 
 import psycopg
@@ -42,17 +42,22 @@ if TYPE_CHECKING:
     from knowgate.tasks.runner import PlanBinding
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 _MAX_STEPS = 5  # look, move, look, comment, look: every step either advances or ends the call
 _BACKOFF = (0.05, 0.1, 0.2, 0.4, 0.8, 1.6)
 FOLLOWUP_ACTION = "external_message"
+# Declared effects outside this machine. A node that has one is not finished before the effect's receipt is stored.
+EXTERNAL_EFFECTS = frozenset({"private_remote", "public_remote", "external_send", "production_change", "spend"})
 
 _STATE = """SELECT *, cardinality(lease_ids) > 0 AS has_lease_history, COALESCE(
     lease_until > clock_timestamp() AND claimed_by_user = %s AND claimed_by_device = %s AND claimed_by_agent = %s
     AND lease_id = %s, false) AS live FROM public.task_hub_state WHERE tenant_id = %s AND task_key = %s"""
-_NODES = """SELECT task_key, node_id, repo, status, depends_on, write_paths, attempt, lease_id
+_NODES = """SELECT task_key, node_id, repo, status, depends_on, write_paths, attempt, lease_id, head_sha
     FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = %s"""
 _PENDING = """SELECT effect_key FROM public.task_execution_effects
     WHERE tenant_id = %s AND task_key = ANY(%s) AND status = 'intended' ORDER BY effect_key LIMIT 20"""
+_CONFIRMED = """SELECT node_id, target_version FROM public.task_execution_effects
+    WHERE tenant_id = %s AND task_key = %s AND status = 'confirmed'"""
 _STOPPED = """SELECT EXISTS (SELECT 1 FROM public.task_execution_faults
     WHERE tenant_id = %s AND task_key = ANY(%s) AND (severity = 'P0' OR seq >= %s)) AS stopped"""
 _INTENTS = """SELECT * FROM public.task_execution_jira_intents
@@ -81,6 +86,8 @@ class ReconcileReason(StrEnum):
     STOPPED = "stopped"
     EFFECT_PENDING = "effect_pending"
     EFFECT_MISMATCH = "effect_mismatch"
+    NODES_UNFINISHED = "nodes_unfinished"
+    EFFECT_MISSING = "effect_missing"  # a finished node's required external effect has no receipt at its commit
     GATE_REFUSED = "gate_refused"
     GUARD_REFUSED = "guard_refused"
     MOVED_KEY = "moved_key"
@@ -134,6 +141,7 @@ class _Ledger:
     worklog_open: bool
     nodes: list[dict[str, Any]]
     pending: tuple[str, ...]
+    confirmed: frozenset[tuple[str, str]]  # node_id, commit
     stopped: bool
     intents: list[dict[str, Any]]
     receipt: dict[str, Any] | None  # of the completion comment
@@ -142,7 +150,7 @@ class _Ledger:
         return next((row for row in self.intents if row["phase"] == phase), None)
 
 
-def _guarded(work: Callable[[], ReconcileResult]) -> ReconcileResult:
+def _guarded(work: Callable[[], _T]) -> _T | ReconcileResult:
     """Run the work and turn every expected failure into a result. No error text leaves with it."""
     try:
         return work()
@@ -198,7 +206,7 @@ class _Task:
 
     def __init__(
         self, hub: TaskHubService, principal: Principal, claim: ClaimRef, binding: PlanBinding,
-        params: CompleteTaskInput | None = None, guard: CycleGuard | None = None,
+        params: CompleteTaskInput | None = None, guard: CycleGuard | None = None, required: Iterable[str] = (),
     ) -> None:
         from knowgate.tasks.runner import PlanBinding  # the runner imports the service; a sibling must stay importable alone
 
@@ -212,6 +220,7 @@ class _Task:
         self.hub, self.store, self.principal, self.claim, self.binding = hub, hub.state_store, principal, claim, binding
         self.tenant, self.key, self.names = claim.tenant_id, claim.task_key, sorted({claim.task_key, binding.task_key})
         self.plan = plan_digest(binding.bound)
+        self.required = {*required, *(name for name, kinds in binding.effects.items() if EXTERNAL_EFFECTS & set(kinds))}
         self.policy = (hub.completion_gate.policy_digest or "").removeprefix("sha256:")
         release = ReleaseGuard(None, claim.hub_lease_id)
         self.request_id = hub._finish_request_id(principal, self.key, "completion", release)
@@ -248,6 +257,10 @@ class _Task:
             worklog_open=bool(state and state["worklog_attempt"]),
             nodes=cur.execute(_NODES, (self.tenant, self.binding.task_key)).fetchall(),
             pending=tuple(row["effect_key"] for row in cur.execute(_PENDING, (self.tenant, self.names)).fetchall()),
+            confirmed=frozenset(
+                (row["node_id"], row["target_version"])
+                for row in cur.execute(_CONFIRMED, (self.tenant, self.binding.task_key)).fetchall()
+            ),
             stopped=cur.execute(_STOPPED, (self.tenant, self.names, MAX_FAULTS)).fetchone()["stopped"],
             intents=cur.execute(_INTENTS, (self.tenant, c.hub_lease_id, *self.scope[1:])).fetchall(),
             receipt=cur.execute(_RECEIPT, self.scope).fetchone(),
@@ -282,6 +295,13 @@ class _Task:
                 raise _Stop(_R.POLICY_CHANGED, str(row["request_id"]))
         if seen.receipt and self.fingerprint not in (None, seen.receipt["fingerprint"]):
             raise _Stop(_R.INPUTS_MISMATCH)
+        if self.params is None:
+            return
+        work = [row for row in seen.nodes if row["node_id"] != PLAN_NODE]
+        if not all(row["status"] == "done" for row in work):  # the gate alone would let a verified running node pass
+            raise _Stop(_R.NODES_UNFINISHED)
+        if any(row["node_id"] in self.required and (row["node_id"], row["head_sha"]) not in seen.confirmed for row in work):
+            raise _Stop(_R.EFFECT_MISSING)
 
     @staticmethod
     def reserved_comment(seen: _Ledger) -> tuple[str, str] | None:
@@ -484,18 +504,30 @@ def inspect_jira(hub: TaskHubService, principal: Principal, claim: ClaimRef, bin
     return _guarded(lambda: _Task(hub, principal, claim, binding).look()[0])
 
 
+def check_completion(
+    hub: TaskHubService, principal: Principal, claim: ClaimRef, binding: PlanBinding, params: CompleteTaskInput,
+) -> ReconcileResult | None:
+    """Why resume_completion could never take these inputs for this task, or None. For before any work is done."""
+    def work() -> None:
+        _Task(hub, principal, claim, binding, params)
+
+    return _guarded(work)
+
+
 def resume_completion(
     hub: TaskHubService, principal: Principal, claim: ClaimRef, binding: PlanBinding, params: CompleteTaskInput,
-    guard: CycleGuard, *, allowed_workspaces: list[str] | None = None,
+    guard: CycleGuard, *, allowed_workspaces: list[str] | None = None, required: Iterable[str] = (),
 ) -> ReconcileResult:
     """Complete an enrolled task, or go on with the completion where an earlier call with the same inputs stopped.
 
     CONSISTENT/COMPLETED is the only success. Any other result left the task held, and repeating the call is safe.
+    Nothing is sent before every node is done and has the receipt of its external effect at its commit: each node
+    that declares one, and each named in `required`.
     `allowed_workspaces` limits where the worklog may be written, as for TaskHubService.complete_task.
     """
     if type(params) is not CompleteTaskInput or not callable(getattr(guard, "check", None)):
         raise TypeError("resume_completion needs a CompleteTaskInput and a guard; there is no guard by default")
-    return _guarded(lambda: _Task(hub, principal, claim, binding, params, guard).run(allowed_workspaces))
+    return _guarded(lambda: _Task(hub, principal, claim, binding, params, guard, required).run(allowed_workspaces))
 
 
 def resume_handoff(hub: TaskHubService, principal: Principal, claim: ClaimRef, params: HandoffTaskInput) -> ReconcileResult:
@@ -567,6 +599,7 @@ def confirm_followup(hub: TaskHubService, principal: Principal, params: CreateTa
     """Confirm a follow-up's recorded effect once Jira shows the one issue that its request created. Creates nothing.
 
     An answer that did not come is no proof either way: without the marked issue the effect stays pending.
+    The effect has to be the one of this very request: its target names the request id and its payload is `params`.
     """
     if not isinstance(hub, TaskHubService) or type(params) is not CreateTaskInput or type(effect) is not FollowupEffect or params.request_id is None:
         raise TypeError("confirm_followup needs a TaskHubService, a CreateTaskInput with a request_id and a FollowupEffect")
@@ -594,11 +627,12 @@ def confirm_followup(hub: TaskHubService, principal: Principal, params: CreateTa
             terms = {"task_key": effect.task_key, "node_id": effect.node_id, "action": FOLLOWUP_ACTION, "target": effect.target}
             approved = terms | {"head_sha": effect.target_version, "consumed_by_effect_key": key}
             recorded = terms | {
-                "target_version": effect.target_version, "intent_digest": _digest(effect.payload), "decision_id": effect.decision_id,
+                "target_version": effect.target_version, "intent_digest": _digest(params.model_dump(mode="json")), "decision_id": effect.decision_id,
             }
             receipt = {"request_id": ref, "issue_key": child.key}
             if (
-                row is None or used is None or stored is None or stored["issue_key"] != child.key or used["consumed_at"] is None
+                ref not in effect.target.split(":") or _digest(effect.payload) != recorded["intent_digest"]
+                or row is None or used is None or stored is None or stored["issue_key"] != child.key or used["consumed_at"] is None
                 or any(row[name] != value for name, value in recorded.items()) or any(used[name] != value for name, value in approved.items())
                 or (row["status"] == "confirmed" and row["receipt_digest"] != _digest(receipt))
             ):

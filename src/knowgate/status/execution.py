@@ -42,11 +42,21 @@ SELECT n.*, f.open_stops, e.unconfirmed_effects FROM
      WHERE tenant_id = %(tenant)s AND node_id <> %(plan)s AND status = 'intended') e
 """
 
-# An unconsumed row in task_execution_decisions is an approval already given, not a question, so it is not read here.
+# A node waits when the policy parked it, or when an attempt that the user had approved has failed: the retry needs a
+# new answer, and the ledger keeps such a node as failed. The decision rows only show that the node needs approval; an
+# unconsumed one is an approval already given, not a question. A stopped task, or an effect that is unconfirmed, has to
+# be settled first, so no answer is asked for then.
 _WAITING = """
 SELECT n.task_key, n.node_id FROM public.task_execution_nodes n
 JOIN public.task_hub_state s ON s.tenant_id = n.tenant_id AND s.task_key = n.task_key
-WHERE n.tenant_id = %(tenant)s AND n.status = 'blocked' AND starts_with(n.blocked_reason, %(prefix)s)
+WHERE n.tenant_id = %(tenant)s
+  AND ((n.status = 'blocked' AND starts_with(n.blocked_reason, %(prefix)s))
+    OR (n.status = 'failed' AND EXISTS (SELECT 1 FROM public.task_execution_decisions d
+            WHERE (d.tenant_id, d.task_key, d.node_id) = (n.tenant_id, n.task_key, n.node_id))))
+  AND NOT EXISTS (SELECT 1 FROM public.task_execution_faults f WHERE (f.tenant_id, f.task_key) = (n.tenant_id, n.task_key)
+        AND (f.severity = 'P0' OR f.seq >= %(max_faults)s))
+  AND NOT EXISTS (SELECT 1 FROM public.task_execution_effects e WHERE e.status = 'intended'
+        AND (e.tenant_id, e.task_key, e.node_id) = (n.tenant_id, n.task_key, n.node_id))
   AND n.node_id ~ %(node_id)s
   AND s.claimed_by_user = %(user)s AND s.lease_id IS NOT NULL AND s.lease_until > statement_timestamp()
 ORDER BY n.task_key COLLATE "C", n.node_id COLLATE "C" LIMIT %(limit)s
@@ -111,13 +121,13 @@ class ExecutionReadPort:
         return ExecutionCounts(self.mode, nodes, row["open_stops"], row["unconfirmed_effects"])
 
     def waiting(self, tenant_id: str, user_id: str) -> tuple[ExecutionWait, ...]:
-        """At most MAX_WAITS nodes stopped by the policy in tasks this user holds now, in key order."""
+        """At most MAX_WAITS nodes that need this user's answer in tasks the user holds now, in key order."""
         if not isinstance(user_id, str) or not user_id.strip():
             raise ValueError("user_id is required")
         with self._read(tenant_id) as cur:
             rows = cur.execute(_WAITING, {
                 "tenant": tenant_id, "user": user_id, "prefix": POLICY_WAIT_PREFIX,
                 "node_id": f"^(?:{NODE_ID_RE.pattern})$",  # leaves out the plan row and any id that is not a plain name
-                "limit": MAX_WAITS,
+                "limit": MAX_WAITS, "max_faults": MAX_FAULTS,
             }).fetchall()
         return tuple(ExecutionWait(row["task_key"], row["node_id"]) for row in rows)

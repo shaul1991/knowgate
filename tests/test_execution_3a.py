@@ -500,11 +500,12 @@ def test_only_the_original_typed_request_is_accepted(make: Callable[..., Cycle])
 def test_a_refusal_before_the_send_does_not_use_the_reservation_up(make: Callable[..., Cycle]) -> None:
     cycle = make(ready=False)
     assert (cycle.inspect().outcome, cycle.inspect().reason) == (O.CONSISTENT, R.IN_PROGRESS)
-    cycle.held(R.GATE_REFUSED)  # 증거가 없다
+    cycle.held(R.NODES_UNFINISHED)
     grant = work(cycle.runner, cycle.plan, "n1")
+    cycle.held(R.NODES_UNFINISHED)  # 독립 검증을 통과했어도 아직 도는 노드다
+    finish(cycle.runner, cycle.plan, grant)
     cycle.held(R.GUARD_REFUSED, RuntimeError("stopped"))
     assert cycle.intents() == {} == cycle.receipts()  # 통과도 의도도 남지 않는다
-    finish(cycle.runner, cycle.plan, grant)
     cycle.completed(cycle.resume())
 
 
@@ -753,6 +754,21 @@ def test_a_followup_effect_is_confirmed_only_from_the_one_marked_issue(make: Cal
     row = cycle.rows("SELECT * FROM public.task_execution_effects")[0]
     assert row["status"] == "confirmed" and row["receipt"] == {"request_id": str(params.request_id), "issue_key": child}
     assert jira.writes["create"] == 2 and cycle.rows("SELECT count(*) AS n FROM public.task_execution_decisions")[0]["n"] == 1
+
+
+def test_another_request_cannot_confirm_the_original_followup(make: Callable[..., Cycle]) -> None:
+    cycle = make()
+    hub, owner = cycle.env.hub, cycle.env.owner
+    params, effect = followup(cycle)
+    for changes in ({"request_id": uuid4()}, {"request_id": uuid4(), "title": "Something else"}):
+        other = params.model_copy(update=changes)
+        hub.create_task(owner, other)  # 실제로 만들어진 다른 요청의 티켓
+        for terms in (effect, replace(effect, payload=other.model_dump(mode="json")), replace(effect, target=f"NEXT:{other.request_id}")):
+            assert rc.confirm_followup(hub, owner, other, terms).reason is R.EFFECT_MISMATCH
+    [row] = cycle.rows("SELECT status, receipt FROM public.task_execution_effects")
+    assert row == {"status": "intended", "receipt": None}
+    hub.create_task(owner, params)
+    assert rc.confirm_followup(hub, owner, params, effect).reason is R.CONFIRMED
 
 
 def test_another_receipt_or_an_unused_decision_is_a_contradiction(make: Callable[..., Cycle]) -> None:

@@ -489,7 +489,7 @@ def test_stop_or_lost_claim_while_an_effect_waits_makes_no_call(host: Host, monk
     }[event])
     with pytest.raises((TaskStopped, CycleRefused)):
         host.effect(grant, never)
-    assert host.query("SELECT status FROM public.task_execution_effects") == ([] if when == "_held" else [{"status": "intended"}])
+    assert host.query("SELECT status FROM public.task_execution_effects") == ([{"status": "intended"}] if when == "list_evidence" else [])
 
 
 def test_guard_refuses_whatever_is_missing_or_not_current(host: Host) -> None:

@@ -130,6 +130,9 @@ def admin(world: World) -> psycopg.Connection[Any]:  # noqa: F811
     ("GRANT DELETE ON public.task_execution_faults TO knowgate_app", "REVOKE DELETE ON public.task_execution_faults FROM knowgate_app"),
     ("GRANT UPDATE ON public.task_execution_jira_intents TO knowgate_app", "REVOKE UPDATE ON public.task_execution_jira_intents FROM knowgate_app"),
     ("REVOKE UPDATE ON public.documents FROM knowgate_app", "GRANT UPDATE ON public.documents TO knowgate_app"),
+    ("ALTER TABLE public.task_hub_state RENAME worklog_attempt TO hidden", "ALTER TABLE public.task_hub_state RENAME hidden TO worklog_attempt"),
+    ("ALTER TABLE public.task_hub_create_requests RENAME jira_context TO hidden",
+     "ALTER TABLE public.task_hub_create_requests RENAME hidden TO jira_context"),
     ("ALTER TABLE public.task_execution_jira_intents RENAME TO hidden", "ALTER TABLE public.hidden RENAME TO task_execution_jira_intents"),
 ])
 def test_a_wrong_schema_or_privilege_is_refused(world: World, change: str, undo: str) -> None:  # noqa: F811

@@ -40,6 +40,7 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from types import MappingProxyType
@@ -48,8 +49,8 @@ from typing import TYPE_CHECKING, Any, Literal
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.tasks.collect import CollectError, store_evidence
 from knowgate.tasks.completion import _EVIDENCE as EVIDENCE_ROWS
-from knowgate.tasks.completion import _REQUIREMENT as REQUIREMENT
 from knowgate.tasks.completion import _LOCK_CLAIM as LOCK_CLAIM
+from knowgate.tasks.completion import _REQUIREMENT as REQUIREMENT
 from knowgate.tasks.completion import (
     CHECK,
     CompletionGate,
@@ -67,7 +68,7 @@ from knowgate.tasks.decision import (
     verify_token,
 )
 from knowgate.tasks.decision import _signing_key as check_signing_key
-from knowgate.tasks.dispatch import DEFAULT_LEASE_SECONDS, Dispatcher, ExecutionGrant
+from knowgate.tasks.dispatch import DEFAULT_LEASE_SECONDS, Dispatcher, ExecutionGrant, _OpenTransaction
 from knowgate.tasks.effects import EffectBlocked, EffectRequest, perform_effect
 from knowgate.tasks.evidence import EvidenceBinding, EvidenceRecord, evaluate_evidence
 from knowgate.tasks.execution_store import (
@@ -308,14 +309,27 @@ class _Checked(PostgresExecutionStore):
     """The ledger with one more look each time a node is locked: `check(cur, node)` runs under the lock, before any write.
 
     What ran out, was committed or was switched off while the lock was waited for is then what the caller sees.
+    A write can wait as well, for a table lock or for a row of the same key. So with `settled` such a transaction ends
+    with one more look, after its last write and right before the commit; what that raises rolls everything back.
     """
 
-    def __init__(self, store: PostgresExecutionStore, check: Callable[[Any, Row], None], *, cycle: bool = False) -> None:
-        self.repo, self._check, self._cycle = store.repo, check, cycle
+    def __init__(
+        self, store: PostgresExecutionStore, check: Callable[[Any, Row], None], settled: Callable[[Any], None] | None = None,
+    ) -> None:
+        self.repo, self._check, self._settled, self._cycle, self._entered = store.repo, check, settled, settled is not None, False
+
+    @contextmanager
+    def _tx(self, tenant_id: str) -> Iterator[Any]:
+        with super()._tx(tenant_id) as cur:
+            self._entered = False
+            yield cur
+            if self._entered and self._settled is not None:  # not for a receipt: what happened outside stays a fact
+                self._settled(cur)
 
     def _locked_node(self, cur: Any, *args: Any, **options: Any) -> Row:
         node = lock_for_cycle(self, cur, *args) if self._cycle else super()._locked_node(cur, *args, **options)
         self._check(cur, node)
+        self._entered = True
         return node
 
 
@@ -487,9 +501,20 @@ class ExecutionRunner:
         def ask(cur: Any) -> None:
             guard.check(cur, claim, run, operation=operation)
 
+        self._prepare(claim)
         with self.store._tx(plan.tenant_id) as cur:
             ask(cur)
         return ask
+
+    def _prepare(self, claim: ClaimRef) -> None:
+        """Let the guard ask the tracker what it cannot ask inside a transaction."""
+        if callable(prepare := getattr(self._guard, "prepare", None)):
+            prepare(claim)
+
+    def _settled(self, claim: ClaimRef | None) -> Callable[[Any], None] | None:
+        """The guard's last look before a commit. Without a run: the write may just have ended or started it."""
+        guard = self._guard
+        return None if guard is None else lambda cur: guard.check(cur, claim, None, operation="finish")
 
     @staticmethod
     def run_ref(grant: ExecutionGrant, *, base_sha: str, head_sha: str) -> RunRef:
@@ -521,10 +546,13 @@ class ExecutionRunner:
             raise TypeError("A grant is an ExecutionGrant itself.")
         return grant
 
-    def _dispatcher(self, plan: PlanBinding, check: Callable[[Any, Row], None] | None = None) -> Dispatcher:
+    def _dispatcher(
+        self, plan: PlanBinding, check: Callable[[Any, Row], None] | None = None, claim: ClaimRef | None = None,
+        store: PostgresExecutionStore | None = None,
+    ) -> Dispatcher:
         """A dispatcher for the plan under the policy as it is now. `check` runs under each node lock it takes."""
         context = PolicyContext(self.table, self._overrides, plan.labels, plan.delegation, plan.effects)
-        store = self.store if check is None else _Checked(self.store, check, cycle=self._guard is not None)
+        store = store or (self.store if check is None else _Checked(self.store, check, self._settled(claim)))
         scheduler = Scheduler(store, plan.tenant_id, plan.task_key, plan.repo, plan.bound, context)  # refuses an invalid plan
         return Dispatcher(scheduler, coordinator=self.coordinator)
 
@@ -554,12 +582,24 @@ class ExecutionRunner:
 
     # Enforce: the ledger
 
-    def register(self, plan: PlanBinding) -> list[Row]:
-        """Record the plan in the ledger and remember it as this task key's plan. Registering again changes nothing."""
+    def register(self, plan: PlanBinding, *, check: Callable[[Any], None] | None = None) -> list[Row]:
+        """Record the plan in the ledger and remember it as this task key's plan. Registering again changes nothing.
+
+        With `check` the whole plan is one transaction under the lock of the task's claim. `check(cur)` is asked once
+        that lock is held and again after the last write, and what it raises leaves nothing of the plan behind.
+        """
         self._enforcing()
         plan = self._binding(plan)
-        scheduler = self._dispatcher(plan).scheduler
-        rows = scheduler.register()  # raises before the plan is remembered unless every node is in the ledger
+        if check is None:
+            scheduler = self._dispatcher(plan).scheduler
+            rows = scheduler.register()  # raises before the plan is remembered unless every node is in the ledger
+        else:
+            with self.store._tx(plan.tenant_id) as cur:
+                cur.execute(LOCK_CLAIM, (plan.tenant_id, plan.task_key))
+                check(cur)
+                scheduler = self._dispatcher(plan, store=_OpenTransaction(cur)).scheduler
+                rows = scheduler.register()
+                check(cur)
         self._plans[(plan.tenant_id, plan.task_key)] = (plan.repo, scheduler.digest, frozenset(scheduler.nodes))
         return rows
 
@@ -582,7 +622,7 @@ class ExecutionRunner:
                 _may_go_out(cur, node)
                 cycle(cur)
 
-        dispatcher = self._dispatcher(plan, under_lock)
+        dispatcher = self._dispatcher(plan, under_lock, claim)
         approvals = self._approvals(dispatcher.scheduler, node_id, tokens)
         return dispatcher.dispatch(node_id, holder=holder, approvals=approvals, lease_seconds=lease_seconds, retry=retry)
 
@@ -605,7 +645,7 @@ class ExecutionRunner:
             if cycle is not None:
                 cycle(cur)
 
-        dispatcher = self._dispatcher(plan, under_lock)
+        dispatcher = self._dispatcher(plan, under_lock, claim)
         approvals = self._approvals(dispatcher.scheduler, grant.node_id, tokens, done)
         return dispatcher.complete(
             grant, head_sha=head_sha, changed_paths=changed_paths, added_lines=added_lines, deleted_lines=deleted_lines,
@@ -690,7 +730,7 @@ class ExecutionRunner:
             if cycle is not None:
                 cycle(cur)
 
-        ledger = _Checked(self.store, under_lock, cycle=cycle is not None)
+        ledger = _Checked(self.store, under_lock, self._settled(claim))
         # The floor the node was dispatched and approved under: its declared paths and what the policy guards below them.
         declared = [normalize_write_path(raw) for raw in node.write_paths]
         request = EffectRequest(
@@ -707,6 +747,8 @@ class ExecutionRunner:
             seen.rows = self.store.list_evidence(*held[:3])
             if not evaluate_evidence(requirement=REQUIREMENT, current=current, implementer=grant.holder, records=seen).satisfied:
                 raise EffectBlocked("evidence", "A check no longer passes for the node's attempt; nothing was called.")
+            if cycle is not None:
+                self._prepare(claim)
             with self.store._tx(plan.tenant_id) as cur:  # by the database clock, after the wait for the evidence
                 if cur.execute(_STILL_HELD, (*held, grant.attempt, head_sha)).fetchone() is None:
                     raise StaleLease("The node's lease ran out or was taken over, or its commit changed, while the effect was under way; nothing was called.")

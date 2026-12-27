@@ -191,7 +191,8 @@ class World:
     def ledger(self) -> tuple[Any, ...]:
         """아무것도 다시 쓰지 않는 호출의 앞뒤로 같아야 하는 것: 원장, 영수증, 선점, Jira."""
         tables = ("nodes", "evidence", "decisions", "effects", "faults", "jira_intents")
-        hub = [self.query(f"SELECT * FROM public.{name} ORDER BY 1, 2") for name in ("task_hub_state", "task_hub_create_requests")]
+        order = {"task_hub_state": "tenant_id, task_key", "task_hub_create_requests": "tenant_id, user_id, request_id"}  # 기본 키 전체
+        hub = [self.query(f"SELECT * FROM public.{name} ORDER BY {keys}") for name, keys in order.items()]
         return *(self.rows(table) for table in tables), *hub, dict(self.jira.writes), {k: dict(v) for k, v in self.jira.issues.items()}
 
     def expire(self, key: str) -> None:

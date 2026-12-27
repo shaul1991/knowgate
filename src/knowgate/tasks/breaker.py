@@ -22,7 +22,7 @@ from typing import Any
 from uuid import UUID
 
 from knowgate.domain.models import Principal
-from knowgate.tasks.completion import TaskStopped, open_stops, task_faults
+from knowgate.tasks.completion import _STOPPED_KEYS, TaskStopped, open_stops, task_faults
 from knowgate.tasks.cycle_types import (
     MAX_FAULTS,
     ClaimRef,
@@ -206,6 +206,7 @@ def record_failure(
             *where, len(mine) + 1, grant.attempt, grant.lease_id, claim.user_id, grant.plan_digest, severity.value, code.value,
         )).fetchone()
         _OpenTransaction(cur).finish_node(*held, status="failed")
+        _claimed(cur, claim)  # again: each of these writes can wait for a table lock
         return _result([*faults, added], grant.node_id, added["seq"])
 
 
@@ -213,9 +214,12 @@ class TaskCycleGuard:
     """Lets an operation go on only for a live claim on an allowed project, under the runner's current plan, policy and mode.
 
     A stopped task is refused whatever the operation. Everything is read without waiting, on the caller's cursor.
+    A moved issue is still stopped by the faults under its earlier keys. Only the tracker knows those keys, and it is
+    not asked inside a transaction: `prepare` asks before one is opened, and `check` refuses while a stopped key is
+    left that nobody has asked about.
     """
 
-    __slots__ = ("_projects", "_runner", "_tenant_id")
+    __slots__ = ("_projects", "_runner", "_same_issue", "_tenant_id")
 
     def __init__(self, runner: ExecutionRunner, *, tenant_id: str, projects: Iterable[str]) -> None:
         if type(runner) is not ExecutionRunner:
@@ -226,6 +230,28 @@ class TaskCycleGuard:
         if not all(type(key) is str and PROJECT_KEY_RE.fullmatch(key) for key in allowed):
             raise ValueError("projects are Jira project keys")
         self._runner, self._tenant_id, self._projects = runner, tenant_id, allowed
+        self._same_issue: dict[tuple[str, str], bool] = {}  # (claimed key, stopped key); two keys never change that
+
+    def _stopped_keys(self, cur: Any, claim: ClaimRef) -> list[str]:
+        found = cur.execute(_STOPPED_KEYS, (claim.tenant_id, MAX_FAULTS)).fetchall()
+        return sorted(row["task_key"] for row in found if row["task_key"] != claim.task_key)
+
+    def prepare(self, claim: ClaimRef) -> bool:
+        """Ask the tracker which stopped keys of the tenant are this issue's. True when it is stopped under one of them.
+
+        A key the tracker cannot resolve raises: it is not known to be another issue. No transaction may be open.
+        """
+        if type(claim) is not ClaimRef or claim.tenant_id != self._tenant_id:
+            raise CycleRefused("The guard needs a ClaimRef of its own tenant.")
+        with self._runner.store._tx(claim.tenant_id) as cur:
+            stopped = self._stopped_keys(cur, claim)
+        if unknown := [key for key in stopped if (claim.task_key, key) not in self._same_issue]:
+            if (hub := self._runner._hub) is None:
+                raise CycleRefused("Without a Task Hub nobody can tell whether a stopped task is this one.")
+            current = hub.tracker.get_issue(claim.task_key).key
+            for key in unknown:
+                self._same_issue[claim.task_key, key] = hub.tracker.get_issue(key).key == current
+        return any(self._same_issue[claim.task_key, key] for key in stopped)
 
     def check(self, cur: Any, claim: ClaimRef, run_or_none: RunRef | None, *, operation: CycleOperation) -> None:
         cycle_operation(operation)
@@ -253,6 +279,11 @@ class TaskCycleGuard:
                 raise CycleRefused("The policy has changed since the run was started.")
         if stops := open_stops(task_faults(cur, claim.tenant_id, [claim.task_key])):
             raise TaskStopped(f"{claim.task_key} is stopped by {stops[0]['severity']} {stops[0]['code']} of {stops[0]['node_id']}.")
+        for other in self._stopped_keys(cur, claim):
+            if (same := self._same_issue.get((claim.task_key, other))) is None:
+                raise CycleRefused(f"{other} was stopped just now and may be an earlier key of {claim.task_key}; call again.")
+            if same:
+                raise TaskStopped(f"{claim.task_key} is stopped under its earlier key {other}.")
         _claimed(cur, claim)
         if run is not None:
             live = (*key, run.node_id, run.repo, run.attempt, run.lease_id, run.head_sha)
@@ -351,6 +382,8 @@ def ensure_followup(
     unsettled = FollowupResult(FollowupOutcome.PENDING_RECONCILIATION, request_id, target)
 
     def confirmed(row: Row) -> FollowupResult:
+        if row["receipt"].get("request_id") != str(request_id):
+            raise ValueError("The follow-up's effect was confirmed for another request.")
         return FollowupResult(FollowupOutcome.CONFIRMED, request_id, row["target"], row["receipt"]["issue_key"])
 
     def create(_: object = None) -> dict[str, Any]:

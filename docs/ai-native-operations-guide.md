@@ -348,7 +348,7 @@ call                                                       # 401. 결과를 캐�
 | 목적 | 변경 | 효과 |
 | --- | --- | --- |
 | 특정 액션만 차단 | `EXECUTION_POLICY_KILL_SWITCHES=deploy,payment` | 그 액션은 `DENY`. 정책 다이제스트가 바뀌므로 이전 정책으로 기록한 증거와 발급한 증표는 **모든 액션에서** 더는 통하지 않음. 증거를 다시 기록하고 승인을 다시 받아야 함 |
-| 러너 전체 정지 | `EXECUTION_MODE=off` | 러너가 만들어지지 않음. 원장 쓰기·증표 발급·외부 효과 호출 경로가 사라짐. 미사용 증표는 원장에 남지만 쓸 곳이 없고 최대 24시간 안에 만료 |
+| 러너 전체 정지 | `EXECUTION_MODE=off`. 실행 사이클(7장)을 켰다면 `KNOWGATE_EXECUTION_CYCLE_ENABLED=false`도 **함께** 바꿈. 하나만 바꾸면 api가 기동하지 않음 | 러너가 만들어지지 않음. 원장 쓰기·증표 발급·외부 효과 호출 경로가 사라짐. 미사용 증표는 원장에 남지만 쓸 곳이 없고 최대 24시간 안에 만료 |
 | NHI 읽기 차단 | `AGENT_NHI_READ_ENABLED=false` | 경로가 사라져 404. 한 신원만 막으려면 `AGENT_NHI_SUBJECT_MAP_JSON`에서 그 줄을 지움(403) |
 
 - 킬 스위치를 풀거나 모드를 올리는 것도 같은 방법(설정 변경 후 재생성)뿐입니다. 프로세스 안의 `kill()`·`stop()`은 조이기만 하고 풀지 못합니다.
@@ -504,14 +504,16 @@ pg psql -c "select count(*), percentile_cont(0.5) within group (order by consume
 
 1. `EXECUTION_MODE=enforce`와 `EXECUTION_SIGNING_KEY`. 다른 모드면 `EXECUTION_CYCLE_ENABLED=true requires EXECUTION_MODE=enforce`.
 2. Task Hub가 켜져 있고, 문서·Task Hub 상태·원장이 한 PostgreSQL 저장소에 있음.
-3. 마이그레이션 013·032·035·038·041과 정해진 권한. 앱 롤은 superuser·BYPASSRLS가 아님.
+3. 마이그레이션 013·032·035·036·037·038·041과 정해진 권한. 앱 롤은 superuser·BYPASSRLS가 아님.
 
 ```dotenv
 EXECUTION_MODE=enforce
 KNOWGATE_EXECUTION_CYCLE_ENABLED=true
 ```
 
-4장의 Stage 2까지 통과한 뒤 켭니다. 범위는 인스턴스 기본 테넌트와 기본 Jira 프로젝트 하나입니다. 켠 뒤 상태 화면의 기기·세션 탭에 "작업 실행 현황"이 보이는지, 비관리 과제의 `complete_task`가 여전히 `asserted_by: caller`로 끝나는지 봅니다.
+4장의 Stage 2까지 통과한 뒤 켭니다. 범위는 인스턴스 기본 테넌트와 기본 Jira 프로젝트 하나입니다. 켠 뒤 비관리 과제의 `complete_task`가 여전히 `asserted_by: caller`로 끝나는지 봅니다.
+
+상태 화면은 **따로 켜는 기능**이고 사이클의 전제가 아닙니다. `KNOWGATE_STATUS_PAGE_ENABLED=true`와 Cloudflare Access 설정으로 이미 열어 둔 경우에만 기기·세션 탭에 "작업 실행 현황"이 나타나고 `GET /status/api/execution`이 생깁니다. 꺼져 있으면 두 가지 모두 없고 사이클은 그대로 동작합니다.
 
 ### 7-3. 승인은 세 갈래이고 서로 대신하지 않는다
 
@@ -552,6 +554,7 @@ pg psql -c "select tenant_id, task_key, node_id, count(*) as faults, max(severit
 | `reason` | 뜻 | 할 일 |
 | --- | --- | --- |
 | `effect_unconfirmed`·`effect_pending` | 외부 효과의 영수증이 없음 | 5장 "`intended`에 머문 외부 효과"대로 외부 시스템을 직접 확인. 자동으로 다시 보내지 않음 |
+| `nodes_unfinished`·`effect_missing` | 끝나지 않은 노드가 있거나, 끝난 노드의 필수 외부 효과에 그 커밋의 영수증이 없음 | Jira에는 아무것도 보내지 않은 상태. 같은 입력으로 `run_once`를 다시 불러 남은 일을 끝냄 |
 | `move_unconfirmed`·`comment_unconfirmed` | Jira에 보내기로 예약했지만 결과가 보이지 않음 | Jira에서 상태와 `[TaskHub Receipt …]` 댓글을 확인하고 같은 입력으로 재호출. 보이면 이어서 끝나고, 없으면 그 선점으로는 다시 보내지 않으므로 사람이 정함 |
 | `comment_edited`·`comment_duplicated`·`status_changed`·`reopened` | Jira가 기록과 다름 | 누가 바꿨는지 확인. 자동으로 덮어쓰지 않음 |
 | `jira_unavailable`·`ledger_unavailable`·`unavailable`·`busy` | 지금 읽을 수 없음 | 복구된 뒤 같은 입력으로 재호출 |

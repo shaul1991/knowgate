@@ -310,6 +310,8 @@ def test_cycle_pg_3c(
     expire(cycle_dsn, one.tenant, "live")
     assert numbers(port, one.tenant) == (1, 0, 1, 1, 1, 1, 0, 2)
 
+    assert waits(port, one.tenant) == [("EXE-1", "ask")]
+
     # 멈춘 작업: P0 한 건, 또는 한 노드의 P1 네 건. 한 작업에서 여러 노드가 멈춰도 한 건이다
     with session(cycle_dsn, one.tenant) as conn:
         for seq in range(1, 5):
@@ -326,7 +328,8 @@ def test_cycle_pg_3c(
     assert numbers(port, two.tenant) == (0, 0, 0, 2, 0, 0, 0, 0)
 
     # 결정 대기 목록은 테넌트와 사용자마다 따로다
-    assert waits(port, one.tenant) == waits(port, two.tenant) == [("EXE-1", "ask")]
+    assert waits(port, one.tenant) == []  # 멈춘 작업은 답을 받아도 나아가지 못하므로 묻지 않는다
+    assert waits(port, two.tenant) == [("EXE-1", "ask")]
     assert waits(port, two.tenant, "other") == [("EXE-2", "ask")]
     assert waits(port, one.tenant, "other") == waits(port, "tenant-unknown") == []
 

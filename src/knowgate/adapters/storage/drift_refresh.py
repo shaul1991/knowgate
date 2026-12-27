@@ -103,7 +103,8 @@ def refresh_drift(
     """Mark the document stale_suspected at the run's head. Without apply=True, only say what would happen.
 
     apply=True is one transaction: the guard, the row lock, the guard again because a lease can run out during
-    that wait, then the row, the rule and the observation's age by the database clock. What the guard raises
+    that wait, then the row, the rule and the observation's age by the database clock, and the guard once more after
+    the write, which can wait for a lock on the whole table. What the guard raises
     passes through and rolls everything back. A preview is read-only and does not ask the guard, so its answer
     permits nothing. A conflict is never retried here.
     """
@@ -134,6 +135,8 @@ def refresh_drift(
         result = _compare_and_set(cur, scope, decision, write=apply)
         if result.outcome is not RefreshOutcome.REFRESHED:
             cur.connection.rollback()  # nothing the guard did in this transaction outlives a refusal either
+        else:
+            guard.check(cur, claim, run, operation="refresh")
         return result
 
 

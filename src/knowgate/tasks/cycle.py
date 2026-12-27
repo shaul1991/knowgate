@@ -62,7 +62,16 @@ from knowgate.tasks.execution_store import (
 from knowgate.tasks.jira_client import JiraClientError
 from knowgate.tasks.models import CompleteTaskInput
 from knowgate.tasks.plan import plan_digest, validate_actual_diff, validate_plan
-from knowgate.tasks.reconcile import FollowupEffect, ReconcileReason, ReconcileResult, confirm_followup, inspect_jira, resume_completion
+from knowgate.tasks.reconcile import (
+    EXTERNAL_EFFECTS,
+    FollowupEffect,
+    ReconcileReason,
+    ReconcileResult,
+    check_completion,
+    confirm_followup,
+    inspect_jira,
+    resume_completion,
+)
 from knowgate.tasks.retrospective import Candidate, PostgresRetrospectiveReader, TaskIdentity, extract_candidates
 from knowgate.tasks.runner import ExecutionRunner, PlanBinding, RunnerRefused
 from knowgate.tasks.scheduler import NodeState
@@ -80,8 +89,6 @@ _REFUSALS = {
 }
 _UNAVAILABLE = (psycopg.Error, JiraClientError, LookupError, RuntimeError)  # the repository reports a lost database as RuntimeError
 _P0 = (FaultCode.INTEGRITY, FaultCode.SCOPE, FaultCode.UNSAFE)
-# Declared effects outside this machine. A node that has one also needs the call that makes it, or it would never happen.
-_EXTERNAL = {"private_remote", "public_remote", "external_send", "production_change", "spend"}
 # What the app role must be able to do, and what it must not: a role that can rewrite the control ledger can lift a stop.
 _ROLE = """SELECT count(*) FILTER (WHERE c.oid IS NULL OR NOT has_table_privilege(c.oid, wanted.may)) AS missing,
                   count(*) FILTER (WHERE has_table_privilege(c.oid, wanted.may_not)) AS excess
@@ -94,6 +101,9 @@ _ROLE = """SELECT count(*) FILTER (WHERE c.oid IS NULL OR NOT has_table_privileg
         ("task_hub_state task_hub_create_requests", "SELECT INSERT UPDATE DELETE", "NULL"), ("documents", "SELECT UPDATE", "NULL"),
     ) for name in names.split() for privilege in privileges.split()
 )
+# Columns that later migrations added to older tables; the managed completion writes both.
+_COLUMNS = """SELECT count(*) AS n FROM pg_attribute WHERE NOT attisdropped AND (attrelid, attname) IN (
+    (to_regclass('public.task_hub_state'), 'worklog_attempt'), (to_regclass('public.task_hub_create_requests'), 'jira_context'))"""
 _LATEST = """SELECT head_sha FROM public.task_execution_nodes WHERE tenant_id = %s AND task_key = %s AND status = 'done'
              ORDER BY updated_at DESC, node_id LIMIT 1"""
 _EFFECTS = """SELECT status, target, target_version, intent_digest FROM public.task_execution_effects
@@ -276,9 +286,10 @@ class ExecutionCycle:
             raise RuntimeError("The execution cycle needs the runner attached to the Task Hub of its own tenant.")
         with runner.store._tx(tenant_id) as cur:  # opening the repository refuses a role that bypasses RLS
             role = cur.execute(_ROLE).fetchone()
-            if role["missing"] or role["excess"]:
+            if role["missing"] or role["excess"] or cur.execute(_COLUMNS).fetchone()["n"] != 2:
                 raise RuntimeError(
-                    "The execution cycle needs migrations 013, 032, 035, 038 and 041, and the app role with exactly their privileges."
+                    "The execution cycle needs migrations 013, 032, 035, 036, 037, 038 and 041, and the app role with exactly their "
+                    "privileges."
                 )
             require_control_ledger(cur)
         self.projects = frozenset(projects)
@@ -288,7 +299,7 @@ class ExecutionCycle:
             raise RuntimeError("The execution cycle needs its guard on the runner.")
         self.runner, self.hub, self.repo, self.tenant_id, self.profile = runner, hub, repo, tenant_id, profile
         self.port = ExecutionReadPort(repo, mode=runner.mode)
-        self._enrolled: dict[str, PlanBinding] = {}
+        self._enrolled: dict[str, tuple[PlanBinding, frozenset[str]]] = {}  # and its nodes that make an external call
         self._ordinary = hub.complete_task
         hub.complete_task = self.complete_task  # type: ignore[method-assign]
 
@@ -312,14 +323,17 @@ class ExecutionCycle:
         key = params.task_key
         if self._enrolled and principal.tenant_id == self.tenant_id and key not in self._enrolled:
             key = self.hub.tracker.get_issue(key).key  # an earlier key of an enrolled issue
-        binding = self._enrolled.get(key) if principal.tenant_id == self.tenant_id else None
-        if binding is None:
+        enrolled = self._enrolled.get(key) if principal.tenant_id == self.tenant_id else None
+        if enrolled is None:
             return self._ordinary(principal, params, allowed_workspaces=allowed_workspaces)
+        binding, required = enrolled
         self.hub._authorize(principal)
         if params.lease_id is None:
             raise CompletionRefused(f"{key} is run by an execution cycle and needs the session lease. Nothing was changed.")
         claim = ClaimRef(principal.tenant_id, key, principal.user_id, params.device, params.agent, params.lease_id)
-        done = resume_completion(self.hub, principal, claim, binding, params, self.guard, allowed_workspaces=allowed_workspaces)
+        done = resume_completion(
+            self.hub, principal, claim, binding, params, self.guard, allowed_workspaces=allowed_workspaces, required=required,
+        )
         if done.task is None:
             raise CompletionRefused(
                 f"{key} is run by an execution cycle and its completion is held ({done.reason.value}); any lease is kept. "
@@ -395,19 +409,26 @@ class _Pass:
             raise ValueError("The plan, the claim and the completion must belong to the same task and session.")
         if set(inputs.nodes) != set(nodes):
             raise ValueError("inputs.nodes needs exactly the nodes of the plan")
-        if missing := sorted(name for name, step in inputs.nodes.items() if _EXTERNAL & set(binding.effects.get(name, ())) and step.call is None):
+        if missing := sorted(name for name, step in inputs.nodes.items() if EXTERNAL_EFFECTS & set(binding.effects.get(name, ())) and step.call is None):
             raise ValueError(f"nodes with an external effect need its call: {', '.join(missing)}")
         self.cycle, self.runner, self.hub, self.store = cycle, cycle.runner, cycle.hub, cycle.runner.store
         self.principal, self.claim, self.binding, self.inputs, self.nodes = principal, claim, binding, inputs, nodes
         self.task = (claim.tenant_id, claim.task_key)
+        self.calls = frozenset(name for name, step in inputs.nodes.items() if step.call is not None)
         self.node_id: str | None = None
         self.retried: str | None = None  # the one node whose failures this call has retried
         self.notes: list[DriftNote] = []
 
     def run(self) -> _End:
+        # First of all: inputs that can never complete this issue must not cost a run, an effect or a follow-up.
+        wrong = check_completion(self.hub, self.principal, self.claim, self.binding, self.inputs.completion)
+        if wrong is not None:
+            raise _held(wrong.reason.value, refs=wrong.refs)
         try:
             if open_fault(self.store, *self.task) is not None:
                 return self.stopped()
+            if self.cycle.guard.prepare(self.claim):
+                raise TaskStopped("The issue is stopped under an earlier key.")
             found = self.inspect()
             if found.reason is not _R.COMPLETED:
                 if found.reason in (_R.NOT_ENROLLED, _R.PLAN_MISMATCH):  # new, or a registration that was cut off
@@ -418,7 +439,7 @@ class _Pass:
                     self.register()
                 if found.outcome is ReconcileOutcome.CONSISTENT:
                     self.work()
-                self.effects_confirmed()
+                self.work_finished()
             return self.complete()
         except TaskStopped:  # here or in another instance
             self.node_id = None
@@ -437,20 +458,22 @@ class _Pass:
             raise _held(found.reason.value, refs=found.refs)
 
     def register(self) -> None:
-        """Enrol the plan for this live claim. The same plan again changes nothing; another one is refused."""
+        """Enrol the plan for this live claim. The same plan again changes nothing; another one is refused.
+
+        The claim is locked and looked at in the transaction that writes the plan, so a session that has taken the task
+        over never finds a plan of the old one.
+        """
         if self.binding.task_key != self.claim.task_key:  # planned under an earlier key: no lease can be given out for it
             raise _held(_R.MOVED_KEY.value)
         if self.claim.task_key.partition("-")[0] not in self.cycle.projects:
             raise CycleRefused("The task is outside the projects of this execution cycle.")
-        with self.store._tx(self.claim.tenant_id) as cur:
-            _claimed(cur, self.claim)
         try:
-            self.runner.register(self.binding)
-        except RunnerRefused:
+            self.runner.register(self.binding, check=lambda cur: _claimed(cur, self.claim))
+        except (RunnerRefused, CycleRefused):
             raise
         except ExecutionError:
             raise _held(_R.PLAN_MISMATCH.value) from None
-        self.cycle._enrolled[self.claim.task_key] = self.binding
+        self.cycle._enrolled[self.claim.task_key] = (self.binding, self.calls)
 
     # 2. The documents
 
@@ -634,15 +657,17 @@ class _Pass:
 
     # 5. The end
 
-    def effects_confirmed(self) -> None:
-        for node_id, step in self.inputs.nodes.items():
-            if step.call is not None and not self.confirmed(node_id):
-                raise _held("effect_missing", node_id)
+    def work_finished(self) -> None:
+        for node_id, view in self.runner.views(self.binding).items():
+            if view.state is not NodeState.DONE:
+                raise _held(_R.NODES_UNFINISHED.value, node_id)
+            if node_id in self.calls and not self.confirmed(node_id):
+                raise _held(_R.EFFECT_MISSING.value, node_id)
 
     def complete(self) -> _End:
         done = resume_completion(
             self.hub, self.principal, self.claim, self.binding, self.inputs.completion, self.cycle.guard,
-            allowed_workspaces=self.inputs.allowed_workspaces,
+            allowed_workspaces=self.inputs.allowed_workspaces, required=self.calls,
         )
         if done.task is None:
             self.settled(done)

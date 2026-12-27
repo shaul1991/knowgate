@@ -351,7 +351,7 @@ def test_cycle_pg_3b(world: World) -> None:
     assert world.rows() == before and world.guard.seen == []
 
     done = world.refresh(decision)
-    assert done.outcome is RefreshOutcome.REFRESHED and world.guard.seen == ["refresh"] * 2
+    assert done.outcome is RefreshOutcome.REFRESHED and world.guard.seen == ["refresh"] * 3  # 앞, 잠근 뒤, 쓴 뒤
     after = world.rows()
     was, now = ({row["d"]["id"]: row["d"] for row in rows[0]} for rows in (before, after))
     changed = {name: value for name, value in now[str(target)].items() if was[str(target)][name] != value}
