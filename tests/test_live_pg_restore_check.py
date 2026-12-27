@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[1]
 IMAGE = "pgvector/pgvector:pg16"
 QUERY = "가짜복원문서 확인"
 
-# One row per table that a restore has to bring back. Equal values everywhere satisfy the foreign keys, and the
+# One row per table that a restore has to bring back. Equal values everywhere satisfy the foreign keys, which is why a
+# key column gets one even if it has a default (task_execution_jira_intents.node_id would name a missing row). The
 # CHECK constraints of a table are put back (unvalidated) after its row, so a new table needs no change here.
 FAKE_ROWS = r"""
 SET session_replication_role = replica;
@@ -55,7 +56,9 @@ BEGIN
         INTO cols, vals
         FROM pg_attribute JOIN pg_type ON pg_type.oid = atttypid
         WHERE attrelid = t AND attnum > 0 AND NOT attisdropped AND attnotnull AND attidentity = ''
-          AND (NOT atthasdef OR typname = 'uuid');
+          AND (NOT atthasdef OR typname = 'uuid' OR EXISTS (
+              SELECT FROM pg_constraint WHERE contype = 'f'
+                AND (conrelid = t AND attnum = ANY (conkey) OR confrelid = t AND attnum = ANY (confkey))));
         EXECUTE format('INSERT INTO %s (%s) VALUES (%s)', t, cols, vals);
         FOREACH cols IN ARRAY checks LOOP EXECUTE cols; END LOOP;
     END LOOP;
