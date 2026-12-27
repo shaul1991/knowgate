@@ -431,6 +431,7 @@ KNOWGATE_TEAMS_USER_ROLES_JSON='{"<aad-object-id>":{"user_id":"ops_hana","roles"
 | `POST /integrations/slack/*` | Slack slash command & Events API webhooks | Opt-in + HMAC-SHA256 + replay window (else 404) |
 | `POST /integrations/teams/messages` | Microsoft Teams Bot Framework webhook | Opt-in + RS256 JWKS JWT (else 404) |
 | `GET /auth/oidc/login` · `/auth/oidc/callback` | MIT-free OIDC/SSO (PKCE S256 + RS256 JWKS + `groups`→roles) | Opt-in (else 404) |
+| `GET /auth/oidc/rustsso/login` · `/console/status` | RustSSO sign-in for a read-only status console | Opt-in + pre-linked subject (else 404) |
 
 ---
 

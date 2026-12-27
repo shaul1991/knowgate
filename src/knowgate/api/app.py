@@ -25,7 +25,9 @@ from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.api.agent_mcp_read import mount_agent_mcp_read
 from knowgate.api.agent_read import mount_agent_read
+from knowgate.api.rustsso_console import mount_rustsso_console
 from knowgate.approvals import (
     ApprovalRelayService,
     ExpoPushNotifier,
@@ -1649,6 +1651,10 @@ def create_app(
     if serve_http:
         # 기본 꺼짐이면 아무 경로도 걸지 않는다. 켜면 rustsso NHI 전용 읽기 경로 하나가 열린다.
         mount_agent_read(app, cfg, task_hub_svc)
+        # 역시 기본 꺼짐이다. 켜면 읽기 전용 MCP 경로 POST /mcp/nhi 하나가 열린다.
+        mount_agent_mcp_read(app, cfg, task_hub_svc)
+        # 역시 기본 꺼짐이다. 기존 OIDC 콜백을 감싸므로 그 라우트가 등록된 뒤에 부른다.
+        mount_rustsso_console(app, cfg, repo)
 
     return app
 

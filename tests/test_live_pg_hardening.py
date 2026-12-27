@@ -98,6 +98,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "036_task_hub_worklog_receipt.sql",
         "037_task_hub_finish_receipt_context.sql",
         "038_task_execution.sql",
+        "040_rustsso_console_sessions.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -411,6 +412,45 @@ def test_task_execution_ledger_reapplies_over_rows_and_keeps_api_roles_out(live:
         assert app.execute(seen).fetchone()["n"] == 0
         app.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
         assert app.execute(seen).fetchone()["n"] == 1  # the rows survived both re-applications
+
+
+def test_console_session_tables_reapply_over_rows_and_keep_api_roles_out(live: LiveEnv) -> None:
+    flows, sessions, jtis = tables = [
+        f"public.rustsso_{name}" for name in ("oidc_flows", "console_sessions", "backchannel_jtis")
+    ]
+    tenant = f"console-{uuid4().hex[:8]}"
+    with _admin(live.supa_db) as c:
+        c.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+        _apply_all_twice(c)
+        c.execute(
+            f"INSERT INTO {jtis} (tenant_id, issuer, jti_hash, expires_at) VALUES (%s, 'i', repeat('0', 64), now())", (tenant,)
+        )
+        # An operator or a Supabase default may have granted more than the migration does.
+        c.execute(f"GRANT ALL ON TABLE {', '.join(tables)} TO PUBLIC, anon, authenticated, service_role, knowgate_app")
+        _apply(c, "040_rustsso_console_sessions.sql")
+        for table in tables:
+            flags = c.execute(
+                "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE oid = %s::regclass", (table,)
+            ).fetchone()
+            assert flags == {"relrowsecurity": True, "relforcerowsecurity": True}, table
+            for role in API_ROLES:
+                assert not c.execute(
+                    "SELECT has_table_privilege(%s, %s, %s) OR has_any_column_privilege(%s, %s, 'SELECT, INSERT, UPDATE') AS allowed",
+                    (role, table, ALL_TABLE_PRIVS, role, table),
+                ).fetchone()["allowed"], (role, table)
+            assert not c.execute(
+                "SELECT has_table_privilege('knowgate_app', %s, 'UPDATE, TRUNCATE, REFERENCES, TRIGGER') AS allowed", (table,)
+            ).fetchone()["allowed"], table
+        for table in (sessions, jtis):
+            assert not c.execute("SELECT has_table_privilege('knowgate_app', %s, 'DELETE') AS allowed", (table,)).fetchone()["allowed"]
+        assert c.execute("SELECT has_table_privilege('knowgate_app', %s, 'DELETE') AS allowed", (flows,)).fetchone()["allowed"]
+    with psycopg.connect(live.app_url(live.supa_db), row_factory=dict_row) as app:
+        seen = f"SELECT count(*) AS n FROM {jtis}"
+        assert app.execute(seen).fetchone()["n"] == 0  # app.tenant_id is not set
+        app.execute("SELECT set_config('app.tenant_id', %s, false)", (f"{tenant}-other",))
+        assert app.execute(seen).fetchone()["n"] == 0
+        app.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+        assert app.execute(seen).fetchone()["n"] == 1
 
 
 def test_task_hub_backfill_rejects_partial_owner_visibility(live: LiveEnv) -> None:

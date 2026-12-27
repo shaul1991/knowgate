@@ -857,6 +857,7 @@ knowgate-usage ~/.config/knowgate/tasks.json --send
 | `POST /integrations/slack/commands` · `/events` | Slack `/knowgate` · `app_mention` 웹훅 | 옵트인 + HMAC-SHA256 서명 검증 (기본 404) |
 | `POST /integrations/teams/messages` | Microsoft Teams Bot Framework 웹훅 | 옵트인 + RS256 JWKS JWT 검증 (기본 404) |
 | `GET /auth/oidc/login` · `/auth/oidc/callback` | MIT 무료 OIDC/SSO (PKCE S256 + RS256 JWKS + 그룹→역할) | 옵트인 (기본 404) |
+| `GET /auth/oidc/rustsso/login` · `/console/status` | RustSSO 로그인으로 여는 읽기 전용 상태 콘솔 | 옵트인 + 미리 연결한 신원 (기본 404) |
 
 ---
 
