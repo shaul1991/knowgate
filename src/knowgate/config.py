@@ -325,6 +325,11 @@ class Settings(BaseSettings):
     execution_policy_kill_switches: Any = Field(
         default=(), validation_alias=AliasChoices("execution_policy_kill_switches", "knowgate_execution_policy_kill_switches"),
     )
+    # Opt-in 실행 사이클(tasks/cycle.py — 기본 꺼짐: 러너, 상태 화면, 승인함, MCP가 기존 동작 그대로).
+    # 켜려면 execution_mode=enforce, Task Hub, 041까지 적용한 PostgreSQL이 모두 필요하고 하나라도 없으면 기동을 거부한다.
+    execution_cycle_enabled: bool = Field(
+        default=False, validation_alias=AliasChoices("execution_cycle_enabled", "knowgate_execution_cycle_enabled"),
+    )
 
     # Opt-in 격리 rustsso NHI 읽기 실험(api/agent_read.py — 기본 꺼짐: 켜지 않으면 경로가 없고 기존 동작 그대로)
     # 켜면 POST /api/v1/agent-read/list_tasks 하나가 열리고, 아래 값이 하나라도 빠지거나 틀리면 기동을 거부한다.
@@ -512,6 +517,8 @@ class Settings(BaseSettings):
     def _require_execution_signing_key(self) -> "Settings":
         if self.execution_signing_key is None and self.execution_mode == "enforce":
             raise ExecutionConfigError("EXECUTION_MODE=enforce requires EXECUTION_SIGNING_KEY")
+        if self.execution_cycle_enabled and self.execution_mode != "enforce":
+            raise ExecutionConfigError("EXECUTION_CYCLE_ENABLED=true requires EXECUTION_MODE=enforce")
         return self
 
     def execution_signing_key_bytes(self) -> bytes | None:

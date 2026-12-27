@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
 from pathlib import Path
 from uuid import UUID
@@ -14,6 +15,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
+from knowgate.status.execution import ExecutionCounts
 from knowgate.status.instructions import register_instruction_routes
 from knowgate.status.orchestration import (
     CACHE_MODES,
@@ -35,6 +37,7 @@ from knowgate.status.skill_catalog import SkillCatalogStore, validate_catalog_fi
 from knowgate.status.weekly import register_weekly
 from knowgate.status.usage import WINDOWS, UsageStore
 
+logger = logging.getLogger(__name__)
 _TEMPLATE_PATH = Path(__file__).resolve().parent / "status_page.html"
 _DIST_DIR = Path(__file__).resolve().parent / "dist"
 _DIST_INDEX_PATH = _DIST_DIR / "index.html"
@@ -124,6 +127,8 @@ def register_status_routes(
     """옵트인 /status HTML 대시보드, /status/api 및 /status/api/rules CRUD 엔드포인트를 등록한다."""
 
     tenant_id = status_service.cfg.knowgate_default_tenant
+    # The host sets this before the routes are registered. The route and its marker in the page exist only with it.
+    execution_cycle = getattr(app.state, "execution_cycle", None)
 
     def _authenticate(request: Request) -> VerifiedAccessIdentity:
         raw_jwt = request.headers.get("cf-access-jwt-assertion") or request.cookies.get("CF_Authorization")
@@ -147,6 +152,8 @@ def register_status_routes(
         html = template_path.read_text(encoding="utf-8")
         if getattr(app.state, "approval_inbox", False):
             html = html.replace('data-console="react"', 'data-console="react" data-inbox="on"')
+        if execution_cycle is not None:
+            html = html.replace('data-console="react"', 'data-console="react" data-execution="on"')
         if hasattr(app.state, "orchestration_store"):
             html = html.replace('data-orchestration="off"', 'data-orchestration="on"')
         if weekly:
@@ -224,6 +231,26 @@ def register_status_routes(
         except Exception as exc:
             raise HTTPException(status_code=503, detail="Usage temporarily unavailable") from exc
         return JSONResponse(content=data, headers=_SECURITY_HEADERS)
+
+    if execution_cycle is not None:
+
+        @app.get("/status/api/execution", include_in_schema=False)
+        async def status_execution(request: Request) -> JSONResponse:
+            """Counts for the default tenant only. No name, reason or decision from the ledger is returned."""
+            try:
+                await run_in_threadpool(_authenticate, request)
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, exc.detail, headers=_SECURITY_HEADERS) from exc
+            if request.query_params:  # no tenant or user can be selected; refuse rather than ignore the attempt
+                raise HTTPException(400, "This endpoint takes no parameters", headers=_SECURITY_HEADERS)
+            try:
+                counts = await run_in_threadpool(execution_cycle.counts, tenant_id)
+                if type(counts) is not ExecutionCounts:
+                    raise TypeError("counts() must return ExecutionCounts")
+            except Exception as exc:  # noqa: BLE001 - a database error can quote its arguments
+                logger.warning("Execution counts are unavailable: %s", type(exc).__name__)
+                raise HTTPException(503, "Execution status temporarily unavailable", headers=_SECURITY_HEADERS) from None
+            return JSONResponse(counts.to_dict(), headers=_SECURITY_HEADERS)
 
     devices = status_service.cfg.knowgate_orchestration_devices
     reserved = set()

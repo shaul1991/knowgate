@@ -370,8 +370,7 @@ class TaskHubService:
             ),
         }
 
-    def create_task(self, principal: Principal, params: CreateTaskInput) -> dict[str, Any]:
-        self._authorize(principal)
+    def _create_kwargs(self, params: CreateTaskInput) -> dict[str, Any]:
         project = params.project_key or self.default_project
         labels: list[str] = [f"area:{params.area}"]
         if params.alm_track:
@@ -400,6 +399,11 @@ class TaskHubService:
         }
         if extra_fields:
             create_kwargs["extra_fields"] = extra_fields
+        return create_kwargs
+
+    def create_task(self, principal: Principal, params: CreateTaskInput) -> dict[str, Any]:
+        self._authorize(principal)
+        create_kwargs = self._create_kwargs(params)
         if params.request_id is not None:
             return self._create_once(principal, params, create_kwargs)
         created = self.tracker.create_issue(**create_kwargs)
@@ -408,13 +412,42 @@ class TaskHubService:
             "task": _issue_summary_dict(created, None),
         }
 
-    def _create_once(
-        self, principal: Principal, params: CreateTaskInput, create_kwargs: dict[str, Any],
-    ) -> dict[str, Any]:
+    @staticmethod
+    def _creation_receipt_key(
+        principal: Principal, params: CreateTaskInput, create_kwargs: dict[str, Any],
+    ) -> tuple[tuple[str, str, UUID], str, str]:
         assert params.request_id is not None
         scope = principal.tenant_id, principal.user_id, params.request_id
         fingerprint = sha256(json.dumps(create_kwargs, sort_keys=True).encode()).hexdigest()
-        marker = _CREATE_MARKER + sha256(json.dumps(scope, default=str).encode()).hexdigest()[:40]
+        return scope, fingerprint, _CREATE_MARKER + sha256(json.dumps(scope, default=str).encode()).hexdigest()[:40]
+
+    def _marked_issue(self, project: str, marker: str) -> TaskItem | None:
+        """The one issue of the project that carries a creation marker. None when there is none or more than one."""
+        matches = self.tracker.search_issues(f'project = "{project}" AND labels = "{marker}"', max_results=2)
+        exact = [item for item in matches if marker in item.labels and item.key.startswith(project + "-")]
+        return exact[0] if len(exact) == 1 else None
+
+    def recover_creation(self, principal: Principal, params: CreateTaskInput) -> TaskItem | None:
+        """The issue that an earlier create_task with this exact request made. Never creates one.
+
+        None when the request was never reserved or Jira does not show exactly one issue with its marker.
+        """
+        self._authorize(principal)
+        create_kwargs = self._create_kwargs(params)
+        scope, fingerprint, marker = self._creation_receipt_key(principal, params, create_kwargs)
+        receipt = self.state_store.get_creation_receipt(*scope, fingerprint)
+        if receipt is None:
+            return None
+        found = self._marked_issue(create_kwargs["project_key"], marker) if receipt[0] is None else self.tracker.get_issue(receipt[0])
+        if found is None or marker not in found.labels or not TASK_KEY_RE.fullmatch(found.key) or receipt[0] not in (None, found.key):
+            return None
+        self.state_store.record_creation(*scope, found.key)
+        return found
+
+    def _create_once(
+        self, principal: Principal, params: CreateTaskInput, create_kwargs: dict[str, Any],
+    ) -> dict[str, Any]:
+        scope, fingerprint, marker = self._creation_receipt_key(principal, params, create_kwargs)
         new, issue_key = self.state_store.reserve_creation(*scope, fingerprint)
         if issue_key is not None:
             task = self.tracker.get_issue(issue_key)
@@ -424,14 +457,10 @@ class TaskHubService:
                     create_kwargs["labels"].append(marker)
                     task = self.tracker.create_issue(**create_kwargs)
                 else:
-                    project = create_kwargs["project_key"]
-                    matches = self.tracker.search_issues(
-                        f'project = "{project}" AND labels = "{marker}"', max_results=2,
-                    )
-                    exact = [item for item in matches if marker in item.labels and item.key.startswith(project + "-")]
-                    if len(exact) != 1:
+                    found = self._marked_issue(create_kwargs["project_key"], marker)
+                    if found is None:
                         raise ValueError(_UNCONFIRMED_CREATION)
-                    task = exact[0]
+                    task = found
             except JiraWriteRejected:
                 if new:
                     self.state_store.clear_rejected_creation(*scope)
@@ -545,12 +574,16 @@ class TaskHubService:
             return "could not be read"
 
     @staticmethod
+    def _finish_request_id(principal: Principal, task_key: str, kind: str, guard: ReleaseGuard) -> UUID:
+        identity = f"{principal.tenant_id}:{principal.user_id}:{task_key}:{kind}:{guard.lease_id or guard.updated_at}"
+        return uuid5(NAMESPACE_URL, f"knowgate:comment:{identity}")
+
+    @classmethod
     def _finish_receipt_key(
-        principal: Principal, task_key: str, kind: str, guard: ReleaseGuard,
+        cls, principal: Principal, task_key: str, kind: str, guard: ReleaseGuard,
         params: HandoffTaskInput | CompleteTaskInput,
     ) -> tuple[tuple[str, str, UUID], str]:
-        identity = f"{principal.tenant_id}:{principal.user_id}:{task_key}:{kind}:{guard.lease_id or guard.updated_at}"
-        request_id = uuid5(NAMESPACE_URL, f"knowgate:comment:{identity}")
+        request_id = cls._finish_request_id(principal, task_key, kind, guard)
         fingerprint = sha256(json.dumps(params.model_dump(
             mode="json", exclude={"task_key"},
         ), sort_keys=True).encode()).hexdigest()
@@ -587,6 +620,33 @@ class TaskHubService:
         return sha256(canonical.encode()).hexdigest()
 
     @staticmethod
+    def _finish_body(scope: tuple[str, str, UUID], lines: list[str]) -> str:
+        return "\n".join([lines[0], f"[TaskHub Receipt {scope[2]}]", *lines[1:]])
+
+    @staticmethod
+    def _completion_lines(
+        params: CompleteTaskInput, trusted: TrustedVerification | None, *, overridden: str | None = None,
+        followup_keys: tuple[str, ...] = (),
+    ) -> list[str]:
+        """The completion comment. It depends on nothing but its arguments, so a recovery can rebuild it exactly."""
+        lines = ["[TaskHub Completed]"]
+        if params.device or params.agent:
+            lines.append(f"By: {params.device or '-'} / {params.agent or '-'}")
+        lines.append(f"Summary: {params.summary}")
+        if params.artifacts:
+            lines.append("Artifacts: " + ", ".join(params.artifacts))
+        if params.verification:
+            lines.append(f"Caller-reported verification: {params.verification.check}")
+            lines.append("Verification references: " + ", ".join(params.verification.references))
+        if trusted:
+            lines.append(f"Trusted verification ({', '.join(trusted.sources)}): " + ", ".join(trusted.evidence_digests))
+        if overridden:
+            lines.append(f"Forced over lease: {overridden}")
+        if followup_keys:
+            lines.append("Follow-ups: " + ", ".join(followup_keys))
+        return lines
+
+    @staticmethod
     def _check_finish_status(issue: TaskItem, context: dict[str, Any] | None) -> None:
         if context is None or context["status"].strip().casefold() != issue.status.strip().casefold():
             raise JiraClientError("Jira status does not match the recorded finish attempt; check Jira before retrying")
@@ -595,8 +655,7 @@ class TaskHubService:
         self, issue: TaskItem, scope: tuple[str, str, UUID], fingerprint: str,
         lines: list[str], context: dict[str, Any],
     ) -> None:
-        marker = f"[TaskHub Receipt {scope[2]}]"
-        body = "\n".join([lines[0], marker, *lines[1:]])
+        body = self._finish_body(scope, lines)
         context = {**context, "comment_digest": self._comment_digest(body)}
         new, _ = self.state_store.reserve_creation(*scope, fingerprint, context)
         if not new:
@@ -708,7 +767,13 @@ class TaskHubService:
         with self.state_store.mutation(principal.tenant_id, issue.key):
             issue = self.tracker.get_issue(issue.key)
             result = self._complete_task(principal, params, issue)
+        return self._with_worklog(principal, params, issue, result, allowed_workspaces)
 
+    def _with_worklog(
+        self, principal: Principal, params: CompleteTaskInput, issue: TaskItem, result: dict[str, Any],
+        allowed_workspaces: list[str] | None,
+    ) -> dict[str, Any]:
+        """Index the worklog of a committed completion, at most once, and add how that went to the result."""
         can_write_worklog = allowed_workspaces is None or self.worklog_workspace in allowed_workspaces
         document_id = None
         knowledge_error = None
@@ -752,23 +817,91 @@ class TaskHubService:
             "knowledge_pending": pending,
         }
 
-    def _complete_task(self, principal: Principal, params: CompleteTaskInput, issue: TaskItem) -> dict[str, Any]:
-        observed = self.state_store.get_state(principal.tenant_id, issue.key)
-        fingerprint = sha256(json.dumps(
+    @staticmethod
+    def _completion_fingerprint(principal: Principal, params: CompleteTaskInput) -> str:
+        return sha256(json.dumps(
             [principal.user_id, params.model_dump(mode="json", exclude={"task_key"})], sort_keys=True,
         ).encode()).hexdigest()
-        oversight = extract_oversight(issue.labels)
+
+    @staticmethod
+    def _replayed_completion(issue: TaskItem, observed: TaskState | None, fingerprint: str) -> dict[str, Any] | None:
+        """The recorded completion when it is this very request and still the task's current state."""
         if (observed and observed.lease_until is None and observed.completion
                 and observed.updated_at == observed.completion.recorded_at
                 and observed.completion.request_fingerprint == fingerprint
                 and _jira_is_done(issue)):
             return {
                 "completed": True, "replayed": True, "usage_mode": _usage_mode(issue.labels),
-                "oversight": oversight, "task_key": issue.key, "url": issue.url,
+                "oversight": extract_oversight(issue.labels), "task_key": issue.key, "url": issue.url,
                 "transitioned_to": None, "status": issue.status,
                 "completion": _completion_payload(observed), "followups_created": [],
                 "followups_existing": observed.completion.followups, "hub_state": _format_lease(observed),
             }
+        return None
+
+    # The managed completion of an enrolled task (tasks/reconcile.py). Its writes to Jira are here, with all others.
+    # The caller holds the task's mutation, has passed the gate and has committed the phase's intent before.
+
+    def _send_managed_move(self, issue: TaskItem, gate_receipt: tuple[str, str, UUID]) -> bool:
+        """Move the issue to Done, once. False only when Jira certainly did not: then the stored pass is dropped too.
+
+        True does not say that the issue is done. The response may be lost, so the caller reads the issue again.
+        """
+        try:
+            self._finish_issue(issue)
+        except TaskNotFinished as exc:
+            if not exc.jira_outcome_unknown:
+                self.state_store.clear_rejected_creation(*gate_receipt)
+                return False
+        return True
+
+    def _send_managed_comment(
+        self, issue: TaskItem, scope: tuple[str, str, UUID], fingerprint: str, lines: list[str],
+        gate_receipt: tuple[str, str, UUID],
+    ) -> None:
+        """Post the completion comment and confirm its receipt. A certain rejection drops the stored pass as well."""
+        try:
+            self._post_finish_comment(issue, scope, fingerprint, lines, {"status": issue.status, "followups": []})
+        except JiraWriteRejected:
+            self.state_store.clear_rejected_creation(*gate_receipt)
+            raise
+
+    def _record_managed_completion(
+        self, principal: Principal, params: CompleteTaskInput, issue: TaskItem, trusted: TrustedVerification,
+    ) -> dict[str, Any]:
+        """Record the completion and release the caller's own live lease, in the transaction that confirmed the comment."""
+        observed = self.state_store.get_state(principal.tenant_id, issue.key)
+        fingerprint = self._completion_fingerprint(principal, params)
+        state = self.state_store.complete(
+            tenant_id=principal.tenant_id, task_key=issue.key, summary=params.summary, artifacts=params.artifacts,
+            verification=trusted, request_fingerprint=fingerprint, followups=[],  # type: ignore[arg-type]
+            oversight=extract_oversight(issue.labels), holder=(params.device, params.agent),
+            guard=ReleaseGuard(observed.updated_at if observed else None, params.lease_id),
+        )
+        result = self._replayed_completion(issue, state, fingerprint)
+        assert result is not None
+        return {**result, "replayed": False}
+
+    @staticmethod
+    def _refuse_reserved(cur: Any, tenant_id: str, caller: Caller) -> None:
+        """Stop an ordinary completion that could repeat a Jira write the managed path has reserved under this lease."""
+        if not cur.execute("SELECT to_regclass('public.task_execution_jira_intents') IS NOT NULL AS present").fetchone()["present"]:
+            return
+        if cur.execute(
+            "SELECT 1 FROM public.task_execution_jira_intents WHERE tenant_id = %s AND user_id = %s AND hub_lease_id = %s LIMIT 1",
+            (tenant_id, caller.user_id, caller.lease_id),
+        ).fetchone() is not None:
+            raise CompletionRefused(
+                f"{caller.claim_key} has a managed completion under way; an ordinary one could repeat its Jira write. "
+                "Resume the managed completion. Nothing was changed and any lease is kept."
+            )
+
+    def _complete_task(self, principal: Principal, params: CompleteTaskInput, issue: TaskItem) -> dict[str, Any]:
+        observed = self.state_store.get_state(principal.tenant_id, issue.key)
+        fingerprint = self._completion_fingerprint(principal, params)
+        oversight = extract_oversight(issue.labels)
+        if (replayed := self._replayed_completion(issue, observed, fingerprint)) is not None:
+            return replayed
         holder, overridden = self._check_holder(principal, issue.key, params, observed)
         guard = ReleaseGuard(observed.updated_at if observed else None, params.lease_id)
         scope, comment_fingerprint = self._finish_receipt_key(principal, issue.key, "completion", guard, params)
@@ -822,22 +955,10 @@ class TaskHubService:
                     creating = False
 
                 step = "adding the completion comment"
-                lines = ["[TaskHub Completed]"]
-                if params.device or params.agent:
-                    lines.append(f"By: {params.device or '-'} / {params.agent or '-'}")
-                lines.append(f"Summary: {params.summary}")
-                if params.artifacts:
-                    lines.append("Artifacts: " + ", ".join(params.artifacts))
-                if params.verification:
-                    lines.append(f"Caller-reported verification: {params.verification.check}")
-                    lines.append("Verification references: " + ", ".join(params.verification.references))
-                if trusted:
-                    lines.append(f"Trusted verification ({', '.join(trusted.sources)}): " + ", ".join(trusted.evidence_digests))
-                if overridden:
-                    lines.append(f"Forced over lease: {overridden}")
                 all_followups = existing_followups + created_followups
-                if all_followups:
-                    lines.append("Follow-ups: " + ", ".join(f["key"] for f in all_followups))
+                lines = self._completion_lines(
+                    params, trusted, overridden=overridden, followup_keys=tuple(f["key"] for f in all_followups),
+                )
                 self._post_finish_comment(issue, scope, comment_fingerprint, lines, {"status": final_status, "followups": all_followups})
 
             step = "releasing the lease"
@@ -878,13 +999,15 @@ class TaskHubService:
 
     def _trusted_evidence(
         self, principal: Principal, params: CompleteTaskInput, issue: TaskItem, receipt_id: UUID, fingerprint: str,
-        *, resumed: bool,
+        *, resumed: bool, reserved: bool = False,
     ) -> TrustedVerification | None:
         """Ask the completion gate, once per completion. None means the ledger does not manage the task.
 
         The gate stores a pass before the Jira write. When Jira already shows the issue finished, a retry with the
         same inputs by the same live holder gets that pass back: the node lease may have run out or the commit moved
-        on since, and neither may strand the completion or replace what was verified.
+        on since, and neither may strand the completion or replace what was verified. `reserved` is the managed path,
+        which has reserved the Jira write itself; anyone else is refused once it has, and always when the gate leaves
+        the task's plan to the managed path.
         """
         gate, store, tenant_id = self.completion_gate, self.state_store, principal.tenant_id
         if gate is None or not isinstance(store, PostgresTaskStateStore):
@@ -899,7 +1022,11 @@ class TaskHubService:
             if resumed or _jira_is_done(issue):
                 try:
                     with store._cursor(tenant_id) as cur:
-                        return gate.stored_pass(cur, tenant_id, caller)
+                        trusted = gate.stored_pass(cur, tenant_id, caller)
+                        if not reserved:
+                            gate.refuse_ordinary(cur, tenant_id, trusted)
+                            self._refuse_reserved(cur, tenant_id, caller)
+                        return trusted
                 except Unmanaged:
                     pass  # no pass was stored: the locked check below says whether the ledger manages the task now
             # A moved issue still answers to its earlier keys, and its nodes may be planned under one of them.
@@ -911,9 +1038,13 @@ class TaskHubService:
                 if current == issue.key:
                     names.add(key)
             with store._cursor(tenant_id) as cur:
-                return gate.check(
+                trusted = gate.check(
                     cur, tenant_id, names, {*names, *others}, caller, params.verification, resuming=resumed,
                 )
+                if trusted is not None and not reserved:
+                    gate.refuse_ordinary(cur, tenant_id, trusted)
+                    self._refuse_reserved(cur, tenant_id, caller)  # a refusal undoes the pass with the locks
+                return trusted
         except Unmanaged:
             return None
         except CompletionRefused:

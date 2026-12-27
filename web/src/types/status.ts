@@ -418,6 +418,17 @@ export interface SkillsCatalogResponse {
   };
 }
 
+export const EXECUTION_NODE_STATES = ["pending", "running", "expired", "blocked", "done", "failed"] as const;
+export type ExecutionNodeState = (typeof EXECUTION_NODE_STATES)[number];
+
+export interface ExecutionStatusResponse {
+  version: 1;
+  mode: "observe" | "enforce";
+  nodes: Record<ExecutionNodeState, number>;
+  open_stops: number;
+  unconfirmed_effects: number;
+}
+
 export type InspectorSubject =
   | { kind: "mcp"; item: RecentMcpEvent }
   | { kind: "rag"; item: RecentQuery };

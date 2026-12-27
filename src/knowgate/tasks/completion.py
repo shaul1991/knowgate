@@ -15,6 +15,9 @@
 통과하면 그 근거를 영수증 행에 남긴다. 응답을 잃은 완료를 같은 입력으로 다시 부르면 그 근거로 마저 끝낸다.
 
 원장의 증거 행에는 검사 이름이 없다. 한 행이 그 노드의 독립 검증 한 번이므로 필수 검사는 노드마다 CHECK 하나다.
+실행 사이클이 켜진 게이트는 정지 기록(041_task_execution_control.sql의 faults)도 같은 잠금 아래에서 읽는다. 정지된 작업은
+새 판정으로도, 저장된 통과 기록으로도 완료할 수 없다. 정지 기록은 노드 갱신과 한 트랜잭션이므로 SHARE 잠금 뒤에는 늘지 않는다.
+
 base_sha와 contract_digest는 원장의 노드에 없다. 그래서 현재 attempt의 신뢰 출처 증거들이 모두 같은 값을 댈 때만
 그 값을 현재 맥락으로 삼는다. policy_digest는 게이트에 준 값이 있으면 그 값과 대조한다.
 """
@@ -23,11 +26,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from knowgate.tasks.cycle_types import MAX_FAULTS
 from knowgate.tasks.evidence import (
     TRUSTED_SOURCES,
     EvidenceBinding,
@@ -38,6 +42,7 @@ from knowgate.tasks.evidence import (
     evaluate_evidence,
     evidence_digest,
 )
+from knowgate.tasks.execution_store import ExecutionError
 from knowgate.tasks.models import CompletionVerification, TrustedVerification
 
 Row = dict[str, Any]
@@ -72,6 +77,13 @@ _PATHS = """SELECT repo, normalized_path FROM public.task_execution_path_locks
             WHERE tenant_id = %s AND task_key = %s AND node_id = %s AND lease_id = %s"""
 _EVIDENCE = """SELECT * FROM public.task_execution_evidence
                WHERE tenant_id = %s AND task_key = %s AND node_id = %s ORDER BY recorded_at, evidence_digest"""
+_CONTROL_TABLES = ["public.task_execution_jira_intents", "public.task_execution_faults"]
+_CONTROL = """SELECT count(*) AS n FROM unnest(%s::text[]) AS wanted(name) JOIN pg_class c ON c.oid = to_regclass(wanted.name)
+              WHERE c.relrowsecurity AND c.relforcerowsecurity
+                AND has_table_privilege(c.oid, 'SELECT') AND has_table_privilege(c.oid, 'INSERT')"""
+_FAULTS = """SELECT * FROM public.task_execution_faults WHERE tenant_id = %s AND task_key = ANY(%s)
+             ORDER BY recorded_at, task_key, node_id, seq"""
+_STOPPED_KEYS = "SELECT DISTINCT task_key FROM public.task_execution_faults WHERE tenant_id = %s AND (severity = 'P0' OR seq = %s)"
 _NO_CLAIM = "no active Task Hub claim held by the caller"
 
 
@@ -94,6 +106,34 @@ class Unmanaged(Exception):
 
 class CompletionRefused(ValueError):
     """A managed task lacks a live claim, a valid lease or trusted independent evidence. Nothing was changed."""
+
+
+class TaskStopped(ExecutionError):
+    """A recorded fault stopped the task. Only an operator, outside the execution cycle, can resolve that."""
+
+
+def require_control_ledger(cur: Any) -> None:
+    """Refuse unless this role can use both tables of migration 041. Asked once, before anything relies on them."""
+    if cur.execute(_CONTROL, (_CONTROL_TABLES,)).fetchone()["n"] != len(_CONTROL_TABLES):
+        raise ExecutionError("The execution cycle needs migration 041_task_execution_control.sql with its privileges and forced RLS.")
+
+
+def task_faults(cur: Any, tenant_id: str, keys: Iterable[str]) -> list[Row]:
+    """Every fault of these tasks, oldest first. A node whose faults are not numbered 1, 2, ... in order is a stop too."""
+    rows = cur.execute(_FAULTS, (tenant_id, sorted(set(keys)))).fetchall()
+    numbered: dict[tuple[str, str], list[Row]] = {}
+    for row in sorted(rows, key=lambda row: row["seq"]):
+        numbered.setdefault((row["task_key"], row["node_id"]), []).append(row)
+    for (task_key, node_id), found in numbered.items():
+        attempts = [row["attempt"] for row in found]
+        if [row["seq"] for row in found] != list(range(1, len(found) + 1)) or attempts != sorted(set(attempts)):
+            raise TaskStopped(f"The faults of {task_key}/{node_id} are out of sequence; the task is held for an operator.")
+    return rows
+
+
+def open_stops(faults: Iterable[Row]) -> list[Row]:
+    """The faults that stop their task: any P0, and the fourth P1 of one node."""
+    return [row for row in faults if row["severity"] == "P0" or row["seq"] >= MAX_FAULTS]
 
 
 def _sha256(value: str) -> str:
@@ -177,8 +217,10 @@ def _refused(keys: Iterable[str], reasons: list[str]) -> CompletionRefused:
 
 
 class CompletionGate:
-    def __init__(self, *, policy_digest: str | None = None) -> None:
+    def __init__(self, *, policy_digest: str | None = None, resolve: Callable[[str], str] | None = None) -> None:
+        """With `resolve`, which gives the key an issue has now, recorded stops close completion as well."""
         self.policy_digest = _sha256(policy_digest) if policy_digest else None
+        self._resolve = resolve
 
     @staticmethod
     def other_tasks(cur: Any, tenant_id: str, known: Iterable[str]) -> list[str] | None:
@@ -187,8 +229,24 @@ class CompletionGate:
             return None
         return sorted({row["task_key"] for row in cur.execute(_TASKS, (tenant_id,)).fetchall()} - set(known))
 
-    @staticmethod
-    def stored_pass(cur: Any, tenant_id: str, caller: Caller) -> TrustedVerification:
+    def _refuse_stopped(self, cur: Any, tenant_id: str, claim_key: str, trusted: TrustedVerification) -> None:
+        """Refuse a stored pass when the issue is stopped under any of its keys.
+
+        The pass names the keys the issue had. A stopped task under yet another key may have been planned since,
+        so the tracker is asked about it; one it cannot resolve raises, which refuses the completion too.
+        """
+        if self._resolve is None:
+            return
+        known = {claim_key, *(name.rpartition("/")[0] for name in trusted.nodes)}
+        stopped = {row["task_key"] for row in cur.execute(_STOPPED_KEYS, (tenant_id, MAX_FAULTS)).fetchall()}
+        if hit := sorted(key for key in stopped if key in known or self._resolve(key) == claim_key):
+            raise _refused([claim_key], [f"stopped by a recorded fault ({', '.join(hit)})"])
+        task_faults(cur, tenant_id, known)  # a broken sequence is a stop as well
+
+    def refuse_ordinary(self, cur: Any, tenant_id: str, trusted: TrustedVerification) -> None:
+        """Refuse a pass to a completion outside the managed path. This gate gives it to either."""
+
+    def stored_pass(self, cur: Any, tenant_id: str, caller: Caller) -> TrustedVerification:
         """The pass stored for this exact request, for a retry after Jira may already have been written. Unmanaged if none.
 
         It is given back only to the holder of a claim that is still live; the node leases are not asked for again.
@@ -205,6 +263,7 @@ class CompletionGate:
         trusted = TrustedVerification.model_validate(stored["jira_context"])
         if _still_valid(cur, tenant_id, caller, [])["claims"] != 1:
             raise _refused([caller.claim_key], [_NO_CLAIM])
+        self._refuse_stopped(cur, tenant_id, caller.claim_key, trusted)
         return trusted
 
     def check(
@@ -239,6 +298,11 @@ class CompletionGate:
             refusals.append(f"ledger tasks appeared during the check ({', '.join(sorted(appeared))}); call again")
         if not {(node["task_key"], node["node_id"]) for node in nodes} <= locked:
             refusals.append("a node was added during the check")  # its row is not locked, so evidence could still arrive
+        if self._resolve is not None:
+            refusals += [
+                f"{stop['task_key']}/{stop['node_id']}: stopped by a recorded fault ({stop['severity']} {stop['code']})"
+                for stop in open_stops(task_faults(cur, tenant_id, keys))
+            ]
         accepted: list[Row] = []
         heads: dict[str, str] = {}
         for node in nodes:

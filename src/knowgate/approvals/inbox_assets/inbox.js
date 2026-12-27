@@ -18,6 +18,7 @@ let unlockKind,
   polling = false,
   offset = 0,
   last = "",
+  lastWaits,
   generation = 0;
 async function api(action, extra = {}) {
   const res = await fetch("/inbox/action", {
@@ -63,6 +64,7 @@ function lock() {
   el("comparison").hidden = true;
   el("fingerprint").textContent = "";
   el("items").replaceChildren();
+  showWaits(undefined);
   el("refresh").hidden = true;
   el("unlock").hidden = false;
 }
@@ -133,6 +135,42 @@ function card(item) {
   });
   return node;
 }
+function textNode(tag, text) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  return node;
+}
+// Not a card(): an answer here decides a credential request, never a task.
+// The field is absent when the feature is off and null when it cannot be read.
+function showWaits(waits) {
+  const version = JSON.stringify(waits);
+  if (lastWaits === version) return;
+  const box = el("execution-waits");
+  if (waits === undefined || (Array.isArray(waits) && !waits.length))
+    box.replaceChildren();
+  else if (!Array.isArray(waits))
+    box.replaceChildren(
+      textNode("p", "결정을 기다리는 작업을 지금 확인할 수 없습니다."),
+    );
+  else
+    box.replaceChildren(
+      textNode("h2", "결정을 기다리는 작업"),
+      textNode(
+        "p",
+        "여기서는 결정할 수 없습니다. 작업을 요청한 원래 대화에서 답하세요.",
+      ),
+      ...waits.map((wait) => {
+        const node = document.createElement("article");
+        node.append(
+          textNode("h2", wait.task_key),
+          textNode("p", wait.node_id + " · 결정 대기"),
+        );
+        return node;
+      }),
+    );
+  box.hidden = !box.childElementCount;
+  lastWaits = version;
+}
 function tick() {
   let expired = false;
   for (const clock of document.querySelectorAll("time")) {
@@ -166,6 +204,7 @@ async function refresh() {
       if (!data.items.length)
         el("items").textContent = "대기 중인 요청이 없습니다.";
     }
+    showWaits(data.execution_waits);
     el("retry").hidden = true;
   } catch (e) {
     if (seq !== generation) return;

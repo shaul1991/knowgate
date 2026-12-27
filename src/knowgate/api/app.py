@@ -103,6 +103,7 @@ from knowgate.tasks import (
     PostgresTaskStateStore,
     TaskHubService,
 )
+from knowgate.tasks.cycle import ExecutionCycle
 from knowgate.tasks.runner import ExecutionRunner
 
 
@@ -396,6 +397,8 @@ def create_app(
 
     # 기본 off면 None이다. enforce는 PostgreSQL 원장이 없으면 여기서 기동을 거부한다.
     execution_runner = ExecutionRunner.from_settings(cfg, repo, task_hub_svc)
+    # 기본 꺼짐이면 None이다. 켰는데 전제가 하나라도 빠지면 여기서 기동을 거부한다.
+    execution_cycle = ExecutionCycle.from_settings(cfg, repo, execution_runner, task_hub_svc)
 
     memory_writer_svc: PersonalMemoryWriter | None = None
     if cfg.knowgate_memory_write_enabled:
@@ -500,6 +503,9 @@ def create_app(
     app.state.ask_service = ask_svc
     app.state.mcp_adapter = mcp_adapter
     app.state.execution_runner = execution_runner
+    if execution_cycle is not None:  # 상태 화면과 승인함은 라우트를 등록할 때 이 읽기 포트를 찾는다
+        app.state.execution_cycle = execution_cycle.port
+        app.state.execution_cycle_runner = execution_cycle
     app.state.jev_classifier = jev_classifier
 
     # 이메일 인증 로그인(KNOWGATE_AUTH_EMAIL_ENABLED) 및 옵트인 MIT 무료 OIDC/SSO(KNOWGATE_AUTH_OIDC_ENABLED):

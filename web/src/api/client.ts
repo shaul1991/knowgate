@@ -1,5 +1,8 @@
+import { EXECUTION_NODE_STATES } from "../types/status";
 import type {
   CacheMode,
+  ExecutionNodeState,
+  ExecutionStatusResponse,
   InstructionStatusResponse,
   OperatingRule,
   OrchestrationApiResponse,
@@ -49,6 +52,32 @@ export function fetchStatus(live = false, signal?: AbortSignal): Promise<StatusA
 
 export function fetchInstructions(signal?: AbortSignal): Promise<InstructionStatusResponse> {
   return requestJson<InstructionStatusResponse>("/status/api/ai-rules", { signal });
+}
+
+function executionCount(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error("Malformed execution status");
+  return value as number;
+}
+
+/** Reads the counts strictly: a missing or unknown value is an error, never a zero. */
+export async function fetchExecution(signal?: AbortSignal): Promise<ExecutionStatusResponse> {
+  const raw = await requestJson<Partial<Record<keyof ExecutionStatusResponse, unknown>> | null>(
+    "/status/api/execution",
+    { signal },
+  );
+  if (raw?.version !== 1 || (raw.mode !== "observe" && raw.mode !== "enforce")) {
+    throw new Error("Malformed execution status");
+  }
+  const nodes = (raw.nodes ?? {}) as Record<string, unknown>;
+  return {
+    version: 1,
+    mode: raw.mode,
+    nodes: Object.fromEntries(
+      EXECUTION_NODE_STATES.map((state) => [state, executionCount(nodes[state])]),
+    ) as Record<ExecutionNodeState, number>,
+    open_stops: executionCount(raw.open_stops),
+    unconfirmed_effects: executionCount(raw.unconfirmed_effects),
+  };
 }
 
 export function fetchUsage(window: "24h" | "7d" | "30d", signal?: AbortSignal): Promise<UsageApiResponse> {

@@ -99,6 +99,7 @@ def _apply_all_twice(conn: psycopg.Connection[Any]) -> None:
         "037_task_hub_finish_receipt_context.sql",
         "038_task_execution.sql",
         "040_rustsso_console_sessions.sql",
+        "041_task_execution_control.sql",
     )
     for name in order + order:
         _apply(conn, name)
@@ -402,7 +403,7 @@ def test_task_execution_ledger_reapplies_over_rows_and_keeps_api_roles_out(live:
             "SELECT policyname, coalesce(qual, '') || coalesce(with_check, '') AS text FROM pg_policies"
             " WHERE tablename LIKE 'task\\_execution\\_%'"
         ).fetchall()
-        assert len(policies) == 9
+        assert len(policies) == 11  # nine here and one on each table of 041
         for policy in policies:
             assert policy["text"].count("NULLIF(current_setting('app.tenant_id'::text, true), ''::text)") >= 2, policy
     with psycopg.connect(live.app_url(live.supa_db), row_factory=dict_row) as app:
@@ -451,6 +452,52 @@ def test_console_session_tables_reapply_over_rows_and_keep_api_roles_out(live: L
         assert app.execute(seen).fetchone()["n"] == 0
         app.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
         assert app.execute(seen).fetchone()["n"] == 1
+
+
+def test_task_execution_control_keeps_api_roles_out_and_forces_rls_on_the_owner(live: LiveEnv) -> None:
+    tables = ["public.task_execution_jira_intents", "public.task_execution_faults"]
+    every, tenant, digest = ALL_TABLE_PRIVS.split(", "), f"control-{uuid4().hex[:8]}", "a" * 64
+
+    def privileges(c: psycopg.Connection[dict[str, Any]], role: str, table: str) -> list[str]:
+        check = "SELECT has_table_privilege(%s, %s, %s) AS allowed"
+        return [name for name in every if c.execute(check, (role, table, name)).fetchone()["allowed"]]
+
+    with _admin(live.supa_db) as c:
+        c.execute(f"SET search_path = {SUPABASE_SEARCH_PATH}")
+        _apply_all_twice(c)
+        with c.transaction(force_rollback=True):  # a first install where new tables are open to the API roles by default
+            c.execute(f"DROP TABLE {', '.join(tables)}")
+            c.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authenticated, service_role")
+            c.execute("CREATE TABLE public.kg_live_probe (id int)")
+            assert all(privileges(c, role, "public.kg_live_probe") == every for role in API_ROLES)
+            _apply(c, "041_task_execution_control.sql")
+            assert not any(privileges(c, role, table) for role in API_ROLES for table in tables)
+        c.execute(
+            "INSERT INTO public.task_execution_nodes (tenant_id, task_key, node_id, repo)"
+            " VALUES (%(t)s, 'EXE-1', '@plan', 'r'), (%(t)s, 'EXE-1', 'n1', 'r')", {"t": tenant},
+        )
+        c.execute(
+            "INSERT INTO public.task_execution_jira_intents VALUES (%s, 'EXE-1', '@plan', %s, 'u', %s, 'move', %s, %s, %s, 's')",
+            (tenant, uuid4(), uuid4(), digest, digest, digest),
+        )
+        c.execute(
+            "INSERT INTO public.task_execution_faults VALUES (%s, 'EXE-1', 'n1', 1, 1, %s, 'u', %s, 'P0', 'scope')",
+            (tenant, uuid4(), digest),
+        )
+        c.execute(f"GRANT ALL ON TABLE {', '.join(tables)} TO PUBLIC, anon, authenticated, service_role, knowgate_app")
+        for _ in range(2):
+            _apply(c, "041_task_execution_control.sql")
+        for table in tables:
+            assert not any(privileges(c, role, table) for role in API_ROLES), table
+            assert privileges(c, "knowgate_app", table) == ["SELECT", "INSERT"], table
+            forced = "SELECT relrowsecurity AND relforcerowsecurity AS yes FROM pg_class WHERE oid = %s::regclass"
+            assert c.execute(forced, (table,)).fetchone()["yes"], table
+            with c.transaction(force_rollback=True):  # FORCE holds the table owner to the policies too
+                c.execute("CREATE ROLE kg_control_owner NOSUPERUSER NOBYPASSRLS")
+                c.execute(f"ALTER TABLE {table} OWNER TO kg_control_owner")
+                assert c.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] >= 1
+                c.execute("SET LOCAL ROLE kg_control_owner")
+                assert c.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"] == 0
 
 
 def test_task_hub_backfill_rejects_partial_owner_visibility(live: LiveEnv) -> None:

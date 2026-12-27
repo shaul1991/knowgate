@@ -1,6 +1,6 @@
 # AI-Native 실행 기반 운영 가이드 (Milestone 1)
 
-Milestone 1이 추가한 두 가지 옵트인 기능의 운영 절차입니다.
+Milestone 1이 추가한 두 가지 옵트인 기능과, 그 위에서 도는 실행 사이클(7장)의 운영 절차입니다.
 
 - **실행 러너**(`src/knowgate/tasks/runner.py`): 계획·정책·증거·승인 증표·외부 효과·완료 게이트를 하나로 묶습니다. `EXECUTION_MODE`로 켭니다.
 - **격리 rustsso NHI 읽기 경로**(`src/knowgate/api/agent_read.py`): rustsso가 발급한 기계 신원(NHI) 토큰으로 `list_tasks` 하나만 읽습니다. `AGENT_NHI_READ_ENABLED`로 켭니다.
@@ -172,7 +172,7 @@ sudo deploy/apply-migrations.sh --env-file /etc/knowgate/admin.env --skip-app-pa
 
 ```bash
 pg() { sudo deploy/pg-client.sh --env-file /etc/knowgate/admin.env "$@"; }
-# 1) 5행, 두 열 모두 t
+# 1) 5행(041까지 적용했으면 7행), 두 열 모두 t
 pg psql -c "select relname, relrowsecurity, relforcerowsecurity from pg_class
             where relnamespace = 'public'::regnamespace and relname like 'task_execution_%' and relkind = 'r' order by 1"
 # 2) 위 표의 테이블 권한과 같아야 한다(UPDATE는 nodes에만, DELETE는 path_locks에만)
@@ -348,7 +348,7 @@ call                                                       # 401. 결과를 캐�
 | 목적 | 변경 | 효과 |
 | --- | --- | --- |
 | 특정 액션만 차단 | `EXECUTION_POLICY_KILL_SWITCHES=deploy,payment` | 그 액션은 `DENY`. 정책 다이제스트가 바뀌므로 이전 정책으로 기록한 증거와 발급한 증표는 **모든 액션에서** 더는 통하지 않음. 증거를 다시 기록하고 승인을 다시 받아야 함 |
-| 러너 전체 정지 | `EXECUTION_MODE=off` | 러너가 만들어지지 않음. 원장 쓰기·증표 발급·외부 효과 호출 경로가 사라짐. 미사용 증표는 원장에 남지만 쓸 곳이 없고 최대 24시간 안에 만료 |
+| 러너 전체 정지 | `EXECUTION_MODE=off`. 실행 사이클(7장)을 켰다면 `KNOWGATE_EXECUTION_CYCLE_ENABLED=false`도 **함께** 바꿈. 하나만 바꾸면 api가 기동하지 않음 | 러너가 만들어지지 않음. 원장 쓰기·증표 발급·외부 효과 호출 경로가 사라짐. 미사용 증표는 원장에 남지만 쓸 곳이 없고 최대 24시간 안에 만료 |
 | NHI 읽기 차단 | `AGENT_NHI_READ_ENABLED=false` | 경로가 사라져 404. 한 신원만 막으려면 `AGENT_NHI_SUBJECT_MAP_JSON`에서 그 줄을 지움(403) |
 
 - 킬 스위치를 풀거나 모드를 올리는 것도 같은 방법(설정 변경 후 재생성)뿐입니다. 프로세스 안의 `kill()`·`stop()`은 조이기만 하고 풀지 못합니다.
@@ -427,7 +427,7 @@ KnowGate는 introspection 결과를 캐시하지 않고 요청마다 rustsso에 
 
 | 작업 | 파일 | 확인 내용 |
 | --- | --- | --- |
-| `Web Console, Unit & Live PG16 (pgvector) Tests` | `.github/workflows/ci.yml` | `KNOWGATE_REQUIRE_TASK_HUB_PG=1`로 `uv run pytest -q --junitxml=task-hub-pg-junit.xml` → `uv run python tests/hub_pg.py task-hub-pg-junit.xml`(Task Hub PostgreSQL 테스트 **14건이 모두 실행·통과**했는지 확인, 아니면 1) → `uv run python -m knowgate.eval.runner --suite eng_ops`. PR에서는 `python3 tools/check_new_migrations.py HEAD^1`도 실행 |
+| `Web Console, Unit & Live PG16 (pgvector) Tests` | `.github/workflows/ci.yml` | `KNOWGATE_REQUIRE_TASK_HUB_PG=1`로 `uv run pytest -q --junitxml=task-hub-pg-junit.xml` → `uv run python tests/hub_pg.py task-hub-pg-junit.xml`(Task Hub PostgreSQL 테스트 **14건이 모두 실행·통과**했는지 확인, 아니면 1) → `uv run python tools/check_execution_cycle.py task-hub-pg-junit.xml`(실행 사이클 기준 테스트 **20건**이 같은 실행에서 한 번씩 통과했는지 확인) → 그 실행이 `KG_CYCLE_DTO_DIR`에 쓴 상태 API 응답으로 콘솔 테스트 재실행(`KG_REQUIRE_CYCLE_DTO=1`) → `uv run python -m knowgate.eval.runner --suite eng_ops`. PR에서는 `python3 tools/check_new_migrations.py HEAD^1`도 실행 |
 | `Build Deployment Image (ARM64)` | `.github/workflows/ci.yml` | `ubuntu-24.04-arm`에서 `docker build .` |
 | `Static invariants and public identity` | `.github/workflows/invariants.yml` | `tools/check_invariants.py --base <BASE> --head HEAD`와 `tools/check_public_identity.py --range <BASE>..<HEAD>` |
 
@@ -452,7 +452,7 @@ uv run python -m knowgate.eval.runner --suite eng_ops                       # [R
 | 매일 | 5장의 만료 lease·`intended` 효과 조회 | 설명되지 않는 행 0 |
 | 매일 | `deploy/compose.sh logs --since 24h api \| grep -c 'agent-read refused'` (NHI를 켠 경우) | 급증하면 사유 코드별로 확인 |
 | 매주 | `sudo deploy/restore-check.sh` | `행 수 일치`, 종료 코드 0 |
-| 매주 | 3-3의 RLS·권한 조회와 `deploy/README.md` 5장의 Data API 롤 조회 | 5행 모두 `t`/`t`, 권한 표와 일치, Data API 롤 0행 |
+| 매주 | 3-3의 RLS·권한 조회와 `deploy/README.md` 5장의 Data API 롤 조회 | 5행(041 적용 후 7행) 모두 `t`/`t`, 권한 표와 일치, Data API 롤 0행 |
 | 설정 변경 시 | 3-4의 스모크 체크 | 전부 통과 |
 | 유출 의심 시 | `EXECUTION_SIGNING_KEY`·`AGENT_NHI_RESOURCE_SECRET` 교체 | 2장·5장의 교체 절차 |
 
@@ -484,3 +484,93 @@ pg psql -c "select count(*), percentile_cont(0.5) within group (order by consume
 ```
 
 1)은 액션 이름 기준의 하한 점검입니다. 효과·경로·라벨 때문에 `HITL`로 올라간 `HOTL` 액션은 이 조회에 잡히지 않으므로, 그런 노드는 `task_execution_decisions`의 `consumed_by_effect_key`와 대조합니다.
+
+## 7. 실행 사이클 (`KNOWGATE_EXECUTION_CYCLE_ENABLED`)
+
+`ExecutionCycle.run_once`(`src/knowgate/tasks/cycle.py`)는 선점한 과제 하나를 Jira 대조 → 연결 문서 확인 → 노드 실행·증거·승인·외부 효과 → 완료 순서로 진행합니다. 기본값은 `false`이고, 끄면 러너·상태 화면·승인함·MCP가 기존과 같습니다. 켜도 스스로 시작하는 작업이나 새 제어 경로는 없습니다. 프로세스 안의 호출자가 부를 때만 움직이고, 늘어나는 HTTP 경로는 숫자만 돌려주는 `GET /status/api/execution` 하나입니다.
+
+### 7-1. 마이그레이션 `041_task_execution_control.sql`
+
+추가 전용이며 3-3과 같은 명령으로 적용하고 두 번째 실행으로 멱등을 확인합니다. 두 테이블 모두 Forced RLS이고 `knowgate_app`은 **SELECT·INSERT만** 가집니다. UPDATE·DELETE·TRUNCATE가 하나라도 있으면 사이클이 기동을 거부합니다.
+
+| 테이블 | 내용 |
+| --- | --- |
+| `task_execution_jira_intents` | Jira 상태 변경(`move`)과 댓글(`comment`)을 보내기 전에 남기는 예약. 예약한 호출만 보냄 |
+| `task_execution_faults` | 실패한 시도. P0(`integrity`·`scope`·`unsafe`) 1건 또는 한 노드의 P1(`timeout`·`unavailable`) 4건이면 과제가 멈춤 |
+
+### 7-2. 켜기 전제
+
+아래가 모두 맞아야 기동합니다. 하나라도 빠지면 기동을 거부합니다.
+
+1. `EXECUTION_MODE=enforce`와 `EXECUTION_SIGNING_KEY`. 다른 모드면 `EXECUTION_CYCLE_ENABLED=true requires EXECUTION_MODE=enforce`.
+2. Task Hub가 켜져 있고, 문서·Task Hub 상태·원장이 한 PostgreSQL 저장소에 있음.
+3. 마이그레이션 013·032·035·036·037·038·041과 정해진 권한. 앱 롤은 superuser·BYPASSRLS가 아님.
+
+```dotenv
+EXECUTION_MODE=enforce
+KNOWGATE_EXECUTION_CYCLE_ENABLED=true
+```
+
+4장의 Stage 2까지 통과한 뒤 켭니다. 범위는 인스턴스 기본 테넌트와 기본 Jira 프로젝트 하나입니다. 켠 뒤 비관리 과제의 `complete_task`가 여전히 `asserted_by: caller`로 끝나는지 봅니다.
+
+켜져 있는 동안 계획이 등록된 과제는 `run_once`로만 끝냅니다. 러너에 `register`만 한 프로세스나 재시작한 프로세스에서 `complete_task`를 바로 부르면 `CompletionRefused`(`completed only by run_once`)입니다. 러너의 `checkpoint`·`record_evidence`·`issue_decision`을 직접 부를 때도 그 과제의 살아 있는 선점(`claim`)을 줘야 합니다.
+
+상태 화면은 **따로 켜는 기능**이고 사이클의 전제가 아닙니다. `KNOWGATE_STATUS_PAGE_ENABLED=true`와 Cloudflare Access 설정으로 이미 열어 둔 경우에만 기기·세션 탭에 "작업 실행 현황"이 나타나고 `GET /status/api/execution`이 생깁니다. 꺼져 있으면 두 가지 모두 없고 사이클은 그대로 동작합니다.
+
+### 7-3. 승인은 세 갈래이고 서로 대신하지 않는다
+
+| 화면·채널 | 신원 | 할 수 있는 것 |
+| --- | --- | --- |
+| 상태 화면 | Cloudflare Access | 숫자 보기만. 과제 이름·사유·승인 버튼 없음 |
+| 승인함의 자격 증명 요청 | 소유자 로그인 + 패스키 | 그 자격 증명 요청의 승인·거절만. **실행 승인이 아님** |
+| 승인함의 결정 대기 카드 | 같음 | 어떤 과제·노드가 답을 기다리는지 보기만. 답은 원래 질문을 받은 채널에서 함 |
+
+실행을 여는 것은 그 액션·대상·커밋·정책에 대한 사용자의 답으로 발급한 증표뿐입니다(4장 HITL). `run_once`가 `waiting_approval`이면 답을 받은 뒤 같은 입력으로 다시 부릅니다.
+
+### 7-4. 정지와 긴급 정지
+
+- **P0**: 그 과제는 모든 인스턴스에서 바로 멈추고 재시도하지 않습니다. Task Hub로 직접 완료하는 것도 거부됩니다. 다른 과제와 테넌트는 계속됩니다.
+- **P1**: 노드마다 최대 4회(첫 시도 + 재시도 3회)이고 재기동해도 횟수가 이어집니다. 네 번째 실패에서 멈춥니다.
+- 정지를 푸는 명령은 없습니다. 원인을 고치고 **새 과제**로 진행합니다. 후속 티켓은 별도로 승인받은 controller 과제가 있을 때만 한 번 만들어지고, 없으면 `pending_approval`로 남습니다.
+
+사람이 전체를 멈출 때는 env 파일의 **두 값을 함께** 바꾸고 `deploy/compose.sh up -d api`를 실행합니다. `EXECUTION_MODE=off`만 바꾸면 7-2의 1번 때문에 api가 기동하지 않습니다.
+
+```dotenv
+KNOWGATE_EXECUTION_CYCLE_ENABLED=false
+EXECUTION_MODE=off
+```
+
+특정 액션만 막을 때는 5장의 `EXECUTION_POLICY_KILL_SWITCHES`를 씁니다. 정책이 바뀌므로 진행 중이던 과제는 `held`가 될 수 있습니다.
+
+```bash
+# 멈춘 과제: P0가 있거나 한 노드의 P1이 4건
+pg psql -c "select tenant_id, task_key, node_id, count(*) as faults, max(severity) filter (where severity = 'P0') as p0,
+                   max(recorded_at) as last_at from task_execution_faults
+            group by 1, 2, 3 having bool_or(severity = 'P0') or count(*) = 4 order by last_at desc"
+```
+
+### 7-5. 결과를 모르는 영수증
+
+`held`는 실패가 아니라 "먼저 확인할 것이 있음"입니다. 원칙은 **같은 입력으로 다시 부르고, 손으로 행을 고치지 않는다**입니다.
+
+| `reason` | 뜻 | 할 일 |
+| --- | --- | --- |
+| `effect_unconfirmed`·`effect_pending` | 외부 효과의 영수증이 없음 | 5장 "`intended`에 머문 외부 효과"대로 외부 시스템을 직접 확인. 자동으로 다시 보내지 않음 |
+| `nodes_unfinished`·`effect_missing` | 끝나지 않은 노드가 있거나, 끝난 노드의 필수 외부 효과에 그 커밋·대상·내용이 모두 같은 영수증이 없음 | Jira에는 아무것도 보내지 않은 상태. 같은 입력으로 `run_once`를 다시 불러 남은 일을 끝냄 |
+| `move_unconfirmed`·`comment_unconfirmed` | Jira에 보내기로 예약했지만 결과가 보이지 않음 | Jira에서 상태와 `[TaskHub Receipt …]` 댓글을 확인하고 같은 입력으로 재호출. 보이면 이어서 끝나고, 없으면 그 선점으로는 다시 보내지 않으므로 사람이 정함 |
+| `comment_edited`·`comment_duplicated`·`status_changed`·`reopened` | Jira가 기록과 다름 | 누가 바꿨는지 확인. 자동으로 덮어쓰지 않음 |
+| `jira_unavailable`·`ledger_unavailable`·`unavailable`·`busy` | 지금 읽을 수 없음 | 복구된 뒤 같은 입력으로 재호출 |
+
+```bash
+# 예약은 있는데 완료 영수증이 없는 과제를 찾을 때 시작점. 과제마다 Jira와 대조한다
+pg psql -c "select tenant_id, task_key, phase, request_id, expected_status, recorded_at
+            from task_execution_jira_intents order by recorded_at desc limit 20"
+```
+
+### 7-6. 롤백
+
+1. `run_once`를 부르는 쪽을 먼저 멈춥니다.
+2. 5장의 만료 lease·`intended` 효과 조회와 7-4·7-5의 조회로 남은 일을 적어 두고, 끝낼 수 있는 과제는 같은 입력으로 마저 끝냅니다.
+3. `KNOWGATE_EXECUTION_CYCLE_ENABLED=false`로 다시 띄웁니다. 041과 원장·영수증은 그대로 둡니다.
+4. **정지 기록은 사이클이 켜져 있을 때만 배정과 완료를 막습니다.** 끈 동안에는 `EXECUTION_MODE=enforce`로 멈춘 과제를 다시 배정하지 않습니다. 041을 모르는 이전 버전은 Jira 예약도 지키지 못하므로, 내리기 전에 등록된 과제를 모두 끝내거나 끝내지 못한 과제는 보류해 둡니다.
+5. 완료를 막는다는 이유로 원장 행을 지우거나 테이블을 되돌리지 않습니다. 다시 켤 때는 7-2부터 확인합니다.

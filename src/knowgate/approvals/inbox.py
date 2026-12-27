@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 from pathlib import Path
@@ -32,6 +33,7 @@ from .store import (
     PostgresApprovalStore,
 )
 
+logger = logging.getLogger(__name__)
 HEADERS = {
     "Cache-Control": "no-store",
     "Referrer-Policy": "no-referrer",
@@ -173,9 +175,26 @@ def summary(record):
     }
 
 
+def execution_waits(cycle, tenant, user):
+    """Tasks waiting for the owner's decision, or None if they cannot be read now.
+
+    Only for display. An answer given in this inbox decides a credential request and nothing else, so an
+    item has no approval id. A ledger failure must not take the credential requests down with it.
+    """
+    try:
+        return [
+            {"task_key": w.task_key, "node_id": w.node_id, "kind": "awaiting_decision"}
+            for w in cycle.waiting(tenant, user)
+        ]
+    except Exception as exc:  # noqa: BLE001 - a database error can quote its arguments
+        logger.warning("Execution waits are unavailable: %s", type(exc).__name__)
+        return None
+
+
 def register(app, relay, login, cfg, db, origin, rp):
     tenant, user = db.owner
     pin = cfg.approval_passkey_pin
+    cycle = getattr(app.state, "execution_cycle", None)
 
     @app.get("/inbox/{asset:path}", include_in_schema=False)
     def assets(asset: str):
@@ -221,10 +240,13 @@ def register(app, relay, login, cfg, db, origin, rp):
             records = relay.list_approvals(
                 tenant_id=tenant, user_id=user, status="pending", limit=200
             )
-            return {
+            result = {
                 "items": [summary(r) for r in records],
                 "now": int(relay.now().timestamp()),
             }
+            if cycle is not None:
+                result["execution_waits"] = execution_waits(cycle, tenant, user)
+            return result
         if kind == "status":
             return {"enroll": False, "vapid": relay.browser_push.public}
         require(
