@@ -5,6 +5,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tomllib
 import zipfile
 from importlib.metadata import distribution
@@ -75,11 +76,15 @@ def installed(tmp_path_factory):
         shutil.rmtree(folder)
 
 
-def test_the_wheel_holds_exactly_the_tracked_data_files(installed):
+def tracked_files(*folders):
     if not (ROOT / ".git").exists():
         pytest.skip("needs a Git checkout")
-    tracked = subprocess.run(["git", "ls-files", "-z", "seed", "eval_suites"], cwd=ROOT, check=True,
-                             capture_output=True, text=True).stdout.split("\0")[:-1]
+    done = subprocess.run(["git", "ls-files", "-z", *folders], cwd=ROOT, check=True, capture_output=True, text=True)
+    return done.stdout.split("\0")[:-1]
+
+
+def test_the_wheel_holds_exactly_the_tracked_data_files(installed):
+    tracked = tracked_files("seed", "eval_suites")
     package = installed / "knowgate"
     packed = {path.relative_to(package).as_posix() for name in ("seed", "eval_suites")
               for path in (package / name).rglob("*") if path.is_file()}
@@ -87,6 +92,45 @@ def test_the_wheel_holds_exactly_the_tracked_data_files(installed):
     assert {"seed/eng_ops/manifest.json", "eval_suites/eng_ops/gate.json"} <= packed
     assert all((package / name).read_bytes() == (ROOT / name).read_bytes() for name in packed)
     assert {path.name for path in installed.iterdir()} == {"knowgate", f"knowgate-{PROJECT['version']}.dist-info"}
+
+
+@pytest.mark.parametrize("ignore_file", [True, False])
+def test_local_files_reach_neither_the_wheel_nor_the_sdist(tmp_path, ignore_file):
+    """Files that Git ignores or does not know stay out, also where no .gitignore says so."""
+    if shutil.which("uv") is None:
+        pytest.skip("uv builds the packages")
+    data = tracked_files("seed", "eval_suites")
+    assert len(data) == 27
+    copy, dist = tmp_path / "copy", tmp_path / "dist"
+    for name in [*data, *tracked_files("src/knowgate"), "pyproject.toml", "README.md", "LICENSE", ".gitignore"]:
+        if name != ".gitignore" or ignore_file:
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, copy / name)
+    strays = (".env.secret", "backup.dump", "stray_untracked.txt")
+    for folder in (".", "seed", "seed/eng_ops", "seed/drafts", "eval_suites", "eval_suites/eng_ops", "docs"):
+        (copy / folder).mkdir(exist_ok=True)
+        for name in strays:
+            (copy / folder / name).write_text("LOCAL-ONLY-MARKER", encoding="utf-8")
+    try:
+        # Both straight from the folder, then a wheel from the sdist, as a plain `uv build` makes it.
+        for target in (["--sdist", "--wheel", "--out-dir", dist, copy], ["--wheel", "--out-dir", dist / "again"]):
+            source = [] if copy in target else [next(dist.glob("*.tar.gz"))]
+            subprocess.run(["uv", "build", *target, *source], check=True, capture_output=True, text=True, timeout=300)
+        contents = {}
+        for wheel in (next(dist.glob("*.whl")), next((dist / "again").glob("*.whl"))):
+            with zipfile.ZipFile(wheel) as archive:
+                contents[wheel] = {name.removeprefix("knowgate/"): archive.read(name) for name in archive.namelist()}
+        [sdist] = dist.glob("*.tar.gz")
+        with tarfile.open(sdist) as archive:
+            contents[sdist] = {member.name.partition("/")[2]: archive.extractfile(member).read()
+                               for member in archive if member.isfile()}
+        for package, files in contents.items():
+            assert not [name for name in files if name.endswith(strays)], package.name
+            assert not [name for name, content in files.items() if b"LOCAL-ONLY-MARKER" in content], package.name
+            assert {name for name in files if name.startswith(("seed/", "eval_suites/"))} == set(data), package.name
+            assert all(files[name] == (ROOT / name).read_bytes() for name in data), package.name
+    finally:
+        shutil.rmtree(tmp_path)
 
 
 def requirement_files(name, found):
@@ -119,9 +163,7 @@ def run_core(installed, tmp_path):
 
 
 def test_every_core_module_of_the_wheel_loads_with_pydantic_only(run_core, installed):
-    core = BLOCKS["blocks"]["core"]
-    planned = [name for name in core["planned"] if (ROOT / "src" / name.replace(".", "/")).with_suffix(".py").exists()]
-    modules = [*core["modules"], *planned]
+    modules = BLOCKS["blocks"]["core"]["modules"]
     result = run_core(f"""
 import importlib, importlib.util, json
 for name in {modules!r}:
