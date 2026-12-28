@@ -16,16 +16,25 @@ from test_wave53b_improve_store import Tenant, pg, tenant  # noqa: F401 - fixtur
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.api.app import create_app
-from knowgate.approvals import ApprovalCreateRequest, ApprovalRelayService, InMemoryApprovalStore
+from knowgate.approvals import (
+    ApprovalCreateRequest,
+    ApprovalRelayService,
+    InMemoryApprovalStore,
+)
 from knowgate.approvals.inbox_login import SESSION as INBOX_COOKIE
 from knowgate.auth.web_guard import BROWSER_SESSION_COOKIE
 from knowgate.config import Settings
 from knowgate.improve.types import (
-    POLICY_VERSION, Actor, CandidateStatus as S, ImprovementMode as M, RollbackResult as R,
+    POLICY_VERSION,
+    Actor,
 )
+from knowgate.improve.types import CandidateStatus as S
+from knowgate.improve.types import ImprovementMode as M
+from knowgate.improve.types import RollbackResult as R
 
 URL, OWNER, API_TOKEN = "https://kg.example.com", "owner@example.com", "agent-token-synthetic-0123456789abcdef"
 PATH = "/api/v1/improvements/candidates"
+UNUSED = "SELECT count(*) FROM public.improvement_approvals WHERE tenant_id = %s AND consumed_at IS NULL"
 ROUTES = [("GET", PATH), *(("POST", f"{PATH}/c1/{action}") for action in ("approve", "reject", "rollback"))]
 
 
@@ -242,6 +251,24 @@ def test_two_approvals_at_the_same_time_apply_once(box, tenant):  # noqa: F811
     with ThreadPoolExecutor(2) as pool:
         answers = list(pool.map(lambda _: box.post("approve", expected(made)).status_code, range(2)))
     assert sorted(answers) == [200, 409] and tenant.events().count("applied") == 1
+    assert tenant.one(UNUSED) == 0
+
+
+def test_observe_shows_the_list_and_only_undoes(tenant):  # noqa: F811
+    """The switch in the database is still on propose. The setting of the server is the lower one."""
+    waiting = tenant.waiting()
+    observing = inbox(tenant.pg.dsn, tenant.id, improvement_mode="observe")
+    try:
+        before = tenant.state()
+        for action, body in (("approve", expected(waiting)), ("approve", {}), ("reject", None)):
+            answer = observing.post(action, body)
+            assert (answer.status_code, answer.json()["reasons"]) == (409, ["observe_only"])
+        assert tenant.state() == before and tenant.one(UNUSED) == 0
+        assert [item["status"] for item in observing.send("GET", PATH).json()["candidates"]] == ["awaiting_owner"]
+        tenant.apply(tenant.store.issue_approval(tenant.id, "c1", owner_id="owner-1"))
+        assert observing.post("rollback", {"expected_applied_version": "v2"}).json()["to_status"] == "rolled_back"
+    finally:
+        observing.app.state.repo.close()
 
 
 def test_a_change_that_fails_leaves_the_candidate_waiting(box, tenant):  # noqa: F811
@@ -249,7 +276,7 @@ def test_a_change_that_fails_leaves_the_candidate_waiting(box, tenant):  # noqa:
     box.applier.fails = OSError("secret path")
     answer = box.post("approve", expected(made))
     assert answer.status_code == 503 and "secret" not in answer.text
-    assert tenant.state() == before
+    assert tenant.state() == before and tenant.one(UNUSED) == 0
     box.applier.fails = None
     assert box.post("approve", expected(made)).status_code == 200
 

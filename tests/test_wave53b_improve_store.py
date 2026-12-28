@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -20,18 +20,28 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from test_wave53a_improve_contracts import candidate, ref, report, scope
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.improve.store import LoopUnavailable, ObservedSignals, PostgresImprovementStore
-from knowgate.improve.types import (
-    Actor, ApprovalBinding, CandidateStatus as S, ForbiddenTransition, ImprovementMode as M, LimitedAction as L,
-    ObservationOutcome as O, RollbackResult as R,
+from knowgate.improve.store import (
+    LoopUnavailable,
+    ObservedSignals,
+    PostgresImprovementStore,
 )
+from knowgate.improve.types import (
+    Actor,
+    ApprovalBinding,
+    ForbiddenTransition,
+)
+from knowgate.improve.types import CandidateStatus as S
+from knowgate.improve.types import ImprovementMode as M
+from knowgate.improve.types import LimitedAction as L
+from knowgate.improve.types import ObservationOutcome as O
+from knowgate.improve.types import RollbackResult as R
 
 MIGRATION = "042_improvement_loop.sql"
 TABLES = ("improvement_control_state", "improvement_candidates", "improvement_approvals", "improvement_events",
           "improvement_blocked_digests")
 DAY = timedelta(days=1)
-QUIET = dict(same_signal_recurrence=0, safety_gate_failed=False, p0_incident=False, owner_rejected=False,
-             owner_modified_after_apply=False)
+QUIET = {"same_signal_recurrence": 0, "safety_gate_failed": False, "p0_incident": False, "owner_rejected": False,
+         "owner_modified_after_apply": False}
 CALM, INCIDENT = ObservedSignals(**QUIET), ObservedSignals(**{**QUIET, "p0_incident": True})
 
 
@@ -61,8 +71,8 @@ def schema(admin):
         "SELECT attrelid, attname, atttypid, attnotnull, attacl::text FROM pg_attribute WHERE attrelid = ANY(%s::regclass[]) ORDER BY 1, attnum",
         "SELECT conrelid, conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = ANY(%s::regclass[]) ORDER BY 1, 2",
         "SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = ANY(%s::regclass[]) ORDER BY 1",
-        "SELECT polrelid, polname, polcmd, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
-        " FROM pg_policy WHERE polrelid = ANY(%s::regclass[]) ORDER BY 1, 2")]
+        ("SELECT polrelid, polname, polcmd, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
+         " FROM pg_policy WHERE polrelid = ANY(%s::regclass[]) ORDER BY 1, 2"))]
 
 
 class Tenant:
@@ -276,8 +286,8 @@ def test_the_daily_limit_counts_utc_days_and_holds_for_parallel_writers(tenant):
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(propose, range(8)))
     assert (results.count("created"), results.count(("daily_limit",))) == (5, 3)
-    midnight = datetime.combine(tenant.one("SELECT clock_timestamp() FROM (SELECT %s) x").astimezone(timezone.utc).date(),
-                                time(), timezone.utc)
+    midnight = datetime.combine(tenant.one("SELECT clock_timestamp() FROM (SELECT %s) x").astimezone(UTC).date(),
+                                time(), UTC)
     for moment, count in ((midnight, 5), (midnight - timedelta(microseconds=1), 0)):
         tenant.admin.execute("UPDATE public.improvement_events SET occurred_at = %s WHERE tenant_id = %s", (moment, tenant.id))
         assert tenant.store.count_daily_actions(tenant.id)[L.CREATE] == count

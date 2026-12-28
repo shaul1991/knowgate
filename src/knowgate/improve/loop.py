@@ -18,11 +18,24 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from knowgate.improve.apply_rules import read_rule_facts, read_rule_version
-from knowgate.improve.gates import GateFacts, OfflineGateRunner, canonical_content, verify_report_completeness
+from knowgate.improve.gates import (
+    GateFacts,
+    OfflineGateRunner,
+    canonical_content,
+    verify_report_completeness,
+)
 from knowgate.improve.store import LoopUnavailable, PostgresImprovementStore
 from knowgate.improve.types import (
-    AccessScope, Actor, CandidateKind, CandidateStatus, ContentOrigin, ForbiddenTransition, ImprovementCandidate,
-    ImprovementMode, TaskRelation, _digest,
+    AccessScope,
+    Actor,
+    CandidateKind,
+    CandidateStatus,
+    ContentOrigin,
+    ForbiddenTransition,
+    ImprovementCandidate,
+    ImprovementMode,
+    TaskRelation,
+    _digest,
 )
 
 if TYPE_CHECKING:

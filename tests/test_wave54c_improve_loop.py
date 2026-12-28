@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from decimal import Decimal
 from functools import partial
 from types import SimpleNamespace
@@ -29,21 +29,33 @@ from knowgate.config import Settings
 from knowgate.eval.runner import run_benchmark
 from knowgate.improve import apply_rules, budget
 from knowgate.improve.apply_rules import (
-    ABSENT, apply_learned_rule_in_tx, owner_modified_after_apply, read_rule_version, rollback_learned_rule_in_tx,
+    ABSENT,
+    LearnedRuleTargetApplier,
+    apply_learned_rule_in_tx,
+    owner_modified_after_apply,
+    read_rule_version,
+    rollback_learned_rule_in_tx,
 )
 from knowgate.improve.gates import OfflineGateRunner, canonical_content
 from knowgate.improve.loop import ImprovementLoopRunner, SignalBatch
 from knowgate.improve.signals import ImprovementSignal, TaskLineage
 from knowgate.improve.store import ObservedSignals, PostgresImprovementStore
 from knowgate.improve.types import (
-    Actor, CandidateKind, CandidateStatus as S, ForbiddenTransition, ImprovementMode as M, RollbackResult as R, TaskRelation,
+    Actor,
+    CandidateKind,
+    ForbiddenTransition,
+    RuleApplyConflictError,
+    TaskRelation,
 )
-from knowgate.status.learned import POLICY_KEY, RuleConflict
+from knowgate.improve.types import CandidateStatus as S
+from knowgate.improve.types import ImprovementMode as M
+from knowgate.improve.types import RollbackResult as R
+from knowgate.status.learned import POLICY_KEY
 from knowgate.status.rules import PostgresOperatingRulesStore
 from knowgate.tasks.retrospective import TEMPLATES
 
 MIGRATION = "043_paid_call_reservations.sql"
-NOW = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+NOW = datetime(2027, 1, 15, 12, tzinfo=UTC)
 KEY = "rule:learned-timeout"
 INCIDENT = ObservedSignals(same_signal_recurrence=0, safety_gate_failed=False, p0_incident=True, owner_rejected=False,
                            owner_modified_after_apply=False)
@@ -53,8 +65,8 @@ SCHEMA = (
     "SELECT attname, atttypid, atttypmod, attnotnull FROM pg_attribute WHERE attrelid = %s::regclass AND attnum > 0 ORDER BY attnum",
     "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = %s::regclass ORDER BY 1",
     "SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = %s::regclass ORDER BY 1",
-    "SELECT polname, polcmd, polroles, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
-    " FROM pg_policy WHERE polrelid = %s::regclass")
+    ("SELECT polname, polcmd, polroles, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
+     " FROM pg_policy WHERE polrelid = %s::regclass"))
 
 
 def schema(conn):
@@ -342,14 +354,14 @@ def test_what_the_owner_did_while_the_candidate_waited_counts(tenant, change):
                                         description=TEMPLATES["timeout"].description)
         if change == "deleted_text":
             tenant.rules.delete_rule(tenant_id=tenant.id, rule_id=made.id)
-    with pytest.raises(PermissionError if change == "policy_off" else RuleConflict):
+    with pytest.raises(RuleApplyConflictError):
         tenant.apply(candidate)
     assert tenant.rule() is None
 
 
 @pytest.mark.parametrize("edit", ["text", "off_and_on", "without_a_time", "deleted"])
 def test_a_rule_that_a_person_changed_is_left_alone(tenant, edit):
-    candidate, version = tenant.applied()
+    _, version = tenant.applied()
     rule = tenant.rule()
     if edit == "deleted":
         tenant.rules.delete_rule(tenant_id=tenant.id, rule_id=rule.id)
@@ -476,6 +488,124 @@ def test_the_whole_way_through_the_app(pg, tenant):
     finally:
         for made in opened:
             made.app.state.repo.close()
+
+
+@pytest.fixture
+def box(pg, tenant):
+    made = inbox(pg.dsn, tenant.id, applier=None, improvement_mode="propose")
+    yield made
+    made.app.state.repo.close()
+
+
+class Dying(LearnedRuleTargetApplier):
+    """Loses the connection at one moment of the rollback, as a crash of the server or the network does."""
+
+    def __init__(self, admin, moment):
+        self.admin, self.moment = admin, moment
+
+    def cut(self, cur, moment):
+        if self.moment == moment:
+            self.admin.execute("SELECT pg_terminate_backend(%s, 5000)", (cur.connection.info.backend_pid,))
+
+    def read_version(self, cur, *args):
+        self.cut(cur, "reading")
+        return super().read_version(cur, *args)
+
+    def rollback_in_tx(self, cur, *args):
+        self.cut(cur, "before")
+        result = super().rollback_in_tx(cur, *args)
+        self.cut(cur, "after")
+        return result
+
+
+@pytest.mark.parametrize("moment", ["reading", "before", "after"])
+def test_a_connection_lost_during_a_rollback_leaves_the_loop_off(pg, tenant, box, moment):
+    candidate, version = tenant.applied()
+    dying = inbox(pg.dsn, tenant.id, applier=Dying(pg.admin, moment), improvement_mode="propose")
+    seen = {"expected_applied_version": version}
+    try:
+        assert dying.post("rollback", seen, candidate.candidate_id).status_code == 503
+    finally:
+        dying.app.state.repo.close()
+    assert tenant.rule().enabled and tenant.store.get_active_observation(tenant.id)
+    tenant.signals = [tenant.signal(number, "unsafe") for number in (1, 2)]
+    before = tenant.rows()
+    with PostgresKnowledgeRepository(pg.dsn) as repo:  # as after a restart
+        fresh = PostgresImprovementStore(repo)
+        state = fresh.get_control_state(tenant.id)
+        assert (state["mode"], state["halted_reason"]) == ("off", f"rollback_in_progress:{candidate.candidate_id}")
+        assert tenant.run(store=fresh).stopped == "the loop is off"
+    assert tenant.rows() == before
+    # The owner can finish it, but only the owner's switch starts the loop again.
+    assert box.post("rollback", seen, candidate.candidate_id).json()["to_status"] == "rolled_back"
+    assert not tenant.rule().enabled and tenant.store.get_control_state(tenant.id)["mode"] == "off"
+
+
+@pytest.mark.parametrize("switch", [M.PROPOSE, M.OBSERVE, M.OFF])
+def test_a_rollback_keeps_the_switch_as_the_owner_left_it(tenant, switch):
+    candidate, version = tenant.applied()
+    tenant.store.set_mode(tenant.id, switch, actor=Actor.OWNER, reason="holiday")
+    before, during = tenant.store.get_control_state(tenant.id), []
+
+    def watched(cur, *args):
+        during.append(tenant.store.get_control_state(tenant.id)["mode"])  # what another connection sees
+        return rollback_learned_rule_in_tx(cur, *args)
+    assert tenant.roll_back(candidate, version, watched).to_status is S.ROLLED_BACK
+    assert during == ["off"] and tenant.store.get_control_state(tenant.id) == before
+
+
+def test_a_halt_that_came_in_between_is_not_undone(tenant, monkeypatch):
+    candidate, version = tenant.applied()
+    real = tenant.store._halt_for_rollback
+
+    def halted_again(*args):
+        found = real(*args)
+        tenant.store.set_mode(tenant.id, M.OFF, actor=Actor.OWNER, reason="stop")
+        return found
+    monkeypatch.setattr(tenant.store, "_halt_for_rollback", halted_again)
+    assert tenant.roll_back(candidate, version).to_status is S.ROLLED_BACK
+    state = tenant.store.get_control_state(tenant.id)
+    assert (state["mode"], state["halted_reason"]) == ("off", "stop")
+
+
+def test_a_loop_switched_on_in_between_stops_the_rollback(tenant, monkeypatch):
+    candidate, version = tenant.applied()
+    real = tenant.store._halt_for_rollback
+
+    def switched_on(*args):
+        found = real(*args)
+        tenant.store.set_mode(tenant.id, M.PROPOSE, actor=Actor.OWNER)
+        return found
+    monkeypatch.setattr(tenant.store, "_halt_for_rollback", switched_on)
+    with pytest.raises(ForbiddenTransition, match="loop_switched_on"):
+        tenant.roll_back(candidate, version)
+    assert tenant.rule().enabled
+
+
+def test_a_refused_rollback_is_a_conflict_and_the_loop_goes_on(tenant, box):
+    candidate, version = tenant.applied()
+    rule = tenant.rule()
+    for tags in (["x"], list(rule.tags)):  # changed and changed back: only the target itself finds out
+        tenant.pg.admin.execute("UPDATE public.operating_rules SET tags = %s WHERE id = %s", (tags, rule.id))
+    before = tenant.rows()
+    answer = box.post("rollback", {"expected_applied_version": version}, candidate.candidate_id)
+    assert (answer.status_code, answer.json()["reasons"]) == (409, ["target_changed", "owner_rejected"])
+    assert tenant.rows() == before and before["improvement_control_state"][0][0]["mode"] == "propose"
+
+
+@pytest.mark.parametrize(("change", "reason"), [("policy_off", "learned_rules_off"), ("same_text", "duplicate_text")])
+def test_a_conflict_with_the_rules_is_a_409_that_leaves_no_approval(tenant, box, change, reason):
+    candidate = tenant.waiting()
+    if change == "policy_off":
+        [policy] = tenant.rules.list_rules(tenant.id)
+        tenant.rules.update_rule(tenant_id=tenant.id, rule_id=policy.id, enabled=False)
+    else:
+        tenant.rules.create_rule(tenant_id=tenant.id, rule_key="mine", title="Mine", description=TEMPLATES["timeout"].description)
+    before = tenant.rows()
+    for _ in range(3):
+        answer = box.post("approve", expected(candidate), candidate.candidate_id)
+        assert (answer.status_code, answer.json()["reasons"]) == (409, [reason])
+    assert tenant.rows() == before and before["improvement_approvals"] == []
 
 
 # --- command line and settings ---

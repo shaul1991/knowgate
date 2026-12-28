@@ -14,15 +14,28 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import UTC
 from types import SimpleNamespace
 from typing import Any
 
 from psycopg import Cursor
 
 from knowgate.improve.gates import GateFacts, RuleText, _learned_rule, _payload
-from knowgate.improve.types import AccessScope, CandidateKind, ImprovementCandidate, RollbackResult, TaskRelation
-from knowgate.status.learned import POLICY_KEY, LearnedRuleInput, RuleConflict, check_change, policy_active
+from knowgate.improve.types import (
+    AccessScope,
+    CandidateKind,
+    ImprovementCandidate,
+    RollbackResult,
+    RuleApplyConflictError,
+    TaskRelation,
+)
+from knowgate.status.learned import (
+    POLICY_KEY,
+    LearnedRuleInput,
+    RuleConflict,
+    check_change,
+    policy_active,
+)
 
 logger = logging.getLogger(__name__)
 Row = dict[str, Any]
@@ -74,7 +87,7 @@ def _version(row: Row | None) -> str:
     # A time inside the image is written in the time zone of the session.
     values = {name: value for name, value in row["image"].items() if name not in ("created_at", "updated_at")}
     digest = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
-    return f"{row['updated_at'].astimezone(timezone.utc).isoformat()}/{digest[:32]}"
+    return f"{row['updated_at'].astimezone(UTC).isoformat()}/{digest[:32]}"
 
 
 def read_rule_version(cur: Cursor[Row], tenant_id: str, target_key: str, *, lock: bool = True) -> str:
@@ -116,12 +129,13 @@ def _write(cur: Cursor[Row], actor: Row, statement: str, values: tuple[Any, ...]
     row = cur.execute(f"{statement} RETURNING {_IMAGE}", values).fetchone()
     cur.execute("SELECT set_config('app.rule_actor', '', true)")  # what the caller writes next is not the loop's
     if row is None:
-        raise RuleConflict("the rule changed during the transaction")
+        raise RuleApplyConflictError("rule_changed")
     return _version(row)
 
 
 def apply_learned_rule_in_tx(cur: Cursor[Row], tenant_id: str, candidate: ImprovementCandidate) -> str:
-    """Create or revise the rule and return its new version. Raises, and so undoes everything, if any check fails.
+    """Create or revise the rule and return its new version. Raises, and so undoes everything, if any check fails:
+    RuleApplyConflictError when the rules of today do not take it, any other exception when the call itself is wrong.
 
     It works only inside apply_with_approval: the approval used in this transaction has to cover exactly this content.
     """
@@ -133,12 +147,15 @@ def apply_learned_rule_in_tx(cur: Cursor[Row], tenant_id: str, candidate: Improv
     rules = _read(cur, tenant_id, candidate.target_key, lock=True)
     facts = _facts(cur, tenant_id, candidate, candidate.scope, rules)
     if facts.rule_args is None:
-        raise PermissionError("the maintenance of learned rules is off")
+        raise RuleApplyConflictError("learned_rules_off")
     if reasons := [reason for found in _learned_rule(candidate, facts).values() for reason in found]:
-        raise RuleConflict(f"the rule was refused: {', '.join(reasons)}")
+        raise RuleApplyConflictError(*reasons)
     rule = LearnedRuleInput.parse({**facts.rule_args, **json.loads(candidate.content)})
     current = rules.current and SimpleNamespace(**rules.current, enforcement="ai_mcp", snapshot=lambda: rules.current["image"])
-    check_change(rule, SimpleNamespace(**rules.policy), current, rules.last)
+    try:
+        check_change(rule, SimpleNamespace(**rules.policy), current, rules.last)
+    except (PermissionError, RuleConflict) as exc:
+        raise RuleApplyConflictError("rule_changed") from exc
     actor = {**rule.actor(), "agent": LOOP_AGENT, "candidate_id": candidate.candidate_id}
     if current:
         return _write(cur, actor, """UPDATE public.operating_rules r SET description = %s, updated_at = clock_timestamp()
@@ -156,7 +173,7 @@ def rollback_learned_rule_in_tx(
     """Switch the rule off, if it is still exactly what was applied. Returns the result and the version before and after.
 
     The rule is never deleted. NOT_ATTEMPTED means it was refused, because someone changed the rule. FAILED means the
-    attempt was undone, UNKNOWN that the connection broke on the way. The store stops the loop on all three.
+    attempt was undone, UNKNOWN that the connection broke on the way. The store keeps the loop off after the last two.
     """
     before = None
     try:
@@ -168,7 +185,7 @@ def rollback_learned_rule_in_tx(
                            """UPDATE public.operating_rules r SET enabled = false, updated_at = clock_timestamp()
                               WHERE tenant_id = %s AND rule_key = %s AND enabled""", (tenant_id, _key(target_key)))
         return RollbackResult.SUCCEEDED, before, after
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.warning("the rollback of a learned rule failed: %s", type(exc).__name__)
         return RollbackResult.UNKNOWN if cur.connection.closed else RollbackResult.FAILED, before, None
 

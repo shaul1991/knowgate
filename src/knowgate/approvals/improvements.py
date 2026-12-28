@@ -19,15 +19,29 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from knowgate.auth.service import EmailAuthService
-from knowgate.auth.web_guard import cross_site_rejection, json_error, origin_of, read_json_object, resolve_web_session, secure
+from knowgate.auth.web_guard import (
+    cross_site_rejection,
+    json_error,
+    origin_of,
+    read_json_object,
+    resolve_web_session,
+    secure,
+)
 from knowgate.improve.types import (
-    POLICY_VERSION, Actor, CandidateStatus, Digest, ForbiddenTransition, ImprovementCandidate, ImprovementEvent, Name,
+    POLICY_VERSION,
+    Actor,
+    CandidateStatus,
+    Digest,
+    ForbiddenTransition,
+    ImprovementCandidate,
+    ImprovementEvent,
+    Name,
     RollbackResult,
 )
 
 logger = logging.getLogger(__name__)
 PREFIX = "/api/v1/improvements/candidates"
-APPROVAL_TTL = timedelta(minutes=1)  # used at once; one whose change failed soon expires unused
+APPROVAL_TTL = timedelta(minutes=1)  # used in the same transaction
 # The open ones come first, so that history never pushes a waiting candidate off the list.
 _LIST = """SELECT candidate_id, workspace_id, kind, status, target_key, target_version, content_digest, evidence_digest,
                   trust_level, payload_json->>'content' AS content, payload_json->>'content_origin' AS content_origin,
@@ -80,16 +94,16 @@ def _saved(event: ImprovementEvent) -> Response:
 
 def register_improvement_routes(
     app: FastAPI, *, auth: EmailAuthService, repo: Any, store: Any, applier: ImprovementTargetApplier,
-    owner_rejection: Any, owner: tuple[str, str], public_url: str,
+    owner_rejection: Any, owner: tuple[str, str], public_url: str, observe_only: bool,
 ) -> None:
     """store is a PostgresImprovementStore on repo, and owner_rejection its ObservedSignals for a rollback that the
     owner asks for. The host passes them in, because this block does not import the improve block.
-    owner is (tenant, normalized email)."""
+    owner is (tenant, normalized email). With observe_only the owner can still look and roll back, but not decide."""
     tenant, _ = owner
     origin = origin_of(public_url)
 
     def rows(query: str, *params: str) -> list[dict[str, Any]]:
-        with repo._connect() as conn, conn.cursor() as cur:  # noqa: SLF001
+        with repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))
             return cur.execute(query, (tenant, *params)).fetchall()
 
@@ -107,9 +121,8 @@ def register_improvement_routes(
         if stale := [f"{name}_mismatch" for name, value in current.items() if getattr(seen, f"expected_{name}") != value]:
             return _conflict(*stale)
         _, email = owner
-        approval = store.issue_approval(tenant, candidate_id, owner_id=email, ttl=APPROVAL_TTL)
-        return _saved(store.apply_with_approval(
-            None, tenant, candidate_id, approval, owner_id=email,
+        return _saved(store.issue_and_apply_with_approval(
+            tenant, candidate_id, owner_id=email, ttl=APPROVAL_TTL,
             read_version_fn=lambda cur: applier.read_version(cur, tenant, candidate.target_key),
             apply_target_fn=lambda cur: applier.apply_in_tx(cur, tenant, candidate)))
 
@@ -132,7 +145,9 @@ def register_improvement_routes(
             read_version_fn=lambda cur: applier.read_version(cur, tenant, target),
             rollback_target_fn=lambda cur: applier.rollback_in_tx(cur, tenant, target, applied)))
 
-    def guarded(work: Callable[[str, Any], Response], model: type[_Input] | None = None) -> Callable[..., Any]:
+    def guarded(
+        work: Callable[[str, Any], Response], model: type[_Input] | None = None, *, decides: bool = False,
+    ) -> Callable[..., Any]:
         async def route(request: Request) -> Response:
             if request.method == "POST" and (rejected := cross_site_rejection(request, origin)) is not None:
                 return rejected
@@ -142,6 +157,8 @@ def register_improvement_routes(
                     return json_error(401, "the owner's email session is required")
                 if (session.tenant_id, session.email) != owner:
                     return json_error(403, "only the owner may do this")
+                if decides and observe_only:
+                    return _conflict("observe_only")
                 candidate_id = request.path_params.get("candidate_id", "")
                 if not (candidate_id.isascii() and candidate_id.isprintable()):  # PostgreSQL refuses a NUL
                     return json_error(404, "unknown candidate")
@@ -161,8 +178,8 @@ def register_improvement_routes(
 
     for method, path, route in (
         ("GET", PREFIX, guarded(list_candidates)),
-        ("POST", PREFIX + "/{candidate_id}/approve", guarded(approve, ApproveInput)),
-        ("POST", PREFIX + "/{candidate_id}/reject", guarded(reject)),
+        ("POST", PREFIX + "/{candidate_id}/approve", guarded(approve, ApproveInput, decides=True)),
+        ("POST", PREFIX + "/{candidate_id}/reject", guarded(reject, decides=True)),
         ("POST", PREFIX + "/{candidate_id}/rollback", guarded(rollback, RollbackInput)),
     ):
         app.add_api_route(path, route, methods=[method], include_in_schema=False, response_model=None)

@@ -16,14 +16,27 @@ from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
-from knowgate.adapters.storage.postgres_repo import MAX_PURGE_OLDER_THAN_DAYS, PostgresKnowledgeRepository
+from knowgate.adapters.storage.postgres_repo import (
+    MAX_PURGE_OLDER_THAN_DAYS,
+    PostgresKnowledgeRepository,
+)
 from knowgate.auth.membership import MembershipService
-from knowgate.auth.policy import ADMIN_ROLE, is_allowed_email, normalize_email, parse_domains, parse_roles
+from knowgate.auth.policy import (
+    ADMIN_ROLE,
+    is_allowed_email,
+    normalize_email,
+    parse_domains,
+    parse_roles,
+)
 from knowgate.auth.service import utc_now
 from knowgate.auth.store import ApiTokenRecord, AuthStore
 from knowgate.config import Settings, get_settings
 from knowgate.domain.models import KnowledgeTier
-from knowgate.services.folder_sync import FolderSyncReport, restore_archived_folder, sync_markdown_folder
+from knowgate.services.folder_sync import (
+    FolderSyncReport,
+    restore_archived_folder,
+    sync_markdown_folder,
+)
 from knowgate.services.jev_classifier import KnowGateJevClassifier
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.memory_writer import PersonalMemoryWriter, build_github_sink
@@ -395,7 +408,7 @@ def _run_sync(
                 auto_path_tags=auto_path_tags,
                 allow_mass_archive=args.allow_mass_archive,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             # 어떤 오류든 한 폴더의 실패가 나머지 폴더의 동기화를 막지 않게 한다
             detail = " ".join(str(exc).split()) or type(exc).__name__
             if not isinstance(exc, (OSError, RuntimeError, ValueError, psycopg.Error)):
@@ -817,7 +830,7 @@ def _run_user_tags(args: argparse.Namespace, cfg: Settings) -> int:
     store = None
     try:
         email = getattr(args, "email", None)
-        if cfg.knowgate_deployment == "server" and email is not None:
+        if cfg.knowgate_deployment == "server" and email is not None:  # noqa: SIM102
             if not is_allowed_email(email, parse_domains(cfg.knowgate_auth_email_domains)):
                 raise _CliError("허용 도메인(KNOWGATE_AUTH_EMAIL_DOMAINS)이 아닌 이메일입니다")
         if args.tags_command == "list" and not 1 <= args.limit <= 1000:
