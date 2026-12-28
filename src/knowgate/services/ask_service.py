@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from collections.abc import Callable
 import re
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from knowgate.adapters.ai.failure import collect
+from knowgate.domain.knowledge_engine import LiveToolError, checked_reading
 from knowgate.domain.models import (
     AbstainReason,
     AskResponse,
@@ -47,6 +50,10 @@ OUT_OF_SCOPE_LIVE_MSG = (
     "KnowGate 1차 MVP는 사내 정적 문서(정책·런북·스펙) 기반 검색만 지원하며, "
     "실시간 모니터링·라이브 지표 조회(L4_LIVE)는 아직 연결되어 있지 않습니다. "
     "실시간 상태는 Grafana/Datadog 등 모니터링 대시보드를 확인해 주세요."
+)
+LIVE_UNAVAILABLE_MSG = (
+    "지금 확인할 수 있는 실시간 값이 없습니다. 문서의 값은 현재 상태가 아닐 수 있어 대신 안내하지 않습니다. "
+    "모니터링 대시보드를 확인해 주세요."
 )
 OUT_OF_SCOPE_MSG = (
     "KnowGate는 사내 기술·운영 문서(정책·런북·아키텍처·에러 코드) 기반 질의응답 전용입니다. "
@@ -120,6 +127,59 @@ class AskService:
         response.ai_failures = failures
         return response
 
+    def _answer_live(
+        self,
+        principal: Principal,
+        query: str,
+        t0: float,
+        *,
+        intent_ms: float | None = None,
+        **intent: Any,
+    ) -> AskResponse:
+        """실시간 질문은 도구의 신선한 값으로만 답한다. 값이 없으면 기권하고 정적 문서 검색으로 넘기지 않는다."""
+        answer, message = None, LIVE_UNAVAILABLE_MSG
+        audit: dict[str, object] = {}
+        try:
+            if not self.tools.available_tools():
+                message = OUT_OF_SCOPE_LIVE_MSG
+            spec = self.tools.find_live_tool(principal, query)
+            if spec is None:
+                raise LiveToolError("no_tool")
+            audit["live_tool"] = spec.name
+            reading = self.tools.read_live(principal, spec.name, {})
+            reading = checked_reading(spec, reading, datetime.now(UTC))
+            answer = f"{spec.title}: {reading.describe()}"
+        except Exception as error:  # noqa: BLE001 - 도구 쪽의 어떤 실패도 기권이다
+            audit["live_failure"] = error.code if isinstance(error, LiveToolError) else "failed"
+        abstain_reason = AbstainReason.OUT_OF_SCOPE_LIVE.value if answer is None else None
+        latency = {
+            **({"intent_ms": intent_ms} if intent_ms is not None else {}),
+            "total_ms": round((time.perf_counter() - t0) * 1000, 2),
+        }
+        trace = self.repo.save_trace(
+            QueryTrace(
+                tenant_id=principal.tenant_id,
+                workspace_id=principal.workspace_id,
+                user_id=principal.user_id,
+                user_roles=principal.roles,
+                query_text=query,
+                abstained=answer is None,
+                abstain_reason=abstain_reason,
+                latency_breakdown=latency,
+                token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, **audit},
+            )
+        )
+        return AskResponse(
+            trace_id=trace.trace_id,
+            answer=message if answer is None else answer,
+            abstained=answer is None,
+            abstain_reason=abstain_reason,
+            **intent,
+            knowledge_layers_used=[] if answer is None else ["L4_LIVE"],
+            latency_ms=latency,
+            cost_usd=0.0,
+        )
+
     def _ask(
         self,
         principal: Principal,
@@ -130,29 +190,13 @@ class AskService:
         t0 = time.perf_counter()
 
         # 1a. Fast Deterministic L4_LIVE Scope Gate (zero-cost regex guard)
-        if self.tools.is_live_query(query) and not self.tools.available_tools():
-            trace = self.repo.save_trace(
-                QueryTrace(
-                    tenant_id=principal.tenant_id,
-                    workspace_id=principal.workspace_id,
-                    user_id=principal.user_id,
-                    user_roles=principal.roles,
-                    query_text=query,
-                    abstained=True,
-                    abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
-                    latency_breakdown={"total_ms": round((time.perf_counter() - t0) * 1000, 2)},
-                    token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
-                )
-            )
-            return AskResponse(
-                trace_id=trace.trace_id,
-                answer=OUT_OF_SCOPE_LIVE_MSG,
-                abstained=True,
-                abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+        if self.tools.is_live_query(query):
+            return self._answer_live(
+                principal,
+                query,
+                t0,
                 query_intent=QueryIntent.LIVE_METRICS.value,
                 query_intent_source="rule:live_query",
-                latency_ms=trace.latency_breakdown,
-                cost_usd=0.0,
             )
 
         # 1b. Optional Jev System One Gate / Personal Workspace Router
@@ -181,7 +225,7 @@ class AskService:
                     personal_route = self.jev_classifier.classify_personal_query(
                         query, allowed_workspaces=candidate_workspaces
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001 - 분류기 실패는 대체 경로로 간다
                     personal_route = PersonalQueryRoutingResult(
                         target_workspace="all" if len(candidate_workspaces) > 1 else candidate_workspaces[0],
                         source="fallback:classifier_error",
@@ -190,7 +234,7 @@ class AskService:
             else:
                 try:
                     intent_res = self.jev_classifier.classify_query_intent(query)
-                except Exception:
+                except Exception:  # noqa: BLE001 - 분류기 실패는 대체 경로로 간다
                     intent_res = QueryIntentResult(
                         intent=QueryIntent.UNKNOWN,
                         confidence=None,
@@ -198,34 +242,15 @@ class AskService:
                     )
                 intent_ms = round((time.perf_counter() - t_intent0) * 1000, 2)
 
-                if intent_res.intent == QueryIntent.LIVE_METRICS and not self.tools.available_tools():
-                    latency = {
-                        "intent_ms": intent_ms,
-                        "total_ms": round((time.perf_counter() - t0) * 1000, 2),
-                    }
-                    trace = self.repo.save_trace(
-                        QueryTrace(
-                            tenant_id=principal.tenant_id,
-                            workspace_id=principal.workspace_id,
-                            user_id=principal.user_id,
-                            user_roles=principal.roles,
-                            query_text=query,
-                            abstained=True,
-                            abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
-                            latency_breakdown=latency,
-                            token_usage={"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0},
-                        )
-                    )
-                    return AskResponse(
-                        trace_id=trace.trace_id,
-                        answer=OUT_OF_SCOPE_LIVE_MSG,
-                        abstained=True,
-                        abstain_reason=AbstainReason.OUT_OF_SCOPE_LIVE.value,
+                if intent_res.intent == QueryIntent.LIVE_METRICS:
+                    return self._answer_live(
+                        principal,
+                        query,
+                        t0,
+                        intent_ms=intent_ms,
                         query_intent=intent_res.intent.value,
                         query_intent_confidence=intent_res.confidence,
                         query_intent_source=intent_res.source,
-                        latency_ms=latency,
-                        cost_usd=0.0,
                     )
 
                 if intent_res.intent == QueryIntent.OUT_OF_SCOPE:
