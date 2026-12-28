@@ -260,7 +260,7 @@ def can_transition_mode(current: ImprovementMode, target: ImprovementMode, actor
 
 def validate_mode_switch(
     current: ImprovementMode, halted_reason: str | None, target: ImprovementMode, *, expected: ImprovementMode,
-    ceiling: ImprovementMode, acknowledge_halt: bool, expected_halted_reason: str | None,
+    version: int, expected_version: int, ceiling: ImprovementMode, acknowledge_halt: bool, expected_halted_reason: str | None,
 ) -> tuple[str, ...]:
     """Why the owner may not switch now. `ceiling` is the setting of the server.
 
@@ -270,6 +270,7 @@ def validate_mode_switch(
     return _failed(
         above_server_setting=order.index(target) > order.index(ceiling),
         mode_changed=current is not expected,
+        state_version_mismatch=version != expected_version,
         halt_not_acknowledged=on and halted_reason is not None and acknowledge_halt is not True,
         halted_reason_mismatch=on and acknowledge_halt is True and expected_halted_reason != halted_reason,
     )

@@ -288,12 +288,18 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_improve.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.improvement_mode,
                            help="이번 실행의 모드. KNOWGATE_IMPROVEMENT_MODE보다 높일 수 없다")
     p_improve.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
-    p_mode = p_improve.add_subparsers(dest="improve_command").add_parser(
+    improve_sub = p_improve.add_subparsers(dest="improve_command")
+    p_state = improve_sub.add_parser("state", help="테넌트의 현재 모드·정지 사유·state_version을 읽기만 한다 (성공 0, 오류 2)")
+    p_state.add_argument("--tenant", required=True, help="테넌트 ID")
+    p_state.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+    p_mode = improve_sub.add_parser(
         "mode", help="소유자가 테넌트의 루프 스위치를 바꾼다 (성공 0, 현재 상태와 맞지 않아 거부 1, 오류 2)")
     p_mode.add_argument("--tenant", required=True, help="테넌트 ID")
     p_mode.add_argument("--set", choices=IMPROVE_MODES, required=True, dest="target_mode",
                         help="바꿀 모드. KNOWGATE_IMPROVEMENT_MODE보다 높일 수 없다")
     p_mode.add_argument("--expected-mode", choices=IMPROVE_MODES, required=True, help="지금 모드로 알고 있는 값. 다르면 거부한다")
+    p_mode.add_argument("--expected-state-version", type=int, required=True,
+                        help="improve state가 보여 준 state_version. 그 뒤에 쓰기가 있었으면 거부한다")
     p_mode.add_argument("--reason", required=True, help="감사 기록에 남길 이유 (비밀값 금지)")
     p_mode.add_argument("--ack-halt", help="정지를 풀 때 필요: 확인한 halted_reason 전체")
     p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
@@ -677,9 +683,9 @@ def _run_improve(args: argparse.Namespace, cfg: Settings) -> int:
 
 
 def _run_improve_mode(args: argparse.Namespace, cfg: Settings) -> int:
-    """서버에서 명령을 실행할 수 있는 사람이 소유자다. 규칙은 API와 같은 store.switch_mode가 정한다."""
+    """state와 mode. 서버에서 명령을 실행할 수 있는 사람이 소유자다. 규칙은 API와 같은 store.switch_mode가 정한다."""
     if cfg.improvement_mode == "off" or cfg.knowgate_storage_backend != "postgres":
-        print("ERROR: improve mode에는 KNOWGATE_IMPROVEMENT_MODE=observe|propose와 KNOWGATE_STORAGE_BACKEND=postgres가 필요합니다.",
+        print("ERROR: improve state·mode에는 KNOWGATE_IMPROVEMENT_MODE=observe|propose와 KNOWGATE_STORAGE_BACKEND=postgres가 필요합니다.",
               file=sys.stderr)
         return 2
     from knowgate.improve.store import PostgresImprovementStore
@@ -690,12 +696,12 @@ def _run_improve_mode(args: argparse.Namespace, cfg: Settings) -> int:
         with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
             store = PostgresImprovementStore(repo)
             try:
-                state = store.switch_mode(
+                state = store.get_versioned_state(args.tenant) if args.improve_command == "state" else store.switch_mode(
                     args.tenant, ImprovementMode(args.target_mode), expected=ImprovementMode(args.expected_mode),
-                    ceiling=ImprovementMode(cfg.improvement_mode), reason=args.reason,
+                    expected_version=args.expected_state_version, ceiling=ImprovementMode(cfg.improvement_mode), reason=args.reason,
                     acknowledge_halt=args.ack_halt is not None, expected_halted_reason=args.ack_halt)
             except ForbiddenTransition as exc:
-                refused, state = exc.reasons, store.get_control_state(args.tenant)
+                refused, state = exc.reasons, store.get_versioned_state(args.tenant)
     except ValidationError:  # 입력값을 되풀이하지 않는다
         print("ERROR: --reason은 비밀값이 없는 1~500자 한 줄이어야 합니다.", file=sys.stderr)
         return 2
@@ -706,6 +712,7 @@ def _run_improve_mode(args: argparse.Namespace, cfg: Settings) -> int:
         print(json.dumps({**state, "refused": refused}, ensure_ascii=False, indent=2, default=str))
     else:
         print(f"improve mode: {'거부 (' + ', '.join(refused) + '), 현재 ' if refused else ''}{state['mode']}"
+              f", state_version={state['state_version']}"
               f"{', halted_reason=' + state['halted_reason'] if state['halted_reason'] else ''}")
     return 1 if refused else 0
 
@@ -973,8 +980,8 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         return 2
 
     if args.command == "improve":
-        if args.once is (args.improve_command == "mode"):
-            parser.error("improve에는 --once와 mode 중 하나만 필요합니다")
+        if args.once is bool(args.improve_command):
+            parser.error("improve에는 --once, state, mode 중 하나만 필요합니다")
         return _run_improve_mode(args, cfg) if args.improve_command else _run_improve(args, cfg)
 
     if args.command == "members":

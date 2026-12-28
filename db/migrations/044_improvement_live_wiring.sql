@@ -48,6 +48,51 @@ CREATE POLICY task_execution_plans_tenant ON public.task_execution_plans FOR ALL
     USING (tenant_id = NULLIF(current_setting('app.tenant_id',true),''))
     WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id',true),''));
 
+-- One number for each state of the switch, and one id for each halt. They are not columns of
+-- improvement_control_state: 042 lists what the app role may update there and takes back the rest when applied again.
+-- The trigger counts every write, also one of the previous version. No row means version 0: nothing was written since 044.
+CREATE TABLE IF NOT EXISTS public.improvement_mode_versions (
+    tenant_id text PRIMARY KEY CHECK (btrim(tenant_id) <> ''),
+    state_version bigint NOT NULL CHECK (state_version > 0),
+    halt_id uuid
+);
+
+REVOKE ALL ON TABLE public.improvement_mode_versions FROM PUBLIC, knowgate_app;
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON TABLE public.improvement_mode_versions FROM anon;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL ON TABLE public.improvement_mode_versions FROM authenticated;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'service_role') THEN
+        REVOKE ALL ON TABLE public.improvement_mode_versions FROM service_role;
+    END IF;
+END
+$$;
+GRANT SELECT, INSERT, UPDATE (state_version,halt_id) ON TABLE public.improvement_mode_versions TO knowgate_app;
+
+ALTER TABLE public.improvement_mode_versions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.improvement_mode_versions FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS improvement_mode_versions_tenant ON public.improvement_mode_versions;
+CREATE POLICY improvement_mode_versions_tenant ON public.improvement_mode_versions FOR ALL TO knowgate_app
+    USING (tenant_id = NULLIF(current_setting('app.tenant_id',true),''))
+    WITH CHECK (tenant_id = NULLIF(current_setting('app.tenant_id',true),''));
+
+CREATE OR REPLACE FUNCTION public.count_improvement_mode_write()
+RETURNS TRIGGER LANGUAGE plpgsql SECURITY INVOKER SET search_path = pg_catalog AS $$
+BEGIN
+    INSERT INTO public.improvement_mode_versions AS v (tenant_id, state_version, halt_id)
+    VALUES (NEW.tenant_id, 1, CASE WHEN NEW.halted_at IS NOT NULL THEN gen_random_uuid() END)
+    ON CONFLICT (tenant_id) DO UPDATE SET state_version = v.state_version + 1, halt_id = EXCLUDED.halt_id;
+    RETURN NULL;
+END
+$$;
+DROP TRIGGER IF EXISTS improvement_mode_write ON public.improvement_control_state;
+CREATE TRIGGER improvement_mode_write AFTER INSERT OR UPDATE ON public.improvement_control_state
+    FOR EACH ROW EXECUTE FUNCTION public.count_improvement_mode_write();
+
 -- A mode change belongs to no candidate. Its row has 'mode:<from>' and 'mode:<to>' as statuses, so the daily limits,
 -- which count new candidates and their statuses, do not see it.
 ALTER TABLE public.improvement_events ALTER COLUMN candidate_id DROP NOT NULL;
@@ -60,9 +105,13 @@ BEGIN
                    AND conrelid = 'public.improvement_events'::regclass) THEN
         -- breaks-previous-version: it does not; the previous version always fills these columns and writes no 'mode:' status
         ALTER TABLE public.improvement_events ADD CONSTRAINT improvement_events_subject CHECK (
-            CASE WHEN to_status LIKE 'mode:%'
-                 THEN candidate_id IS NULL AND from_status LIKE 'mode:%' AND actor = 'owner' AND cardinality(reasons) > 0
-                 ELSE num_nulls(candidate_id,content_digest,evidence_digest,trust_level) = 0 END);
+            -- A CHECK lets NULL pass, so a missing from_status must not get as far as a comparison.
+            CASE WHEN candidate_id IS NULL OR to_status LIKE 'mode:%' OR COALESCE(from_status,'') LIKE 'mode:%'
+                 THEN num_nonnulls(candidate_id,content_digest,evidence_digest,trust_level) = 0
+                     AND COALESCE(from_status,'') IN ('mode:off','mode:observe','mode:propose')
+                     AND to_status IN ('mode:off','mode:observe','mode:propose')
+                     AND actor = 'owner' AND cardinality(reasons) > 0
+                 ELSE num_nulls(content_digest,evidence_digest,trust_level) = 0 END);
     END IF;
 END
 $$;

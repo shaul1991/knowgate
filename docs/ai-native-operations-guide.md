@@ -586,31 +586,43 @@ pg psql -c "select tenant_id, task_key, phase, request_id, expected_status, reco
 
 ### 8-1. 전제
 
-1. 마이그레이션 042·043·044를 3-3과 같은 명령으로 두 번씩 적용합니다. 044는 `task_execution_plans`를 만들고 `improvement_events`가 모드 변경을 받게 합니다.
+1. 마이그레이션 042·043·044를 3-3과 같은 명령으로 두 번씩 적용합니다. 044는 `task_execution_plans`와 `improvement_mode_versions`(모드 쓰기 횟수와 정지 ID, 트리거가 기록)를 만들고 `improvement_events`가 모드 변경을 받게 합니다. **새 버전 앱보다 먼저** 적용해야 하며, 이전 버전 앱은 044 위에서도 그대로 동작합니다.
 2. 7장의 실행 사이클이 켜져 있고, **호스트가 `run_once`로 과제를 실제로 돌리고 있어야** 합니다. 이 저장소에는 `run_once`를 부르는 HTTP·MCP·CLI가 없습니다. 부르는 쪽이 없으면 후보도 0건입니다.
 3. `KNOWGATE_JEV_PROFILE=personal`. `KNOWGATE_DEFAULT_USER`는 과제를 선점한 사용자 ID와 같아야 합니다. 다른 사용자의 과제는 읽지 않습니다.
 4. 승인함: 토큰 모드, 이메일 또는 OIDC 로그인, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`.
 5. 운영 규칙 `workflow-ai-rule-maintenance`가 켜져 있음. 꺼져 있으면 후보가 `learned_rules_off`에서 멈춥니다.
 
-서버 상한이 `off`가 아니면 사이클은 등록하는 계획의 원문(목표·경로·라벨)과 계보를 `task_execution_plans`에 남깁니다. 개인 영역이 아닌 과제와 알려진 비밀값 형식이 든 계획은 남기지 않습니다. 상한을 올리기 **전에** 등록된 과제는 신호가 되지 않습니다. 라벨은 등록 시점의 것이므로, 나중에 회사 영역으로 옮긴 과제가 있으면 관리자 계정으로 그 행을 지웁니다.
+서버 상한이 `off`가 아니면 사이클은 등록하는 계획의 원문(목표·경로·라벨)과 계보를 `task_execution_plans`에 남깁니다. 개인 영역이 아닌 과제는 남기지 않습니다. 계획이나 티켓 라벨 어디든 비밀값으로 의심되는 글(알려진 키 형식, `password=…` 같은 이름과 값, 비밀번호가 든 URL)이 있어도 남기지 않으며, 과제 실행은 계속됩니다. 상한을 올리기 **전에** 등록된 과제는 신호가 되지 않습니다. 라벨은 등록 시점의 것이므로, 나중에 회사 영역으로 옮긴 과제가 있으면 관리자 계정으로 그 행을 지웁니다.
 
 후보에는 서로 다른 원본 과제 2건이 필요합니다. 같은 저장소의 같은 노드 계획은 재실행으로, `Follow-up from <키>`가 있는 티켓은 후속으로 봅니다. 상위 티켓이 있거나 같은 프로젝트의 다른 키를 언급하면 `unknown`이며, 셋 다 원본으로 세지 않습니다.
 
 ### 8-2. 단계
 
+모드를 바꾸려면 먼저 현재 상태를 읽고, 거기서 본 `mode`와 `state_version`을 그대로 넣습니다.
+
+```bash
+knowgate improve state --tenant <tenant> --json    # 읽기 전용. API는 GET /api/v1/improvements/mode
+```
+
+- `state_version`은 모드 쓰기마다 1씩 늘어납니다. 소유자 전환뿐 아니라 롤백의 정지와 복구, 루프의 강제 정지도 셉니다. 한 번도 쓰지 않았으면 0입니다.
+- 읽은 뒤에 다른 쓰기가 있었으면 모드가 같아 보여도 `state_version_mismatch`로 거부하고 아무것도 바꾸지 않습니다. 상태를 다시 읽고 판단합니다.
+- API는 `POST /api/v1/improvements/mode`에 `target_mode`, `expected_current_mode`, `expected_state_version`, `reason`이 필수입니다. 빠지면 422, 상태가 다르면 409입니다.
+
 **0 `off` → 1 `observe`**: 서버를 `KNOWGATE_IMPROVEMENT_MODE=observe`로 재기동한 뒤 테넌트를 켭니다.
 
 ```bash
-knowgate improve mode --tenant <tenant> --set observe --expected-mode off --reason '카나리 1단계'
-knowgate improve --once --tenant <tenant> --json   # 후보와 막힌 이유만 출력하고 아무것도 쓰지 않음
+knowgate improve mode --tenant <tenant> --set observe --expected-mode off --expected-state-version <state_version> --reason '카나리 1단계'
+knowgate improve --once --tenant <tenant> --mode observe --json   # 후보와 막힌 이유만 출력하고 아무것도 쓰지 않음
 ```
+
+`--once --mode observe`는 **테넌트 모드를 보지 않습니다.** 서버 상한이 `observe` 이상이면 테넌트가 `off`이거나 정지 중이어도 신호를 읽어 결과를 출력하며, 어느 경우에도 쓰지 않습니다. 읽기까지 막으려면 서버 상한을 `off`로 내립니다. `--mode propose`는 테넌트가 `off`면 `the loop is off`로 멈추고(종료 코드 1), `observe`면 읽기만 합니다. `--mode`를 빼면 서버 상한과 같습니다.
 
 신호 건수와 `reasons`를 확인합니다. `too_few_distinct_origin_tasks`는 원본 과제가 더 필요하다는 뜻입니다. 정기 실행은 이 명령을 외부 스케줄러에 걸 때만 생깁니다.
 
 **1 → 2 `propose`**: `observe` 결과에 이상이 없으면 서버 상한을 `propose`로 올려 재기동하고 테넌트를 올립니다.
 
 ```bash
-knowgate improve mode --tenant <tenant> --set propose --expected-mode observe --reason '카나리 2단계'
+knowgate improve mode --tenant <tenant> --set propose --expected-mode observe --expected-state-version <state_version> --reason '카나리 2단계'
 knowgate improve --once --tenant <tenant>          # 통과한 후보는 awaiting_owner에서 멈춤
 ```
 
@@ -619,15 +631,17 @@ knowgate improve --once --tenant <tenant>          # 통과한 후보는 awaitin
 ### 8-3. 정지와 복구
 
 ```bash
-knowgate improve mode --tenant <tenant> --set off --expected-mode propose --reason '이상 징후'   # 즉시 정지
+knowgate improve mode --tenant <tenant> --set off --expected-mode propose --expected-state-version <state_version> --reason '이상 징후'
 ```
 
-명령은 성공하면 0, 거부하면 1과 현재 상태, 입력·연결 오류면 2로 끝납니다. `mode_changed`면 출력된 현재 모드로 다시 부릅니다. 서버 상한이 `off`면 명령도 거부되므로 테넌트를 먼저 끕니다.
+명령은 성공하면 0, 거부하면 1과 현재 상태, 입력·연결 오류면 2로 끝납니다. `mode_changed`나 `state_version_mismatch`면 출력된 현재 모드와 `state_version`을 확인하고 다시 부릅니다. 서버 상한이 `off`면 명령도 거부되므로 테넌트를 먼저 끕니다.
+
+정지마다 고유한 `halt_id`가 붙습니다. 롤백은 자기가 시작한 정지가 그대로 있을 때만 이전 모드로 되돌리므로, 롤백 중에 끈 것은 사유가 같거나 없어도 꺼진 채로 남습니다.
 
 다시 켤 때는 `halted_reason` 전체를 그대로 적어야 합니다. `rollback_in_progress:<후보>:…`이면 롤백이 끝나지 않은 것이므로 먼저 `operating_rules`에서 그 규칙의 `enabled`와 후보 상태를 확인하고, 원인을 안 뒤에만 풉니다.
 
 ```bash
-knowgate improve mode --tenant <tenant> --set observe --expected-mode off --reason '원인 확인함' --ack-halt '<halted_reason>'
+knowgate improve mode --tenant <tenant> --set observe --expected-mode off --expected-state-version <state_version> --reason '원인 확인함' --ack-halt '<halted_reason>'
 pg psql -c "select occurred_at, from_status, to_status, reasons from improvement_events
             where tenant_id = '<tenant>' and candidate_id is null order by event_id desc limit 10"
 ```

@@ -25,6 +25,7 @@ from test_wave53b_improve_store import schema
 from test_wave55b_improvement_inbox import OWNER, URL, expected, inbox, no_database  # noqa: F401 - fixture
 
 from knowgate import cli
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.auth.web_guard import BROWSER_SESSION_COOKIE
 from knowgate.config import Settings
 from knowgate.domain.models import Principal
@@ -105,6 +106,9 @@ class Live(World):
         row = self.store.get_control_state(self.tenant)
         return row["mode"], row["halted_reason"]
 
+    def version(self):
+        return self.store.get_versioned_state(self.tenant)["state_version"]
+
     def history(self):
         return self.pg.admin.execute("SELECT from_status, to_status, actor, reasons FROM public.improvement_events"
                                      " WHERE tenant_id = %s AND candidate_id IS NULL ORDER BY event_id", (self.tenant,)).fetchall()
@@ -125,8 +129,8 @@ def box(live):
     made.app.state.repo.close()
 
 
-def body(target, current, **changes):
-    return {"target_mode": target, "expected_current_mode": current, "reason": "canary", **changes}
+def body(target, current, version=0, **changes):
+    return {"target_mode": target, "expected_current_mode": current, "expected_state_version": version, "reason": "canary", **changes}
 
 
 # --- the closed loop ---
@@ -141,7 +145,7 @@ def test_the_loop_closes_on_real_runs_alone(live, box, capsys):
     assert [(item["target_key"], item["status"], item["reasons"]) for item in seen["candidates"]] == [(f"rule:{KEY}", None, [])]
     assert live.value("SELECT count(*) FROM public.improvement_candidates WHERE tenant_id = %s") == 0
 
-    assert box.send("POST", MODE, body("propose", "observe")).status_code == 200
+    assert box.send("POST", MODE, body("propose", "observe", 1)).status_code == 200
     code, seen = live.once(capsys)
     assert (code, [(item["target_key"], item["status"]) for item in seen["candidates"]]) == (0, [(f"rule:{KEY}", "awaiting_owner")])
 
@@ -267,7 +271,85 @@ def test_044_is_repeatable_and_the_app_role_only_adds_rows_of_its_tenant(pg, liv
                             " reasons) VALUES (%s, 'mode:off', %s, 'loop', now(), 'v', '{x}')", (live.tenant, status))
 
 
+def test_044_keeps_the_rows_of_the_previous_version_and_counts_its_writes():
+    admin_url = os.getenv(hub_pg.ADMIN_ENV) or hub_pg.missing_postgres()
+    names = sorted(path.name for path in hub_pg.MIGRATIONS.glob("*.sql") if path.name < MIGRATION)
+    # What the previous version sends.
+    old_write = """INSERT INTO public.improvement_control_state (tenant_id, mode, halted_reason, halted_at)
+                   VALUES ('t-old', %(mode)s, %(reason)s::text, CASE WHEN %(reason)s::text IS NOT NULL THEN clock_timestamp() END)
+                   ON CONFLICT (tenant_id) DO UPDATE SET mode = EXCLUDED.mode, updated_at = clock_timestamp(),
+                       halted_reason = EXCLUDED.halted_reason, halted_at = EXCLUDED.halted_at"""
+    old_event = """INSERT INTO public.improvement_events (tenant_id, candidate_id, from_status, to_status, actor, occurred_at,
+                       content_digest, evidence_digest, trust_level, policy_version)
+                   VALUES ('t-old', 'c1', %s, %s, 'loop', now(), 'd', 'd', 'trusted', 'v')"""
+    moves = [(None, "proposed"), ("proposed", "verified")] * 7
+    with hub_pg.provisioned_dsn(admin_url) as dsn:
+        apply_migrations(admin_url, dsn, *names)
+        with psycopg.connect(make_conninfo(admin_url, dbname=conninfo_to_dict(dsn)["dbname"]), autocommit=True) as admin, \
+                psycopg.connect(dsn, autocommit=True) as app, PostgresKnowledgeRepository(dsn) as repo:
+            app.execute("SELECT set_config('app.tenant_id', 't-old', false)")
+            app.execute("""INSERT INTO public.improvement_candidates
+                (tenant_id, candidate_id, workspace_id, kind, status, target_key, target_version, proposal_digest, content_digest,
+                 evidence_digest, acl_signature, trust_level, payload_json, created_at, updated_at)
+                SELECT 't-old', 'c1', 'w', 'learned_rule', 'proposed', 'rule:x', 'v1', d, d, d, 'a', 'trusted', '{}', now(), now()
+                FROM (SELECT 'sha256:' || repeat('0', 64)) AS t(d)""")
+            app.execute(old_write, {"mode": "off", "reason": "budget"})
+            for move in moves:
+                app.execute(old_event, move)
+
+            def rows():
+                return [admin.execute(f"SELECT to_jsonb(t) FROM public.{table} t ORDER BY to_jsonb(t)::text").fetchall()
+                        for table in ("improvement_events", "improvement_control_state", "improvement_candidates")]
+            before = rows()
+            assert len(before[0]) == 14
+            store, seen = PostgresImprovementStore(repo), []
+            for _ in range(2):
+                apply_migrations(admin_url, dsn, MIGRATION)
+                assert rows() == before
+            seen.append(store.get_versioned_state("t-old"))
+            for write in ({"mode": "off", "reason": "budget"}, {"mode": "off", "reason": "budget"}, {"mode": "observe", "reason": None}):
+                app.execute(old_write, write)
+                seen.append(store.get_versioned_state("t-old"))
+            app.execute(old_event, moves[0])
+            apply_migrations(admin_url, dsn, "042_improvement_loop.sql", MIGRATION)  # nothing is lost or counted again
+            assert store.get_versioned_state("t-old") == seen[-1]
+            store.set_mode("t-old", M.OFF, actor=Actor.OWNER)
+            assert store.get_versioned_state("t-old")["state_version"] == 4
+    assert [(row["mode"], row["halted_reason"], row["state_version"]) for row in seen] == [
+        ("off", "budget", 0), ("off", "budget", 1), ("off", "budget", 2), ("observe", None, 3)]
+    assert seen[1]["halt_id"] and seen[2]["halt_id"] not in (None, seen[1]["halt_id"]) and seen[0]["halt_id"] is seen[3]["halt_id"] is None
+
+
+def test_only_its_own_tenant_reaches_the_version_of_a_switch(pg, live):
+    live.store.set_mode(live.tenant, M.OBSERVE, actor=Actor.OWNER)
+    table = "public.improvement_mode_versions"
+    assert pg.admin.execute("SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = %s::regclass", (table,)).fetchone()[0]
+    with psycopg.connect(pg.dsn, autocommit=True) as app:
+        assert app.execute("SELECT ARRAY(SELECT p FROM unnest(%s::text[]) p WHERE has_table_privilege(%s, p))",
+                           (PRIVILEGES, table)).fetchone()[0] == ["SELECT", "INSERT"]
+        for who, seen in ((None, 0), ("", 0), ("t-other", 0), (live.tenant, 1)):
+            if who is not None:
+                app.execute("SELECT set_config('app.tenant_id', %s, false)", (who,))
+            assert app.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == seen
+            assert app.execute(f"UPDATE {table} SET state_version = state_version").rowcount == seen
+        with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
+            app.execute(f"INSERT INTO {table} VALUES ('t-other', 1, NULL)")
+
+
 # --- the owner's switch ---
+
+def test_every_write_makes_the_state_the_owner_saw_out_of_date(live, box):
+    assert box.send("GET", MODE).json() == {"mode": "off", "halted_reason": None, "halted_at": None, "updated_at": None,
+                                            "halt_id": None, "state_version": 0}
+    first = box.send("POST", MODE, body("off", "off")).json()
+    assert first == box.send("GET", MODE).json() == box.send("GET", "/api/v1/improvements/candidates").json()["control_state"]
+    live.store.set_mode(live.tenant, M.OFF, actor=Actor.LOOP, reason=first["halted_reason"])  # looks the same
+    second = box.send("GET", MODE).json()
+    assert (first["state_version"], second["state_version"]) == (1, 2) and first["halt_id"] != second["halt_id"]
+    answer = box.send("POST", MODE, body("observe", "off", 1, acknowledge_halt=True, expected_halted_reason=first["halted_reason"]))
+    assert (answer.status_code, answer.json()["reasons"]) == (409, ["state_version_mismatch"])
+    assert len(live.history()) == 1 and box.send("GET", MODE).json() == second
+
 
 def test_the_switch_is_404_when_the_server_is_off_and_closed_to_everyone_else(no_database):  # noqa: F811
     closed = inbox()
@@ -282,9 +364,14 @@ def test_the_switch_is_404_when_the_server_is_off_and_closed_to_everyone_else(no
     ):
         assert opened.send("POST", MODE, asked, **options).status_code == expected_status, options
     for wrong in ({"reason": ""}, {"reason": " \n"}, {"reason": "\u200b"}, {"reason": "password=hunter2"}, {"reason": "x" * 501},
-                  {"target_mode": "apply"}, {"acknowledge_halt": "true"}, {"tenant": "other"}, {"expected_current_mode": None}):
+                  {"target_mode": "apply"}, {"acknowledge_halt": "true"}, {"tenant": "other"}, {"expected_current_mode": None}, {"expected_state_version": None},
+                  {"expected_state_version": "0"}, {"expected_state_version": True}, {"expected_state_version": -1}):
         answer = opened.send("POST", MODE, {**asked, **wrong})
         assert answer.status_code == 422 and "hunter2" not in answer.text, wrong
+    del asked["expected_state_version"]
+    assert opened.send("POST", MODE, asked).status_code == 422
+    assert [app.send("GET", MODE, email=email).status_code for app, email in (
+        (closed, OWNER), (opened, None), (opened, "colleague@example.com"))] == [404, 401, 403]
     opened.client.cookies.set(BROWSER_SESSION_COOKIE, "synthetic")
     assert opened.send("POST", MODE, asked, email=None, headers={"Origin": URL}).status_code == 403  # not from our page
     assert no_database == []
@@ -308,10 +395,10 @@ def test_a_halt_is_lifted_only_by_naming_it(live, box):
     for changes, reason in (({}, "halt_not_acknowledged"), ({"expected_halted_reason": halt}, "halt_not_acknowledged"),
                             ({"acknowledge_halt": True}, "halted_reason_mismatch"),
                             ({"acknowledge_halt": True, "expected_halted_reason": halt[:-1]}, "halted_reason_mismatch")):
-        answer = box.send("POST", MODE, body("observe", "off", **changes))
+        answer = box.send("POST", MODE, body("observe", "off", 1, **changes))
         assert (answer.status_code, answer.json()["reasons"]) == (409, [reason]), changes
     assert live.state() == ("off", halt) and live.history() == []
-    answer = box.send("POST", MODE, body("observe", "off", acknowledge_halt=True, expected_halted_reason=halt))
+    answer = box.send("POST", MODE, body("observe", "off", 1, acknowledge_halt=True, expected_halted_reason=halt))
     assert (answer.status_code, live.state()) == (200, ("observe", None))
     assert live.history() == [("mode:off", "mode:observe", "owner", ["canary", f"halt:{halt}"])]
 
@@ -319,7 +406,9 @@ def test_a_halt_is_lifted_only_by_naming_it(live, box):
 def test_the_switch_and_its_record_are_saved_together(live, monkeypatch):
     monkeypatch.setattr("knowgate.improve.store.POLICY_VERSION", None)  # the history refuses the row
     with pytest.raises(psycopg.errors.NotNullViolation):
-        live.store.switch_mode(live.tenant, M.OBSERVE, expected=M.OFF, ceiling=M.PROPOSE, reason="canary")
+        live.store.switch_mode(live.tenant, M.OBSERVE, expected=M.OFF, expected_version=0, ceiling=M.PROPOSE,
+                               reason="canary")
+    assert live.store.get_versioned_state(live.tenant)["state_version"] == 0
     assert live.state() == ("off", None) and live.history() == []
 
 
@@ -338,18 +427,20 @@ def test_a_rollback_in_progress_does_not_undo_the_owners_off(live, box, capsys, 
         before = real(*args)
         token = live.state()[1]
         assert token.startswith("rollback_in_progress:")
-        assert box.send("POST", MODE, body("off", "off", reason=token if copied else "stop")).status_code == 200
+        assert box.send("POST", MODE, body("off", "off", live.version(), reason=token if copied else "stop")).status_code == 200
         return before
     monkeypatch.setattr(PostgresImprovementStore, "_halt_for_rollback", interrupted)
     answer = box.post("rollback", {"expected_applied_version": version}, made.candidate_id)
     mode, reason = live.state()
+    assert live.version() == 3  # on, the halt of the rollback, the owner's
     assert (answer.json()["to_status"], mode) == ("rolled_back", "off") and reason.startswith("owner_off:")
 
 
 def test_the_command_follows_the_same_rules(live, capsys, monkeypatch):
-    def switch(target, current, *more, server="propose"):
+    def switch(target, current, *more, server="propose", version=None):
+        version = live.version() if version is None else version
         code = cli.main(["improve", "mode", "--tenant", live.tenant, "--set", target, "--expected-mode", current, "--reason", "canary",
-                         "--json", *more], live.settings(server))
+                         "--expected-state-version", str(version), "--json", *more], live.settings(server))
         out = capsys.readouterr().out
         return code, json.loads(out)["refused"] if out else None
     assert switch("propose", "off", server="observe") == (1, ["above_server_setting"])
@@ -357,6 +448,11 @@ def test_the_command_follows_the_same_rules(live, capsys, monkeypatch):
     assert switch("observe", "off") == (0, []) and switch("off", "observe") == (0, [])
     halt = live.state()[1]
     assert halt.startswith("owner_off:")
+    before = live.history()
+    assert cli.main(["improve", "state", "--tenant", live.tenant, "--json"], live.settings()) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert (shown["mode"], shown["halted_reason"], shown["state_version"], shown["refused"]) == ("off", halt, 2, [])
+    assert switch("off", "off", version=1) == (1, ["state_version_mismatch"]) and live.history() == before
     assert switch("observe", "off") == (1, ["halt_not_acknowledged"])
     assert switch("observe", "off", "--ack-halt", "else") == (1, ["halted_reason_mismatch"])
     assert switch("observe", "off", "--ack-halt", halt) == (0, [])
@@ -364,8 +460,10 @@ def test_the_command_follows_the_same_rules(live, capsys, monkeypatch):
                                                    ("mode:off", "mode:observe", "owner")]
     assert switch("off", "observe", "--reason", " ") == (2, None)
     monkeypatch.setattr(cli, "PostgresKnowledgeRepository", lambda *_, **__: pytest.fail("opened the database"))
-    assert switch("off", "observe", server="off") == (2, None)
-    for wrong in (["improve"], ["improve", "--once", "mode", "--tenant", "t", "--set", "off", "--expected-mode", "off", "--reason", "x"]):
+    assert switch("off", "observe", server="off", version=3) == (2, None)
+    asked = ["mode", "--tenant", "t", "--set", "off", "--expected-mode", "off", "--reason", "x"]
+    for wrong in (["improve"], ["improve", *asked], ["improve", "--once", *asked, "--expected-state-version", "0"],
+                  ["improve", "--once", "state", "--tenant", "t"]):
         with pytest.raises(SystemExit):
             cli.main(wrong, live.settings())
 

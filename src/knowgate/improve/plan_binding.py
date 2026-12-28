@@ -3,7 +3,7 @@
 The execution ledger knows a plan only by its digest. `record_plan` saves the PlanBinding next to it when a cycle
 enrols the plan; `ledger_signals` builds it again and hands it to retrospective.py, which accepts it only if its digest
 is the one in the ledger. Only what may support a suggestion is saved: a task of exactly one personal area, and no
-plan that holds a known form of secret. The text of a plan never reaches a signal.
+plan or ticket label that looks like it holds a secret. The text of a plan never reaches a signal.
 """
 
 from __future__ import annotations
@@ -11,14 +11,14 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from psycopg.types.json import Jsonb
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.domain.models import Principal
-from knowgate.domain.secret_text import contains_secret
+from knowgate.domain.secret_text import has_any_secret_in_full
 from knowgate.improve.signals import (
     ImprovementSignal,
     SignalReader,
@@ -68,6 +68,14 @@ def lineage_of(issue: TaskItem) -> TaskLineage:
                        origin_candidate_id=made_by and made_by.group())
 
 
+def _texts(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping | list):
+        for item in [*value, *value.values()] if isinstance(value, Mapping) else value:
+            yield from _texts(item)
+
+
 def record_plan(
     store: PostgresExecutionStore, principal: Principal, identity: TaskIdentity | None, binding: PlanBinding, issue: TaskItem,
 ) -> bool:
@@ -78,7 +86,9 @@ def record_plan(
         "plan": binding.plan.to_dict(), "labels": list(binding.labels),
         "delegation": None if binding.delegation is None else PolicyFloor.strict(binding.delegation).name,
         "effects": {name: list(kinds) for name, kinds in binding.effects.items()}}
-    if contains_secret(json.dumps(saved, ensure_ascii=False)):
+    everything = {"binding": saved, "ticket": list(identity.labels)}
+    # As JSON, where a name and its value stand together, and text by text, because JSON escapes can hide a secret.
+    if any(map(has_any_secret_in_full, (json.dumps(everything, ensure_ascii=False), *_texts(everything)))):
         return False
     lineage = lineage_of(issue)
     with store._tx(binding.tenant_id) as cur:

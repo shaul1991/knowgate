@@ -90,6 +90,7 @@ class ModeInput(_Input):
 
     target_mode: _Mode
     expected_current_mode: _Mode
+    expected_state_version: int = Field(ge=0)
     reason: Reason
     acknowledge_halt: bool = False
     expected_halted_reason: str | None = None
@@ -125,7 +126,7 @@ def register_improvement_routes(
             return cur.execute(query, (tenant, *params)).fetchall()
 
     def list_candidates(_id: str, _body: None) -> Response:
-        return _reply(200, {"policy_version": POLICY_VERSION, "control_state": store.get_control_state(tenant),
+        return _reply(200, {"policy_version": POLICY_VERSION, "control_state": store.get_versioned_state(tenant),
                             "candidates": rows(_LIST)})
 
     def approve(candidate_id: str, seen: ApproveInput) -> Response:
@@ -162,9 +163,13 @@ def register_improvement_routes(
             read_version_fn=lambda cur: applier.read_version(cur, tenant, target),
             rollback_target_fn=lambda cur: applier.rollback_in_tx(cur, tenant, target, applied)))
 
+    def show_mode(_id: str, _body: None) -> Response:
+        return _reply(200, store.get_versioned_state(tenant))
+
     def switch(_id: str, seen: ModeInput) -> Response:
         return _reply(200, store.switch_mode(
-            tenant, seen.target_mode, expected=seen.expected_current_mode, ceiling=ceiling, reason=seen.reason,
+            tenant, seen.target_mode, expected=seen.expected_current_mode, expected_version=seen.expected_state_version,
+            ceiling=ceiling, reason=seen.reason,
             acknowledge_halt=seen.acknowledge_halt, expected_halted_reason=seen.expected_halted_reason))
 
     def guarded(
@@ -200,6 +205,7 @@ def register_improvement_routes(
 
     for method, path, route in (
         ("GET", PREFIX, guarded(list_candidates)),
+        ("GET", MODE_PATH, guarded(show_mode)),
         ("POST", MODE_PATH, guarded(switch, ModeInput)),
         ("POST", PREFIX + "/{candidate_id}/approve", guarded(approve, ApproveInput, decides=True)),
         ("POST", PREFIX + "/{candidate_id}/reject", guarded(reject, decides=True)),
