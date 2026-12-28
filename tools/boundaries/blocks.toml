@@ -209,6 +209,12 @@ modules = [
     "knowgate.eval.review_web",
 ]
 
+[blocks.improve]
+layer = "ops"
+modules = [
+    "knowgate.improve.store",
+]
+
 [blocks.company-types]  # types that evaluation and skills share.
 layer = "ops"
 shared = true
