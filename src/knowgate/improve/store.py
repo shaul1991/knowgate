@@ -49,6 +49,7 @@ from knowgate.improve.types import (
 )
 
 logger = logging.getLogger(__name__)
+_ROLLING_BACK = "rollback_in_progress:"
 Row = dict[str, Any]
 TargetFn = Callable[[Cursor[Row]], Any]
 _S, _O = CandidateStatus, ObservationOutcome
@@ -203,21 +204,22 @@ class PostgresImprovementStore:
     # --- writing ---
 
     def set_mode(self, tenant_id: str, mode: ImprovementMode, *, actor: Actor, reason: str | None = None) -> None:
-        """Switch the loop. A reason given with 'off' is kept as a halt until the owner switches it on again."""
+        """Switch the loop. Every 'off' replaces the reason of the one before, with a unique one if none is given, so
+        that a rollback that is still running does not undo it."""
         with self._tx(tenant_id) as cur:
             if not policy.can_transition_mode(self._mode(cur, tenant_id), mode, actor):
                 raise PermissionError("only the owner may switch the loop on")
-            self._set_mode(cur, tenant_id, mode, reason if mode is ImprovementMode.OFF else None)
+            self._set_mode(cur, tenant_id, mode, reason or f"{actor.value}_off:{uuid4().hex}")
 
     @staticmethod
-    def _set_mode(cur: Cursor[Row], tenant_id: str, mode: ImprovementMode, reason: str | None) -> None:
+    def _set_mode(cur: Cursor[Row], tenant_id: str, mode: ImprovementMode, reason: str) -> None:
+        """The reason is kept only with 'off'."""
         cur.execute(
             """INSERT INTO public.improvement_control_state AS s (tenant_id, mode, halted_reason, halted_at)
                VALUES (%(tenant)s, %(mode)s, %(reason)s::text, CASE WHEN %(reason)s::text IS NOT NULL THEN clock_timestamp() END)
                ON CONFLICT (tenant_id) DO UPDATE SET mode = EXCLUDED.mode, updated_at = clock_timestamp(),
-                   halted_reason = CASE WHEN EXCLUDED.mode = 'off' THEN COALESCE(EXCLUDED.halted_reason, s.halted_reason) END,
-                   halted_at = CASE WHEN EXCLUDED.mode = 'off' THEN COALESCE(EXCLUDED.halted_at, s.halted_at) END""",
-            {"tenant": tenant_id, "mode": mode.value, "reason": reason or None})
+                   halted_reason = EXCLUDED.halted_reason, halted_at = EXCLUDED.halted_at""",
+            {"tenant": tenant_id, "mode": mode.value, "reason": reason if mode is ImprovementMode.OFF else None})
 
     def _save(
         self, cur: Cursor[Row], candidate: ImprovementCandidate, event: ImprovementEvent, *,
@@ -246,7 +248,7 @@ class PostgresImprovementStore:
                            VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
                         (tenant_id, candidate.proposal_digest, event.candidate_id, event.to_status.value, at))
         if event.force_mode is not None:
-            self._set_mode(cur, tenant_id, event.force_mode, ", ".join(event.reasons))
+            self._set_mode(cur, tenant_id, event.force_mode, ", ".join(event.reasons) or f"halt:{uuid4().hex}")
         return self._record(cur, event)
 
     @staticmethod
@@ -389,26 +391,30 @@ class PostgresImprovementStore:
         return result if isinstance(result, RollbackResult) else RollbackResult.UNKNOWN
 
     def _halt_for_rollback(self, tenant_id: str, candidate_id: str) -> Row | None:
-        """Commit a halt before the target is touched. Returns the state to go back to, or None if the loop was off."""
+        """Commit a halt with a token of its own before the target is touched, also if the loop is off already.
+        Returns the state to go back to and the token."""
         with self._tx(tenant_id) as cur:
             candidate, _ = self._locked(cur, tenant_id, candidate_id)
             if candidate.status is not _S.APPLIED:
                 raise ForbiddenTransition(candidate.status, _S.ROLLED_BACK, ("not_applied",))
-            before = cur.execute("SELECT mode, updated_at FROM public.improvement_control_state WHERE tenant_id = %s",
-                                 (tenant_id,)).fetchone()
-            if before is None or before["mode"] == ImprovementMode.OFF:
+            before = cur.execute("SELECT mode, halted_reason, halted_at, updated_at FROM public.improvement_control_state"
+                                 " WHERE tenant_id = %s", (tenant_id,)).fetchone()
+            if before is None:  # off, and no other rollback has a halt to undo
                 return None
-            self._set_mode(cur, tenant_id, ImprovementMode.OFF, f"rollback_in_progress:{candidate_id}")
-            return before | cur.execute("SELECT halted_reason, halted_at FROM public.improvement_control_state"
-                                        " WHERE tenant_id = %s", (tenant_id,)).fetchone()
+            token = f"{_ROLLING_BACK}{candidate_id}:{uuid4().hex}"
+            self._set_mode(cur, tenant_id, ImprovementMode.OFF, token)
+            return {**before, "token": token}
 
     @staticmethod
     def _undo_halt(cur: Cursor[Row], tenant_id: str, before: Row | None) -> None:
-        """Go back to the mode before the rollback, but only from this very halt: another one stays."""
-        if before:
+        """Go back to the state before the rollback, but only from this very halt: another one stays.
+
+        The token of another rollback is not brought back either, because that one would then undo this halt."""
+        if before and not (before["halted_reason"] or "").startswith(_ROLLING_BACK):
             cur.execute("""UPDATE public.improvement_control_state
-                           SET mode = %(mode)s, updated_at = %(updated_at)s, halted_reason = NULL, halted_at = NULL
-                           WHERE tenant_id = %(tenant)s AND halted_reason = %(halted_reason)s AND halted_at = %(halted_at)s""",
+                           SET mode = %(mode)s, updated_at = %(updated_at)s, halted_reason = %(halted_reason)s,
+                               halted_at = %(halted_at)s
+                           WHERE tenant_id = %(tenant)s AND mode = 'off' AND halted_reason = %(token)s""",
                         {**before, "tenant": tenant_id})
 
     def _seen(

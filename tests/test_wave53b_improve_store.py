@@ -246,8 +246,12 @@ def test_nothing_is_created_or_applied_unless_the_owner_allows_it(pg, mode):
 
 def test_the_loop_may_only_switch_itself_off(tenant):
     tenant.store.set_mode(tenant.id, M.OFF, actor=Actor.LOOP, reason="budget")
-    tenant.store.set_mode(tenant.id, M.OFF, actor=Actor.LOOP)
     assert tenant.store.get_control_state(tenant.id)["halted_reason"] == "budget"
+    reasons = set()
+    for actor in (Actor.LOOP, Actor.OWNER, Actor.OWNER):  # without a reason each one still replaces the last
+        tenant.store.set_mode(tenant.id, M.OFF, actor=actor)
+        reasons.add(tenant.store.get_control_state(tenant.id)["halted_reason"])
+    assert len(reasons) == 3 and {reason.split(":")[0] for reason in reasons} == {"loop_off", "owner_off"}
     with pytest.raises(PermissionError):
         tenant.store.set_mode(tenant.id, M.PROPOSE, actor=Actor.LOOP)
     tenant.store.set_mode(tenant.id, M.OBSERVE, actor=Actor.OWNER)

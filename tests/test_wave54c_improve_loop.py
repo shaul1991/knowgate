@@ -533,7 +533,7 @@ def test_a_connection_lost_during_a_rollback_leaves_the_loop_off(pg, tenant, box
     with PostgresKnowledgeRepository(pg.dsn) as repo:  # as after a restart
         fresh = PostgresImprovementStore(repo)
         state = fresh.get_control_state(tenant.id)
-        assert (state["mode"], state["halted_reason"]) == ("off", f"rollback_in_progress:{candidate.candidate_id}")
+        assert state["mode"] == "off" and state["halted_reason"].startswith(f"rollback_in_progress:{candidate.candidate_id}:")
         assert tenant.run(store=fresh).stopped == "the loop is off"
     assert tenant.rows() == before
     # The owner can finish it, but only the owner's switch starts the loop again.
@@ -566,6 +566,44 @@ def test_a_halt_that_came_in_between_is_not_undone(tenant, monkeypatch):
     assert tenant.roll_back(candidate, version).to_status is S.ROLLED_BACK
     state = tenant.store.get_control_state(tenant.id)
     assert (state["mode"], state["halted_reason"]) == ("off", "stop")
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["rolled_back", "edited"])
+@pytest.mark.parametrize("other", ["owner_off", "lost_rollback", "refused_rollback"])
+def test_only_the_very_halt_of_a_rollback_is_undone(pg, tenant, box, monkeypatch, other, edited):
+    candidate, version = tenant.applied()
+    seen, real, answers = {"expected_applied_version": version}, PostgresImprovementStore._halt_for_rollback, []
+    dying = inbox(pg.dsn, tenant.id, applier=Dying(pg.admin, "before"), improvement_mode="propose")
+
+    def edit():  # changed and changed back: only the target itself finds out
+        rule = tenant.rule()
+        for tags in (["x"], list(rule.tags)):
+            pg.admin.execute("UPDATE public.operating_rules SET tags = %s WHERE id = %s", (tags, rule.id))
+
+    def interrupted(*args):
+        monkeypatch.setattr(PostgresImprovementStore, "_halt_for_rollback", real)  # only the first rollback
+        found = real(*args)
+        if other == "owner_off":
+            tenant.store.set_mode(tenant.id, M.OFF, actor=Actor.OWNER)
+        elif other == "lost_rollback":
+            answers.append(dying.post("rollback", seen, candidate.candidate_id).status_code)
+        else:
+            with pytest.raises(ForbiddenTransition, match="target_changed"):
+                tenant.roll_back(candidate, version, lambda *args: (R.NOT_ATTEMPTED,))
+        return found
+    monkeypatch.setattr(PostgresImprovementStore, "_halt_for_rollback", interrupted)
+    if edited:
+        edit()
+    try:
+        answer = box.post("rollback", seen, candidate.candidate_id)
+    finally:
+        dying.app.state.repo.close()
+    assert answers == ([503] if other == "lost_rollback" else [])
+    assert answer.status_code == (409 if edited else 200) and tenant.rule().enabled is edited
+    assert tenant.store.get_control_state(tenant.id)["mode"] == "off"
+    tenant.signals = [tenant.signal(number, "unsafe") for number in (1, 2)]
+    before = tenant.rows()
+    assert tenant.run().stopped == "the loop is off" and tenant.rows() == before
 
 
 def test_a_loop_switched_on_in_between_stops_the_rollback(tenant, monkeypatch):
