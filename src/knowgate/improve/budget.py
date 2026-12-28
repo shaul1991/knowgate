@@ -19,7 +19,7 @@ import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import ROUND_CEILING, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from uuid import uuid4
@@ -33,8 +33,9 @@ if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 
 MONTHLY_CAP_KRW = Decimal("5000")  # the owner's decision; configuration can only lower it
-_STEP = Decimal("0.000001")
-# The digits are limited so that a sum stays exact: past 28 digits Decimal rounds, and could round to the limit.
+# Amounts are added and compared as whole millionths of a won. Decimal arithmetic would follow the precision of the
+# calling thread, where 5000 + 0.000001 can be 5000. What does not fit is rounded up; no trap: the result is checked.
+_CONTEXT = Context(prec=28, rounding=ROUND_CEILING, traps=[])
 Krw = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=6)]
 Total = Annotated[Decimal, Field(ge=0)]
 
@@ -170,24 +171,40 @@ def kst_month_key(now_utc: datetime) -> str:
 
 def max_cost_krw(input_tokens: int | None, max_output_tokens: int | None,
                  usd_per_million: tuple[Decimal, Decimal] | None, krw_per_usd: Decimal | None) -> Decimal:
-    """The highest cost of a call, rounded up. `usd_per_million` holds the input and the output price."""
+    """The highest cost of a call, rounded up. `usd_per_million` holds the input and the output price.
+
+    Cached and any other tokens belong to one of the two counts. Tokens without a price above zero have no known cost.
+    """
     prices = usd_per_million if isinstance(usd_per_million, tuple) and len(usd_per_million) == 2 else (None, None)
     if not all(type(count) is int and count >= 0 for count in (input_tokens, max_output_tokens)):
         raise EstimateUnknownError("the token count is not known")
     if not all(isinstance(value, Decimal) and value.is_finite() and value >= 0 for value in (*prices, krw_per_usd)) \
-            or krw_per_usd == 0 or not any(prices):  # zero stands for a value that nobody filled in
+            or krw_per_usd == 0 or not any(prices) \
+            or any(count and not price for count, price in zip((input_tokens, max_output_tokens), prices)):
+        # zero stands for a value that nobody filled in
         raise EstimateUnknownError("the price or the exchange rate is not known")
-    usd = (prices[0] * input_tokens + prices[1] * max_output_tokens) / 1_000_000
-    if (cost := _rounded_up(usd * krw_per_usd)) is None:
+    usd_millionths = _CONTEXT.add(_CONTEXT.multiply(prices[0], input_tokens),
+                                  _CONTEXT.multiply(prices[1], max_output_tokens))
+    cost = _rounded_up(_CONTEXT.scaleb(_CONTEXT.multiply(usd_millionths, krw_per_usd), -6))
+    if cost is None:
         raise EstimateUnknownError("the cost is out of range")
     return cost
+
+
+def _micro(krw: Decimal) -> int:
+    """Millionths of a won, rounded up."""
+    return int(_CONTEXT.to_integral_value(_CONTEXT.scaleb(krw, 6)))
+
+
+def _krw(micro: int) -> Decimal:
+    return _CONTEXT.scaleb(Decimal(micro), -6)
 
 
 def _rounded_up(amount: object) -> Decimal | None:
     """The amount in the stored precision, or None if it is not a usable amount."""
     if not isinstance(amount, Decimal) or not amount.is_finite() or not 0 <= amount < 10**12:
         return None
-    return amount.quantize(_STEP, rounding=ROUND_CEILING)
+    return _krw(_micro(amount))
 
 
 class MonthlyBudgetGuard:
@@ -198,7 +215,8 @@ class MonthlyBudgetGuard:
         if not isinstance(monthly_cap_krw, Decimal) or not monthly_cap_krw.is_finite() \
                 or not 0 <= monthly_cap_krw <= MONTHLY_CAP_KRW:
             raise ValueError(f"monthly_cap_krw must be a Decimal from 0 to {MONTHLY_CAP_KRW}")
-        self._store, self._tenant_id, self._cap = store, tenant_id, monthly_cap_krw
+        self._store, self._tenant_id = store, tenant_id
+        self._cap = _micro(monthly_cap_krw.quantize(Decimal("0.000001"), ROUND_FLOOR, _CONTEXT))  # never up
         self._pending_timeout = pending_timeout  # after this a pending call counts as unclear: its process is gone
 
     @contextmanager
@@ -215,10 +233,10 @@ class MonthlyBudgetGuard:
         month = kst_month_key(now)
         totals = BudgetTotals.model_validate(ledger.totals(month).model_dump())
         oldest = totals.oldest_pending_at
+        left = self._cap - _micro(totals.actual_spent_krw) - _micro(totals.held_krw)
         return BudgetStatus(
-            month_key=month, monthly_cap_krw=self._cap, actual_spent_krw=totals.actual_spent_krw,
-            held_krw=totals.held_krw,
-            remaining_krw=max(self._cap - totals.actual_spent_krw - totals.held_krw, Decimal(0)),
+            month_key=month, monthly_cap_krw=_krw(self._cap), actual_spent_krw=totals.actual_spent_krw,
+            held_krw=totals.held_krw, remaining_krw=_krw(max(left, 0)),
             has_unsettled=totals.unknown_count > 0 or (oldest is not None and now - oldest > self._pending_timeout))
 
     def snapshot(self) -> BudgetStatus:
@@ -246,7 +264,7 @@ class MonthlyBudgetGuard:
             budget = self._snapshot(ledger, now)
             if budget.has_unsettled:
                 raise UnsettledReservationError("the cost of an earlier call is not known")
-            if budget.actual_spent_krw + budget.held_krw + request.max_estimated_krw > self._cap:
+            if _micro(request.max_estimated_krw) > _micro(budget.remaining_krw):
                 raise MonthlyCapExceededError(f"at most {budget.remaining_krw} KRW is left for {budget.month_key}")
             reservation = BudgetReservation(
                 **fields, reservation_id=uuid4().hex, month_key=budget.month_key, reserved_at=now)
@@ -308,7 +326,7 @@ def estimate_full_reindex_report(guard: MonthlyBudgetGuard, *, document_count: i
         uncertainties.append(str(exc))
     return FullReindexReport(
         document_count=document_count, chunk_count=chunk_count, estimated_krw=estimate, remaining_krw=remaining,
-        uncertainties=tuple(uncertainties), fits_budget=None if uncertainties else estimate <= remaining)
+        uncertainties=tuple(uncertainties), fits_budget=None if uncertainties else _micro(estimate) <= _micro(remaining))
 
 
 class MemoryBudgetStore:
@@ -344,9 +362,9 @@ class _MemoryLedger:
         pending = [row for row in rows if row.status is ReservationStatus.PENDING]
         unknown = [row for row in rows if row.status is ReservationStatus.UNSETTLED_UNKNOWN]
         return BudgetTotals(
-            actual_spent_krw=sum((row.actual_krw for row in rows if row.status is ReservationStatus.SETTLED
-                                  and row.month_key == month_key), Decimal(0)),
-            held_krw=sum((row.max_estimated_krw for row in pending + unknown), Decimal(0)),
+            actual_spent_krw=_krw(sum(_micro(row.actual_krw) for row in rows if row.status is ReservationStatus.SETTLED
+                                      and row.month_key == month_key)),
+            held_krw=_krw(sum(_micro(row.max_estimated_krw) for row in pending + unknown)),
             unknown_count=len(unknown), oldest_pending_at=min((row.reserved_at for row in pending), default=None))
 
     def save(self, reservation: BudgetReservation) -> None:

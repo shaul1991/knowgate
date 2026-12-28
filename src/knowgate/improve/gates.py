@@ -15,10 +15,8 @@ import json
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from types import MappingProxyType
 from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
@@ -36,7 +34,14 @@ from knowgate.domain.models import AskResponse, DocumentStatus, Principal
 from knowgate.domain.secret_text import contains_secret, has_any_secret
 from knowgate.eval.dataset import EvalCase, load_eval_suite
 from knowgate.eval.runner import EvalSummary, evaluate_answer, run_benchmark
-from knowgate.improve.policy import _checked, _failed, auto_promotion_blocks, validate_evidence_eligibility
+from knowgate.improve.policy import (
+    REQUIRED_CHECKS_BY_KIND as REQUIRED_CHECKS_BY_KIND,  # the policy enforces it; offered here with the checks
+    _checked,
+    _failed,
+    auto_promotion_blocks,
+    validate_evidence_eligibility,
+    verify_report_completeness as verify_report_completeness,
+)
 from knowgate.improve.types import (
     _INVISIBLE,
     POLICY_VERSION,
@@ -56,14 +61,6 @@ from knowgate.services.seed_loader import load_seed_pack
 from knowgate.status.learned import LearnedRuleInput, duplicate_guidance
 
 ENG_OPS_CASES = 80
-_COMMON = frozenset({"eng_ops_exact_80", "provenance_and_acl", "blocked_history"})
-_SOURCED = _COMMON | {"source_sha_binding", "no_untrusted_auto_promote"}
-REQUIRED_CHECKS_BY_KIND: Mapping[CandidateKind, frozenset[str]] = MappingProxyType({
-    CandidateKind.LEARNED_RULE: _COMMON | {"learned_rule_schema", "duplicate_guidance"},
-    CandidateKind.EVAL_CASE: _COMMON | {"private_suite_isolation", "baseline_repro_failure"},
-    CandidateKind.KNOWLEDGE: _SOURCED,
-    CandidateKind.SKILL: _SOURCED,
-})
 # The rest of LearnedRuleInput (task, device, agent, policy version, verification) comes from the server.
 _RULE_FIELDS = frozenset({"action", "rule_key", "title", "tags", "description"})
 _SCHEMA_KEYS = frozenset({"rule_key", "expected_keywords", "forbidden_keywords"})  # field names, not names of keys
@@ -119,27 +116,6 @@ class GateFacts(_Frozen):
     existing_rules: tuple[RuleText, ...] | None = None  # also those that are off or deleted
     sources: tuple[SourceRecord, ...] = ()
     owner_verified_expected_answers: frozenset[Digest] = frozenset()  # case digests the owner confirmed
-
-
-@dataclass(frozen=True)
-class ReportCompleteness:
-    missing: Reasons
-    failed: Reasons
-    paid_model_calls: int
-
-    @property
-    def passed(self) -> bool:
-        return not (self.missing or self.failed or self.paid_model_calls)
-
-
-def verify_report_completeness(kind: CandidateKind, report: VerificationReport) -> ReportCompleteness:
-    """Did every check that this kind needs run and pass? `report.passed` alone is true for any single check."""
-    report = _checked(VerificationReport, report)
-    return ReportCompleteness(
-        missing=tuple(sorted(REQUIRED_CHECKS_BY_KIND[CandidateKind(kind)] - {check.name for check in report.checks})),
-        failed=tuple(sorted({check.name for check in report.checks if not check.passed})),
-        paid_model_calls=report.paid_model_calls,
-    )
 
 
 def canonical_content(payload: Mapping[str, Any]) -> str:

@@ -9,7 +9,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal as D
+from decimal import ROUND_DOWN, Decimal as D, Inexact, localcontext
 from threading import Barrier
 from uuid import uuid4
 
@@ -164,6 +164,47 @@ PRICES = (D("0.10"), D("0.40"))
 def test_an_unknown_price_or_exchange_rate_gives_no_estimate(arguments):
     with pytest.raises(b.EstimateUnknownError):
         b.max_cost_krw(*arguments)
+
+
+def test_used_tokens_need_a_price_above_zero():
+    """With 600 KRW left, a missing price would let a call of 700 KRW pass as one of 140 or 560."""
+    guard, _ = at(NOW)
+    guard.reserve(ask(guard, "4400"))
+    for prices in ((PRICES[0], D(0)), (D(0), PRICES[1])):
+        with pytest.raises(b.EstimateUnknownError):
+            b.max_cost_krw(1_000_000, 1_000_000, prices, D(1400))
+    cost = b.max_cost_krw(1_000_000, 1_000_000, PRICES, D(1400))
+    assert cost == 700
+    with pytest.raises(b.MonthlyCapExceededError):
+        guard.reserve(ask(guard, max_estimated_krw=cost))
+    assert b.max_cost_krw(1_000_000, 0, (PRICES[0], D(0)), D(1400)) == 140  # no output, so no price needed
+
+
+@pytest.mark.parametrize("trap", [False, True])
+def test_the_precision_of_the_caller_does_not_change_the_limit(guard, trap):
+    with localcontext() as caller:
+        caller.prec, caller.rounding, caller.traps[Inexact] = 9, ROUND_DOWN, trap
+        for krw in ("4999.999999", "0.000001"):
+            assert guard.reserve(ask(guard, krw)).may_call
+        assert (guard.snapshot().held_krw, guard.snapshot().remaining_krw) == (5000, 0)
+        with pytest.raises(b.MonthlyCapExceededError):
+            guard.reserve(ask(guard, "0.000001"))
+
+
+def test_the_precision_of_the_caller_does_not_change_costs(guard):
+    with localcontext() as caller:
+        caller.prec, caller.rounding = 3, ROUND_DOWN
+        assert b.max_cost_krw(1_234_567, 1, (D(1), D(1)), D(1000)) == D("1234.568")
+        held = guard.reserve(ask(guard, "2000"))
+        assert guard.settle(held.reservation_id, D("1234.5678901")).actual_krw == D("1234.567891")
+        assert guard.snapshot().remaining_krw == D("3765.432109")
+
+
+def test_a_limit_with_more_digits_is_rounded_down():
+    guard = b.MonthlyBudgetGuard(b.MemoryBudgetStore(), "t1", monthly_cap_krw=D("9.9999999"))
+    assert guard.snapshot().monthly_cap_krw == D("9.999999")
+    with pytest.raises(b.MonthlyCapExceededError):
+        guard.reserve(ask(guard, "10"))
 
 
 def test_the_estimate_is_rounded_up():
