@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -27,8 +28,9 @@ _collected: ContextVar[list[dict[str, Any]] | None] = ContextVar("ai_failures", 
 
 
 def _is_httpx(exc: Exception, name: str) -> bool:
-    """httpx를 불러오지 않는 isinstance(exc, httpx.<name>). 하위 클래스도 맞고, 이름만 같은 다른 예외는 아니다."""
-    return any(c.__name__ == name and c.__module__.partition(".")[0] == "httpx" for c in type(exc).__mro__)
+    """isinstance(exc, httpx.<name>). 코어는 httpx를 불러올 수 없어, 이미 불러온 모듈에서 클래스를 꺼낸다."""
+    cls = getattr(sys.modules.get("httpx"), name, None)
+    return isinstance(cls, type) and isinstance(exc, cls)
 
 
 def classify(exc: Exception) -> tuple[str, int | None]:

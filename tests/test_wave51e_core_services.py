@@ -111,7 +111,43 @@ def test_every_httpx_exception_is_read_as_isinstance_would():
 
 @pytest.mark.parametrize("name", ["HTTPStatusError", "TimeoutException", "RequestError"])
 def test_an_exception_that_only_shares_the_name_is_unknown(name):
-    assert failure.classify(type(name, (Exception,), {})()) == ("unknown", None)
+    for module in (__name__, "httpx.other"):
+        assert failure.classify(type(name, (Exception,), {"__module__": module})()) == ("unknown", None)
+
+
+class _Proxy(Exception):
+    """Passes its class and attributes on to the exception it wraps, as wrapt.ObjectProxy does."""
+
+    def __init__(self, wrapped: Exception) -> None:
+        self._wrapped = wrapped
+
+    @property
+    def __class__(self):
+        return self._wrapped.__class__
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+@pytest.mark.parametrize("wrapped, expected", [
+    (_http(429), ("rate_limit", 429)),
+    (_http(429, _error("Monthly spending cap reached")), ("monthly_cap", 429)),
+    (_http(403), ("auth", 403)),
+    (httpx.ReadTimeout("x"), ("timeout", None)),
+    (httpx.TimeoutException("x"), ("timeout", None)),
+    (httpx.ConnectError("x"), ("network", None)),
+])
+def test_a_proxy_is_read_as_the_exception_it_wraps(wrapped, expected):
+    assert failure.classify(_Proxy(wrapped)) == failure.classify(wrapped) == expected
+
+
+def test_without_a_usable_httpx_nothing_is_an_httpx_exception(monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(httpx, "RequestError", "not a class")
+        assert not failure._is_httpx(httpx.ConnectError("x"), "RequestError")
+    monkeypatch.delitem(sys.modules, "httpx")
+    assert failure.classify(_http(429)) == ("unknown", None)
+    assert failure.classify(TimeoutError()) == ("timeout", None)
 
 
 ISOLATED = """
