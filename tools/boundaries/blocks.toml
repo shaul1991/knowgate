@@ -210,9 +210,10 @@ modules = [
     "knowgate.eval.review_web",
 ]
 
-[blocks.improve]  # everything of the improvement loop that is not a pure contract.
+[blocks.improve]  # the improvement loop beyond its core contracts; signals is in tasks, whose ledger it reads.
 layer = "ops"
 modules = [
+    "knowgate.improve.budget",
     "knowgate.improve.gates",
     "knowgate.improve.store",
 ]
@@ -222,12 +223,6 @@ layer = "ops"
 shared = true
 modules = [
     "knowgate.eval.company_types",
-]
-
-[blocks.improve-ops]  # what the improvement loop needs beyond its core contracts.
-layer = "ops"
-modules = [
-    "knowgate.improve.budget",
 ]
 
 [blocks.demo]
