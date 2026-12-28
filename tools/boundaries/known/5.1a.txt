@@ -1,0 +1,3 @@
+# 5.1a: package __init__ loads the whole package.
+init knowgate.tasks
+init knowgate.status

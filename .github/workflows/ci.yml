@@ -74,6 +74,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --extra dev
 
+      - name: Check the block boundaries of src/knowgate
+        run: uv run python tools/check_boundaries.py --runtime-check
+
       - name: Run full test suite (unit + live PG16 Forced RLS)
         env:
           KNOWGATE_REQUIRE_TASK_HUB_PG: "1"

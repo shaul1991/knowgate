@@ -1,0 +1,6 @@
+# 5.1c: SSRF guard taken from connectors.saas.
+knowgate.auth.oidc -> knowgate.adapters.connectors.saas
+knowgate.auth.rustsso_oidc -> knowgate.adapters.connectors.saas
+knowgate.integrations.slack -> knowgate.adapters.connectors.saas
+knowgate.integrations.teams -> knowgate.adapters.connectors.saas
+knowgate.weekly_publish -> knowgate.adapters.connectors.saas

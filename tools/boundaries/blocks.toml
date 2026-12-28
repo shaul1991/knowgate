@@ -1,0 +1,324 @@
+# Block map of src/knowgate, checked by tools/check_boundaries.py. The rules are at the top of that file.
+# Every module is in exactly one block. `planned` names modules that the 5.1 work will add, so that
+# parallel branches do not have to edit this file.
+
+[layers]
+order = ["core", "plug", "ops", "host"]  # a module imports only from its own layer or one to the left
+isolated = ["plug", "ops"]  # blocks of these layers do not import each other
+
+[core]
+forbidden_packages = [
+    "psycopg", "psycopg_pool", "fastapi", "uvicorn", "starlette", "httpx",
+    "jwt", "webauthn", "pywebpush", "pdfplumber", "markdown_it",
+]
+
+[blocks.core]  # domain models and ports, answer flow, pure task rules, file-based evaluation. Third-party: pydantic only.
+layer = "core"
+modules = [
+    "knowgate",
+    "knowgate.adapters.ai.deterministic",
+    "knowgate.adapters.ai.failure",
+    "knowgate.adapters.ai.usage",
+    "knowgate.adapters.connectors.file_connector",
+    "knowgate.adapters.freshness.git_signal",
+    "knowgate.adapters.storage.memory_repo",
+    "knowgate.adapters.tools.empty_registry",
+    "knowgate.domain.models",
+    "knowgate.domain.ports",
+    "knowgate.domain.run_usage",
+    "knowgate.eval.dataset",
+    "knowgate.eval.runner",
+    "knowgate.services.ask_service",
+    "knowgate.services.jev_classifier",
+    "knowgate.services.knowledge_service",
+    "knowgate.services.prompt_builder",
+    "knowgate.services.seed_loader",
+    "knowgate.services.trace_service",
+    "knowgate.status.learned",
+    "knowgate.tasks.collect",
+    "knowgate.tasks.cycle_types",
+    "knowgate.tasks.drift",
+    "knowgate.tasks.evidence",
+    "knowgate.tasks.models",
+    "knowgate.tasks.plan",
+    "knowgate.tasks.policy",
+]
+planned = ["knowgate.domain.access", "knowgate.domain.secret_text", "knowgate.resources", "knowgate.tasks.ledger_types", "knowgate.tasks.retro_types"]
+
+[blocks.egress]  # outgoing HTTPS with the SSRF guard. Empty until 5.1c moves it out of connectors.saas.
+layer = "plug"
+shared = true  # any block may import it
+modules = []
+planned = ["knowgate.adapters.egress"]
+
+[blocks.models]  # AI providers.
+layer = "plug"
+modules = [
+    "knowgate.adapters.ai.gemini",
+    "knowgate.adapters.ai.jev_client",
+    "knowgate.adapters.ai.local_cli",
+    "knowgate.adapters.ai.openai_compat",
+    "knowgate.adapters.ai.registry",
+    "knowgate.adapters.ai.reranker",
+]
+
+[blocks.connectors]
+layer = "plug"
+modules = [
+    "knowgate.adapters.connectors.pdf_parser",
+    "knowgate.adapters.connectors.saas",
+]
+
+[blocks.rag-pg]
+layer = "plug"
+modules = [
+    "knowgate.adapters.storage.postgres_repo",
+]
+
+[blocks.auth-rls]
+layer = "plug"
+guarded = true  # other blocks may not use its _private names
+modules = [
+    "knowgate.auth",
+    "knowgate.auth.agent_identity",
+    "knowgate.auth.agent_mcp_grants",
+    "knowgate.auth.agent_scope",
+    "knowgate.auth.factory",
+    "knowgate.auth.mailer",
+    "knowgate.auth.mcp_oauth",
+    "knowgate.auth.membership",
+    "knowgate.auth.oidc",
+    "knowgate.auth.policy",
+    "knowgate.auth.postgres_store",
+    "knowgate.auth.rustsso_oidc",
+    "knowgate.auth.rustsso_store",
+    "knowgate.auth.service",
+    "knowgate.auth.store",
+    "knowgate.auth.web",
+    "knowgate.user_tags",
+]
+planned = ["knowgate.auth.web_guard"]
+
+[blocks.mcp]
+layer = "plug"
+modules = [
+    "knowgate.mcp.server",
+]
+
+[blocks.integrations]
+layer = "plug"
+modules = [
+    "knowgate.integrations",
+    "knowgate.integrations.common",
+    "knowgate.integrations.slack",
+    "knowgate.integrations.teams",
+]
+
+[blocks.ingest]
+layer = "plug"
+modules = [
+    "knowgate.services.folder_sync",
+    "knowgate.services.memory_writer",
+]
+
+[blocks.client]  # commands that run on a user's machine.
+layer = "plug"
+modules = [
+    "knowgate.usage_collect",
+    "knowgate.weekly_publish",
+]
+
+[blocks.tasks]  # PostgreSQL ledger, scheduler and runner. Row locks and database time stay here (decision D1-A).
+layer = "ops"
+modules = [
+    "knowgate.tasks",
+    "knowgate.tasks.breaker",
+    "knowgate.tasks.completion",
+    "knowgate.tasks.cycle",
+    "knowgate.tasks.decision",
+    "knowgate.tasks.dispatch",
+    "knowgate.tasks.effects",
+    "knowgate.tasks.execution_store",
+    "knowgate.tasks.jira_client",
+    "knowgate.tasks.reconcile",
+    "knowgate.tasks.retrospective",
+    "knowgate.tasks.runner",
+    "knowgate.tasks.scheduler",
+    "knowgate.tasks.service",
+    "knowgate.tasks.store",
+    "knowgate.adapters.storage.drift_refresh",
+]
+
+[blocks.approvals]
+layer = "ops"
+modules = [
+    "knowgate.approvals",
+    "knowgate.approvals.browser_push",
+    "knowgate.approvals.inbox",
+    "knowgate.approvals.inbox_login",
+    "knowgate.approvals.models",
+    "knowgate.approvals.notifiers",
+    "knowgate.approvals.service",
+    "knowgate.approvals.store",
+    "knowgate.approvals.web",
+]
+
+[blocks.status]
+layer = "ops"
+modules = [
+    "knowgate.status",
+    "knowgate.status.activity",
+    "knowgate.status.cf_access",
+    "knowgate.status.execution",
+    "knowgate.status.incidents",
+    "knowgate.status.instructions",
+    "knowgate.status.orchestration",
+    "knowgate.status.rules",
+    "knowgate.status.service",
+    "knowgate.status.skill_catalog",
+    "knowgate.status.usage",
+    "knowgate.status.web",
+    "knowgate.status.weekly",
+]
+
+[blocks.skills]
+layer = "ops"
+modules = [
+    "knowgate.skills",
+    "knowgate.skills.models",
+    "knowgate.skills.store",
+    "knowgate.skills.web",
+]
+
+[blocks.evaluation]
+layer = "ops"
+modules = [
+    "knowgate.eval.company_members",
+    "knowgate.eval.company_project_web",
+    "knowgate.eval.company_projects",
+    "knowgate.eval.company_store",
+    "knowgate.eval.company_web",
+    "knowgate.eval.review_web",
+]
+planned = ["knowgate.eval.company_types"]
+
+[blocks.demo]
+layer = "ops"
+modules = [
+    "knowgate.demo",
+    "knowgate.demo.web",
+]
+
+[blocks.settings]  # read by the other host modules; it must not load the blocks it configures.
+layer = "host"
+only = ["core"]
+modules = [
+    "knowgate.config",
+]
+
+[blocks.host]  # assembly only; it may know every block.
+layer = "host"
+modules = [
+    "knowgate.api.agent_mcp_read",
+    "knowgate.api.agent_read",
+    "knowgate.api.app",
+    "knowgate.api.rustsso_console",
+    "knowgate.cli",
+    "knowgate.eval.live_answer_targeting",
+    "knowgate.security",
+]
+
+# Dependencies that stay. A new one needs a reason here; one the code no longer has must be removed.
+
+[[allow]]
+from = "knowgate.auth.factory"
+to = "knowgate.adapters.storage.postgres_repo"
+reason = "the auth stores share the repository's connection pool"
+
+[[allow]]
+from = "knowgate.auth.postgres_store"
+to = "knowgate.adapters.storage.postgres_repo"
+reason = "the auth stores share the repository's connection pool"
+
+[[allow]]
+from = "knowgate.auth.rustsso_store"
+to = "knowgate.adapters.storage.postgres_repo"
+reason = "the auth stores share the repository's connection pool"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.tasks.jira_client"
+reason = "error type of a registered MCP tool"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.status.rules"
+reason = "store type of a registered MCP tool"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.skills.models"
+reason = "context type of a registered MCP tool"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.auth.membership"
+reason = "access check of every tool call"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.auth.factory"
+lazy = true  # only inside a function
+reason = "stdio start only"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.services.memory_writer"
+reason = "input type of a registered MCP tool"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.config"
+lazy = true  # only inside a function
+reason = "stdio start only"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.security"
+lazy = true  # only inside a function
+reason = "stdio start only"
+
+[[allow]]
+from = "knowgate.services.folder_sync"
+to = "knowgate.adapters.connectors.pdf_parser"
+reason = "PDF files in a synced folder"
+
+[[allow]]
+from = "knowgate.weekly_publish"
+to = "knowgate.status.weekly"
+reason = "the publisher and the page share one report format"
+
+[[allow]]
+from = "knowgate.mcp.server"
+to = "knowgate.api.app"
+lazy = true  # only inside a function
+reason = "P6, permanent: `python -m knowgate.mcp.server` is a public command"
+
+[[allow]]
+from = "knowgate.status.service"
+to = "knowgate.tasks.service"
+reason = "task counts on the status page"
+
+[[allow]]
+from = "knowgate.status.execution"
+to = "knowgate.tasks.scheduler"
+reason = "execution counts on the status page"
+
+[[allow]]
+from = "knowgate.tasks.cycle"
+to = "knowgate.status.execution"
+reason = "the cycle fills the read port of the status page"
+
+[[allow_path]]
+module = "knowgate.config"
+reason = "finds the .env of a source checkout"
