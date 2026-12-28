@@ -21,7 +21,7 @@ from knowgate.adapters.storage.memory_repo import (
     InMemoryKnowledgeRepository,
     _rls_allows,
 )
-from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.adapters.tools.empty_registry import EmptyToolRegistry, is_live_query
 from knowgate.domain.knowledge_engine import (
     DERIVED_WIKI,
     ClaimDraft,
@@ -737,7 +737,10 @@ def orders_only():
     "What is the current 주문 incident status runbook?",
     "주문 API의 현재 상태 전환 방법", "현재 주문 상태 조회 방법", "현재 주문 상태 확인 방법을 지금 알려줘",
     "실시간 주문 조회 가이드", "지금 주문 상태 점검 체크리스트 좀", "현재 주문 장애 보고 규정 문서 찾아줘",
-    "how to check the current 주문 status", "guide for the current 주문 error rate", "현재 주문 상태 조회 방법, 장애 대응 절차"])
+    "how to check the current 주문 status", "guide for the current 주문 error rate", "현재 주문 상태 조회 방법, 장애 대응 절차",
+    "현재 주문 상태\n조회 방법", "주문 API의 현재\n상태 전환 방법", "현재 주문 상태를 전환하는\r\n방법",
+    "현재 주문 에러율이 높을 때 장애 대응 절차", "현재 주문 지연 발생 시 고객 응대 가이드", "현재 주문 상태 바꾸는 방법",
+    "현재 주문 에러율 측정 방법", "현재 주문 처리 결과 확인 방법"])
 def test_a_question_for_a_document_is_searched_and_runs_no_tool(question):
     service, tool, searches = orders_only()
     answer = service.ask(OPS, question)
@@ -756,7 +759,10 @@ def test_a_question_for_a_document_is_searched_and_runs_no_tool(question):
     "주문 장애 대응 절차 지금 결제 API 오류율 몇 %야?",
     "지금 결제 API 오류율 몇 %인지 문서에서 알려줘",
     "지금 결제 문서 서버 상태 어때?", "지금 이 정책이 적용된 결제 API 오류율은?",
-    "지금 결제 API 오류율이랑 장애 대응 절차 알려줘",
+    "지금 결제 API 에러 율 주문 장애 대응 절차", "지금 결제 API 에러율과 주문 장애 대응 절차 알려줘",
+    "주문 장애 대응 절차와 지금 결제 API 에러율 알려줘", "지금 결제 API 에러율\n주문 장애 대응 절차",
+    "결제 API 에러율 지금 주문 장애 대응 절차", "지금 결제 API 에러율 장애 대응 절차",
+    "지금 결제 API 에러율 현재 주문 상태 조회 방법", "지금 결제 API 오류율이랑 장애 대응 절차 알려줘",
     "주문 목록 보여줘, 지금 결제 API 오류율 몇 %야?",
     "지금 주문 성공률 몇 %야? 지금 결제 API 오류율은?",
     "주문 취소 정책이랑 지금 결제 API 오류율 알려줘"])
@@ -765,6 +771,14 @@ def test_the_name_of_a_document_does_not_choose_the_tool(question):
     answer = service.ask(OPS, question)
     assert answer.abstained and answer.abstain_reason == "OUT_OF_SCOPE_LIVE"
     assert not searches and tool.calls == 0
+
+
+@pytest.mark.parametrize("question", [
+    "지금 에러율 주문 방법 " * 1000, "방법 " * 3000, "가" * 20_000 + " 방법", "상태 조회 " * 3000 + "방법"])
+def test_a_very_long_question_is_judged_quickly(question):
+    started = time.monotonic()
+    assert is_live_query(question) is ("지금" in question)
+    assert time.monotonic() - started < 1
 
 
 @pytest.mark.parametrize("question", [
