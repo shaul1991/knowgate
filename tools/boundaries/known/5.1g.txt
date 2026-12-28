@@ -1,0 +1,9 @@
+# 5.1g: private helpers of auth.web, and evaluation and skills importing each other.
+knowgate.skills.web -> knowgate.auth.web
+knowgate.eval.company_web -> knowgate.auth.web
+knowgate.eval.company_project_web -> knowgate.auth.web
+knowgate.eval.company_web -> knowgate.skills.store
+knowgate.eval.company_web -> knowgate.skills.web
+knowgate.skills.models -> knowgate.eval.company_projects
+knowgate.skills.store -> knowgate.eval.company_store
+knowgate.skills.web -> knowgate.eval.company_store

@@ -11,10 +11,8 @@ from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
-from knowgate.adapters.ai.jev_client import _contains_secret
-from knowgate.config import Settings
 from knowgate.domain.models import (
     GITHUB_PENDING_PREFIX,
     ChunkRecord,
@@ -25,6 +23,7 @@ from knowgate.domain.models import (
     KnowledgeTier,
     Principal,
 )
+from knowgate.domain.secret_text import contains_secret as _contains_secret
 from knowgate.services.jev_classifier import (
     KnowGateJevClassifier,
     PersonalDocumentClassification,
@@ -209,7 +208,16 @@ class GitHubContentsMemorySink:
         return str(html_url) if html_url else f"https://github.com/{repo}/blob/{self.branch}/{clean_path}"
 
 
-def build_github_sink(cfg: Settings) -> GitHubContentsMemorySink | None:
+class GitHubSinkSettings(Protocol):
+    """The settings build_github_sink reads. knowgate.config.Settings has them."""
+
+    knowgate_memory_github_token: SecretStr
+    knowgate_memory_github_repos: str
+    knowgate_memory_github_branch: str
+    knowgate_memory_github_timeout: float
+
+
+def build_github_sink(cfg: GitHubSinkSettings) -> GitHubContentsMemorySink | None:
     """설정된 GitHub 싱크. 토큰이나 저장소 매핑이 없으면 None."""
     token = cfg.knowgate_memory_github_token.get_secret_value().strip()
     if not token:

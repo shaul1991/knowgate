@@ -9,48 +9,17 @@ from uuid import UUID
 
 from knowgate.auth.policy import ACCESS_ROLES, CAPABILITY_ROLES, is_allowed_email, normalize_email
 from knowgate.auth.store import ApiTokenRecord, InMemoryAuthStore
-
-
-@dataclass(frozen=True, order=True)
-class RoleGrant:
-    role: str
-    workspace_id: str = "*"
-
-
-@dataclass(frozen=True)
-class MembershipSnapshot:
-    tenant_id: str
-    email: str
-    status: str
-    grants: tuple[RoleGrant, ...] = ()
-    revoked_before: datetime | None = None
-
-    def allows(self, authenticated_at: datetime) -> bool:
-        return self.status == "active" and (
-            self.revoked_before is None or authenticated_at > self.revoked_before
-        )
-
-
-def access_roles_for(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
-    return sorted({
-        grant.role
-        for grant in snap.grants
-        if snap.status == "active"
-        and grant.role in ACCESS_ROLES
-        and grant.workspace_id in ("*", workspace_id)
-    })
+from knowgate.domain.access import (  # access_roles_for and require_workspace are re-exported for existing importers
+    MembershipSnapshot,
+    RoleGrant,
+    access_roles_for,  # noqa: F401
+    require_workspace,  # noqa: F401
+)
 
 
 def capabilities_for(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
     return sorted({g.role for g in snap.grants if snap.status == "active" and g.role in CAPABILITY_ROLES
                    and g.workspace_id in ("*", workspace_id)})
-
-
-def require_workspace(snap: MembershipSnapshot, workspace_id: str) -> list[str]:
-    roles = access_roles_for(snap, workspace_id)
-    if not roles:
-        raise PermissionError("workspace access denied")
-    return roles
 
 
 @dataclass(frozen=True)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from knowgate.auth.membership import MembershipSnapshot, require_workspace
+from knowgate.domain.access import MembershipSnapshot, require_workspace
 from knowgate.domain.models import AbstainReason, FeedbackRequest, Principal, QueryTrace
 from knowgate.domain.ports import KnowledgeRepositoryPort
 

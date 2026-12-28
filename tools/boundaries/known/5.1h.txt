@@ -1,0 +1,5 @@
+# 5.1h: seed/ and eval_suites/ found relative to the source tree.
+path knowgate.api.app
+path knowgate.eval.runner
+path knowgate.eval.dataset
+path knowgate.eval.live_answer_targeting

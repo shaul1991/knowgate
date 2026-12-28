@@ -10,7 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from knowgate.status.activity import _has_any_secret
+from knowgate.domain.secret_text import has_any_secret as _has_any_secret
 
 ApprovalMode = Literal["browser", "cli"]
 ApprovalStatus = Literal[
