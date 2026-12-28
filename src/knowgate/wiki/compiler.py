@@ -7,8 +7,10 @@ call, and text in one document cannot influence the claims of another. Merging t
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import datetime
+from itertools import islice
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
@@ -36,39 +38,59 @@ from knowgate.wiki.store import WikiStore, resolve, subject_key
 Sources = dict[SourceRef, str]
 
 
-MAX_EVIDENCE = 4000  # characters; reading a clause takes the square of its length in the worst case
-_CLAUSE = re.compile(r"(?<=[.!?。])\s+|;\s*")
+MAX_CLAUSE = 2000  # characters, as in an excerpt; a longer clause cannot be evidence
+MAX_SEPARATORS = 8  # in one clause; later ones belong to the value
+_CLAUSE = re.compile(r"[^\n\r;；]+")
+_SENTENCE = re.compile(r"\S.*?(?:[.!?。](?=\s)|$)")
 _SEPARATOR = re.compile(r"\s*[:=：＝]\s*|\s+(?:is|are)\s+|(?:은|는|이|가)\s+")
-_BULLET = re.compile(r"^\s*(?:[-*+>]|\d+[.)])\s+")
+_BULLET = re.compile(r"\s*(?:(?:[-*+>]|\d+[.)])\s+)?")
 _MARKUP = re.compile(r"(\*\*|__|`)(.+?)\1")
 _ENDING = re.compile(r"(?:입니다|이다)?[.!。]?$")
 
 
-def _states(text: str, draft: ClaimDraft) -> bool:
-    """Whether one clause of the text is "<subject>: <value>", with nothing left over on either side.
+class Statement(NamedTuple):
+    start: int
+    end: int
+    values: tuple[str, str]  # with and without the ending of the sentence
 
-    Anything else, such as another subject, a negation, a unit or more digits, would change what the source says.
+
+def _clauses(text: str) -> Iterator[tuple[int, str]]:
+    """The parts between line ends and semicolons with their places, without bullets and the space around them."""
+    for match in _CLAUSE.finditer(text):
+        skip = _BULLET.match(match[0]).end()
+        clause = match[0][skip:].rstrip()
+        if clause and len(clause) <= MAX_CLAUSE:
+            yield match.start() + skip, clause
+
+
+def _plain(text: str) -> str:
+    return " ".join(_MARKUP.sub(r"\2", text).split())
+
+
+def _statements(text: str) -> dict[str, list[Statement]]:
+    """Every "<subject>: <value>" of the text by subject, where nothing is left over on either side.
+
+    Anything left over, such as another subject, a negation, a unit or more digits, would change what the source says.
     """
-    subject, value = subject_key(_MARKUP.sub(r"\2", draft.subject)), " ".join(_MARKUP.sub(r"\2", draft.value).split())
-    for line in text.splitlines():
-        for clause in (line, *_CLAUSE.split(line)):
-            clause = _MARKUP.sub(r"\2", _BULLET.sub("", clause))
-            for separator in _SEPARATOR.finditer(clause):
-                stated = " ".join(clause[separator.end():].split())
-                if subject_key(clause[:separator.start()]) == subject and value in (stated, _ENDING.sub("", stated)):
-                    return True
-    return False
+    found: dict[str, list[Statement]] = {}
+    for offset, clause in _clauses(text):
+        parts = {(0, clause), *((match.start(), match[0]) for match in _SENTENCE.finditer(clause))}
+        for place, part in sorted(parts):
+            start, plain = offset + place, _MARKUP.sub(r"\2", part)
+            end = start + len(part.rstrip(".!。"))
+            for separator in islice(_SEPARATOR.finditer(plain), MAX_SEPARATORS):
+                value = " ".join(plain[separator.end():].split())
+                found.setdefault(subject_key(plain[:separator.start()]), []).append(
+                    Statement(start, end, (value, _ENDING.sub("", value))))
+    return found
 
 
-def _find_evidence(text: str, draft: ClaimDraft) -> int | None:
-    """Where the excerpt states the claim. The full lines must state it too, so a cut excerpt proves nothing."""
-    start = text.find(draft.excerpt)
-    while start >= 0:
-        end = text.find("\n", start + len(draft.excerpt))
-        lines = text[text.rfind("\n", 0, start) + 1:end if end >= 0 else None]
-        if len(lines) <= MAX_EVIDENCE and _states(draft.excerpt, draft) and _states(lines, draft):
-            return start
-        start = text.find(draft.excerpt, start + 1)
+def _evidence(text: str, statements: dict[str, list[Statement]], draft: ClaimDraft) -> Statement | None:
+    """The first statement of the claim that lies inside the excerpt as a whole, so a cut excerpt proves nothing."""
+    size, value = len(draft.excerpt), _plain(draft.value)
+    for item in statements.get(subject_key(_plain(draft.subject)), ()):
+        if value in item.values and text.find(draft.excerpt, max(0, item.end - size), item.start + size) >= 0:
+            return item
     return None
 
 
@@ -105,8 +127,9 @@ class WikiCompiler:
                         claims += [c for c in old.every_claim() if c.source_id == ref.source_id]
                         continue
                     calls += 1
+                    statements = _statements(text)
                     for draft in self._extractor.extract(text):
-                        claim = self._claim(ref, text, draft)
+                        claim = self._claim(ref, text, statements, draft)
                         (rejected if isinstance(claim, RejectedClaim) else claims).append(claim)
             except Exception as error:  # noqa: BLE001 - one page that fails must not stop the others
                 failed[group.page_id] = type(error).__name__
@@ -152,7 +175,9 @@ class WikiCompiler:
                           if ref not in _known(stored.get(page_id), identity)))
         return plan, groups
 
-    def _claim(self, ref: SourceRef, text: str, draft: object) -> WikiClaim | RejectedClaim:
+    def _claim(
+        self, ref: SourceRef, text: str, statements: dict[str, list[Statement]], draft: object
+    ) -> WikiClaim | RejectedClaim:
         """A claim with evidence that is really in the source. Everything but the words comes from the record."""
         try:
             draft = ClaimDraft.model_validate(draft)
@@ -160,12 +185,13 @@ class WikiCompiler:
             return RejectedClaim(source_id=ref.source_id, reason="invalid_draft")
         if draft.excerpt not in text:
             return RejectedClaim(source_id=ref.source_id, reason="excerpt_not_in_source")
-        start = _find_evidence(text, draft)
-        if start is None:
+        evidence = _evidence(text, statements, draft)
+        if evidence is None:
             return RejectedClaim(source_id=ref.source_id, reason="pair_not_in_excerpt")
         return WikiClaim(
             subject=draft.subject, value=draft.value, source_id=ref.source_id, source_sha=ref.source_sha,
-            excerpt_start=start, excerpt_digest=digest_of(draft.excerpt),
+            excerpt_start=evidence.start, excerpt_end=evidence.end,
+            excerpt_digest=digest_of(text[evidence.start:evidence.end]),
             effective_date=ref.effective_date or UNKNOWN_DATE, observed_at=self._now(), trust_level=ref.trust_level)
 
 
@@ -175,11 +201,11 @@ def _known(page: WikiPage | None, identity: CompilerIdentity) -> tuple[SourceRef
 
 
 class KeyValueExtractor:
-    """Reads `subject: value` lines without a model. Enough to measure pages, access and cost."""
+    """Reads `subject: value` clauses without a model. Enough to measure pages, access and cost."""
 
-    identity = CompilerIdentity(compiler_version="key-value.v1", model_id="none", prompt_digest=digest_of(""))
-    _LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?([^:\n|#]{1,80}?)[ \t]*:[ \t]+(\S[^\n]{0,500})$", re.MULTILINE)
+    identity = CompilerIdentity(compiler_version="key-value.v2", model_id="none", prompt_digest=digest_of(""))
+    _PAIR = re.compile(r"([^:|#]{1,80}?)[ \t]*:[ \t]+(\S.{0,500})")
 
     def extract(self, text: str) -> list[ClaimDraft]:
-        return [ClaimDraft(subject=match[1], value=match[2], excerpt=match[0]) for match in self._LINE.finditer(text)
-                if match[1].strip()]
+        return [ClaimDraft(subject=match[1], value=match[2], excerpt=match[0]) for _, clause in _clauses(text)
+                if (match := self._PAIR.fullmatch(clause))]

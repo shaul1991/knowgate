@@ -48,7 +48,7 @@ ToolName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}
 
 
 # Not mcp-sha256:, sync-sha256:, ext-sha256: or github-pending:, which stand for text without a known commit.
-_COMMIT = re.compile(r"[0-9a-f]{7,64}")
+_COMMIT = re.compile(r"(?!0+\Z)[0-9a-f]{7,64}")  # Git writes "no commit" as all zeros
 
 
 def to_utc(moment: datetime) -> datetime:
@@ -161,7 +161,8 @@ class WikiClaim(Value):
     value: Text  # may hold {{metric:<tool>}}, which is filled in for each reader and never stored
     source_id: UUID
     source_sha: Digest
-    excerpt_start: Annotated[int, Field(ge=0)]  # characters into the source
+    excerpt_start: Annotated[int, Field(ge=0)]  # characters into the source, around the clause that states the claim
+    excerpt_end: Annotated[int, Field(gt=0)]
     excerpt_digest: Digest
     effective_date: date | Literal["unknown_date"]
     observed_at: Moment

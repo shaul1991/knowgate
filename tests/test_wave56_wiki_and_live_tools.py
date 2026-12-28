@@ -21,7 +21,7 @@ from knowgate.adapters.storage.memory_repo import (
     InMemoryKnowledgeRepository,
     _rls_allows,
 )
-from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
+from knowgate.adapters.tools.empty_registry import EmptyToolRegistry, is_live_query
 from knowgate.domain.knowledge_engine import (
     DERIVED_WIKI,
     ClaimDraft,
@@ -283,8 +283,8 @@ def test_a_claim_points_at_its_source():
     doc = wiki.add(text, effective_date=date(2026, 1, 1), verified_commit_sha="c" * 40)
     wiki.compile()
     [claim] = wiki.page().claims
-    excerpt = "- 타임아웃: 30초"
-    assert text[claim.excerpt_start:].startswith(excerpt) and claim.excerpt_digest == digest_of(excerpt)
+    excerpt = "타임아웃: 30초"
+    assert text[claim.excerpt_start:claim.excerpt_end] == excerpt and claim.excerpt_digest == digest_of(excerpt)
     assert (claim.source_id, claim.source_sha) == (doc.id, digest_of(text))
     assert (claim.effective_date, claim.observed_at, claim.trust_level) == (date(2026, 1, 1), NOW, "verified")
     for field in ("source_id", "source_sha", "excerpt_digest", "effective_date", "observed_at", "trust_level"):
@@ -387,6 +387,9 @@ SHA = "c0ffee1" * 5
     ("mcp-sha256:0123456789abcdef", "mcp-sha256:0123456789abcdef", "synced", "unverified"),  # GitHub is off
     ("sync-sha256:0123456789abcdef", "sync-sha256:0123456789abcdef", "synced", "unverified"),
     ("github-pending:-:1f", "github-pending:-:1f", "synced", "unverified"),
+    ("0" * 40, "0" * 40, "synced", "unverified"),  # how Git writes "no commit"
+    ("0" * 64, "0" * 64, "synced", "unverified"),
+    ("0" * 39 + "1", "0" * 39 + "1", "synced", "verified"),
 ])
 def test_only_the_latest_real_commit_is_verified(sha, latest, drift, trust):
     wiki = Wiki()
@@ -434,14 +437,42 @@ def test_the_evidence_holds_the_subject_with_its_whole_value(text, subject, valu
     assert [item.reason for item in wiki.compile().rejected] == ([] if ok else ["pair_not_in_excerpt"])
     claims = wiki.page().claims
     assert values(claims) == ([value] if ok else [])
-    if ok:
-        assert text[claims[0].excerpt_start:].startswith(excerpt)
-        assert claims[0].excerpt_start == text.rfind(excerpt)
+
+
+@pytest.mark.parametrize(("text", "value", "excerpt", "start", "end"), [
+    ("Limit: 100; Limit: 1", "1", "Limit: 1", 12, 20),
+    ("Limit: 100; Limit: 1", "1", "Limit: 100; Limit: 1", 12, 20),
+    ("Limit: 100; Limit: 1", "100", "Limit: 100; Limit: 1", 0, 10),
+    ("Limit: 100\r\n- **Limit**: 1.\r\n", "1", "**Limit**: 1", 14, 26),
+    ("Note. Limit is 1. Limit is 2.", "2", "Limit is 1. Limit is 2.", 18, 28),
+])
+def test_the_evidence_is_the_clause_that_states_the_claim(text, value, excerpt, start, end):
+    wiki = Wiki(Extractor([{"subject": "Limit", "value": value, "excerpt": excerpt}]))
+    wiki.add(text)
+    wiki.compile()
+    [claim] = wiki.page().claims
+    assert (claim.excerpt_start, claim.excerpt_end) == (start, end)
+    assert claim.excerpt_digest == digest_of(text[start:end])
+
+
+def test_each_clause_of_a_line_is_a_claim_of_its_own():
+    wiki = Wiki()
+    wiki.add("Checkout retries: 3; Billing retries: 8", effective_date=NEW)
+    wiki.add("Checkout retries: 3\nBilling retries: 8;", effective_date=NEW)
+    report = wiki.compile()
+    page = wiki.page()
+    assert report.rejected == () and page.conflicts == ()
+    assert sorted((c.subject, c.value) for c in page.claims) == [("Billing retries", "8")] * 2 + [
+        ("Checkout retries", "3")] * 2
+    wiki.add("Limit: 100; Limit: 1")
+    wiki.compile()
+    [conflict] = wiki.page().conflicts
+    assert [(c.value, c.excerpt_start, c.excerpt_end) for c in conflict.claims] == [("100", 0, 10), ("1", 12, 20)]
 
 
 def test_a_very_long_line_is_no_evidence_and_costs_little():
     wiki = Wiki(Extractor([{"subject": "a", "value": "1", "excerpt": "a: 1"}]))
-    wiki.add("a: 1" + " b: 2" * 100_000)
+    wiki.add("a: 1" + " b: 2" * 100_000 + "\n" + ("a:" * 999 + "\n") * 200 + ("**" + "a" * 1900 + "\n") * 200)
     started = time.monotonic()
     assert [item.reason for item in wiki.compile().rejected] == ["pair_not_in_excerpt"]
     assert time.monotonic() - started < 2
@@ -644,7 +675,11 @@ def test_a_tool_that_hangs_uses_a_bounded_number_of_threads_and_recovers():
 
 @pytest.mark.parametrize("workspace", ["eng-ops", "auto", "all"])
 @pytest.mark.parametrize("question", [
-    "결제 API 에러율 지금 몇 %야?", "지금 결제 API 에러율 몇 %야?", "결제 API error rate right now"])
+    "결제 API 에러율 지금 몇 %야?", "지금 결제 API 에러율 몇 %야?", "결제 API error rate right now",
+    "지금은 결제 API 에러율 몇 %야?", "지금 결제 API 오류율 몇 %야?", "현재의\n결제 API\n오류 율은?",
+    "결제 API 에러율이\n지금은 몇 %야?", "결제 API latency는 now 몇이야?", "결제 API 몇 % 실패해 지금?",
+    "결제 API qps 현재값", "결제 API가 지금도 장애야?", "결제 API 상태 현재는 어때?", "현재결제API에러율",
+    "지\u200b금 결제 API 에러율 몇 %야?", "Is the 결제 API health ok at the moment?"])
 def test_a_live_question_without_its_tool_never_reaches_the_documents(workspace, question):
     orders = FixedMetricTool(spec(name="orders", match_terms=["주문"]), reading())
     for tools in (InMemoryLiveToolRegistry([orders]), EmptyToolRegistry()):
@@ -653,6 +688,15 @@ def test_a_live_question_without_its_tool_never_reaches_the_documents(workspace,
         answer = service.ask(OPS.model_copy(update={"workspace_id": workspace}), question)
         assert answer.abstained and answer.abstain_reason == "OUT_OF_SCOPE_LIVE" and "99" not in answer.answer
     assert orders.calls == 0
+
+
+@pytest.mark.parametrize("question", [
+    "결제 API 에러율 임계값 알려줘", "현재 장애 대응 절차 알려줘",
+    "현재 에러율 알림 정책은?", "HTTP status code 정의", "known latency limits", "배포 상태 전환 방법",
+    "What is the current incident status runbook?"])
+def test_a_question_for_a_document_is_not_live(question):
+    assert not is_live_query(question)
+    assert is_live_query(question + " 그리고 지금 에러율은?")  # a live part makes the whole question live
 
 
 @pytest.mark.parametrize("workspace", ["auto", "all"])

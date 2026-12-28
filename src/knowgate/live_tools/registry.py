@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-import re
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from datetime import UTC, datetime
 
-from knowgate.adapters.tools.empty_registry import is_live_query
+from knowgate.adapters.tools.empty_registry import (
+    asks_about_now,
+    is_live_query,
+    normalized,
+)
 from knowgate.domain.knowledge_engine import (
     RESERVED_WORKSPACES,
     LiveReading,
@@ -20,12 +23,11 @@ from knowgate.domain.knowledge_engine import (
 from knowgate.domain.models import Principal
 
 MAX_READS_PER_TOOL = 4  # a read that hangs keeps its thread, so this also bounds the threads of a broken tool
-_NOW = re.compile(r"지금|현재|실시간|\b(?:now|current(?:ly)?|live|real-?time)\b", re.IGNORECASE)
 
 
 def _matches(spec: LiveToolSpec, query: str) -> bool:
-    text = query.casefold()
-    return all(term.casefold() in text for term in spec.match_terms)
+    text = normalized(query)
+    return all(normalized(term) in text for term in spec.match_terms)
 
 
 def _allows(spec: LiveToolSpec, principal: Principal) -> bool:
@@ -48,7 +50,7 @@ class InMemoryLiveToolRegistry:
     def is_live_query(self, query: str) -> bool:
         """Also true for "<what a tool measures> now", in any order and whoever asks."""
         return is_live_query(query) or bool(
-            _NOW.search(query) and any(_matches(spec, query) for spec, _, _ in self._tools.values()))
+            asks_about_now(query) and any(_matches(spec, query) for spec, _, _ in self._tools.values()))
 
     def find_live_tool(self, principal: Principal, query: str) -> LiveToolSpec | None:
         found = [spec for spec, _, _ in self._tools.values() if _allows(spec, principal) and _matches(spec, query)]
