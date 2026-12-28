@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 
 PURGE_RULE_KEY = "ops-archive-purge"
+IMPROVE_MODES = ("off", "observe", "propose")  # 낮은 것부터
 
 
 def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassifier]:
@@ -265,6 +266,15 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_rchk.add_argument("rule_key", help="확인할 운영 규칙 키 (예: sync-5min-change-detect, ops-archive-purge)")
     p_rchk.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
     p_rchk.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    p_improve = sub.add_parser(
+        "improve", help="자가개선 루프를 한 번 실행 (적용·유료 모델 호출 없음, 꺼짐·완료 시 exit 0, 중단 시 1, 오류 시 2)",
+    )
+    p_improve.add_argument("--once", action="store_true", required=True, help="한 번만 실행하고 끝낸다 (필수, 상주 실행은 없음)")
+    p_improve.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
+    p_improve.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.improvement_mode,
+                           help="이번 실행의 모드. KNOWGATE_IMPROVEMENT_MODE보다 높일 수 없다")
+    p_improve.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_mpub = sub.add_parser(
         "memory-publish",
@@ -619,6 +629,62 @@ def _run_memory_publish(args: argparse.Namespace, cfg: Settings, knowledge_svc: 
     return 0
 
 
+def _run_improve(args: argparse.Namespace, cfg: Settings) -> int:
+    if IMPROVE_MODES.index(args.mode) > IMPROVE_MODES.index(cfg.improvement_mode):
+        print(f"ERROR: --mode {args.mode}는 설정({cfg.improvement_mode})보다 높습니다. KNOWGATE_IMPROVEMENT_MODE는 소유자가 바꿉니다.",
+              file=sys.stderr)
+        return 2
+    if args.mode == "off":
+        result: dict[str, Any] = {"mode": "off", "db_touched": False, "status": "disabled (off)"}
+    elif cfg.knowgate_storage_backend != "postgres":
+        print("ERROR: improve는 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.", file=sys.stderr)
+        return 2
+    else:
+        try:
+            result = _improve_once(args, cfg)
+        except (OSError, PermissionError, RuntimeError, ValueError, psycopg.Error) as exc:
+            print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+            return 2
+    if args.as_json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"improve: {result['status']}")
+        for item in result.get("candidates", ()):
+            print(f"  {item['target_key']}: {item['status'] or '저장 안 함'} {', '.join(item['reasons'])}".rstrip())
+    return 1 if result.get("stopped") else 0
+
+
+def _improve_once(args: argparse.Namespace, cfg: Settings) -> dict[str, Any]:
+    from functools import cache
+
+    from knowgate.domain.models import DocumentStatus, Principal
+    from knowgate.eval.runner import run_benchmark
+    from knowgate.improve.gates import OfflineGateRunner
+    from knowgate.improve.loop import ImprovementLoopRunner, SignalBatch
+    from knowgate.improve.signals import SignalReader, acl_signature
+    from knowgate.improve.store import PostgresImprovementStore
+    from knowgate.improve.types import AccessScope, ImprovementMode
+    from knowgate.tasks.retrospective import TEMPLATES
+
+    workspace, user = cfg.knowgate_default_workspace, cfg.knowgate_default_user
+    # 루프가 실행 내내 연결 하나를 잡고 있어 최소 두 개가 필요하다.
+    with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=max(2, cfg.knowgate_db_pool_max)) as repo:
+
+        def read_signals(tenant: str) -> SignalBatch:
+            # 작업 원장(3E) 신호는 실행 계획이 있어야 읽는데 계획은 DB에 없다. 그래서 여기서는 오답 신고와 문서 신호만 읽는다.
+            principal = Principal(user_id=user, roles=cfg.default_roles_list(), tenant_id=tenant, workspace_id=workspace)
+            scope = AccessScope(
+                tenant_id=tenant, workspace_id=workspace, status=DocumentStatus.ACTIVE, effective_date=None,
+                acl_signature=acl_signature(tenant, workspace, KnowledgeTier.PERSONAL, owner_id=user))
+            return SignalBatch(scope, SignalReader(repo._connect).read(principal).signals)
+
+        gates = OfflineGateRunner(run_eng_ops=cache(lambda: run_benchmark("eng_ops")[1]))
+        found = ImprovementLoopRunner(PostgresImprovementStore(repo), gates, read_signals, TEMPLATES).run_once(
+            args.tenant, mode=ImprovementMode(args.mode))
+    status = f"stopped ({found.stopped})" if found.stopped else f"done ({found.mode}, signals={found.signals})"
+    return {**asdict(found), "status": status}
+
+
 def _build_auth_store(cfg: Settings, *, command: str = "tokens") -> PostgresAuthStore:
     """운영 CLI용 auth 저장소와 풀. 영속 저장이 필요한 명령이므로 memory 백엔드는 거부한다."""
     if str(cfg.knowgate_storage_backend).strip().lower() != "postgres":
@@ -847,6 +913,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
     if args.command == "purge-archived" and (option_error := _purge_option_error(args)):
         print(f"ERROR: {option_error}", file=sys.stderr)
         return 2
+
+    if args.command == "improve":
+        return _run_improve(args, cfg)
 
     if args.command == "members":
         return _run_members(args, cfg)
