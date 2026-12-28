@@ -35,6 +35,7 @@ from knowgate.approvals import (
     ResendEmailNotifier,
     register_approval_routes,
 )
+from knowgate.approvals.improvements import ImprovementTargetApplier, register_improvement_routes
 from knowgate.auth.mcp_oauth import (
     McpOAuthService,
     VerifiedMcpOAuthToken,
@@ -253,6 +254,7 @@ def create_app(
     status_verifier: CloudflareAccessVerifier | None = None,
     mcp_oauth: McpOAuthService | None = None,
     approval_relay: ApprovalRelayService | None = None,
+    improvement_applier: ImprovementTargetApplier | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -1661,6 +1663,30 @@ def create_app(
     if getattr(app.state, "status_service", None) is not None:
         app.state.status_service.approval_problem = approval_problem
     app.state.approval_relay = approval_relay_service
+
+    # 개선 후보 승인함(/api/v1/improvements/*). 기본 off이거나 전제가 하나라도 빠지면 경로를 걸지 않는다(404 fail-closed).
+    if serve_http and getattr(cfg, "improvement_mode", "off") in ("observe", "propose"):
+        improvement_tenant = cfg.approval_owner_tenant.strip()
+        improvement_email = normalize_email(cfg.approval_owner_email)
+        if (
+            auth_mode == "token" and auth_service is not None and isinstance(repo, PostgresKnowledgeRepository)
+            and improvement_applier is not None and improvement_tenant and improvement_email
+        ):
+            from knowgate.improve.store import ObservedSignals, PostgresImprovementStore
+
+            register_improvement_routes(
+                app, auth=auth_service, repo=repo, store=PostgresImprovementStore(repo), applier=improvement_applier,
+                owner_rejection=ObservedSignals(
+                    same_signal_recurrence=0, safety_gate_failed=None, p0_incident=False, owner_rejected=True,
+                    owner_modified_after_apply=False,
+                ),
+                owner=(improvement_tenant, improvement_email), public_url=cfg.knowgate_public_base_url,
+            )
+        else:
+            logger.warning(
+                "개선 승인함에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, 적용 어댑터, APPROVAL_OWNER_TENANT와 "
+                "APPROVAL_OWNER_EMAIL이 모두 필요해 /api/v1/improvements/* 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
 
     if serve_http:
         # 기본 꺼짐이면 아무 경로도 걸지 않는다. 켜면 rustsso NHI 전용 읽기 경로 하나가 열린다.

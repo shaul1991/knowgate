@@ -163,6 +163,7 @@ layer = "ops"
 modules = [
     "knowgate.approvals",
     "knowgate.approvals.browser_push",
+    "knowgate.approvals.improvements",
     "knowgate.approvals.inbox",
     "knowgate.approvals.inbox_login",
     "knowgate.approvals.models",
