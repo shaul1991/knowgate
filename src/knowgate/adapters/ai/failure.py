@@ -7,8 +7,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
-import httpx
-
 REASONS = {
     "monthly_cap": "월 지출 한도 도달 · AI Studio에서 지출과 한도를 확인하세요.",
     "rate_limit": "요청량 또는 할당량 제한 · 공급자 한도와 재시도 시점을 확인하세요.",
@@ -28,12 +26,17 @@ _EFFECTS = {
 _collected: ContextVar[list[dict[str, Any]] | None] = ContextVar("ai_failures", default=None)
 
 
+def _is_httpx(exc: Exception, name: str) -> bool:
+    """httpx를 불러오지 않는 isinstance(exc, httpx.<name>). 하위 클래스도 맞고, 이름만 같은 다른 예외는 아니다."""
+    return any(c.__name__ == name and c.__module__.partition(".")[0] == "httpx" for c in type(exc).__mro__)
+
+
 def classify(exc: Exception) -> tuple[str, int | None]:
-    if isinstance(exc, httpx.HTTPStatusError):
-        code = exc.response.status_code
+    if _is_httpx(exc, "HTTPStatusError"):
+        code = exc.response.status_code  # type: ignore[attr-defined]
         if code in (400, 403, 429):
             try:
-                error = exc.response.json()["error"]
+                error = exc.response.json()["error"]  # type: ignore[attr-defined]
                 message = str(error.get("message", "")).lower()
                 details = error.get("details")
                 reasons = [i.get("reason") for i in details if isinstance(i, dict)] if isinstance(details, list) else []
@@ -53,9 +56,9 @@ def classify(exc: Exception) -> tuple[str, int | None]:
         if code in (401, 403):
             return "auth", code
         return ("upstream" if code >= 500 else "request"), code
-    if isinstance(exc, (httpx.TimeoutException, TimeoutError, subprocess.TimeoutExpired)):
+    if _is_httpx(exc, "TimeoutException") or isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
         return "timeout", None
-    if isinstance(exc, httpx.RequestError):
+    if _is_httpx(exc, "RequestError"):
         return "network", None
     return "unknown", None
 

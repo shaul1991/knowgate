@@ -1,17 +1,39 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from enum import StrEnum
-from typing import Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field
 
-from knowgate.adapters.ai.jev_client import JevSystemOneClient
 from knowgate.domain.models import KnowledgeTier
 
 INTENT_CONFIDENCE_THRESHOLD = 0.70
 DOC_AUTO_CONFIDENCE_THRESHOLD = 0.85
 PERSONAL_ROUTE_CONFIDENCE_THRESHOLD = 0.70
 MAX_DOC_EXCERPT_CHARS = 1200
+
+
+class JevAnswerView(Protocol):
+    @property
+    def choice(self) -> str | None: ...
+    @property
+    def confidence(self) -> float | None: ...
+
+
+class JevDecisionView(Protocol):
+    @property
+    def ok(self) -> bool: ...
+    @property
+    def reason(self) -> str: ...
+    @property
+    def answers(self) -> Mapping[str, JevAnswerView]: ...
+
+
+class JevDecider(Protocol):
+    """분류기가 호출하는 부분만 정한 계약. 구현은 adapters.ai.jev_client.JevSystemOneClient."""
+
+    def decide(self, state: str, questions: dict[str, Any]) -> JevDecisionView: ...
 
 
 class QueryIntent(StrEnum):
@@ -207,7 +229,7 @@ class KnowGateJevClassifier:
 
     def __init__(
         self,
-        jev_client: JevSystemOneClient,
+        jev_client: JevDecider,
         *,
         profile: Literal["company", "personal"] = "company",
     ) -> None:

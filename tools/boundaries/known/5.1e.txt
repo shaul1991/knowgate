@@ -1,5 +1,0 @@
-# 5.1e: core services. status.service is here because 5.1e owns that file.
-knowgate.services.trace_service -> knowgate.auth.membership
-knowgate.services.jev_classifier -> knowgate.adapters.ai.jev_client
-knowgate.adapters.ai.failure -> httpx
-knowgate.status.service -> knowgate.config

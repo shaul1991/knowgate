@@ -7,12 +7,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from knowgate.adapters.ai.failure import REASONS, classify
 from knowgate.adapters.ai.reranker import GeminiRerankerAdapter
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.config import Settings
 from knowgate.domain.models import (
     ChatRequest,
     ChunkRecord,
@@ -32,6 +31,9 @@ from knowgate.status.activity import McpActivityStore, sanitize_client_label, sa
 from knowgate.status.rules import OperatingRulesStore, summarize_skill_taxonomy
 from knowgate.status.skill_catalog import SkillCatalogStore
 from knowgate.tasks.service import TaskHubService, extract_oversight
+
+if TYPE_CHECKING:
+    from knowgate.config import Settings
 
 logger = logging.getLogger(__name__)
 
