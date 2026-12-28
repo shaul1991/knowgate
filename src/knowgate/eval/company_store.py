@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 from typing import Any
 from uuid import UUID
@@ -9,30 +8,8 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, _SET_RLS_CONTEXT_SQL
-from knowgate.auth.membership import MembershipSnapshot
-from knowgate.auth.policy import ACCESS_ROLES
 from knowgate.domain.models import AskResponse, Principal
-
-
-@dataclass(frozen=True)
-class Reviewer:
-    tenant: str
-    email: str
-    admin: bool
-    document_roles: tuple[str, ...]
-    membership: MembershipSnapshot | None = None
-
-    def workspace_grants(self) -> Jsonb | None:
-        if self.membership is None:
-            return None
-        grants: dict[str, list[str]] = {}
-        if self.membership.status != "active":
-            return Jsonb(grants)
-        for grant in self.membership.grants:
-            if grant.role in ACCESS_ROLES:
-                grants.setdefault(grant.workspace_id, []).append(grant.role)
-        return Jsonb(grants)
-
+from knowgate.eval.company_types import Reviewer
 
 # Use the workspace from the persisted row when evaluating a reviewer's grants.
 _WORKSPACE_ACCESS = sql.SQL("(scope.grants IS NULL OR scope.grants ? t.workspace_id OR scope.grants ? '*')")

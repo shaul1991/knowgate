@@ -12,8 +12,8 @@ from markdown_it import MarkdownIt
 from pydantic import BaseModel, ValidationError
 
 from knowgate.auth.policy import is_allowed_email
-from knowgate.auth.web import _cross_site_rejection, _json_error, _read_json_object, _secure
-from knowgate.eval.company_store import Reviewer
+from knowgate.auth.web_guard import cross_site_rejection, json_error, read_json_object, secure
+from knowgate.eval.company_types import Reviewer
 from knowgate.skills.models import (
     RepoSkillRoles, Scope, SkillChange, SkillContext, SkillDelete, SkillIdentity, SkillRole, SkillTarget, Slug,
 )
@@ -32,38 +32,38 @@ def register_skills(
     domains: frozenset[str],
 ) -> None:
     def response(result) -> Response:
-        return _secure(JSONResponse(jsonable_encoder(result)))
+        return secure(JSONResponse(jsonable_encoder(result)))
 
     def read(request: Request, action: Callable[[Reviewer], object]) -> Response:
         viewer = reviewer_for(request)
         if viewer is None:
-            return _json_error(401, "회사 이메일 인증이 필요합니다.")
+            return json_error(401, "회사 이메일 인증이 필요합니다.")
         try:
             return response(action(viewer))
         except ValidationError:
-            return _json_error(422, "범위 또는 저장소 형식을 확인하세요.")
+            return json_error(422, "범위 또는 저장소 형식을 확인하세요.")
         except (ValueError, LookupError, PermissionError) as exc:
             return skill_error(exc)
 
     async def write(request: Request, model: type[Input], action: Callable[[Reviewer, Input], None]) -> Response:
-        rejected = _cross_site_rejection(request, origin)
+        rejected = cross_site_rejection(request, origin)
         if rejected is not None:
             return rejected
         viewer = await run_in_threadpool(reviewer_for, request)
         if viewer is None:
-            return _json_error(401, "회사 이메일 인증이 필요합니다.")
+            return json_error(401, "회사 이메일 인증이 필요합니다.")
         try:
-            data = model.model_validate(await _read_json_object(request, max_bytes=128 * 1024))
+            data = model.model_validate(await read_json_object(request, max_bytes=128 * 1024))
             await run_in_threadpool(action, viewer, data)
         except ValidationError:
-            return _json_error(422, "입력 형식을 확인하세요. 스킬 본문은 최대 8,000자입니다.")
+            return json_error(422, "입력 형식을 확인하세요. 스킬 본문은 최대 8,000자입니다.")
         except (PermissionError, LookupError, ValueError) as exc:
             return skill_error(exc)
         return response({"saved": True})
 
     def page(view: str, prefix: str, title: str) -> Response:
         html = (ASSETS / "skills.html").read_text(encoding="utf-8")
-        return _secure(Response(
+        return secure(Response(
             html.replace("{{view}}", view).replace("{{prefix}}", prefix).replace("{{title}}", title),
             media_type="text/html; charset=utf-8",
         ))
@@ -86,11 +86,11 @@ def register_skills(
 
     @app.get("/skills.js", include_in_schema=False)
     def script() -> Response:
-        return _secure(Response((ASSETS / "skills.js").read_bytes(), media_type="text/javascript; charset=utf-8"))
+        return secure(Response((ASSETS / "skills.js").read_bytes(), media_type="text/javascript; charset=utf-8"))
 
     @app.get("/skills.css", include_in_schema=False)
     def stylesheet() -> Response:
-        return _secure(Response((ASSETS / "skills.css").read_bytes(), media_type="text/css; charset=utf-8"))
+        return secure(Response((ASSETS / "skills.css").read_bytes(), media_type="text/css; charset=utf-8"))
 
     @app.get("/skills/api/catalog", include_in_schema=False)
     def catalog(request: Request) -> Response:
@@ -167,9 +167,9 @@ def render_markdown(markdown: str, title: str) -> str:
 
 def skill_error(exc: ValueError | LookupError | PermissionError) -> Response:
     if isinstance(exc, PermissionError):
-        return _json_error(403, str(exc))
+        return json_error(403, str(exc))
     if isinstance(exc, LookupError):
-        return _json_error(404, str(exc))
+        return json_error(404, str(exc))
     if isinstance(exc, SkillConflict):
-        return _json_error(409, str(exc))
-    return _json_error(422, str(exc))
+        return json_error(409, str(exc))
+    return json_error(422, str(exc))

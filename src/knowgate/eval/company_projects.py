@@ -3,19 +3,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import re
 from typing import Any, Iterator
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.eval.company_store import Reviewer
-
-_OWNER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
-_REPO = re.compile(r"[A-Za-z0-9_.-]{1,100}")
-_GITHUB = "https://github.com/"
+from knowgate.eval.company_types import GITHUB_PREFIX as _GITHUB, ProjectRepository, Reviewer
 
 
 class ProjectName(BaseModel):
@@ -29,36 +23,6 @@ class ProjectName(BaseModel):
 
 class NewProject(ProjectName):
     project_id: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=50)
-
-
-class ProjectRepository(BaseModel):
-    github_url: str = Field(max_length=250)
-    role: str = Field(min_length=1, max_length=200)
-
-    @field_validator("github_url")
-    @classmethod
-    def canonical_github_url(cls, value: str) -> str:
-        try:
-            url = urlsplit(value.strip())
-            parts = url.path.removesuffix("/").lstrip("/").split("/")
-            if url.scheme != "https" or url.netloc.lower() != "github.com" or url.query or url.fragment:
-                raise ValueError()
-            owner, repo = parts
-            repo = repo.removesuffix(".git")
-            if not _OWNER.fullmatch(owner) or not _REPO.fullmatch(repo) or repo in {".", ".."}:
-                raise ValueError()
-        except ValueError:
-            raise ValueError("GitHub 저장소 주소(https://github.com/조직/저장소)를 입력하세요.") from None
-        return f"{_GITHUB}{owner}/{repo}"
-
-    @field_validator("role", mode="before")
-    @classmethod
-    def trim_role(cls, value: object) -> object:
-        return value.strip() if isinstance(value, str) else value
-
-    @property
-    def github_path(self) -> str:
-        return self.github_url.removeprefix(_GITHUB)
 
 
 class CompanyProjectStore:
