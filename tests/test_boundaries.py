@@ -97,6 +97,7 @@ def test_a_package_that_keeps_every_boundary_passes(check):
 
 
 TC = "from typing import TYPE_CHECKING\n"
+AS_CHECK = "from typing import TYPE_CHECKING as check\n"
 
 
 @pytest.mark.parametrize("name, text, problem", [
@@ -140,6 +141,19 @@ TC = "from typing import TYPE_CHECKING\n"
     ("pages.py", "import knowgate.auth\nknowgate.auth._secure()\n", "uses a private name of block auth"),
     ("pages.py", "from . import auth\ngetattr(auth, '_secure')\n", "uses a private name of block auth"),
     ("pages.py", "from importlib import import_module as im\nim(name='knowgate.auth')._secure()\n", "uses a private name of block auth"),
+    # A name means what its own scope binds it to.
+    ("rules.py", AS_CHECK + "def f(check=True):\n    if check:\n        import httpx\n", "rules.py:4: core must not import httpx"),
+    ("rules.py", AS_CHECK + "def f(check=check):\n    if check:\n        import httpx\n", "core must not import httpx"),
+    ("rules.py", AS_CHECK + "def f():\n    for check in [1]:\n        if check:\n            import httpx\n", "core must not import httpx"),
+    ("rules.py", AS_CHECK + "def f():\n    check, other = 1, 2\n    def g():\n        if check:\n            import httpx\n", "core must not import httpx"),
+    ("rules.py", AS_CHECK + "class A:\n    check = True\n    if check:\n        import httpx\n", "core must not import httpx"),
+    ("rules.py", AS_CHECK + "def f():\n    global check\n    check = True\nif check:\n    import httpx\n", "core must not import httpx"),
+    ("rules.py", AS_CHECK + "def f():\n    check = 0\n    def g():\n        nonlocal check\n        check = 1\n    if check:\n        import httpx\n",
+     "core must not import httpx"),
+    ("rules.py", "from importlib import import_module\ndef load_adapter(load=import_module):\n    return load('yaml')\n", "rules.py:3: core must not import yaml"),
+    ("rules.py", "import importlib\nf = lambda *, load=importlib.import_module: load('yaml')\n", "core must not import yaml"),
+    ("rules.py", "def f(load=__import__):\n    again = load\n    def g():\n        return again('yaml')\n", "core must not import yaml"),
+    ("rules.py", "def f():\n    return load('yaml')\nfrom importlib import import_module as load\n", "core must not import yaml"),
     # Packages nobody forbade by name.
     ("rules.py", "import yaml\n", "core must not import yaml"),
     ("rules.py", "def f():\n    from anyio.abc import TaskGroup\n", "core must not import anyio"),
@@ -164,6 +178,10 @@ def test_a_new_violation_fails(check, name, text, problem):
     ("rules.py", "import typing as t\nif t.TYPE_CHECKING and True:\n    import httpx\n"),
     ("rules.py", "from typing import TYPE_CHECKING as TC\nif not TC:\n    pass\nelse:\n    import httpx\n"),
     ("rules.py", "import json, pydantic.fields\nfrom .later import x\n"),
+    ("rules.py", AS_CHECK + "def f(check=True):\n    return [check for check in [check]]\ndef g():\n    if check:\n        import httpx\n"),
+    ("rules.py", AS_CHECK + "class A:\n    check = True\n    def f(self):\n        if check:\n            import httpx\n"),
+    ("rules.py", "from importlib import import_module as load\ndef f(load):\n    return load('yaml')\n"),
+    ("pages.py", "from knowgate import auth\ndef f(auth):\n    return auth._secure\n"),
     ("pages.py", "from knowgate.jobs.types import Job\n"),
     ("pages.py", "from knowgate import auth\nauth.__name__, auth.session._row\n"),
     ("jobs/__init__.py", "def __getattr__(name):\n    from knowgate.jobs import run\n    return run\n"),
@@ -250,10 +268,29 @@ def test_a_core_module_needs_an_exception_for_a_package_that_loads_more(check):
     ("import httpx\nfrom .later import x\n", "No module named 'knowgate.later'"),
     (HIDDEN + "import httpx\n", "psycopg is blocked"),
     ("def f():\n    import httpx\n" + HIDDEN, "psycopg is blocked"),
+    ("import httpx\n" + HIDDEN, "psycopg is blocked"),
+    ("import httpx, importlib\nimportlib.import_module(''.join(['fast', 'api']))\n", "fastapi is blocked"),
 ])
 def test_a_known_violation_excuses_only_the_failure_it_causes(check, text, problem):
     code, output = check({"rules.py": text}, {"a.txt": KNOWN}, options=["--runtime-check"])
     assert code == 1 and "[runtime] knowgate.rules" in output and problem in output, output
+
+
+def test_a_package_exception_does_not_hide_another_package_in_a_core_module(check):
+    known = {"a.txt": "init knowgate.jobs\n"}
+    two = {**LOADS_ALL, "store.py": "import psycopg\nimport httpx\npool = 1\n"}
+    assert check(two, known, options=["--runtime-check"])[0] == 0  # both are on the known path
+    plan = "import importlib\nimportlib.import_module(''.join(['fast', 'api']))\n"
+    code, output = check({**two, "jobs/plan.py": plan}, known, options=["--runtime-check"])
+    assert code == 1 and "[runtime] knowgate.jobs.plan" in output and "fastapi is blocked" in output, output
+
+
+def test_a_blocked_package_inside_a_known_one_is_excused(check, tmp_path):
+    config = CONFIG.replace('"fastapi", ', '"fastapi", "starlette", ')
+    check({"rules.py": "import fastapi\nx = 1\n"}, {"a.txt": "knowgate.rules -> fastapi\n"})
+    (tmp_path / "tools/boundaries/blocks.toml").write_text(config, encoding="utf-8")
+    code, output = run(tmp_path, "--runtime-check")
+    assert code == 0, output
 
 
 def test_an_excuse_covers_defaults_and_importers(check):
