@@ -209,9 +209,10 @@ modules = [
     "knowgate.eval.review_web",
 ]
 
-[blocks.improve]
+[blocks.improve]  # everything of the improvement loop that is not a pure contract.
 layer = "ops"
 modules = [
+    "knowgate.improve.gates",
     "knowgate.improve.store",
 ]
 
