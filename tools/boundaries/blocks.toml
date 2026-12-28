@@ -31,6 +31,9 @@ modules = [
     "knowgate.domain.secret_text",
     "knowgate.eval.dataset",
     "knowgate.eval.runner",
+    "knowgate.improve",
+    "knowgate.improve.policy",
+    "knowgate.improve.types",
     "knowgate.resources",
     "knowgate.services.ask_service",
     "knowgate.services.jev_classifier",
@@ -204,6 +207,12 @@ modules = [
     "knowgate.eval.company_store",
     "knowgate.eval.company_web",
     "knowgate.eval.review_web",
+]
+
+[blocks.improve]
+layer = "ops"
+modules = [
+    "knowgate.improve.store",
 ]
 
 [blocks.company-types]  # types that evaluation and skills share.
