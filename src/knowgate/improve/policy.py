@@ -2,8 +2,9 @@
 
 Pure and deterministic: the caller passes the facts and the time, and gets an answer or ForbiddenTransition.
 The loop goes no further than awaiting_owner by itself. Applying takes the owner and an ApprovalBinding for exactly
-that candidate; no mode, trust level or actor replaces it. A check returns a tuple of reason codes; empty means it
-passed. Malformed input raises pydantic's ValidationError or TypeError, so it never counts as passed.
+that candidate that equals the approval the server issued; no mode, trust level or actor replaces it. A check
+returns a tuple of reason codes; empty means it passed. Malformed input raises pydantic's ValidationError or
+TypeError, so it never counts as passed.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from knowgate.improve.types import (
     ImprovementCandidate,
     ImprovementEvent,
     ImprovementMode,
+    IssuedApprovalRecord,
     LimitedAction,
     LoopLimits,
     ObservationDecision,
@@ -37,6 +39,7 @@ from knowgate.improve.types import (
     TaskRelation,
     TrustLevel,
     VerificationReport,
+    to_utc,
 )
 
 _S, _O = CandidateStatus, ObservationOutcome
@@ -63,6 +66,10 @@ _OBSERVED = {  # the only observation outcome that leads to each end of an appli
     _S.KEPT: _O.KEPT, _S.ROLLED_BACK: _O.ROLLED_BACK, _S.OWNER_MODIFIED: _O.BLOCK_MANUAL_EDIT,
     _S.ROLLBACK_FAILED_HALT: _O.ROLLBACK_FAILED_HALT,
 }
+_LIMITED = {  # the limits that a change to this status has to pass; PROPOSED is reached here only by a retry
+    _S.PROPOSED: LimitedAction.VERIFY, _S.VERIFIED: LimitedAction.VERIFY, _S.VERIFICATION_FAILED: LimitedAction.VERIFY,
+    _S.AWAITING_OWNER: LimitedAction.SUBMIT, _S.APPLIED: LimitedAction.APPLY,
+}
 _Model = TypeVar("_Model", bound=BaseModel)
 
 
@@ -71,12 +78,6 @@ def _checked(cls: type[_Model], value: object) -> _Model:
     if type(value) is not cls:
         raise TypeError(f"expected {cls.__name__}, got {type(value).__name__}")
     return cls.model_validate(value.model_dump(warnings=False))
-
-
-def _aware(now: datetime) -> datetime:
-    if not isinstance(now, datetime) or now.utcoffset() is None:
-        raise ValueError("now must be a datetime with a time zone")
-    return now
 
 
 def _failed(**rules: bool) -> tuple[str, ...]:
@@ -127,19 +128,25 @@ def validate_evidence_eligibility(
 
 
 def validate_approval_binding(
-    binding: object, candidate: ImprovementCandidate, context: ApprovalContext, *, now: datetime
+    binding: object, issued: object, candidate: ImprovementCandidate, context: ApprovalContext, *, now: datetime
 ) -> tuple[str, ...]:
-    """Does this receipt allow applying exactly this candidate now? Anything but an ApprovalBinding does not."""
+    """Does this receipt allow applying exactly this candidate now?
+
+    It has to equal the approval the server issued in every field, and that one has to be unused.
+    """
     candidate, context = _checked(ImprovementCandidate, candidate), _checked(ApprovalContext, context)
-    now = _aware(now)
+    now = to_utc(now)
     if type(binding) is not ApprovalBinding:
         return ("not_an_improvement_approval",)
+    if type(issued) is not IssuedApprovalRecord:
+        return ("approval_not_issued",)
     try:
-        binding = _checked(ApprovalBinding, binding)
+        binding, issued = _checked(ApprovalBinding, binding), _checked(IssuedApprovalRecord, issued)
     except ValidationError:
         return ("malformed_approval",)
     return _failed(
-        approval_already_used=binding.approval_id in context.used_approval_ids,
+        differs_from_issued_approval=binding.model_dump() != issued.model_dump(exclude={"consumed_at"}),
+        approval_already_used=issued.consumed_at is not None,
         owner_mismatch=binding.owner_id != context.owner_id,
         tenant_mismatch=not binding.tenant_id == context.tenant_id == candidate.scope.tenant_id,
         candidate_mismatch=binding.candidate_id != candidate.candidate_id,
@@ -159,10 +166,11 @@ def evaluate_limits(
 ) -> tuple[str, ...]:
     """Which limits stop this action. They hold for the owner too."""
     action, candidate = LimitedAction(action), _checked(ImprovementCandidate, candidate)
-    budget, limits, now = _checked(BudgetSnapshot, budget), _checked(LoopLimits, limits), _aware(now)
+    budget, limits, now = _checked(BudgetSnapshot, budget), _checked(LoopLimits, limits), to_utc(now)
     used, cap = {
         LimitedAction.CREATE: (budget.created_today, limits.daily_created),
         LimitedAction.VERIFY: (budget.verified_today, limits.daily_verified),
+        LimitedAction.SUBMIT: (0, 1),
         LimitedAction.APPLY: (budget.applied_today, limits.daily_applied),
     }[action]
     last = budget.target_last_applied_at
@@ -174,7 +182,7 @@ def evaluate_limits(
         daily_limit=used >= cap,
         verification_retry_limit=action is LimitedAction.VERIFY
         and budget.verification_attempts > limits.max_verification_retries,
-        target_cooldown=action is not LimitedAction.VERIFY
+        target_cooldown=action in (LimitedAction.CREATE, LimitedAction.APPLY)
         and last is not None and now - last < limits.target_cooldown,
         observation_limit=action is LimitedAction.APPLY
         and budget.active_observations >= limits.max_active_observations,
@@ -185,9 +193,8 @@ def evaluate_observation(
     seen: ObservationSnapshot, limits: LoopLimits = LoopLimits(), *, now: datetime
 ) -> ObservationDecision:
     """What to do with an applied candidate. A failed or unclear rollback comes first, then a person's edit."""
-    seen, limits, now = _checked(ObservationSnapshot, seen), _checked(LoopLimits, limits), _aware(now)
-    if now < seen.applied_at:
-        raise ValueError("now is before the candidate was applied")
+    seen, limits, now = _checked(ObservationSnapshot, seen), _checked(LoopLimits, limits), to_utc(now)
+    before, after = seen.version_before_rollback, seen.version_after_rollback
     triggers = _failed(
         same_signal_recurrence=seen.same_signal_recurrence >= limits.recurrence_for_rollback,
         safety_gate_failed=seen.safety_gate_failed is True,
@@ -196,22 +203,33 @@ def evaluate_observation(
     )
     edited = _failed(
         owner_modified_after_apply=seen.owner_modified_after_apply,
-        version_changed=seen.applied_version != seen.current_version,
+        version_changed=before is not None and before != seen.applied_version,
     )
     if seen.rollback_result is RollbackResult.SUCCEEDED:
-        # The rollback itself moves the version, but it must have had a reason and no edit to overwrite.
-        if triggers and not seen.owner_modified_after_apply:
-            return ObservationDecision(outcome=_O.ROLLED_BACK, reasons=triggers)
-        return _halt("rollback_not_allowed", *triggers)
+        # It must have had a reason, replaced exactly the applied version, and led to another one.
+        broken = _failed(
+            rollback_without_trigger=not triggers,
+            rollback_over_manual_edit=seen.owner_modified_after_apply,
+            rollback_from_unproven_version=before != seen.applied_version,
+            rollback_result_unproven=after is None or after == seen.applied_version,
+        )
+        return _halt(*broken, *triggers) if broken else ObservationDecision(outcome=_O.ROLLED_BACK, reasons=triggers)
     if seen.rollback_result is not RollbackResult.NOT_ATTEMPTED:
         return _halt(f"rollback_{seen.rollback_result.value}", *triggers)
+    if after is not None:
+        return _halt("rollback_not_reported", *triggers)
+    if now < seen.applied_at:  # after the halts, so that a wrong clock cannot hold them up
+        raise ValueError("now is before the candidate was applied")
     if edited:
         return ObservationDecision(outcome=_O.BLOCK_MANUAL_EDIT, reasons=(*edited, *triggers))
+    if triggers and before is None:
+        return _halt("version_unknown", *triggers)
     if triggers:
         return ObservationDecision(outcome=_O.AUTO_ROLLBACK, reasons=triggers)
     waiting = _failed(
         window_open=now - seen.applied_at < limits.observation_window,
         safety_gate_not_run=seen.safety_gate_failed is None,
+        version_unknown=before is None,
     )
     return ObservationDecision(outcome=_O.CONTINUE if waiting else _O.KEPT, reasons=waiting)
 
@@ -259,14 +277,15 @@ def authorize_transition(
     candidate: ImprovementCandidate, target: CandidateStatus, *, actor: Actor, now: datetime,
     limits: LoopLimits = LoopLimits(), budget: BudgetSnapshot | None = None,
     report: VerificationReport | None = None, approval: ApprovalBinding | None = None,
-    context: ApprovalContext | None = None, seen: ObservationSnapshot | None = None,
+    issued: IssuedApprovalRecord | None = None, context: ApprovalContext | None = None,
+    seen: ObservationSnapshot | None = None,
 ) -> ImprovementEvent:
     """Allow one status change and return its record, or raise ForbiddenTransition with every reason.
 
     Proof that the change needs and the caller left out is a reason too. The store must save the event and the
     new status in one transaction, and only if the status is still the one given here.
     """
-    candidate, target, actor, now = _checked(ImprovementCandidate, candidate), _S(target), Actor(actor), _aware(now)
+    candidate, target, actor, now = _checked(ImprovementCandidate, candidate), _S(target), Actor(actor), to_utc(now)
     source = candidate.status
     allowed = TRANSITIONS.get((source, target))
     if allowed is None:
@@ -285,12 +304,11 @@ def authorize_transition(
                 reasons.append("report_says_otherwise")
     if target in (_S.VERIFIED, _S.AWAITING_OWNER, _S.APPLIED):
         reasons += validate_evidence_eligibility(candidate, limits)
-    if target in (_S.VERIFIED, _S.APPLIED) or (source, target) == (_S.VERIFICATION_FAILED, _S.PROPOSED):
-        action = LimitedAction.APPLY if target is _S.APPLIED else LimitedAction.VERIFY
+    if action := _LIMITED.get(target):
         reasons += ("budget_missing",) if budget is None else evaluate_limits(action, candidate, budget, limits, now=now)
     if target is _S.APPLIED:
         reasons += (("approval_missing",) if approval is None or context is None
-                    else validate_approval_binding(approval, candidate, context, now=now))
+                    else validate_approval_binding(approval, issued, candidate, context, now=now))
     if target in _OBSERVED:
         if seen is None:
             reasons.append("observation_missing")

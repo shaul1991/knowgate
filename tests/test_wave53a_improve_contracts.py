@@ -8,6 +8,7 @@ import subprocess
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import ValidationError
@@ -18,7 +19,7 @@ from knowgate.improve import policy
 from knowgate.improve.types import (
     POLICY_VERSION, AccessScope, Actor, ApprovalBinding, ApprovalContext, BudgetSnapshot, CandidateKind,
     CandidateStatus as S, ContentOrigin, EvidenceRef, EvidenceSource, ForbiddenTransition, ImprovementCandidate,
-    ImprovementMode as M, LimitedAction, LoopLimits, ObservationOutcome as O, ObservationSnapshot, RollbackResult,
+    ImprovementMode as M, IssuedApprovalRecord, LimitedAction, LoopLimits, ObservationOutcome as O, ObservationSnapshot, RollbackResult,
     TaskRelation, TrustLevel, VerificationCheck, VerificationReport,
 )
 
@@ -79,13 +80,17 @@ def approval(of=None, **changes):
 
 def context(**changes):
     return ApprovalContext(**{"owner_id": "owner-1", "tenant_id": "t1", "current_target_version": "v1",
-                              "used_approval_ids": frozenset(), **changes})
+                              **changes})
+
+
+def issued(of=None, consumed_at=None, **changes):
+    return IssuedApprovalRecord(**approval_fields(of, **changes), consumed_at=consumed_at)
 
 
 def seen(**changes):
     return ObservationSnapshot(**{
         "tenant_id": "t1", "candidate_id": "c1", "applied_at": NOW - DAY, "applied_version": "v2",
-        "current_version": "v2", "owner_modified_after_apply": False, "same_signal_recurrence": 0,
+        "version_before_rollback": "v2", "version_after_rollback": None, "owner_modified_after_apply": False, "same_signal_recurrence": 0,
         "safety_gate_failed": False, "p0_incident": False, "owner_rejected": False,
         "rollback_result": RollbackResult.NOT_ATTEMPTED, **changes})
 
@@ -93,7 +98,7 @@ def seen(**changes):
 def move(source, target, *, actor=Actor.OWNER, **proof):
     """Try a change with proof that is good for most of them, so that only the tested rule can refuse."""
     given = {"budget": budget(), "report": report(target is not S.VERIFICATION_FAILED), "approval": approval(),
-             "context": context(), "seen": seen(), **proof}
+             "issued": issued(), "context": context(), "seen": seen(), **proof}
     return policy.authorize_transition(candidate(source), target, actor=actor, now=NOW, **given)
 
 
@@ -114,7 +119,7 @@ EXPECTED = {
 }
 SEEN = {
     S.KEPT: seen(applied_at=NOW - 14 * DAY), S.OWNER_MODIFIED: seen(owner_modified_after_apply=True),
-    S.ROLLED_BACK: seen(p0_incident=True, rollback_result=RollbackResult.SUCCEEDED),
+    S.ROLLED_BACK: seen(p0_incident=True, rollback_result=RollbackResult.SUCCEEDED, version_after_rollback="v3"),
     S.ROLLBACK_FAILED_HALT: seen(p0_incident=True, rollback_result=RollbackResult.FAILED),
 }
 
@@ -149,12 +154,15 @@ def test_there_is_no_other_actor(actor):
 @pytest.mark.parametrize(("source", "target", "missing", "reason"), [
     (S.AWAITING_OWNER, S.APPLIED, "approval", "approval_missing"),
     (S.AWAITING_OWNER, S.APPLIED, "context", "approval_missing"),
+    (S.AWAITING_OWNER, S.APPLIED, "issued", "approval_not_issued"),
     (S.AWAITING_OWNER, S.APPLIED, "report", "report_missing"),
     (S.AWAITING_OWNER, S.APPLIED, "budget", "budget_missing"),
     (S.VERIFIED, S.AWAITING_OWNER, "report", "report_missing"),
     (S.PROPOSED, S.VERIFIED, "report", "report_missing"),
     (S.PROPOSED, S.VERIFIED, "budget", "budget_missing"),
     (S.VERIFICATION_FAILED, S.PROPOSED, "budget", "budget_missing"),
+    (S.PROPOSED, S.VERIFICATION_FAILED, "budget", "budget_missing"),
+    (S.VERIFIED, S.AWAITING_OWNER, "budget", "budget_missing"),
     (S.APPLIED, S.KEPT, "seen", "observation_missing"),
 ])
 def test_missing_proof_is_a_refusal(source, target, missing, reason):
@@ -192,10 +200,25 @@ def test_a_passed_report_is_no_failure_and_an_empty_one_is_no_report():
     ({"evidence_digest": OTHER}, {}, "evidence_mismatch"),
     ({"policy_version": "improve.v0"}, {}, "policy_version_mismatch"),
     ({"expires_at": NOW}, {}, "approval_expired"),
-    ({}, {"used_approval_ids": frozenset({"a1"})}, "approval_already_used"),
 ])
 def test_every_field_of_the_receipt_has_to_match(binding, server, reason):
-    assert refusal(S.AWAITING_OWNER, S.APPLIED, approval=approval(**binding), context=context(**server)) == (reason,)
+    """Even an approval that was really issued this way does not fit this candidate."""
+    assert refusal(S.AWAITING_OWNER, S.APPLIED, approval=approval(**binding), issued=issued(**binding),
+                   context=context(**server)) == (reason,)
+    if binding and reason != "approval_expired":  # stated by the caller only
+        assert "differs_from_issued_approval" in refusal(S.AWAITING_OWNER, S.APPLIED, approval=approval(**binding))
+
+
+@pytest.mark.parametrize("forged", [{"approval_id": "never-issued"}, {"expires_at": NOW + 999 * DAY}])
+def test_a_receipt_is_worth_nothing_without_the_issued_approval(forged):
+    assert refusal(S.AWAITING_OWNER, S.APPLIED, approval=approval(**forged)) == ("differs_from_issued_approval",)
+    lapsed = issued(expires_at=NOW - DAY)
+    assert refusal(S.AWAITING_OWNER, S.APPLIED, issued=lapsed) == ("differs_from_issued_approval",)
+    assert refusal(S.AWAITING_OWNER, S.APPLIED, issued=issued(consumed_at=NOW - DAY)) == ("approval_already_used",)
+    for other in (approval(), approval_fields(), True):  # the receipt cannot stand in for the record
+        assert refusal(S.AWAITING_OWNER, S.APPLIED, issued=other) == ("approval_not_issued",)
+    with pytest.raises(ValidationError):
+        issued(purpose="credential_approval")
 
 
 def test_a_credential_approval_is_never_an_improvement_approval():
@@ -226,7 +249,7 @@ def test_a_credential_approval_is_never_an_improvement_approval():
 def test_a_change_after_approval_needs_a_new_one(changes):
     assert candidate(**changes).content_digest != candidate().content_digest
     assert "content_mismatch" in policy.validate_approval_binding(
-        approval(), candidate(S.AWAITING_OWNER, **changes), context(), now=NOW)
+        approval(), issued(), candidate(S.AWAITING_OWNER, **changes), context(), now=NOW)
 
 
 def test_the_evidence_digest_covers_access_but_not_order():
@@ -241,7 +264,36 @@ def test_times_need_a_zone():
     with pytest.raises(ValidationError):
         approval(expires_at=datetime(2027, 1, 16))
     with pytest.raises(ValueError):
-        policy.validate_approval_binding(approval(), candidate(), context(), now=datetime(2027, 1, 15))
+        policy.validate_approval_binding(approval(), issued(), candidate(), context(), now=datetime(2027, 1, 15))
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def test_an_approval_expires_on_time_when_the_clock_goes_back():
+    expires = datetime(2026, 11, 1, 1, 45, tzinfo=NEW_YORK)  # EDT, 05:45 UTC
+    for now, refused in ((datetime(2026, 11, 1, 1, 15, tzinfo=NEW_YORK), ()),  # EDT, 30 minutes before
+                         (datetime(2026, 11, 1, 1, 15, fold=1, tzinfo=NEW_YORK), ("approval_expired",))):  # EST, after
+        assert policy.validate_approval_binding(
+            approval(expires_at=expires), issued(expires_at=expires), candidate(), context(), now=now) == refused
+
+
+def test_waiting_times_are_full_when_the_clock_goes_forward():
+    """New York skips an hour on 2027-03-14, so equal wall clocks are an hour short of full days."""
+    start, short = datetime(2027, 3, 10, 12, tzinfo=NEW_YORK), timedelta(hours=1)
+    for days, check in ((7, lambda now: not policy.evaluate_limits(
+                            "create", candidate(), budget(target_last_applied_at=start), now=now)),
+                        (14, lambda now: policy.evaluate_observation(seen(applied_at=start), now=now).outcome is O.KEPT)):
+        wall = start + days * DAY
+        assert not check(wall)
+        assert check(wall + short)
+
+
+def test_one_moment_has_one_evidence_digest():
+    zones = (timezone.utc, ZoneInfo("UTC"), ZoneInfo("Asia/Seoul"), NEW_YORK, timezone(timedelta(hours=9)))
+    assert len({candidate(evidence=(ref(1, observed_at=NOW.astimezone(zone)), ref(2))).evidence_digest
+                for zone in zones}) == 1
+    assert candidate(evidence=(ref(1, observed_at=NOW), ref(2))).evidence_digest != candidate().evidence_digest
 
 
 # --- trust and access (P0-3) ---
@@ -336,6 +388,16 @@ def test_limits_hold_inside_the_status_changes():
     assert refusal(S.AWAITING_OWNER, S.APPLIED, budget=budget(active_observations=1)) == ("observation_limit",)
     assert refusal(S.VERIFICATION_FAILED, S.PROPOSED, budget=budget(verification_attempts=3)) == (
         "verification_retry_limit",)
+    refused = frozenset({candidate().proposal_digest})
+    for source, target in ((S.PROPOSED, S.VERIFICATION_FAILED), (S.PROPOSED, S.VERIFIED), (S.VERIFIED, S.AWAITING_OWNER)):
+        for actor in Actor:
+            for mode in (M.OFF, M.OBSERVE):
+                assert refusal(source, target, actor=actor, budget=budget(mode=mode)) == ("mode_not_propose",)
+            assert refusal(source, target, actor=actor, budget=budget(blocked_proposal_digests=refused)) == (
+                "previously_refused",)
+    assert refusal(S.PROPOSED, S.VERIFICATION_FAILED, report=report(False, paid_model_calls=1)) == ("paid_model_calls",)
+    full = budget(created_today=5, verified_today=10, applied_today=1, active_observations=1, verification_attempts=3)
+    assert move(S.VERIFIED, S.AWAITING_OWNER, budget=full)  # asking the owner uses up nothing
     with pytest.raises(ForbiddenTransition) as caught:
         policy.authorize_proposal(candidate(S.AWAITING_OWNER), budget(mode=M.OFF), now=NOW)
     assert caught.value.reasons == ("not_proposed", "mode_not_propose")
@@ -348,6 +410,13 @@ def test_a_refused_idea_stays_refused_under_any_wrapping():
                     {"content": "Ｃheck the lease before a retry"}, {"scope": scope(acl_signature="acl-2")}):
         for action in LimitedAction:
             assert policy.evaluate_limits(action, candidate(**changes), blocked, now=NOW) == ("previously_refused",)
+    hidden = ("\ufe00\ufe0f\U000e0100\U000e01ef\u034f\u200b\u200f\u2060\u206f\ufeff\u00ad\u061c\u180b\u180e\u3164\uffa0"
+              "\u115f\u17b4\u2800\U000e0041\x00\x07\x7f")
+    for char in hidden:
+        disguised = candidate(content=f"{char}Che{char}ck the {char} lease before a retry{char}")
+        assert policy.evaluate_limits("create", disguised, blocked, now=NOW) == ("previously_refused",), ascii(char)
+        with pytest.raises(ValidationError):
+            candidate(content=f" {char}\n{char * 3}")
     assert policy.evaluate_limits("create", candidate(content="Another idea"), blocked, now=NOW) == ()
     assert policy.BLOCKING_STATUSES == {S.REJECTED, S.ROLLED_BACK, S.ROLLBACK_FAILED_HALT}
 
@@ -374,17 +443,21 @@ def test_each_trigger_rolls_back_unless_a_person_edited(trigger):
     for applied_at in (NOW - DAY, NOW - 30 * DAY):
         decision = policy.evaluate_observation(seen(applied_at=applied_at, **trigger), now=NOW)
         assert (decision.outcome, decision.reasons) == (O.AUTO_ROLLBACK, tuple(trigger))
-    for edit in ({"owner_modified_after_apply": True}, {"current_version": "v3"}):
+    for edit in ({"owner_modified_after_apply": True}, {"version_before_rollback": "v3"}):
         decision = policy.evaluate_observation(seen(**trigger, **edit), now=NOW)
         assert decision.outcome is O.BLOCK_MANUAL_EDIT and set(trigger) < set(decision.reasons)
         assert "observation_says_otherwise" in refusal(S.APPLIED, S.ROLLED_BACK, seen=seen(**trigger, **edit))
+
+
+DONE = {"p0_incident": True, "rollback_result": RollbackResult.SUCCEEDED, "version_after_rollback": "v3"}
 
 
 def test_keeping_says_only_that_no_regression_was_observed():
     full = {"applied_at": NOW - 14 * DAY, "same_signal_recurrence": 1}
     assert policy.evaluate_observation(seen(**full), now=NOW).outcome.value == "no_regression_observed"
     assert not any("improved" in outcome.value for outcome in O)
-    for early in ({"applied_at": NOW - 14 * DAY + timedelta(seconds=1)}, {**full, "safety_gate_failed": None}):
+    for early in ({"applied_at": NOW - 14 * DAY + timedelta(seconds=1)}, {**full, "safety_gate_failed": None},
+                  {**full, "version_before_rollback": None}):
         assert policy.evaluate_observation(seen(**early), now=NOW).outcome is O.CONTINUE
         assert refusal(S.APPLIED, S.KEPT, seen=seen(**early)) == ("observation_says_otherwise",)
     with pytest.raises(ValueError):
@@ -395,8 +468,15 @@ def test_keeping_says_only_that_no_regression_was_observed():
     {"p0_incident": True, "rollback_result": RollbackResult.FAILED},
     {"rollback_result": RollbackResult.UNKNOWN},
     {"rollback_result": RollbackResult.UNKNOWN, "owner_modified_after_apply": True},
-    {"rollback_result": RollbackResult.SUCCEEDED},  # rolled back without a reason
-    {"p0_incident": True, "rollback_result": RollbackResult.SUCCEEDED, "owner_modified_after_apply": True},
+    *({"rollback_result": result, "version_before_rollback": None}
+      for result in (RollbackResult.FAILED, RollbackResult.UNKNOWN)),
+    {"rollback_result": RollbackResult.UNKNOWN, "applied_at": NOW + DAY},  # a wrong clock does not hold it up
+    {"p0_incident": True, "version_before_rollback": None},  # needed, but nobody knows what it would overwrite
+    {"version_after_rollback": "v3"},  # not reported as attempted
+    {**DONE, "p0_incident": False},  # rolled back without a reason
+    {**DONE, "owner_modified_after_apply": True},
+    {**DONE, "version_before_rollback": "v9"}, {**DONE, "version_before_rollback": None},
+    {**DONE, "version_after_rollback": None}, {**DONE, "version_after_rollback": "v2"},
 ])
 def test_a_failed_unclear_or_forbidden_rollback_stops_the_loop(changes):
     decision = policy.evaluate_observation(seen(**changes), now=NOW)
@@ -407,9 +487,8 @@ def test_a_failed_unclear_or_forbidden_rollback_stops_the_loop(changes):
 
 
 def test_a_finished_rollback_is_recorded_after_the_version_moved():
-    done = seen(p0_incident=True, rollback_result=RollbackResult.SUCCEEDED, current_version="v1")
-    assert move(S.APPLIED, S.ROLLED_BACK, actor=Actor.LOOP, seen=done).reasons == ("p0_incident",)
-    other = seen(p0_incident=True, rollback_result=RollbackResult.SUCCEEDED, candidate_id="c2")
+    assert move(S.APPLIED, S.ROLLED_BACK, actor=Actor.LOOP, seen=seen(**DONE)).reasons == ("p0_incident",)
+    other = seen(**DONE, candidate_id="c2")
     assert refusal(S.APPLIED, S.ROLLED_BACK, seen=other) == ("observation_of_another_candidate",)
 
 

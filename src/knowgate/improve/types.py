@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from knowgate.domain.models import DocumentStatus
 from knowgate.tasks.models import TASK_KEY_RE
@@ -23,6 +24,29 @@ POLICY_VERSION = "improve.v1"  # change it with any rule in policy.py: approvals
 Name = Annotated[str, StringConstraints(pattern=r"^[\x21-\x7e]{1,200}$")]  # printable ASCII without spaces
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0)]
+
+
+def to_utc(moment: datetime) -> datetime:
+    """The same moment in UTC. Python compares two times of one zone by the clock on the wall and ignores `fold`,
+    which is an hour off around a daylight saving change."""
+    if not isinstance(moment, datetime) or moment.utcoffset() is None:
+        raise ValueError("a time needs a time zone")
+    return moment.astimezone(timezone.utc)
+
+
+Moment = Annotated[AwareDatetime, AfterValidator(to_utc)]
+# Unicode's Default_Ignorable_Code_Point, and the blank braille cell: characters that show as nothing.
+_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164"
+    "\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufff8\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]")
+
+
+def _plain(text: str) -> str:
+    """The words of a text without differences that a reader cannot see: form, case, spacing, hidden characters."""
+    shown = "".join(char for char in _INVISIBLE.sub("", text)
+                    if char.isspace() or unicodedata.category(char) not in ("Cc", "Cf"))
+    folded = unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", shown).casefold())
+    return " ".join(folded.split())
 
 
 class ImprovementMode(StrEnum):
@@ -111,12 +135,13 @@ class RollbackResult(StrEnum):
     NOT_ATTEMPTED = "not_attempted"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
-    UNKNOWN = "unknown"  # no answer, or the current version cannot be read
+    UNKNOWN = "unknown"
 
 
 class LimitedAction(StrEnum):
     CREATE = "create"
     VERIFY = "verify"
+    SUBMIT = "submit"  # ask the owner; no daily limit of its own
     APPLY = "apply"
 
 
@@ -158,7 +183,7 @@ class EvidenceRef(_Frozen):
     origin_task_key: str
     relation: TaskRelation
     origin_candidate_id: Name | None  # the candidate whose work produced this task, if any
-    observed_at: AwareDatetime
+    observed_at: Moment
 
     @model_validator(mode="after")
     def _lineage(self) -> Self:
@@ -190,7 +215,7 @@ class ImprovementCandidate(_Frozen):
     def _distinct_evidence(self) -> Self:
         if len({item.evidence_id for item in self.evidence}) != len(self.evidence):
             raise ValueError("the same evidence is listed twice")
-        if not self.content.strip():
+        if not _plain(self.content):
             raise ValueError("content is blank")
         return self
 
@@ -206,18 +231,15 @@ class ImprovementCandidate(_Frozen):
 
     @property
     def proposal_digest(self) -> str:
-        """The same idea for the same target, whatever its id, version, evidence, access, case, spacing or
-        invisible characters.
+        """The same idea for the same target, whatever its id, version, evidence, access or invisible differences.
 
         A refusal is remembered by this one. content_digest would let the idea back in with the next version.
         """
-        visible = "".join(char for char in self.content if unicodedata.category(char) != "Cf")
-        words = unicodedata.normalize("NFKC", visible).casefold().split()
-        return _digest("proposal", [self.scope.tenant_id, self.target_key, " ".join(words)])
+        return _digest("proposal", [self.scope.tenant_id, self.target_key, _plain(self.content)])
 
 
 class ApprovalBinding(_Frozen):
-    """The owner's receipt for applying one candidate once.
+    """The receipt for applying one candidate once, as the caller presents it. By itself it proves nothing.
 
     An approval to use a credential is another type with another purpose. The purpose has no default, so a
     row that lacks it does not become one of these.
@@ -233,17 +255,22 @@ class ApprovalBinding(_Frozen):
     content_digest: Digest
     evidence_digest: Digest
     policy_version: Name
-    expires_at: AwareDatetime
+    expires_at: Moment
+
+
+class IssuedApprovalRecord(ApprovalBinding):
+    """The approval as the server issued it. Read and lock the row in the transaction that applies the change and
+    sets consumed_at; otherwise one approval can be used twice. Never build it from what the caller sent."""
+
+    consumed_at: Moment | None
 
 
 class ApprovalContext(_Frozen):
-    """What the server knows when a receipt is used. Read it in the transaction that applies the change and
-    records the approval_id as used; otherwise one receipt can be used twice."""
+    """What the server knows when a receipt is used, read in the same transaction."""
 
     owner_id: Name  # the authenticated owner of the tenant, not the one named in the receipt
     tenant_id: Name
     current_target_version: Name
-    used_approval_ids: frozenset[Name]
 
 
 class VerificationCheck(_Frozen):
@@ -290,18 +317,23 @@ class BudgetSnapshot(_Frozen):
     applied_today: Count
     active_observations: Count
     verification_attempts: Count  # finished attempts at this candidate; the first one is not a retry
-    target_last_applied_at: AwareDatetime | None
+    target_last_applied_at: Moment | None
     blocked_proposal_digests: frozenset[Digest]  # every candidate of the tenant in policy.BLOCKING_STATUSES
 
 
 class ObservationSnapshot(_Frozen):
-    """What was seen since a candidate was applied, read in the transaction that acts on it."""
+    """What was seen since a candidate was applied, read in the transaction that acts on it.
+
+    A version that could not be read is None. That is always accepted here, so that an unclear rollback reaches
+    the policy and stops the loop instead of failing on the way.
+    """
 
     tenant_id: Name
     candidate_id: Name
-    applied_at: AwareDatetime
+    applied_at: Moment
     applied_version: Name
-    current_version: Name  # if it cannot be read, report rollback_result UNKNOWN
+    version_before_rollback: Name | None  # the current version, as long as no rollback was attempted
+    version_after_rollback: Name | None
     owner_modified_after_apply: bool
     same_signal_recurrence: Count
     safety_gate_failed: bool | None  # None: the gate has not run, so nothing can be said to be fine
@@ -324,7 +356,7 @@ class ImprovementEvent(_Frozen):
     from_status: CandidateStatus | None  # None: the candidate is new
     to_status: CandidateStatus
     actor: Actor
-    occurred_at: AwareDatetime
+    occurred_at: Moment
     content_digest: Digest
     evidence_digest: Digest
     trust_level: TrustLevel
