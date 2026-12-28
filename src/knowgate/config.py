@@ -9,7 +9,14 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    SecretStr,
+    TypeAdapter,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
@@ -351,6 +358,13 @@ class Settings(BaseSettings):
         default=False, validation_alias=AliasChoices("execution_cycle_enabled", "knowgate_execution_cycle_enabled"),
     )
 
+    # Opt-in 자가개선 루프(improve/loop.py, `knowgate improve --once` — 기본 off: DB를 읽지도 쓰지도 않음)
+    # - observe: 신호와 오프라인 게이트를 읽기 전용으로 평가 | propose: 후보를 저장·검증해 소유자 승인 대기까지만 진행
+    # propose는 소유자가 DB의 테넌트 스위치(improvement_control_state)도 켜야 동작한다. 자동 적용은 어떤 값에서도 없다.
+    improvement_mode: Literal["off", "observe", "propose"] = Field(
+        default="off", validation_alias=AliasChoices("improvement_mode", "knowgate_improvement_mode"),
+    )
+
     # Opt-in 격리 rustsso NHI 읽기 실험(api/agent_read.py — 기본 꺼짐: 켜지 않으면 경로가 없고 기존 동작 그대로)
     # 켜면 POST /api/v1/agent-read/list_tasks 하나가 열리고, 아래 값이 하나라도 빠지거나 틀리면 기동을 거부한다.
     agent_nhi_read_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_read_enabled"))
@@ -580,6 +594,7 @@ class Settings(BaseSettings):
         "knowgate_storage_backend",
         "knowgate_jev_profile",
         "execution_mode",
+        "improvement_mode",
         mode="before",
     )
     @classmethod

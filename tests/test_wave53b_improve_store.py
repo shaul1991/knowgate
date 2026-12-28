@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -20,18 +20,28 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from test_wave53a_improve_contracts import candidate, ref, report, scope
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.improve.store import LoopUnavailable, ObservedSignals, PostgresImprovementStore
-from knowgate.improve.types import (
-    Actor, ApprovalBinding, CandidateStatus as S, ForbiddenTransition, ImprovementMode as M, LimitedAction as L,
-    ObservationOutcome as O, RollbackResult as R,
+from knowgate.improve.store import (
+    LoopUnavailable,
+    ObservedSignals,
+    PostgresImprovementStore,
 )
+from knowgate.improve.types import (
+    Actor,
+    ApprovalBinding,
+    ForbiddenTransition,
+)
+from knowgate.improve.types import CandidateStatus as S
+from knowgate.improve.types import ImprovementMode as M
+from knowgate.improve.types import LimitedAction as L
+from knowgate.improve.types import ObservationOutcome as O
+from knowgate.improve.types import RollbackResult as R
 
 MIGRATION = "042_improvement_loop.sql"
 TABLES = ("improvement_control_state", "improvement_candidates", "improvement_approvals", "improvement_events",
           "improvement_blocked_digests")
 DAY = timedelta(days=1)
-QUIET = dict(same_signal_recurrence=0, safety_gate_failed=False, p0_incident=False, owner_rejected=False,
-             owner_modified_after_apply=False)
+QUIET = {"same_signal_recurrence": 0, "safety_gate_failed": False, "p0_incident": False, "owner_rejected": False,
+         "owner_modified_after_apply": False}
 CALM, INCIDENT = ObservedSignals(**QUIET), ObservedSignals(**{**QUIET, "p0_incident": True})
 
 
@@ -39,7 +49,7 @@ CALM, INCIDENT = ObservedSignals(**QUIET), ObservedSignals(**{**QUIET, "p0_incid
 def pg():
     admin_url = os.getenv(hub_pg.ADMIN_ENV) or hub_pg.missing_postgres()
     names = sorted(path.name for path in hub_pg.MIGRATIONS.glob("*.sql"))
-    assert names[-1] == MIGRATION
+    assert MIGRATION in names
     with hub_pg.provisioned_dsn(admin_url) as dsn:
         admin_dsn = make_conninfo(admin_url, dbname=conninfo_to_dict(dsn)["dbname"])
         apply_migrations(admin_url, dsn, *names)
@@ -61,8 +71,8 @@ def schema(admin):
         "SELECT attrelid, attname, atttypid, attnotnull, attacl::text FROM pg_attribute WHERE attrelid = ANY(%s::regclass[]) ORDER BY 1, attnum",
         "SELECT conrelid, conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = ANY(%s::regclass[]) ORDER BY 1, 2",
         "SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid = ANY(%s::regclass[]) ORDER BY 1",
-        "SELECT polrelid, polname, polcmd, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
-        " FROM pg_policy WHERE polrelid = ANY(%s::regclass[]) ORDER BY 1, 2")]
+        ("SELECT polrelid, polname, polcmd, pg_get_expr(polqual, polrelid), pg_get_expr(polwithcheck, polrelid)"
+         " FROM pg_policy WHERE polrelid = ANY(%s::regclass[]) ORDER BY 1, 2"))]
 
 
 class Tenant:
@@ -236,8 +246,12 @@ def test_nothing_is_created_or_applied_unless_the_owner_allows_it(pg, mode):
 
 def test_the_loop_may_only_switch_itself_off(tenant):
     tenant.store.set_mode(tenant.id, M.OFF, actor=Actor.LOOP, reason="budget")
-    tenant.store.set_mode(tenant.id, M.OFF, actor=Actor.LOOP)
     assert tenant.store.get_control_state(tenant.id)["halted_reason"] == "budget"
+    reasons = set()
+    for actor in (Actor.LOOP, Actor.OWNER, Actor.OWNER):  # without a reason each one still replaces the last
+        tenant.store.set_mode(tenant.id, M.OFF, actor=actor)
+        reasons.add(tenant.store.get_control_state(tenant.id)["halted_reason"])
+    assert len(reasons) == 3 and {reason.split(":")[0] for reason in reasons} == {"loop_off", "owner_off"}
     with pytest.raises(PermissionError):
         tenant.store.set_mode(tenant.id, M.PROPOSE, actor=Actor.LOOP)
     tenant.store.set_mode(tenant.id, M.OBSERVE, actor=Actor.OWNER)
@@ -276,8 +290,8 @@ def test_the_daily_limit_counts_utc_days_and_holds_for_parallel_writers(tenant):
     with ThreadPoolExecutor(4) as pool:
         results = list(pool.map(propose, range(8)))
     assert (results.count("created"), results.count(("daily_limit",))) == (5, 3)
-    midnight = datetime.combine(tenant.one("SELECT clock_timestamp() FROM (SELECT %s) x").astimezone(timezone.utc).date(),
-                                time(), timezone.utc)
+    midnight = datetime.combine(tenant.one("SELECT clock_timestamp() FROM (SELECT %s) x").astimezone(UTC).date(),
+                                time(), UTC)
     for moment, count in ((midnight, 5), (midnight - timedelta(microseconds=1), 0)):
         tenant.admin.execute("UPDATE public.improvement_events SET occurred_at = %s WHERE tenant_id = %s", (moment, tenant.id))
         assert tenant.store.count_daily_actions(tenant.id)[L.CREATE] == count

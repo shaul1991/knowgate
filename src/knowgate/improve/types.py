@@ -10,11 +10,19 @@ import hashlib
 import json
 import re
 import unicodedata
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Literal, Self
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 from knowgate.domain.models import DocumentStatus
 from knowgate.tasks.models import TASK_KEY_RE
@@ -31,7 +39,7 @@ def to_utc(moment: datetime) -> datetime:
     which is an hour off around a daylight saving change."""
     if not isinstance(moment, datetime) or moment.utcoffset() is None:
         raise ValueError("a time needs a time zone")
-    return moment.astimezone(timezone.utc)
+    return moment.astimezone(UTC)
 
 
 Moment = Annotated[AwareDatetime, AfterValidator(to_utc)]
@@ -151,6 +159,13 @@ class ForbiddenTransition(PermissionError):
     def __init__(self, source: CandidateStatus | None, target: object, reasons: tuple[str, ...]) -> None:
         self.source, self.target, self.reasons = source, target, reasons
         super().__init__(f"{source or 'new'} -> {target}: {', '.join(reasons)}")
+
+
+class RuleApplyConflictError(ForbiddenTransition):
+    """The rules of today do not take an approved change: a policy is off, the text is there already, the rule moved on."""
+
+    def __init__(self, *reasons: str) -> None:
+        super().__init__(CandidateStatus.AWAITING_OWNER, CandidateStatus.APPLIED, reasons)
 
 
 def _digest(domain: str, payload: object) -> str:

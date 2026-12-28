@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import threading
 import time
@@ -10,19 +11,30 @@ from datetime import date
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import FastAPI, File, Form, Header, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    FastAPI,
+    File,
+    Form,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-import json
 
 from knowgate.adapters.ai.registry import build_ai_ports, build_jev_client
 from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
-from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository, PrivilegedDatabaseRoleError
+from knowgate.adapters.storage.postgres_repo import (
+    PostgresKnowledgeRepository,
+    PrivilegedDatabaseRoleError,
+)
 from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
 from knowgate.api.agent_mcp_read import mount_agent_mcp_read
 from knowgate.api.agent_read import mount_agent_read
@@ -35,6 +47,10 @@ from knowgate.approvals import (
     ResendEmailNotifier,
     register_approval_routes,
 )
+from knowgate.approvals.improvements import (
+    ImprovementTargetApplier,
+    register_improvement_routes,
+)
 from knowgate.auth.mcp_oauth import (
     McpOAuthService,
     VerifiedMcpOAuthToken,
@@ -44,7 +60,12 @@ from knowgate.auth.mcp_oauth import (
     required_scope_for_mcp_payload,
 )
 from knowgate.auth.membership import MembershipSnapshot, require_workspace
-from knowgate.auth.policy import is_allowed_email, normalize_email, parse_domains, public_base_url_problem
+from knowgate.auth.policy import (
+    is_allowed_email,
+    normalize_email,
+    parse_domains,
+    public_base_url_problem,
+)
 from knowgate.auth.service import EmailAuthService
 from knowgate.config import Settings, get_settings, normalize_origin
 from knowgate.domain.models import (
@@ -61,7 +82,11 @@ from knowgate.domain.models import (
 )
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
-from knowgate.mcp.server import SUPPORTED_PROTOCOL_VERSIONS, IdentityDefaults, KnowGateMCPAdapter
+from knowgate.mcp.server import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    IdentityDefaults,
+    KnowGateMCPAdapter,
+)
 from knowgate.resources import ResourceNotInstalledError, seed_dir
 from knowgate.security import MIN_SERVER_PEPPER_LENGTH, validate_runtime_settings
 from knowgate.services.ask_service import AskService
@@ -95,8 +120,8 @@ from knowgate.status.activity import (
     sanitize_client_label,
 )
 from knowgate.status.cf_access import parse_allowed_emails
-from knowgate.status.usage import UsageStore
 from knowgate.status.service import _read_deployed_commit
+from knowgate.status.usage import UsageStore
 from knowgate.tasks import (
     InMemoryTaskStateStore,
     JiraClient,
@@ -253,6 +278,7 @@ def create_app(
     status_verifier: CloudflareAccessVerifier | None = None,
     mcp_oauth: McpOAuthService | None = None,
     approval_relay: ApprovalRelayService | None = None,
+    improvement_applier: ImprovementTargetApplier | None = None,
     serve_http: bool = True,
 ) -> FastAPI:
     """API 앱을 만든다.
@@ -350,7 +376,7 @@ def create_app(
             return
         try:
             evaluation_store.capture(principal, response)
-        except Exception:
+        except Exception:  # noqa: BLE001
             # Keep a successful answer available even if the optional review snapshot fails.
             logging.getLogger(__name__).warning("MCP evaluation snapshot could not be saved")
 
@@ -721,7 +747,10 @@ def create_app(
             )
         else:
             try:
-                from knowgate.integrations.slack import SlackBotAdapter, register_slack_routes
+                from knowgate.integrations.slack import (
+                    SlackBotAdapter,
+                    register_slack_routes,
+                )
 
                 slack_adapter = SlackBotAdapter(
                     ask_service=ask_svc,
@@ -751,7 +780,11 @@ def create_app(
             )
         else:
             try:
-                from knowgate.integrations.teams import TeamsBotAdapter, TeamsTokenVerifier, register_teams_routes
+                from knowgate.integrations.teams import (
+                    TeamsBotAdapter,
+                    TeamsTokenVerifier,
+                    register_teams_routes,
+                )
 
                 teams_verifier = TeamsTokenVerifier(
                     app_id=teams_app_id,
@@ -902,7 +935,7 @@ def create_app(
                         summary=summary,
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("MCP activity log write failed: %s", type(exc).__name__)
         if resp is None:
             # JSON-RPC 2.0 Notification 규격: 알림에는 RPC 응답 본문을 반환하지 않음 (HTTP 202 Accepted)
@@ -986,7 +1019,7 @@ def create_app(
             user_id = str(bound["user_id"])
             tenant_id = str(bound.get("tenant_id") or default_tenant)
             email = normalize_email(user_id)
-            if auth_service is not None and email and is_allowed_email(email, auth_service.policy.allowed_domains):
+            if auth_service is not None and email and is_allowed_email(email, auth_service.policy.allowed_domains):  # noqa: SIM102
                 if auth_service.store.employee_access(tenant_id, email).disabled:
                     raise HTTPException(
                         status_code=401,
@@ -1036,9 +1069,8 @@ def create_app(
             path = _route_path(request.scope).rstrip("/")
             if (
                 path == "/mcp"
-                or path.startswith("/api/v1/")
+                or path.startswith(("/api/v1/", "/approvals/devices/"))
                 or path in ("/approvals", "/approvals/notice", "/approvals/devices")
-                or path.startswith("/approvals/devices/")
                 or (path.startswith("/approvals/") and path.endswith("/wait"))
             ):
                 resolver = _resolve_mcp_identity if path == "/mcp" else _resolve_identity
@@ -1195,7 +1227,7 @@ def create_app(
 
     @app.post("/api/v1/documents/upload")
     async def upload_document(
-        file: UploadFile = File(...),
+        file: UploadFile = File(...),  # noqa: B008
         title: str = Form(...),
         tier: str = Form(default="group"),
         owner_id: str = Form(default="system"),
@@ -1283,7 +1315,7 @@ def create_app(
                     excerpt=content,
                     source_hint=file.filename or "",
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 recommendation = DocumentClassificationRecommendation(
                     source="fallback:classifier_error",
                 )
@@ -1661,6 +1693,33 @@ def create_app(
     if getattr(app.state, "status_service", None) is not None:
         app.state.status_service.approval_problem = approval_problem
     app.state.approval_relay = approval_relay_service
+
+    # 개선 후보 승인함(/api/v1/improvements/*). 기본 off이거나 전제가 하나라도 빠지면 경로를 걸지 않는다(404 fail-closed).
+    if serve_http and cfg.improvement_mode != "off":
+        improvement_tenant = cfg.approval_owner_tenant.strip()
+        improvement_email = normalize_email(cfg.approval_owner_email)
+        if (
+            auth_mode == "token" and auth_service is not None and isinstance(repo, PostgresKnowledgeRepository)
+            and improvement_tenant and improvement_email
+        ):
+            from knowgate.improve.apply_rules import LearnedRuleTargetApplier
+            from knowgate.improve.store import ObservedSignals, PostgresImprovementStore
+
+            register_improvement_routes(
+                app, auth=auth_service, repo=repo, store=PostgresImprovementStore(repo),
+                applier=improvement_applier or LearnedRuleTargetApplier(),
+                owner_rejection=ObservedSignals(
+                    same_signal_recurrence=0, safety_gate_failed=None, p0_incident=False, owner_rejected=True,
+                    owner_modified_after_apply=False,
+                ),
+                owner=(improvement_tenant, improvement_email), public_url=cfg.knowgate_public_base_url,
+                observe_only=cfg.improvement_mode == "observe",
+            )
+        else:
+            logger.warning(
+                "개선 승인함에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, APPROVAL_OWNER_TENANT와 "
+                "APPROVAL_OWNER_EMAIL이 모두 필요해 /api/v1/improvements/* 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
 
     if serve_http:
         # 기본 꺼짐이면 아무 경로도 걸지 않는다. 켜면 rustsso NHI 전용 읽기 경로 하나가 열린다.

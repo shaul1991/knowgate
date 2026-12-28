@@ -9,7 +9,7 @@ The caller reserves the most a call can cost, makes the call only if `may_call` 
 The rules are in MonthlyBudgetGuard. A store only keeps rows and runs one transaction at a time for a tenant.
 Every caller of one API key has to use the same tenant and store, or each of them gets a limit of its own.
 An approval_id is only checked for presence: the host has to verify it against the approval before it reserves.
-No migration creates the table of PostgresBudgetStore yet; tests/test_wave54b_improve_budget.py has its definition.
+db/migrations/043_paid_call_reservations.sql creates the table of PostgresBudgetStore.
 Without the table every reservation is refused.
 """
 
@@ -18,7 +18,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, Any, Protocol
@@ -32,7 +32,7 @@ from knowgate.improve.types import Count, Moment, Name, to_utc
 if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 
-MONTHLY_CAP_KRW = Decimal("5000")  # the owner's decision; configuration can only lower it
+MONTHLY_CAP_KRW = Decimal(5000)  # the owner's decision; configuration can only lower it
 # Amounts are added and compared as whole millionths of a won. Decimal arithmetic would follow the precision of the
 # calling thread, where 5000 + 0.000001 can be 5000. What does not fit is rounded up; no trap: the result is checked.
 _CONTEXT = Context(prec=28, rounding=ROUND_CEILING, traps=[])
@@ -332,7 +332,7 @@ def estimate_full_reindex_report(guard: MonthlyBudgetGuard, *, document_count: i
 class MemoryBudgetStore:
     """For tests and a single process. Another process does not see its rows, and a restart loses them."""
 
-    def __init__(self, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> None:
+    def __init__(self, clock: Callable[[], datetime] = lambda: datetime.now(UTC)) -> None:
         self._clock, self._lock = clock, threading.Lock()
         self._rows: dict[tuple[str, str], BudgetReservation] = {}
 

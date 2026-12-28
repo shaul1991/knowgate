@@ -27,12 +27,29 @@ from pydantic import TypeAdapter
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.improve import policy
 from knowgate.improve.types import (
-    POLICY_VERSION, Actor, ApprovalBinding, ApprovalContext, BudgetSnapshot, CandidateStatus, ForbiddenTransition,
-    ImprovementCandidate, ImprovementEvent, ImprovementMode, IssuedApprovalRecord, LimitedAction, LoopLimits, Name,
-    ObservationDecision, ObservationOutcome, ObservationSnapshot, RollbackResult, VerificationReport,
+    POLICY_VERSION,
+    Actor,
+    ApprovalBinding,
+    ApprovalContext,
+    BudgetSnapshot,
+    CandidateStatus,
+    ForbiddenTransition,
+    ImprovementCandidate,
+    ImprovementEvent,
+    ImprovementMode,
+    IssuedApprovalRecord,
+    LimitedAction,
+    LoopLimits,
+    Name,
+    ObservationDecision,
+    ObservationOutcome,
+    ObservationSnapshot,
+    RollbackResult,
+    VerificationReport,
 )
 
 logger = logging.getLogger(__name__)
+_ROLLING_BACK = "rollback_in_progress:"
 Row = dict[str, Any]
 TargetFn = Callable[[Cursor[Row]], Any]
 _S, _O = CandidateStatus, ObservationOutcome
@@ -69,7 +86,7 @@ class ObservedSignals:
 
 
 class PostgresImprovementStore:
-    def __init__(self, repo: PostgresKnowledgeRepository, limits: LoopLimits = LoopLimits()) -> None:
+    def __init__(self, repo: PostgresKnowledgeRepository, limits: LoopLimits = LoopLimits()) -> None:  # noqa: B008 - frozen
         self.repo, self.limits = repo, limits
 
     @contextmanager
@@ -187,21 +204,22 @@ class PostgresImprovementStore:
     # --- writing ---
 
     def set_mode(self, tenant_id: str, mode: ImprovementMode, *, actor: Actor, reason: str | None = None) -> None:
-        """Switch the loop. A reason given with 'off' is kept as a halt until the owner switches it on again."""
+        """Switch the loop. Every 'off' replaces the reason of the one before, with a unique one if none is given, so
+        that a rollback that is still running does not undo it."""
         with self._tx(tenant_id) as cur:
             if not policy.can_transition_mode(self._mode(cur, tenant_id), mode, actor):
                 raise PermissionError("only the owner may switch the loop on")
-            self._set_mode(cur, tenant_id, mode, reason if mode is ImprovementMode.OFF else None)
+            self._set_mode(cur, tenant_id, mode, reason or f"{actor.value}_off:{uuid4().hex}")
 
     @staticmethod
-    def _set_mode(cur: Cursor[Row], tenant_id: str, mode: ImprovementMode, reason: str | None) -> None:
+    def _set_mode(cur: Cursor[Row], tenant_id: str, mode: ImprovementMode, reason: str) -> None:
+        """The reason is kept only with 'off'."""
         cur.execute(
             """INSERT INTO public.improvement_control_state AS s (tenant_id, mode, halted_reason, halted_at)
                VALUES (%(tenant)s, %(mode)s, %(reason)s::text, CASE WHEN %(reason)s::text IS NOT NULL THEN clock_timestamp() END)
                ON CONFLICT (tenant_id) DO UPDATE SET mode = EXCLUDED.mode, updated_at = clock_timestamp(),
-                   halted_reason = CASE WHEN EXCLUDED.mode = 'off' THEN COALESCE(EXCLUDED.halted_reason, s.halted_reason) END,
-                   halted_at = CASE WHEN EXCLUDED.mode = 'off' THEN COALESCE(EXCLUDED.halted_at, s.halted_at) END""",
-            {"tenant": tenant_id, "mode": mode.value, "reason": reason or None})
+                   halted_reason = EXCLUDED.halted_reason, halted_at = EXCLUDED.halted_at""",
+            {"tenant": tenant_id, "mode": mode.value, "reason": reason if mode is ImprovementMode.OFF else None})
 
     def _save(
         self, cur: Cursor[Row], candidate: ImprovementCandidate, event: ImprovementEvent, *,
@@ -230,7 +248,7 @@ class PostgresImprovementStore:
                            VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
                         (tenant_id, candidate.proposal_digest, event.candidate_id, event.to_status.value, at))
         if event.force_mode is not None:
-            self._set_mode(cur, tenant_id, event.force_mode, ", ".join(event.reasons))
+            self._set_mode(cur, tenant_id, event.force_mode, ", ".join(event.reasons) or f"halt:{uuid4().hex}")
         return self._record(cur, event)
 
     @staticmethod
@@ -282,12 +300,13 @@ class PostgresImprovementStore:
         return VerificationReport.model_validate_json(json.dumps(row["report_json"])) if row["report_json"] else None
 
     def issue_approval(
-        self, tenant_id: str, candidate_id: str, *, owner_id: str, ttl: timedelta = timedelta(days=1)
+        self, tenant_id: str, candidate_id: str, *, owner_id: str, ttl: timedelta = timedelta(days=1),
+        conn: Connection[Any] | None = None,
     ) -> ApprovalBinding:
         """Issue a one-time approval of exactly this candidate. owner_id comes from the authenticated session."""
         if not timedelta(0) < ttl <= MAX_APPROVAL_TTL:
             raise ValueError(f"ttl must be positive and at most {MAX_APPROVAL_TTL}")
-        with self._tx(tenant_id) as cur:
+        with self._tx(tenant_id, conn) as cur:
             candidate, _ = self._locked(cur, tenant_id, candidate_id)
             now = self._now(cur)
             reasons = policy.evaluate_limits(LimitedAction.SUBMIT, candidate, self._budget(cur, candidate), self.limits, now=now)
@@ -334,6 +353,17 @@ class PostgresImprovementStore:
                 raise RuntimeError("the target has the same version as before, so nothing was applied")
             return self._save(cur, candidate, event, applied_version=version)
 
+    def issue_and_apply_with_approval(
+        self, tenant_id: str, candidate_id: str, *, owner_id: str, ttl: timedelta, read_version_fn: TargetFn,
+        apply_target_fn: TargetFn,
+    ) -> ImprovementEvent:
+        """Issue an approval and use it in one transaction, so that a refusal or an error leaves no unused one behind."""
+        with self._tx(tenant_id) as cur:
+            approval = self.issue_approval(tenant_id, candidate_id, owner_id=owner_id, ttl=ttl, conn=cur.connection)
+            return self.apply_with_approval(
+                cur.connection, tenant_id, candidate_id, approval, owner_id=owner_id, read_version_fn=read_version_fn,
+                apply_target_fn=apply_target_fn)
+
     # --- after the change ---
 
     @staticmethod
@@ -342,7 +372,7 @@ class PostgresImprovementStore:
         try:
             with cur.connection.transaction():
                 return _NAME.validate_python(read_version_fn(cur))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("improvement target version is unreadable: %s", type(exc).__name__)
             return None
 
@@ -355,10 +385,37 @@ class PostgresImprovementStore:
                 result = rollback_target_fn(cur)
                 if result is not RollbackResult.SUCCEEDED:
                     raise Rollback()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.warning("improvement rollback failed: %s", type(exc).__name__)
             return RollbackResult.FAILED
-        return result if result in (RollbackResult.SUCCEEDED, RollbackResult.FAILED) else RollbackResult.UNKNOWN
+        return result if isinstance(result, RollbackResult) else RollbackResult.UNKNOWN
+
+    def _halt_for_rollback(self, tenant_id: str, candidate_id: str) -> Row | None:
+        """Commit a halt with a token of its own before the target is touched, also if the loop is off already.
+        Returns the state to go back to and the token."""
+        with self._tx(tenant_id) as cur:
+            candidate, _ = self._locked(cur, tenant_id, candidate_id)
+            if candidate.status is not _S.APPLIED:
+                raise ForbiddenTransition(candidate.status, _S.ROLLED_BACK, ("not_applied",))
+            before = cur.execute("SELECT mode, halted_reason, halted_at, updated_at FROM public.improvement_control_state"
+                                 " WHERE tenant_id = %s", (tenant_id,)).fetchone()
+            if before is None:  # off, and no other rollback has a halt to undo
+                return None
+            token = f"{_ROLLING_BACK}{candidate_id}:{uuid4().hex}"
+            self._set_mode(cur, tenant_id, ImprovementMode.OFF, token)
+            return {**before, "token": token}
+
+    @staticmethod
+    def _undo_halt(cur: Cursor[Row], tenant_id: str, before: Row | None) -> None:
+        """Go back to the state before the rollback, but only from this very halt: another one stays.
+
+        The token of another rollback is not brought back either, because that one would then undo this halt."""
+        if before and not (before["halted_reason"] or "").startswith(_ROLLING_BACK):
+            cur.execute("""UPDATE public.improvement_control_state
+                           SET mode = %(mode)s, updated_at = %(updated_at)s, halted_reason = %(halted_reason)s,
+                               halted_at = %(halted_at)s
+                           WHERE tenant_id = %(tenant)s AND mode = 'off' AND halted_reason = %(token)s""",
+                        {**before, "tenant": tenant_id})
 
     def _seen(
         self, cur: Cursor[Row], candidate: ImprovementCandidate, row: Row, signals: ObservedSignals, read_version_fn: TargetFn,
@@ -399,20 +456,35 @@ class PostgresImprovementStore:
     ) -> ImprovementEvent:
         """Roll the target back if there is a reason to and nobody edited it since, and save how that ended.
 
-        rollback_target_fn returns a RollbackResult. An exception counts as FAILED, any other value as UNKNOWN.
-        Both switch the loop off in this same transaction. It is always a transaction of the store, so that a
-        caller who gives up cannot undo the halt. Without a reason, or after an edit, ForbiddenTransition is
-        raised and rollback_target_fn is not called.
+        Two transactions of the store. The first switches the loop off, so that a lost connection or a dead process
+        leaves it off, whatever became of the target. The second changes the target and switches the loop back only
+        together with a rollback that succeeded, or when nothing was attempted. After an interruption the mode before
+        is not known any more: only the owner switches the loop on again.
+
+        rollback_target_fn returns a RollbackResult. An exception counts as FAILED, any other value as UNKNOWN; both
+        keep the loop off. Without a reason, or after an edit, ForbiddenTransition is raised and rollback_target_fn
+        is not called. It is raised as well if rollback_target_fn returns NOT_ATTEMPTED, because the target changed.
         """
+        before, refused = self._halt_for_rollback(tenant_id, candidate_id), None
         with self._tx(tenant_id) as cur:
+            if self._mode(cur, tenant_id) is not ImprovementMode.OFF:
+                raise ForbiddenTransition(_S.APPLIED, _S.ROLLED_BACK, ("loop_switched_on",))
             candidate, row = self._locked(cur, tenant_id, candidate_id)
             seen, now = self._seen(cur, candidate, row, signals, read_version_fn), self._now(cur)
             decision = policy.evaluate_observation(seen, self.limits, now=now)
             if decision.outcome is _O.AUTO_ROLLBACK:
                 result = self._try_rollback(cur, rollback_target_fn)
-                after = self._try_version(cur, read_version_fn) if result is RollbackResult.SUCCEEDED else None
-                seen = seen.model_copy(update={"rollback_result": result, "version_after_rollback": after})
-                decision = policy.evaluate_observation(seen, self.limits, now=now)
-            if decision.outcome not in (_O.ROLLED_BACK, _O.ROLLBACK_FAILED_HALT):
-                raise ForbiddenTransition(candidate.status, _S.ROLLED_BACK, decision.reasons or ("rollback_without_trigger",))
-            return self._end(cur, candidate, seen, decision.outcome, now, actor)
+                if result is RollbackResult.NOT_ATTEMPTED:
+                    refused = ("target_changed", *decision.reasons)
+                else:
+                    after = self._try_version(cur, read_version_fn) if result is RollbackResult.SUCCEEDED else None
+                    seen = seen.model_copy(update={"rollback_result": result, "version_after_rollback": after})
+                    decision = policy.evaluate_observation(seen, self.limits, now=now)
+            elif decision.outcome is not _O.ROLLBACK_FAILED_HALT:
+                refused = decision.reasons or ("rollback_without_trigger",)
+            event = None if refused else self._end(cur, candidate, seen, decision.outcome, now, actor)
+            if refused or decision.outcome is _O.ROLLED_BACK:
+                self._undo_halt(cur, tenant_id, before)
+        if event is None:  # after the commit, which the exception would have undone
+            raise ForbiddenTransition(_S.APPLIED, _S.ROLLED_BACK, refused)
+        return event
