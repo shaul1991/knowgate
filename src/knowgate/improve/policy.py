@@ -9,8 +9,10 @@ TypeError, so it never counts as passed.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import TypeVar
 
 from pydantic import BaseModel, ValidationError
@@ -22,6 +24,7 @@ from knowgate.improve.types import (
     ApprovalBinding,
     ApprovalContext,
     BudgetSnapshot,
+    CandidateKind,
     CandidateStatus,
     ContentOrigin,
     EvidenceRef,
@@ -70,6 +73,16 @@ _LIMITED = {  # the limits that a change to this status has to pass; PROPOSED is
     _S.PROPOSED: LimitedAction.VERIFY, _S.VERIFIED: LimitedAction.VERIFY, _S.VERIFICATION_FAILED: LimitedAction.VERIFY,
     _S.AWAITING_OWNER: LimitedAction.SUBMIT, _S.APPLIED: LimitedAction.APPLY,
 }
+# The checks that each kind has to pass; gates.py runs them.
+_COMMON = frozenset({"eng_ops_exact_80", "provenance_and_acl", "blocked_history"})
+_SOURCED = _COMMON | {"source_sha_binding", "no_untrusted_auto_promote"}
+REQUIRED_CHECKS_BY_KIND: Mapping[CandidateKind, frozenset[str]] = MappingProxyType({
+    CandidateKind.LEARNED_RULE: _COMMON | {"learned_rule_schema", "duplicate_guidance"},
+    CandidateKind.EVAL_CASE: _COMMON | {"private_suite_isolation", "baseline_repro_failure"},
+    CandidateKind.KNOWLEDGE: _SOURCED,
+    CandidateKind.SKILL: _SOURCED,
+})
+Reasons = tuple[str, ...]
 _Model = TypeVar("_Model", bound=BaseModel)
 
 
@@ -257,6 +270,27 @@ def validate_verification(report: VerificationReport, candidate: ImprovementCand
     )
 
 
+@dataclass(frozen=True)
+class ReportCompleteness:
+    missing: Reasons
+    failed: Reasons
+    paid_model_calls: int
+
+    @property
+    def passed(self) -> bool:
+        return not (self.missing or self.failed or self.paid_model_calls)
+
+
+def verify_report_completeness(kind: CandidateKind, report: VerificationReport) -> ReportCompleteness:
+    """Did every check that this kind needs run and pass? `report.passed` alone is true for any single check."""
+    report = _checked(VerificationReport, report)
+    return ReportCompleteness(
+        missing=tuple(sorted(REQUIRED_CHECKS_BY_KIND[CandidateKind(kind)] - {check.name for check in report.checks})),
+        failed=tuple(sorted({check.name for check in report.checks if not check.passed})),
+        paid_model_calls=report.paid_model_calls,
+    )
+
+
 def authorize_proposal(
     candidate: ImprovementCandidate, budget: BudgetSnapshot, limits: LoopLimits = LoopLimits(), *,
     actor: Actor = Actor.LOOP, now: datetime,
@@ -303,6 +337,9 @@ def authorize_transition(
             if report.passed is (target is _S.VERIFICATION_FAILED):
                 reasons.append("report_says_otherwise")
     if target in (_S.VERIFIED, _S.AWAITING_OWNER, _S.APPLIED):
+        if report is not None:
+            missing = verify_report_completeness(candidate.kind, report).missing
+            reasons += _failed(required_check_missing=bool(missing))
         reasons += validate_evidence_eligibility(candidate, limits)
     if action := _LIMITED.get(target):
         reasons += ("budget_missing",) if budget is None else evaluate_limits(action, candidate, budget, limits, now=now)

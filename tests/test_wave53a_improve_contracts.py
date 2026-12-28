@@ -61,7 +61,8 @@ def report(passed=True, of=None, **changes):
     of = of or candidate()
     return VerificationReport(**{
         "candidate_id": of.candidate_id, "content_digest": of.content_digest, "evidence_digest": of.evidence_digest,
-        "policy_version": POLICY_VERSION, "checks": (VerificationCheck(name="eval", passed=passed),),
+        "policy_version": POLICY_VERSION, "checks": tuple(
+            VerificationCheck(name=name, passed=passed) for name in sorted(policy.REQUIRED_CHECKS_BY_KIND[of.kind])),
         "paid_model_calls": 0, **changes})
 
 
@@ -178,6 +179,29 @@ def test_missing_proof_is_a_refusal(source, target, missing, reason):
 def test_the_report_must_be_about_this_candidate_and_free_of_paid_calls(changes, reason):
     for source, target in ((S.PROPOSED, S.VERIFIED), (S.VERIFIED, S.AWAITING_OWNER), (S.AWAITING_OWNER, S.APPLIED)):
         assert refusal(source, target, report=report(**changes)) == (reason,)
+
+
+@pytest.mark.parametrize(("kind", "name"), [
+    (kind, name) for kind in CandidateKind for name in sorted(policy.REQUIRED_CHECKS_BY_KIND[kind])])
+def test_a_report_without_one_required_check_moves_nothing_forward(kind, name):
+    for source, target in ((S.PROPOSED, S.VERIFIED), (S.VERIFIED, S.AWAITING_OWNER), (S.AWAITING_OWNER, S.APPLIED)):
+        of = candidate(source, kind=kind)
+        whole = report(of=of)
+        rest = tuple(check for check in whole.checks if check.name != name)
+
+        def attempt(checks):
+            return policy.authorize_transition(
+                of, target, actor=Actor.OWNER, now=NOW, budget=budget(), context=context(), approval=approval(of),
+                issued=issued(of), report=whole.model_copy(update={"checks": checks}))
+
+        assert attempt(whole.checks).to_status is target
+        for checks, reason in (
+                (rest, "required_check_missing"),
+                ((*rest, VerificationCheck(name="eval", passed=True)), "required_check_missing"),
+                ((*rest, VerificationCheck(name=name, passed=False)), "report_says_otherwise")):
+            with pytest.raises(ForbiddenTransition) as caught:
+                attempt(checks)
+            assert caught.value.reasons == (reason,)
 
 
 def test_a_passed_report_is_no_failure_and_an_empty_one_is_no_report():

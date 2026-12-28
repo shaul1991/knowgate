@@ -155,6 +155,7 @@ modules = [
     "knowgate.tasks.service",
     "knowgate.tasks.store",
     "knowgate.adapters.storage.drift_refresh",
+    "knowgate.improve.signals",
 ]
 
 [blocks.approvals]
@@ -209,9 +210,11 @@ modules = [
     "knowgate.eval.review_web",
 ]
 
-[blocks.improve]
+[blocks.improve]  # the improvement loop beyond its core contracts; signals is in tasks, whose ledger it reads.
 layer = "ops"
 modules = [
+    "knowgate.improve.budget",
+    "knowgate.improve.gates",
     "knowgate.improve.store",
 ]
 
