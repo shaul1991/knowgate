@@ -37,6 +37,39 @@ dev = [
 docling = [
     "docling>=2.0.0",
 ]
+# One extra for each group of blocks in tools/boundaries/blocks.toml. The default dependencies above still
+# hold everything, so these add nothing yet; they name what to ask for before the default gets smaller.
+models = [
+    "httpx>=0.27.0",
+]
+pg = [
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+]
+wiki = [
+    "pyyaml>=6.0.2",
+]
+server = [
+    "knowgate[models,pg]",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic-settings>=2.6.0",
+    "python-multipart>=0.0.12",
+    "pyjwt[crypto]>=2.9.0",
+    "anyio>=4.4.0",
+    "pyyaml>=6.0.2",
+    "pdfplumber>=0.11.0",
+]
+ops = [
+    "knowgate[server]",
+    "webauthn>=2.5,<3",
+    "pywebpush>=2,<3",
+    "markdown-it-py>=4.3.0",
+]
+# Without docling: once installed it becomes the default PDF parser, and it is large.
+all = [
+    "knowgate[models,pg,wiki,server,ops]",
+]
 
 [project.scripts]
 knowgate = "knowgate.cli:main"
@@ -50,6 +83,12 @@ Issues = "https://github.com/shaul1991/knowgate/issues"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/knowgate"]
+
+# knowgate.resources looks for these inside the package first. Files here are included even if Git ignores
+# them; `uv build` without --wheel builds from the sdist, which leaves ignored files out.
+[tool.hatch.build.targets.wheel.force-include]
+"seed" = "knowgate/seed"
+"eval_suites" = "knowgate/eval_suites"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

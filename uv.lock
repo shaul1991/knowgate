@@ -1504,6 +1504,22 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+all = [
+    { name = "anyio" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "markdown-it-py" },
+    { name = "pdfplumber" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg-pool" },
+    { name = "pydantic-settings" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "python-multipart" },
+    { name = "pywebpush" },
+    { name = "pyyaml" },
+    { name = "uvicorn", extra = ["standard"] },
+    { name = "webauthn" },
+]
 dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
@@ -1511,29 +1527,86 @@ dev = [
 docling = [
     { name = "docling" },
 ]
+models = [
+    { name = "httpx" },
+]
+ops = [
+    { name = "anyio" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "markdown-it-py" },
+    { name = "pdfplumber" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg-pool" },
+    { name = "pydantic-settings" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "python-multipart" },
+    { name = "pywebpush" },
+    { name = "pyyaml" },
+    { name = "uvicorn", extra = ["standard"] },
+    { name = "webauthn" },
+]
+pg = [
+    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg-pool" },
+]
+server = [
+    { name = "anyio" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "pdfplumber" },
+    { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg-pool" },
+    { name = "pydantic-settings" },
+    { name = "pyjwt", extra = ["crypto"] },
+    { name = "python-multipart" },
+    { name = "pyyaml" },
+    { name = "uvicorn", extra = ["standard"] },
+]
+wiki = [
+    { name = "pyyaml" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "anyio", specifier = ">=4.4.0" },
+    { name = "anyio", marker = "extra == 'server'", specifier = ">=4.4.0" },
     { name = "docling", marker = "extra == 'docling'", specifier = ">=2.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
+    { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115.0" },
     { name = "httpx", specifier = ">=0.27.0" },
+    { name = "httpx", marker = "extra == 'models'", specifier = ">=0.27.0" },
+    { name = "knowgate", extras = ["models", "pg"], marker = "extra == 'server'" },
+    { name = "knowgate", extras = ["models", "pg", "wiki", "server", "ops"], marker = "extra == 'all'" },
+    { name = "knowgate", extras = ["server"], marker = "extra == 'ops'" },
     { name = "markdown-it-py", specifier = ">=4.3.0" },
+    { name = "markdown-it-py", marker = "extra == 'ops'", specifier = ">=4.3.0" },
     { name = "pdfplumber", specifier = ">=0.11.0" },
+    { name = "pdfplumber", marker = "extra == 'server'", specifier = ">=0.11.0" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2.0" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'pg'", specifier = ">=3.2.0" },
     { name = "psycopg-pool", specifier = ">=3.2.0" },
+    { name = "psycopg-pool", marker = "extra == 'pg'", specifier = ">=3.2.0" },
     { name = "pydantic", specifier = ">=2.9.0" },
     { name = "pydantic-settings", specifier = ">=2.6.0" },
+    { name = "pydantic-settings", marker = "extra == 'server'", specifier = ">=2.6.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.9.0" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'server'", specifier = ">=2.9.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "python-multipart", specifier = ">=0.0.12" },
+    { name = "python-multipart", marker = "extra == 'server'", specifier = ">=0.0.12" },
     { name = "pywebpush", specifier = ">=2,<3" },
+    { name = "pywebpush", marker = "extra == 'ops'", specifier = ">=2,<3" },
     { name = "pyyaml", specifier = ">=6.0.2" },
+    { name = "pyyaml", marker = "extra == 'server'", specifier = ">=6.0.2" },
+    { name = "pyyaml", marker = "extra == 'wiki'", specifier = ">=6.0.2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32.0" },
+    { name = "uvicorn", extras = ["standard"], marker = "extra == 'server'", specifier = ">=0.32.0" },
     { name = "webauthn", specifier = ">=2.5,<3" },
+    { name = "webauthn", marker = "extra == 'ops'", specifier = ">=2.5,<3" },
 ]
-provides-extras = ["dev", "docling"]
+provides-extras = ["dev", "docling", "models", "pg", "wiki", "server", "ops", "all"]
 
 [[package]]
 name = "langcodes"
