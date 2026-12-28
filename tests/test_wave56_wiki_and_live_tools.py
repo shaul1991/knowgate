@@ -21,7 +21,7 @@ from knowgate.adapters.storage.memory_repo import (
     InMemoryKnowledgeRepository,
     _rls_allows,
 )
-from knowgate.adapters.tools.empty_registry import EmptyToolRegistry, is_live_query
+from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
 from knowgate.domain.knowledge_engine import (
     DERIVED_WIKI,
     ClaimDraft,
@@ -455,6 +455,37 @@ def test_the_evidence_is_the_clause_that_states_the_claim(text, value, excerpt, 
     assert claim.excerpt_digest == digest_of(text[start:end])
 
 
+@pytest.mark.parametrize(("text", "current", "conflict", "spans"), [
+    ("Limit: 100. Limit: 1", [], ["1", "100"], [(0, 10), (12, 20)]),
+    ("Limit: 100! Limit: 1?", [], ["1", "100"], [(0, 10), (12, 20)]),
+    ("Limit: 1; Limit: 1.", ["1", "1"], [], [(0, 8), (10, 18)]),
+    ("Limit: 1.;Limit: 1", ["1", "1"], [], [(0, 8), (10, 18)]),
+    ("Rate: 0.42.", ["0.42"], [], [(0, 10)]),
+    ("Rate: 0.42. Version: v1.6.1.", ["0.42", "v1.6.1"], [], [(0, 10), (12, 27)]),
+    ("Rate: ...", [], [], []),
+])
+def test_sentences_are_separate_claims_and_their_end_is_no_part_of_a_value(text, current, conflict, spans):
+    wiki = Wiki()
+    wiki.add(text)
+    report = wiki.compile()
+    page = wiki.page()
+    assert report.failed == {} and report.rejected == ()
+    assert values(page.claims) == current
+    assert [values(item.claims) for item in page.conflicts] == ([conflict] if conflict else [])
+    assert sorted((claim.excerpt_start, claim.excerpt_end) for claim in page.every_claim()) == spans
+
+
+def test_a_compiler_cannot_hide_a_conflict_in_one_value_or_make_one_with_a_full_stop():
+    text = "Limit: 100. Limit: 1"
+    wiki = Wiki(Extractor([{"subject": "Limit", "value": "100. Limit: 1", "excerpt": text}]))
+    wiki.add(text)
+    assert [item.reason for item in wiki.compile().rejected] == ["pair_not_in_excerpt"]
+    wiki = Wiki(Extractor([{"subject": "Limit", "value": value, "excerpt": "Limit: 1."} for value in ("1", "1.")]))
+    wiki.add("Limit: 1.")
+    wiki.compile()
+    assert values(wiki.page().claims) == ["1", "1"]
+
+
 def test_each_clause_of_a_line_is_a_claim_of_its_own():
     wiki = Wiki()
     wiki.add("Checkout retries: 3; Billing retries: 8", effective_date=NEW)
@@ -472,7 +503,8 @@ def test_each_clause_of_a_line_is_a_claim_of_its_own():
 
 def test_a_very_long_line_is_no_evidence_and_costs_little():
     wiki = Wiki(Extractor([{"subject": "a", "value": "1", "excerpt": "a: 1"}]))
-    wiki.add("a: 1" + " b: 2" * 100_000 + "\n" + ("a:" * 999 + "\n") * 200 + ("**" + "a" * 1900 + "\n") * 200)
+    wiki.add("a: 1" + " b: 2" * 100_000 + "\n" + ("a:" * 999 + "\n") * 200 + ("**" + "a" * 1900 + "\n") * 200
+             + "." * 200_000 + "a")
     started = time.monotonic()
     assert [item.reason for item in wiki.compile().rejected] == ["pair_not_in_excerpt"]
     assert time.monotonic() - started < 2
@@ -690,13 +722,43 @@ def test_a_live_question_without_its_tool_never_reaches_the_documents(workspace,
     assert orders.calls == 0
 
 
+def orders_only():
+    """AskService with one tool, for orders, and a count of the document searches."""
+    tool = FixedMetricTool(spec(name="orders", title="주문 건수", match_terms=["주문"]), reading())
+    service, searches = ask_service(InMemoryLiveToolRegistry([tool])), []
+    search = service.repo.hybrid_search
+    service.repo.hybrid_search = lambda *args, **kwargs: (searches.append(1), search(*args, **kwargs))[1]
+    return service, tool, searches
+
+
 @pytest.mark.parametrize("question", [
-    "결제 API 에러율 임계값 알려줘", "현재 장애 대응 절차 알려줘",
-    "현재 에러율 알림 정책은?", "HTTP status code 정의", "known latency limits", "배포 상태 전환 방법",
-    "What is the current incident status runbook?"])
-def test_a_question_for_a_document_is_not_live(question):
-    assert not is_live_query(question)
-    assert is_live_query(question + " 그리고 지금 에러율은?")  # a live part makes the whole question live
+    "현재 주문 상태 전환 방법", "현재 주문 장애 대응 절차 알려줘", "지금 주문 API 에러율 알림 정책은?",
+    "현재 주문 취소 정책 알려줘", "주문 API 에러율 임계값 알려줘", "주문 HTTP status code 정의",
+    "What is the current 주문 incident status runbook?"])
+def test_a_question_for_a_document_is_searched_and_runs_no_tool(question):
+    service, tool, searches = orders_only()
+    answer = service.ask(OPS, question)
+    assert searches and tool.calls == 0 and answer.abstain_reason != "OUT_OF_SCOPE_LIVE"
+
+
+@pytest.mark.parametrize("question", [
+    "현재 주문 상태 전환 방법 그리고 지금 결제 API 오류율 몇 %야?",
+    "지금 결제 API 오류율 몇 %야? 그리고 주문 상태 전환 방법",
+    "지금 결제 API 에러 율 주문 장애 대응 절차",
+    "주문 취소 정책이랑 지금 결제 API 오류율 알려줘"])
+def test_the_name_of_a_document_does_not_choose_the_tool(question):
+    service, tool, searches = orders_only()
+    answer = service.ask(OPS, question)
+    assert answer.abstained and answer.abstain_reason == "OUT_OF_SCOPE_LIVE"
+    assert not searches and tool.calls == 0
+
+
+@pytest.mark.parametrize("question", [
+    "지금 주문 건수 몇 건이야?", "현재 주문 상태 전환 방법 그리고 지금 주문 건수는?", "실시간 주문 조회하고 장애 대응 절차 알려줘"])
+def test_the_tool_still_answers_its_own_live_question(question):
+    service, tool, searches = orders_only()
+    assert "0.42 %" in service.ask(OPS, question).answer
+    assert not searches and tool.calls == 1
 
 
 @pytest.mark.parametrize("workspace", ["auto", "all"])

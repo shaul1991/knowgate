@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from knowgate.adapters.tools.empty_registry import (
     asks_about_now,
     is_live_query,
+    live_part,
     normalized,
 )
 from knowgate.domain.knowledge_engine import (
@@ -26,7 +27,7 @@ MAX_READS_PER_TOOL = 4  # a read that hangs keeps its thread, so this also bound
 
 
 def _matches(spec: LiveToolSpec, query: str) -> bool:
-    text = normalized(query)
+    text = live_part(query)
     return all(normalized(term) in text for term in spec.match_terms)
 
 

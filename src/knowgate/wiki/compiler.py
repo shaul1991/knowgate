@@ -40,31 +40,37 @@ Sources = dict[SourceRef, str]
 
 MAX_CLAUSE = 2000  # characters, as in an excerpt; a longer clause cannot be evidence
 MAX_SEPARATORS = 8  # in one clause; later ones belong to the value
-_CLAUSE = re.compile(r"[^\n\r;；]+")
-_SENTENCE = re.compile(r"\S.*?(?:[.!?。](?=\s)|$)")
+_BREAK = re.compile(r"[\n\r;；]+|(?<![.!?。])[.!?。]+(?=\s|$)|$")  # not the point in 0.42 or v1.6.1
 _SEPARATOR = re.compile(r"\s*[:=：＝]\s*|\s+(?:is|are)\s+|(?:은|는|이|가)\s+")
 _BULLET = re.compile(r"\s*(?:(?:[-*+>]|\d+[.)])\s+)?")
 _MARKUP = re.compile(r"(\*\*|__|`)(.+?)\1")
-_ENDING = re.compile(r"(?:입니다|이다)?[.!。]?$")
+_ENDING = re.compile(r"(?:입니다)?[\s.!?。]*$")
 
 
 class Statement(NamedTuple):
     start: int
     end: int
-    values: tuple[str, str]  # with and without the ending of the sentence
+    value: str
 
 
 def _clauses(text: str) -> Iterator[tuple[int, str]]:
-    """The parts between line ends and semicolons with their places, without bullets and the space around them."""
-    for match in _CLAUSE.finditer(text):
-        skip = _BULLET.match(match[0]).end()
-        clause = match[0][skip:].rstrip()
+    """The parts between line ends, semicolons and ends of sentences, with their places. Extraction and evidence share
+    them, without bullets, the space around them and the punctuation at the end."""
+    done = 0
+    for match in _BREAK.finditer(text):
+        start = _BULLET.match(text, done, match.start()).end()
+        clause = text[start:match.start()].rstrip(" \t.!?。")
         if clause and len(clause) <= MAX_CLAUSE:
-            yield match.start() + skip, clause
+            yield start, clause
+        done = match.end()
 
 
 def _plain(text: str) -> str:
     return " ".join(_MARKUP.sub(r"\2", text).split())
+
+
+def _value(text: str) -> str:
+    return _ENDING.sub("", text)
 
 
 def _statements(text: str) -> dict[str, list[Statement]]:
@@ -73,23 +79,23 @@ def _statements(text: str) -> dict[str, list[Statement]]:
     Anything left over, such as another subject, a negation, a unit or more digits, would change what the source says.
     """
     found: dict[str, list[Statement]] = {}
-    for offset, clause in _clauses(text):
-        parts = {(0, clause), *((match.start(), match[0]) for match in _SENTENCE.finditer(clause))}
-        for place, part in sorted(parts):
-            start, plain = offset + place, _MARKUP.sub(r"\2", part)
-            end = start + len(part.rstrip(".!。"))
-            for separator in islice(_SEPARATOR.finditer(plain), MAX_SEPARATORS):
-                value = " ".join(plain[separator.end():].split())
+    for start, clause in _clauses(text):
+        plain = _plain(clause)
+        for separator in islice(_SEPARATOR.finditer(plain), MAX_SEPARATORS):
+            if value := _value(plain[separator.end():]):
                 found.setdefault(subject_key(plain[:separator.start()]), []).append(
-                    Statement(start, end, (value, _ENDING.sub("", value))))
+                    Statement(start, start + len(clause), value))
     return found
 
 
 def _evidence(text: str, statements: dict[str, list[Statement]], draft: ClaimDraft) -> Statement | None:
-    """The first statement of the claim that lies inside the excerpt as a whole, so a cut excerpt proves nothing."""
-    size, value = len(draft.excerpt), _plain(draft.value)
-    for item in statements.get(subject_key(_plain(draft.subject)), ()):
-        if value in item.values and text.find(draft.excerpt, max(0, item.end - size), item.start + size) >= 0:
+    """A statement of the claim that lies inside the excerpt as a whole, so a cut excerpt proves nothing."""
+    size, value = len(draft.excerpt), _value(_plain(draft.value))
+    candidates = statements.get(subject_key(_plain(draft.subject)), [])
+    for item in candidates:
+        if value == item.value and text.find(draft.excerpt, max(0, item.end - size), item.start + size) >= 0:
+            candidates.remove(item)  # to the end of the line: the same words again are the next place that says so
+            candidates.append(item)
             return item
     return None
 
@@ -189,7 +195,7 @@ class WikiCompiler:
         if evidence is None:
             return RejectedClaim(source_id=ref.source_id, reason="pair_not_in_excerpt")
         return WikiClaim(
-            subject=draft.subject, value=draft.value, source_id=ref.source_id, source_sha=ref.source_sha,
+            subject=draft.subject, value=_value(draft.value), source_id=ref.source_id, source_sha=ref.source_sha,
             excerpt_start=evidence.start, excerpt_end=evidence.end,
             excerpt_digest=digest_of(text[evidence.start:evidence.end]),
             effective_date=ref.effective_date or UNKNOWN_DATE, observed_at=self._now(), trust_level=ref.trust_level)
@@ -203,7 +209,7 @@ def _known(page: WikiPage | None, identity: CompilerIdentity) -> tuple[SourceRef
 class KeyValueExtractor:
     """Reads `subject: value` clauses without a model. Enough to measure pages, access and cost."""
 
-    identity = CompilerIdentity(compiler_version="key-value.v2", model_id="none", prompt_digest=digest_of(""))
+    identity = CompilerIdentity(compiler_version="key-value.v3", model_id="none", prompt_digest=digest_of(""))
     _PAIR = re.compile(r"([^:|#]{1,80}?)[ \t]*:[ \t]+(\S.{0,500})")
 
     def extract(self, text: str) -> list[ClaimDraft]:
