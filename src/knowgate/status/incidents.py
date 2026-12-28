@@ -10,11 +10,13 @@ import uuid
 from datetime import datetime, timezone
 from http.client import HTTPSConnection
 from queue import Full, Queue
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from knowgate.adapters.ai.failure import OPERATIONS, REASONS
 from knowgate.adapters.ai.usage import ModelCall
-from knowgate.config import Settings
+
+if TYPE_CHECKING:
+    from knowgate.config import Settings
 
 logger = logging.getLogger(__name__)
 # 고정 SaaS 호스트만 지원한다. 사용자 제공 URL로 직접 요청하거나 리디렉션하지 않는다.

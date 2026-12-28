@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -41,6 +42,25 @@ _AGENT_NHI_REQUIRED = (
     "agent_nhi_introspection_url", "agent_nhi_resource_secret", "agent_nhi_expected_issuer",
     "agent_nhi_expected_audience", "agent_nhi_allowed_tenants", "agent_nhi_bound_workspace", "agent_nhi_subject_map_json",
 )
+
+
+# auth-rls 블럭의 규칙과 같은 값이다. 이 모듈은 그 블럭을 읽지 않으므로 따로 적고, tests/test_wave51f_config_cycle.py가 대조한다.
+_AGENT_NHI_ADMIN_REALM = "admin"
+_AGENT_NHI_KINDS = frozenset({"m2m_client", "workload_oidc", "ai_agent"})
+_AGENT_NHI_MCP_SCOPES = frozenset({"kg:tasks:read"})
+_AGENT_NHI_GRANT_KEYS = frozenset({"principal_id", "nhi_kind", "project", "scopes"})
+_AGENT_NHI_PROJECT = re.compile(r"[A-Z][A-Z0-9_]{1,15}")
+
+# 검증한 값을 auth-rls의 타입으로 바꾸는 함수 둘. NHI 경로를 거는 api/agent_read.py가 등록한다.
+_agent_nhi_builders: tuple[Callable[..., Any], Callable[[object, Iterable[Any]], Mapping[str, Any]]] | None = None
+
+
+def register_agent_nhi_builders(
+    auth_config: Callable[..., Any], mcp_grants: Callable[[object, Iterable[Any]], Mapping[str, Any]]
+) -> None:
+    """`Settings.agent_nhi_*_config()`가 쓸 조립 함수를 등록한다. 기동 검사는 등록과 무관하게 `Settings`를 만들 때 끝난다."""
+    global _agent_nhi_builders
+    _agent_nhi_builders = (auth_config, mcp_grants)
 
 
 def _nhi_alias(name: str) -> AliasChoices:
@@ -431,62 +451,88 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _require_agent_nhi_settings(self) -> "Settings":
-        self.agent_nhi_auth_config()  # 켜져 있을 때만 검사한다. 꺼져 있으면 나머지 값은 읽지 않는다
-        self.agent_nhi_mcp_read_config()
+        # 켜져 있을 때만 검사한다. 꺼져 있으면 나머지 값은 읽지 않는다
+        if self.agent_nhi_read_enabled:
+            self._agent_nhi_values("AGENT_NHI_READ_ENABLED")
+        if self.agent_nhi_mcp_read_enabled:
+            values = self._agent_nhi_values("AGENT_NHI_MCP_READ_ENABLED")
+            source = self._agent_nhi_grants_source()
+            problem = _agent_nhi_grants_problem(getattr(self, source), [row[2] for row in values["identities"].values()])
+            if problem:
+                raise AgentNhiConfigError(f"invalid {source.upper()}: {problem}")
         return self
 
     def agent_nhi_auth_config(self) -> Any:
         """rustsso NHI 검증 설정(`AgentAuthConfig`). 꺼져 있으면 None, 켰는데 빠지거나 틀린 값이 있으면 `AgentNhiConfigError`."""
-        return self._agent_nhi_config("AGENT_NHI_READ_ENABLED") if self.agent_nhi_read_enabled else None
+        return self._build_agent_nhi("AGENT_NHI_READ_ENABLED")[0] if self.agent_nhi_read_enabled else None
 
     def agent_nhi_mcp_read_config(self) -> Any:
         """읽기 전용 MCP 경로의 `(AgentAuthConfig, 권한 표)`. 꺼져 있으면 None, 틀린 값이 있으면 `AgentNhiConfigError`."""
         if not self.agent_nhi_mcp_read_enabled:
             return None
-        from knowgate.auth.agent_mcp_grants import parse_agent_mcp_grants
+        config, build_grants = self._build_agent_nhi("AGENT_NHI_MCP_READ_ENABLED")
+        source = self._agent_nhi_grants_source()
+        try:
+            return config, build_grants(getattr(self, source), config.principals.values())
+        except ValueError as exc:  # 문구는 고정이며 설정값을 싣지 않는다
+            reason = str(exc)
+        raise AgentNhiConfigError(f"invalid {source.upper()}: {reason}")
 
-        config = self._agent_nhi_config("AGENT_NHI_MCP_READ_ENABLED")
+    def _build_agent_nhi(self, switch: str) -> tuple[Any, Callable[..., Any]]:
+        """검증 설정과 권한 표 조립 함수. auth-rls의 타입이 같은 값을 만들면서 한 번 더 검사한다."""
+        values = self._agent_nhi_values(switch)
+        if _agent_nhi_builders is None:
+            raise AgentNhiConfigError(f"{switch} is set but no NHI builder is registered (knowgate.api.agent_read)")
+        build_config, build_grants = _agent_nhi_builders
+        try:
+            return build_config(**values), build_grants
+        except ValueError as exc:  # AgentAuthConfig의 문구는 고정이며 설정값을 싣지 않는다
+            reason = str(exc)
+        raise AgentNhiConfigError(f"invalid agent NHI settings: {reason}")
+
+    def _agent_nhi_grants_source(self) -> str:
+        """권한 표를 읽을 설정 이름. 두 이름의 값이 다르면 거부한다."""
         names = [
             name for name in ("agent_nhi_mcp_grants_json", "agent_nhi_grants_json")
             if name in self.model_fields_set and getattr(self, name).strip()
         ]
         if len({getattr(self, name) for name in names}) > 1:
             raise AgentNhiConfigError("AGENT_NHI_MCP_GRANTS_JSON and AGENT_NHI_GRANTS_JSON are both set and differ; keep the first")
-        source = names[0] if names else "agent_nhi_mcp_grants_json"
-        try:
-            return config, parse_agent_mcp_grants(getattr(self, source), config.principals.values())
-        except ValueError as exc:  # 문구는 고정이며 설정값을 싣지 않는다
-            reason = str(exc)
-        raise AgentNhiConfigError(f"invalid {source.upper()}: {reason}")
+        return names[0] if names else "agent_nhi_mcp_grants_json"
 
-    def _agent_nhi_config(self, switch: str) -> Any:
-        """두 NHI 경로가 함께 쓰는 검증 설정. `switch`는 오류 문구에 쓸 스위치 이름이다."""
-        # 지연 import: auth 패키지가 이 모듈을 읽는다.
-        from knowgate.auth.agent_identity import AgentAuthConfig
-
+    def _agent_nhi_values(self, switch: str) -> dict[str, Any]:
+        """두 NHI 경로가 함께 쓰는, 검증을 마친 값. `switch`는 오류 문구에 쓸 스위치 이름이다."""
         missing = [name.upper() for name in _AGENT_NHI_REQUIRED if not getattr(self, name)]
         if missing:
             raise AgentNhiConfigError(f"{switch} requires " + ", ".join(missing))
-        issuer, secret = str(self.agent_nhi_expected_issuer), self.agent_nhi_resource_secret
-        if not _is_agent_nhi_url(issuer) or not _is_agent_nhi_url(str(self.agent_nhi_introspection_url)):
+        issuer, url = str(self.agent_nhi_expected_issuer), str(self.agent_nhi_introspection_url)
+        if not _is_agent_nhi_url(issuer) or not _is_agent_nhi_url(url):
             raise AgentNhiConfigError(
                 "AGENT_NHI_EXPECTED_ISSUER and AGENT_NHI_INTROSPECTION_URL must be https URLs (http only on loopback)"
                 " with a valid host and no credentials, query or fragment"
             )
-        tenants, workspace = self.agent_nhi_allowed_tenants, str(self.agent_nhi_bound_workspace)
-        try:
-            return AgentAuthConfig(
-                introspection_url=str(self.agent_nhi_introspection_url),
-                issuer=issuer,
-                realm=issuer.rpartition("/realms/")[2],
-                audience=str(self.agent_nhi_expected_audience),
-                resource_secret=secret.get_secret_value() if secret else "",
-                principals=_agent_nhi_principals(self.agent_nhi_subject_map_json, issuer, tenants, workspace),
-                timeout_seconds=self.agent_nhi_introspect_timeout_seconds,
-            )
-        except ValueError as exc:  # AgentAuthConfig의 문구는 고정이며 설정값을 싣지 않는다
-            reason = str(exc)
-        raise AgentNhiConfigError(f"invalid agent NHI settings: {reason}")
+        identities = _agent_nhi_identities(
+            self.agent_nhi_subject_map_json, issuer, self.agent_nhi_allowed_tenants, str(self.agent_nhi_bound_workspace)
+        )
+        realm, audience = issuer.rpartition("/realms/")[2], str(self.agent_nhi_expected_audience)
+        secret = self.agent_nhi_resource_secret.get_secret_value() if self.agent_nhi_resource_secret else ""
+        problem = ""
+        if not all(_is_clean_text(name) for name in (realm, audience)) or realm == _AGENT_NHI_ADMIN_REALM:
+            problem = "issuer, realm, audience and admin_realm must be non-empty text, with distinct realms"
+        elif not issuer.endswith(f"/realms/{realm}"):
+            problem = "issuer must be the issuer of the configured realm"
+        elif not _is_clean_text(secret):
+            problem = "resource_secret must be non-empty text without whitespace"
+        elif not all(_is_clean_text(client_id) for _, client_id, _ in identities):
+            problem = "principals must map (iss, client_id, sub) to an AgentPrincipal"
+        elif len(set(identities.values())) != len(identities):
+            problem = "two rustsso identities must not map to the same KnowGate principal"
+        if problem:
+            raise AgentNhiConfigError(f"invalid agent NHI settings: {problem}")
+        return {
+            "introspection_url": url, "issuer": issuer, "realm": realm, "audience": audience, "resource_secret": secret,
+            "identities": identities, "timeout_seconds": self.agent_nhi_introspect_timeout_seconds,
+        }
 
     @field_validator("execution_policy_kill_switches", mode="before")
     @classmethod
@@ -608,12 +654,14 @@ def _signing_key_bytes(raw: object) -> bytes:
     return key
 
 
+def _is_clean_text(value: object) -> bool:
+    """정확히 `str`이고, 비어 있지 않으며, 공백·제어 문자·출력 불가 문자가 없다."""
+    return type(value) is str and value != "" and all(ch.isprintable() and not ch.isspace() for ch in value)
+
+
 def _is_agent_nhi_name(value: object) -> bool:
     """테넌트·워크스페이스 이름: 공백·제어 문자가 없는 글자이고, 비었거나 null·none(대소문자 무관)이 아니다."""
-    return (
-        type(value) is str and value != "" and value.lower() not in ("null", "none")
-        and all(ch.isprintable() and not ch.isspace() for ch in value)
-    )
+    return _is_clean_text(value) and str(value).lower() not in ("null", "none")
 
 
 _HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -633,18 +681,17 @@ def _is_agent_nhi_url(value: str) -> bool:
     return bool(clean and host and not extras) and (url.scheme == "https" or (url.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")))
 
 
-def _agent_nhi_principals(raw: object, issuer: str, tenants: tuple[str, ...], workspace: str) -> dict[tuple[str, str, str], Any]:
-    """신원 표 JSON을 `(iss, client_id, sub) -> AgentPrincipal`로 읽는다. 어긋난 줄이 하나라도 있으면 전체를 거부한다."""
-    from knowgate.auth.agent_identity import AgentPrincipal
-    from knowgate.auth.agent_scope import NHI_TOOL_CEILING
-
+def _agent_nhi_identities(
+    raw: object, issuer: str, tenants: tuple[str, ...], workspace: str
+) -> dict[tuple[str, str, str], tuple[str, str, str]]:
+    """신원 표 JSON을 `(iss, client_id, sub) -> (tenant, workspace, principal)`로 읽는다. 어긋난 줄이 하나라도 있으면 전체를 거부한다."""
     try:
         entries = json.loads(raw) if type(raw) is str else None
     except (ValueError, RecursionError):
         entries = None
     if type(entries) is not list or not entries:
         raise AgentNhiConfigError("AGENT_NHI_SUBJECT_MAP_JSON must be a non-empty JSON array of subject entries") from None
-    principals: dict[tuple[str, str, str], Any] = {}
+    identities: dict[tuple[str, str, str], tuple[str, str, str]] = {}
     for entry in entries:
         if type(entry) is not dict or set(entry) != _AGENT_NHI_SUBJECT_KEYS or not all(type(v) is str for v in entry.values()):
             raise AgentNhiConfigError(
@@ -654,13 +701,52 @@ def _agent_nhi_principals(raw: object, issuer: str, tenants: tuple[str, ...], wo
         # rustsso NHI 토큰은 client_id가 곧 sub다. 다른 발급자·허용 목록 밖 테넌트·겹치는 신원은 닿을 수 없거나 범위를 넓힌다.
         # Task Hub 하나는 워크스페이스를 나누지 않는다: 두 번째 워크스페이스는 첫 번째의 과제와 선점을 그대로 보게 된다.
         scoped = entry["tenant_id"] in tenants and entry["workspace_id"] == workspace
-        if entry["iss"] != issuer or entry["client_id"] != entry["sub"] or not scoped or key in principals:
+        if entry["iss"] != issuer or entry["client_id"] != entry["sub"] or not scoped or key in identities:
             raise AgentNhiConfigError(
                 "each AGENT_NHI_SUBJECT_MAP_JSON entry must be a distinct NHI (client_id equal to sub) of the expected issuer"
                 " mapped to a tenant in AGENT_NHI_ALLOWED_TENANTS and to AGENT_NHI_BOUND_WORKSPACE"
             )
-        principals[key] = AgentPrincipal(entry["tenant_id"], entry["workspace_id"], entry["principal_id"], NHI_TOOL_CEILING)
-    return principals
+        identity = (entry["tenant_id"], entry["workspace_id"], entry["principal_id"])
+        if not all(_is_clean_text(value) for value in identity):
+            raise AgentNhiConfigError("invalid agent NHI settings: tenant, workspace and principal ids must be non-empty text")
+        identities[key] = identity
+    return identities
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def _agent_nhi_grants_problem(raw: object, principal_ids: list[str]) -> str | None:
+    """권한 표 JSON이 거부되는 까닭. 문제가 없으면 None. 판정과 문구는 `parse_agent_mcp_grants`와 같고 설정값을 싣지 않는다."""
+    try:
+        entries = json.loads(raw, object_pairs_hook=_unique_object) if type(raw) is str else None
+    except (ValueError, RecursionError):
+        entries = None
+    if type(entries) is not list or not entries:
+        return "it must be a non-empty JSON array of grants without duplicate fields"
+    granted: set[str] = set()
+    for entry in entries:
+        if type(entry) is not dict or set(entry) != _AGENT_NHI_GRANT_KEYS:
+            return "each grant must have exactly the fields " + ", ".join(sorted(_AGENT_NHI_GRANT_KEYS))
+        principal, kind, project, scopes = (entry[key] for key in ("principal_id", "nhi_kind", "project", "scopes"))
+        if type(scopes) is not list or not all(type(scope) is str for scope in scopes) or len(set(scopes)) != len(scopes):
+            return "scopes must be a JSON array of distinct scope names"
+        if not _is_clean_text(principal):
+            return "principal_id must be non-empty text without whitespace"
+        if type(kind) is not str or kind not in _AGENT_NHI_KINDS:
+            return "nhi_kind must be one of " + ", ".join(sorted(_AGENT_NHI_KINDS))
+        if type(project) is not str or not _AGENT_NHI_PROJECT.fullmatch(project):
+            return "project must be one uppercase Jira project key"
+        if not scopes or not _AGENT_NHI_MCP_SCOPES.issuperset(scopes):
+            return "scopes must be a non-empty subset of " + ", ".join(sorted(_AGENT_NHI_MCP_SCOPES))
+        if principal_ids.count(principal) != 1 or principal in granted:
+            return "each grant must name exactly one mapped principal_id, once"
+        granted.add(principal)
+    return None
 
 
 def normalize_origin(raw: str) -> str:

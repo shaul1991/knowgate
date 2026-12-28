@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Protocol
+
 from knowgate.adapters.ai.deterministic import (
     DeterministicChatAdapter,
     DeterministicEmbeddingAdapter,
@@ -11,11 +14,44 @@ from knowgate.adapters.ai.local_cli import AntigravityCLIChatAdapter, ClaudeCLIC
 from knowgate.adapters.ai.openai_compat import OpenAICompatibleChatAdapter
 from knowgate.adapters.ai.reranker import GeminiRerankerAdapter
 from knowgate.adapters.ai.usage import Recorder
-from knowgate.config import Settings
 from knowgate.domain.ports import ChatModelPort, EmbeddingPort, RerankerPort
 
 
-def build_jev_client(cfg: Settings, recorder: Recorder | None = None) -> JevSystemOneClient:
+class JevSettings(Protocol):
+    """Jev 클라이언트 조립에 필요한 설정 값. `knowgate.config.Settings`가 만족한다."""
+
+    jev_api_key: str
+    typesafe_api_key: str
+    jev_api_url: str
+    jev_model: str
+    jev_timeout: float
+
+
+class AiPortSettings(Protocol):
+    """AI 포트 조립에 필요한 설정 값. `knowgate.config.Settings`가 만족한다."""
+
+    knowgate_embed_provider: str
+    knowgate_rerank_provider: str
+    knowgate_chat_provider: str
+    gemini_api_key: str
+    gemini_chat_model: str
+    gemini_embed_model: str
+    gemini_embed_dim: int
+    gemini_embed_task_types: bool
+    openai_api_key: str
+    openai_chat_model: str
+    openai_base_url: str
+    claude_cli_bin: str
+    claude_cli_model: str
+    agy_cli_bin: str
+    agy_cli_model: str
+    knowgate_status_page_enabled: bool
+
+    @property
+    def knowgate_usage_rates(self) -> Mapping[str, tuple[float, float]]: ...
+
+
+def build_jev_client(cfg: JevSettings, recorder: Recorder | None = None) -> JevSystemOneClient:
     """순수 TypeSafe Jev System One API 클라이언트 조립."""
     return JevSystemOneClient(
         recorder=recorder,
@@ -26,7 +62,7 @@ def build_jev_client(cfg: Settings, recorder: Recorder | None = None) -> JevSyst
     )
 
 
-def build_ai_ports(cfg: Settings, recorder: Recorder | None = None) -> tuple[EmbeddingPort, RerankerPort, ChatModelPort]:
+def build_ai_ports(cfg: AiPortSettings, recorder: Recorder | None = None) -> tuple[EmbeddingPort, RerankerPort, ChatModelPort]:
     """환경변수만으로 Embedding / Reranker / Chat LLM을 각각 독립 조립."""
     # 1. Embedding Port
     if cfg.knowgate_embed_provider == "gemini":
