@@ -10,7 +10,9 @@ LIVE_QUERY_PATTERNS = [
     r"지금\s.*(에러율|트래픽|장애|상태|CPU|메모리|주문\s*건수|지연)",
     r"현재\s.*(에러율|트래픽|라이브|실시간|모니터링|주문\s*상태)",
     r"실시간\s.*(조회|확인|지표|에러)",
-    r"\b(current|live|real-?time)\b.*(error\s*rate|latency|traffic|metrics|status)",
+    r"\b(current|live|now|real-?time)\b.*(error\s*rate|latency|traffic|metrics|status)",
+    # 측정값이 먼저 오는 어순. 장애·상태는 절차를 묻는 문서 질문과 겹쳐 넣지 않는다.
+    r"(에러율|오류율|트래픽|CPU|메모리|주문\s*건수|지연|error\s*rate|latency|traffic).*(지금|현재|실시간|\b(current(ly)?|live|now|real-?time)\b)",
 ]
 
 

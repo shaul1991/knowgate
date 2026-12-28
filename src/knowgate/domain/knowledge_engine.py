@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Literal, Protocol, Self
 from uuid import UUID
 
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -27,7 +29,6 @@ from pydantic import (
 )
 
 from knowgate.domain.models import (
-    GITHUB_PENDING_PREFIX,
     DocumentRecord,
     DocumentStatus,
     DriftStatus,
@@ -37,12 +38,27 @@ from knowgate.domain.models import (
 
 DERIVED_WIKI = "derived_wiki"  # source_type of anything written from a wiki page; never compiled again
 UNKNOWN_DATE = "unknown_date"
+RESERVED_WORKSPACES = frozenset({"auto", "all"})  # ways to search several workspaces; a live tool needs one
 CLOCK_SKEW = timedelta(seconds=5)  # how far ahead the clock of a tool may run
 
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
 Line = Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f\x85\u2028\u2029]{1,200}$")]
 ToolName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")]
+
+
+# Not mcp-sha256:, sync-sha256:, ext-sha256: or github-pending:, which stand for text without a known commit.
+_COMMIT = re.compile(r"[0-9a-f]{7,64}")
+
+
+def to_utc(moment: datetime) -> datetime:
+    """Python compares and subtracts two times of one zone by the clock on the wall, which jumps twice a year."""
+    if moment.utcoffset() is None:
+        raise ValueError("a time needs a time zone")
+    return moment.astimezone(UTC)
+
+
+Moment = Annotated[AwareDatetime, AfterValidator(to_utc)]
 
 
 def digest_of(text: str) -> str:
@@ -53,10 +69,14 @@ class Value(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always", allow_inf_nan=False)
 
 
+def is_derived(doc: DocumentRecord) -> bool:
+    return doc.source_type.strip().casefold() == DERIVED_WIKI
+
+
 class SourceTrust(StrEnum):
     """Set from the record of the document. Its text and the compiler have no say."""
 
-    VERIFIED = "verified"  # tied to a commit and not drifted since
+    VERIFIED = "verified"  # the latest commit is the verified one
     UNVERIFIED = "unverified"
 
 
@@ -120,7 +140,8 @@ class SourceRef(Value):
     @classmethod
     def of(cls, doc: DocumentRecord, text: str) -> Self:
         sha = doc.verified_commit_sha or ""
-        verified = sha and not sha.startswith(GITHUB_PENDING_PREFIX) and doc.drift_status == DriftStatus.SYNCED
+        verified = (_COMMIT.fullmatch(sha) and sha == doc.latest_code_sha and doc.drift_status == DriftStatus.SYNCED
+                    and not is_derived(doc))
         return cls(
             source_id=doc.id, source_sha=digest_of(text), tenant_id=doc.tenant_id, workspace_id=doc.workspace_id,
             acl_signature=WikiAclGroup.of(doc).signature, status=doc.status, effective_date=doc.effective_date,
@@ -132,7 +153,7 @@ class ClaimDraft(Value):
 
     subject: Text
     value: Text
-    excerpt: Text  # word for word from the source, and it contains the value
+    excerpt: Text  # word for word from the source, with the subject and its whole value in one clause
 
 
 class WikiClaim(Value):
@@ -143,7 +164,7 @@ class WikiClaim(Value):
     excerpt_start: Annotated[int, Field(ge=0)]  # characters into the source
     excerpt_digest: Digest
     effective_date: date | Literal["unknown_date"]
-    observed_at: AwareDatetime
+    observed_at: Moment
     trust_level: SourceTrust
 
 
@@ -168,10 +189,12 @@ class WikiPage(Value):
     sources: Annotated[tuple[SourceRef, ...], Field(min_length=1)]
     claims: tuple[WikiClaim, ...]
     conflicts: tuple[WikiConflict, ...]
+    scheduled_claims: tuple[WikiClaim, ...]  # they take effect on a later day
     superseded: tuple[WikiClaim, ...]  # an older or less certain claim lost to one in `claims` or `conflicts`
 
     def every_claim(self) -> Iterable[WikiClaim]:
         yield from self.claims
+        yield from self.scheduled_claims
         yield from self.superseded
         for conflict in self.conflicts:
             yield from conflict.claims
@@ -201,7 +224,7 @@ class CompilePlan(Value):
 
 class RejectedClaim(Value):
     source_id: UUID
-    reason: Literal["invalid_draft", "excerpt_not_in_source", "value_not_in_excerpt"]
+    reason: Literal["invalid_draft", "excerpt_not_in_source", "pair_not_in_excerpt"]
 
 
 class CompileReport(Value):
@@ -235,8 +258,9 @@ class LiveToolSpec(Value):
 class LiveReading(Value):
     value: StrictInt | StrictFloat | Line
     unit: str
-    observed_at: AwareDatetime
+    observed_at: Moment
     source: Line  # the system that was read
+    fresh_until: Moment | None = None  # set by checked_reading, whatever the tool says
 
     def describe(self) -> str:
         amount = f"{self.value} {self.unit}".strip()
@@ -264,10 +288,12 @@ def checked_reading(spec: LiveToolSpec, reading: object, now: datetime) -> LiveR
         raise LiveToolError("invalid")
     try:
         reading = LiveReading.model_validate(reading)
-    except ValidationError:
+        fresh_until = reading.observed_at + timedelta(seconds=spec.max_age_seconds)
+    except (ValidationError, OverflowError):
         raise LiveToolError("invalid") from None
     if reading.unit != spec.unit:
         raise LiveToolError("invalid")
-    if not -CLOCK_SKEW <= now - reading.observed_at <= timedelta(seconds=spec.max_age_seconds):
+    now = to_utc(now)
+    if now > fresh_until or reading.observed_at - now > CLOCK_SKEW:
         raise LiveToolError("stale")
-    return reading
+    return reading.model_copy(update={"fresh_until": fresh_until})

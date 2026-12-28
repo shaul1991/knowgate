@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 from knowgate.adapters.tools.empty_registry import is_live_query
 from knowgate.domain.knowledge_engine import (
+    RESERVED_WORKSPACES,
     LiveReading,
     LiveToolError,
     LiveToolPort,
@@ -25,6 +26,10 @@ _NOW = re.compile(r"지금|현재|실시간|\b(?:now|current(?:ly)?|live|real-?t
 def _matches(spec: LiveToolSpec, query: str) -> bool:
     text = query.casefold()
     return all(term.casefold() in text for term in spec.match_terms)
+
+
+def _allows(spec: LiveToolSpec, principal: Principal) -> bool:
+    return principal.workspace_id not in RESERVED_WORKSPACES and spec.access.allows(principal)
 
 
 class InMemoryLiveToolRegistry:
@@ -46,14 +51,14 @@ class InMemoryLiveToolRegistry:
             _NOW.search(query) and any(_matches(spec, query) for spec, _, _ in self._tools.values()))
 
     def find_live_tool(self, principal: Principal, query: str) -> LiveToolSpec | None:
-        found = [spec for spec, _, _ in self._tools.values() if spec.access.allows(principal) and _matches(spec, query)]
+        found = [spec for spec, _, _ in self._tools.values() if _allows(spec, principal) and _matches(spec, query)]
         return found[0] if len(found) == 1 else None
 
     def read_live(self, principal: Principal, name: str, args: Mapping[str, str]) -> LiveReading:
         if name not in self._tools:
             raise LiveToolError("no_tool")
         spec, tool, slots = self._tools[name]
-        if not spec.access.allows(principal):
+        if not _allows(spec, principal):
             raise LiveToolError("denied")
         if not slots.acquire(blocking=False):
             raise LiveToolError("busy")

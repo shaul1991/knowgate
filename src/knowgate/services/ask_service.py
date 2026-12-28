@@ -8,7 +8,12 @@ from typing import Any
 from uuid import UUID
 
 from knowgate.adapters.ai.failure import collect
-from knowgate.domain.knowledge_engine import LiveToolError, checked_reading
+from knowgate.adapters.tools.empty_registry import is_live_query
+from knowgate.domain.knowledge_engine import (
+    RESERVED_WORKSPACES,
+    LiveToolError,
+    checked_reading,
+)
 from knowgate.domain.models import (
     AbstainReason,
     AskResponse,
@@ -134,6 +139,7 @@ class AskService:
         t0: float,
         *,
         intent_ms: float | None = None,
+        detection_failed: bool = False,
         **intent: Any,
     ) -> AskResponse:
         """실시간 질문은 도구의 신선한 값으로만 답한다. 값이 없으면 기권하고 정적 문서 검색으로 넘기지 않는다."""
@@ -142,6 +148,10 @@ class AskService:
         try:
             if not self.tools.available_tools():
                 message = OUT_OF_SCOPE_LIVE_MSG
+            if detection_failed:
+                raise LiveToolError("failed")
+            if principal.workspace_id in RESERVED_WORKSPACES:
+                raise LiveToolError("denied")
             spec = self.tools.find_live_tool(principal, query)
             if spec is None:
                 raise LiveToolError("no_tool")
@@ -190,11 +200,18 @@ class AskService:
         t0 = time.perf_counter()
 
         # 1a. Fast Deterministic L4_LIVE Scope Gate (zero-cost regex guard)
-        if self.tools.is_live_query(query):
+        # 기본 규칙은 등록된 도구와 무관하게 적용하고, 레지스트리는 자기 도구의 질문을 더할 수만 있다.
+        detection_failed = False
+        try:
+            live = is_live_query(query) or self.tools.is_live_query(query)
+        except Exception:  # noqa: BLE001 - 실시간 질문인지 모르면 문서로 답하지 않는다
+            live = detection_failed = True
+        if live:
             return self._answer_live(
                 principal,
                 query,
                 t0,
+                detection_failed=detection_failed,
                 query_intent=QueryIntent.LIVE_METRICS.value,
                 query_intent_source="rule:live_query",
             )

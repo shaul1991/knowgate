@@ -5,6 +5,7 @@ import itertools
 import threading
 import time
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from pydantic import ValidationError
@@ -30,6 +31,7 @@ from knowgate.domain.knowledge_engine import (
     LiveToolSpec,
     WikiAclGroup,
     WikiClaim,
+    checked_reading,
     digest_of,
 )
 from knowgate.domain.models import (
@@ -83,12 +85,14 @@ class Wiki:
     def __init__(self, extractor=None, tools=None):
         self.repo = InMemoryKnowledgeRepository()
         self.extractor = extractor or Extractor()
-        self.store = WikiStore(self.repo, tools or EmptyToolRegistry())
-        self.compiler = WikiCompiler(self.store, self.extractor, lambda: NOW)
+        self.now = NOW
+        self.store = WikiStore(self.repo, tools or EmptyToolRegistry(), now=lambda: self.now)
+        self.compiler = WikiCompiler(self.store, self.extractor)
 
     def add(self, text, **fields):
         fields = {"title": "t", "tier": "group", "owner_id": "team", "allowed_roles": ["dev_general"],
-                  "source_filename": "a.md", "raw_content": text, **fields}
+                  "source_filename": "a.md", "raw_content": text, "latest_code_sha": fields.get("verified_commit_sha"),
+                  **fields}
         return self.repo.save_document(DocumentRecord(**fields), [])
 
     def compile(self):
@@ -243,7 +247,7 @@ def test_another_compiler_model_or_prompt_reads_everything_again(identity):
     wiki = Wiki()
     wiki.add("a: 1")
     before = wiki.compile()
-    wiki.compiler = WikiCompiler(wiki.store, Extractor(**identity), lambda: NOW)
+    wiki.compiler = WikiCompiler(wiki.store, Extractor(**identity))
     assert before.compiler_calls == wiki.compile().compiler_calls == 1
 
 
@@ -290,7 +294,7 @@ def test_a_claim_points_at_its_source():
 
 @pytest.mark.parametrize(("draft", "reason"), [
     ({"subject": "a", "value": "2", "excerpt": "a: 2"}, "excerpt_not_in_source"),
-    ({"subject": "a", "value": "2", "excerpt": "a: 1"}, "value_not_in_excerpt"),
+    ({"subject": "a", "value": "2", "excerpt": "a: 1"}, "pair_not_in_excerpt"),
     ({"subject": "a", "value": "1", "excerpt": ""}, "invalid_draft"),
     ({"subject": "a", "value": "1"}, "invalid_draft"),
     ({"subject": "a", "value": "1", "excerpt": "a: 1", "trust_level": "verified"}, "invalid_draft"),
@@ -346,7 +350,8 @@ OLD, NEW, NEXT = date(2025, 1, 1), date(2026, 6, 1), date(2027, 3, 1)
     ([(NEW, False), (None, True)], [], ["0", "1"]),
     ([(NEW, True), (None, False)], ["0"], []),
     ([(OLD, False), (NEW, False), (None, False)], [], ["1", "2"]),
-    ([(NEW, False), (NEXT, True)], [], ["0", "1"]),  # announced, but not in effect yet
+    ([(NEW, False), (NEXT, True)], ["0"], []),  # announced, but not in effect yet
+    ([(None, False), (NEXT, True)], ["0"], []),
 ])
 def test_the_rules_decide_or_every_side_stays(sources, current, conflict):
     wiki = Wiki()
@@ -367,6 +372,99 @@ def test_a_deprecated_source_takes_no_part_and_equal_values_are_no_conflict():
     wiki.compile()
     page = wiki.page()
     assert values(page.claims) == ["10  mb", "10 MB"] and page.conflicts == ()
+
+
+SHA = "c0ffee1" * 5
+
+
+@pytest.mark.parametrize(("sha", "latest", "drift", "trust"), [
+    (SHA, SHA, "synced", "verified"),
+    (SHA, "d" * 40, "synced", "unverified"),
+    (SHA, None, "synced", "unverified"),
+    (SHA, SHA, "needs_review", "unverified"),
+    (SHA, "github-pending:classifier:1f", "synced", "unverified"),
+    ("mcp-sha256:0123456789abcdef", "github-pending:-:1f", "synced", "unverified"),
+    ("mcp-sha256:0123456789abcdef", "mcp-sha256:0123456789abcdef", "synced", "unverified"),  # GitHub is off
+    ("sync-sha256:0123456789abcdef", "sync-sha256:0123456789abcdef", "synced", "unverified"),
+    ("github-pending:-:1f", "github-pending:-:1f", "synced", "unverified"),
+])
+def test_only_the_latest_real_commit_is_verified(sha, latest, drift, trust):
+    wiki = Wiki()
+    wiki.add("한도: 1", verified_commit_sha=sha, latest_code_sha=latest, drift_status=drift, effective_date=NEW)
+    wiki.add("한도: 2", verified_commit_sha=SHA, effective_date=NEW)
+    wiki.compile()
+    page = wiki.page()
+    assert {claim.value: claim.trust_level for claim in page.every_claim()} == {"1": trust, "2": "verified"}
+    assert values(page.claims) == ([] if trust == "verified" else ["2"])
+
+
+def test_a_source_that_becomes_wiki_output_hides_the_page_before_the_next_compile():
+    wiki = Wiki()
+    doc = wiki.add("a: 1")
+    wiki.compile()
+    assert wiki.page()
+    wiki.repo.save_document(doc.model_copy(update={"source_type": " Derived_Wiki"}), [])
+    assert wiki.pages() == []
+
+
+@pytest.mark.parametrize(("text", "subject", "value", "excerpt", "ok"), [
+    ("Checkout retries: 3\nBilling retries: 8", "Checkout retries", "8", "Billing retries: 8", False),
+    ("Checkout retries: 3\nBilling retries: 8", "Checkout retries", "8", "Checkout retries: 3\nBilling retries: 8", False),
+    ("Checkout retries: 3; Billing retries: 8", "Checkout retries", "8", "Checkout retries: 3; Billing retries: 8", False),
+    ("Checkout retries: 3; Billing retries: 8", "Billing retries", "8", "Checkout retries: 3; Billing retries: 8", True),
+    ("Checkout retries: 3; Billing retries: 8", "Billing retries", "8", "Checkout retries: 3", False),
+    ("Billing retries: 8", "retries", "8", "Billing retries: 8", False),
+    ("Billing retries: 8", "retries", "8", "retries: 8", False),  # the excerpt cuts the subject
+    ("Limit: 100", "Limit", "1", "Limit: 100", False),
+    ("Limit: 100", "Limit", "10", "Limit: 10", False),  # the excerpt cuts the value
+    ("Limit: 1.5", "Limit", "1", "Limit: 1.5", False),
+    ("Limit: 1,000", "Limit", "1", "Limit: 1,000", False),
+    ("Limit: -1", "Limit", "1", "Limit: -1", False),
+    ("Limit: 8 MB", "Limit", "8", "Limit: 8 MB", False),
+    ("Limit is not 8", "Limit", "8", "Limit is not 8", False),
+    ("Limit != 8", "Limit", "8", "Limit != 8", False),
+    ("Limit: 10\nLimit: 1", "Limit", "1", "Limit: 1", True),  # the second place is the evidence
+    ("- **LIMIT** = `8 MB`", "limit", "8 MB", "**LIMIT** = `8 MB`", True),
+    ("1. The limit is 8 MB. Ask first.", "The limit", "8 MB", "The limit is 8 MB.", True),
+    ("재시도 횟수는 8회입니다.", "재시도 횟수", "8회", "재시도 횟수는 8회입니다.", True),
+])
+def test_the_evidence_holds_the_subject_with_its_whole_value(text, subject, value, excerpt, ok):
+    wiki = Wiki(Extractor([{"subject": subject, "value": value, "excerpt": excerpt}]))
+    wiki.add(text)
+    assert [item.reason for item in wiki.compile().rejected] == ([] if ok else ["pair_not_in_excerpt"])
+    claims = wiki.page().claims
+    assert values(claims) == ([value] if ok else [])
+    if ok:
+        assert text[claims[0].excerpt_start:].startswith(excerpt)
+        assert claims[0].excerpt_start == text.rfind(excerpt)
+
+
+def test_a_very_long_line_is_no_evidence_and_costs_little():
+    wiki = Wiki(Extractor([{"subject": "a", "value": "1", "excerpt": "a: 1"}]))
+    wiki.add("a: 1" + " b: 2" * 100_000)
+    started = time.monotonic()
+    assert [item.reason for item in wiki.compile().rejected] == ["pair_not_in_excerpt"]
+    assert time.monotonic() - started < 2
+
+
+def test_an_announced_value_is_scheduled_until_its_day_and_then_current_without_a_call():
+    wiki = Wiki()
+    wiki.add("한도: 1", effective_date=NEW)
+    wiki.add("한도: 2", effective_date=NEW)
+    wiki.add("한도: 3\n새 기능: 켜짐", effective_date=NEXT)
+    wiki.compile()
+    page = wiki.page()
+    assert values(page.claims) == [] and values(page.scheduled_claims) == ["3", "켜짐"]
+    assert [values(item.claims) for item in page.conflicts] == [["1", "2"]]
+
+    wiki.now = datetime(2027, 2, 28, 23, 59, tzinfo=UTC)
+    assert values(wiki.page().scheduled_claims) == ["3", "켜짐"]
+    wiki.now = datetime(2027, 3, 1, tzinfo=UTC)
+    report = wiki.compile()
+    assert report.compiler_calls == 0 and report.plan.extract == () and len(wiki.extractor.texts) == 3
+    page = wiki.page()
+    assert values(page.claims) == ["3", "켜짐"] and page.conflicts == page.scheduled_claims == ()
+    assert values(page.superseded) == ["1", "2"]
 
 
 # --- Live tools -------------------------------------------------------------------------------------------------
@@ -544,11 +642,91 @@ def test_a_tool_that_hangs_uses_a_bounded_number_of_threads_and_recovers():
     assert registry.read_live(OPS, "errors", {}).value == 0.42
 
 
+@pytest.mark.parametrize("workspace", ["eng-ops", "auto", "all"])
+@pytest.mark.parametrize("question", [
+    "결제 API 에러율 지금 몇 %야?", "지금 결제 API 에러율 몇 %야?", "결제 API error rate right now"])
+def test_a_live_question_without_its_tool_never_reaches_the_documents(workspace, question):
+    orders = FixedMetricTool(spec(name="orders", match_terms=["주문"]), reading())
+    for tools in (InMemoryLiveToolRegistry([orders]), EmptyToolRegistry()):
+        service = ask_service(tools)
+        service.personal_workspaces = ["eng-ops"]
+        answer = service.ask(OPS.model_copy(update={"workspace_id": workspace}), question)
+        assert answer.abstained and answer.abstain_reason == "OUT_OF_SCOPE_LIVE" and "99" not in answer.answer
+    assert orders.calls == 0
+
+
+@pytest.mark.parametrize("workspace", ["auto", "all"])
+def test_a_reserved_workspace_runs_no_tool_even_one_registered_for_it(workspace):
+    tool = FixedMetricTool(spec(access={"workspace_id": workspace, "tier": "company"}), reading())
+    registry = InMemoryLiveToolRegistry([tool])
+    asking = OPS.model_copy(update={"workspace_id": workspace})
+    service = ask_service(registry)
+    answer = service.ask(asking, LIVE_QUESTION)
+    assert answer.abstained and tool.calls == 0
+    assert service.repo.get_trace(answer.trace_id).token_usage["live_failure"] == "denied"
+    assert registry.find_live_tool(asking, LIVE_QUESTION) is None
+    with pytest.raises(LiveToolError, match="denied"):
+        registry.read_live(asking, "errors", {})
+
+
+@pytest.mark.parametrize("question", [LIVE_QUESTION, "결제 API 에러율 몇 %야?"])
+def test_a_detection_that_fails_is_an_abstention(question):
+    class Broken(EmptyToolRegistry):
+        def is_live_query(self, query):
+            raise RuntimeError("password=hunter2")
+
+    answer = ask_service(Broken()).ask(OPS, question)
+    assert answer.abstained and answer.abstain_reason == "OUT_OF_SCOPE_LIVE"
+    assert "hunter2" not in answer.model_dump_json()
+
+
+def test_a_question_nobody_could_classify_runs_no_tool():
+    class Broken(InMemoryLiveToolRegistry):
+        def is_live_query(self, query):
+            raise RuntimeError
+
+    tool = FixedMetricTool(spec(), reading())
+    assert ask_service(Broken([tool])).ask(OPS, "결제 API 에러율 몇 %야?").abstained and tool.calls == 0
+
+
+def test_a_registry_can_add_live_questions_but_not_deny_one():
+    class Denying(EmptyToolRegistry):
+        def is_live_query(self, query):
+            return False
+
+    assert ask_service(Denying()).ask(OPS, LIVE_QUESTION).abstain_reason == "OUT_OF_SCOPE_LIVE"
+
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+@pytest.mark.parametrize(("observed", "now", "fresh"), [
+    # 01:30 happens twice in autumn: one hour apart, although the clocks look the same
+    (datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK), datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=NEW_YORK), False),
+    (datetime(2026, 11, 1, 1, 30, fold=1, tzinfo=NEW_YORK), datetime(2026, 11, 1, 1, 30, tzinfo=NEW_YORK), False),
+    # in spring 01:59:45 is followed by 03:00:15
+    (datetime(2026, 3, 8, 1, 59, 45, tzinfo=NEW_YORK), datetime(2026, 3, 8, 3, 0, 15, tzinfo=NEW_YORK), True),
+])
+def test_the_age_of_a_reading_is_real_time_on_the_days_the_clocks_change(observed, now, fresh):
+    raw = reading(observed_at=observed)
+    assert raw.observed_at.tzinfo is UTC
+    unchecked = raw.model_copy(update={"observed_at": observed})
+    if fresh:
+        result = checked_reading(spec(), unchecked, now)
+        assert result.observed_at == observed.astimezone(UTC) and result.observed_at.tzinfo is UTC
+        assert result.fresh_until == observed.astimezone(UTC) + timedelta(seconds=60)
+        assert "+00:00" in result.describe()
+    else:
+        with pytest.raises(LiveToolError, match="stale"):
+            checked_reading(spec(), unchecked, now)
+
+
 # --- Live values on a page --------------------------------------------------------------------------------------
 
 def test_a_metric_on_a_page_is_read_for_each_reader_and_never_stored():
     tool = FixedMetricTool(spec(), reading())
     wiki = Wiki(tools=InMemoryLiveToolRegistry([tool]))
+    wiki.store._now = lambda: datetime.now(UTC)
     wiki.add("에러율: {{metric:errors}}\n다시: {{metric:errors}}", allowed_roles=["dev_general", "ops_oncall"])
     [page_id] = wiki.compile().compiled
     assert tool.calls == 0
@@ -563,6 +741,32 @@ def test_a_metric_on_a_page_is_read_for_each_reader_and_never_stored():
     assert "확인 불가" in wiki.store.read(OPS, page_id).claims[0].value
     assert wiki.store.stored(*HERE)[page_id].claims[0].value == "{{metric:errors}}"
     assert wiki.compile().compiler_calls == 0
+
+
+@pytest.mark.parametrize(("second_takes", "shown"), [(0, True), (0.1, False)])
+def test_a_metric_that_expires_while_the_others_are_read_refuses_the_page(second_takes, shown):
+    first = Tool(lambda _: reading(), name="first", max_age_seconds=0.05)
+    second = Tool(lambda _: time.sleep(second_takes) or reading(), name="second")
+    wiki = Wiki(tools=InMemoryLiveToolRegistry([first, second]))
+    wiki.store._now = lambda: datetime.now(UTC)
+    wiki.add("a: {{metric:first}}\nb: {{metric:second}}", allowed_roles=["ops_oncall"])
+    [page_id] = wiki.compile().compiled
+    assert (wiki.store.read(OPS, page_id) is not None) is shown
+    assert first.calls == second.calls == 1
+
+
+def test_a_reading_cannot_say_how_long_it_is_fresh():
+    claimed = reading(fresh_until=datetime(2099, 1, 1, tzinfo=UTC))
+    assert checked_reading(spec(), claimed, datetime.now(UTC)).fresh_until < datetime(2098, 1, 1, tzinfo=UTC)
+
+    class Unchecked(EmptyToolRegistry):  # says nothing about the limit of the tool
+        def read_live(self, principal, name, args):
+            return reading()
+
+    wiki = Wiki(tools=Unchecked())
+    wiki.add("a: {{metric:errors}}")
+    [page_id] = wiki.compile().compiled
+    assert wiki.store.read(DEV, page_id) is None
 
 
 def test_a_document_cannot_make_one_read_call_any_number_of_tools():

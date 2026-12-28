@@ -7,14 +7,12 @@ call, and text in one document cannot influence the claims of another. Merging t
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import datetime
 
 from pydantic import ValidationError
 
 from knowgate.domain.knowledge_engine import (
-    DERIVED_WIKI,
     UNKNOWN_DATE,
     ClaimDraft,
     CompilePlan,
@@ -24,58 +22,54 @@ from knowgate.domain.knowledge_engine import (
     RejectedClaim,
     SourceChange,
     SourceRef,
-    SourceTrust,
     WikiAclGroup,
     WikiClaim,
-    WikiConflict,
     WikiPage,
     digest_of,
     input_digest,
+    is_derived,
+    to_utc,
 )
 from knowgate.domain.models import DocumentStatus
-from knowgate.wiki.store import WikiStore
+from knowgate.wiki.store import WikiStore, resolve, subject_key
 
 Sources = dict[SourceRef, str]
 
 
-def _key(text: str) -> str:
-    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+MAX_EVIDENCE = 4000  # characters; reading a clause takes the square of its length in the worst case
+_CLAUSE = re.compile(r"(?<=[.!?。])\s+|;\s*")
+_SEPARATOR = re.compile(r"\s*[:=：＝]\s*|\s+(?:is|are)\s+|(?:은|는|이|가)\s+")
+_BULLET = re.compile(r"^\s*(?:[-*+>]|\d+[.)])\s+")
+_MARKUP = re.compile(r"(\*\*|__|`)(.+?)\1")
+_ENDING = re.compile(r"(?:입니다|이다)?[.!。]?$")
 
 
-def _beats(winner: WikiClaim, loser: WikiClaim) -> bool:
-    """A verified claim beats an unverified one, unless only the loser says when it applies."""
-    return (winner.trust_level == SourceTrust.VERIFIED and loser.trust_level != SourceTrust.VERIFIED
-            and (winner.effective_date != UNKNOWN_DATE or loser.effective_date == UNKNOWN_DATE))
+def _states(text: str, draft: ClaimDraft) -> bool:
+    """Whether one clause of the text is "<subject>: <value>", with nothing left over on either side.
 
-
-def resolve(
-    claims: list[WikiClaim], today: date
-) -> tuple[tuple[WikiClaim, ...], tuple[WikiConflict, ...], tuple[WikiClaim, ...]]:
-    """Current claims, conflicts and superseded claims. First the latest date in effect, then verified sources.
-
-    A claim without a date is neither newer nor older than another, and one with a date to come has not replaced
-    anything yet. Both stay, so a different value next to them is a conflict.
+    Anything else, such as another subject, a negation, a unit or more digits, would change what the source says.
     """
-    subjects: dict[str, list[WikiClaim]] = {}
-    for claim in claims:
-        subjects.setdefault(_key(claim.subject), []).append(claim)
-    current: list[WikiClaim] = []
-    conflicts: list[WikiConflict] = []
-    superseded: list[WikiClaim] = []
-    for group in subjects.values():
-        future = [c for c in group if c.effective_date != UNKNOWN_DATE and c.effective_date > today]
-        latest = max((c.effective_date for c in group if c.effective_date != UNKNOWN_DATE and c not in future),
-                     default=None)
-        present = [c for c in group if c.effective_date in (UNKNOWN_DATE, latest)]
-        if len({_key(c.value) for c in present}) > 1:
-            present = [c for c in present if not any(_beats(other, c) for other in present)]
-        kept = [c for c in group if c in present or c in future]
-        superseded += [c for c in group if c not in kept]
-        if len({_key(c.value) for c in kept}) > 1:
-            conflicts.append(WikiConflict(subject=kept[0].subject, claims=tuple(kept)))
-        else:
-            current += kept
-    return tuple(current), tuple(conflicts), tuple(superseded)
+    subject, value = subject_key(_MARKUP.sub(r"\2", draft.subject)), " ".join(_MARKUP.sub(r"\2", draft.value).split())
+    for line in text.splitlines():
+        for clause in (line, *_CLAUSE.split(line)):
+            clause = _MARKUP.sub(r"\2", _BULLET.sub("", clause))
+            for separator in _SEPARATOR.finditer(clause):
+                stated = " ".join(clause[separator.end():].split())
+                if subject_key(clause[:separator.start()]) == subject and value in (stated, _ENDING.sub("", stated)):
+                    return True
+    return False
+
+
+def _find_evidence(text: str, draft: ClaimDraft) -> int | None:
+    """Where the excerpt states the claim. The full lines must state it too, so a cut excerpt proves nothing."""
+    start = text.find(draft.excerpt)
+    while start >= 0:
+        end = text.find("\n", start + len(draft.excerpt))
+        lines = text[text.rfind("\n", 0, start) + 1:end if end >= 0 else None]
+        if len(lines) <= MAX_EVIDENCE and _states(draft.excerpt, draft) and _states(lines, draft):
+            return start
+        start = text.find(draft.excerpt, start + 1)
+    return None
 
 
 class WikiCompiler:
@@ -84,7 +78,7 @@ class WikiCompiler:
     ) -> None:
         self._store = store
         self._extractor = extractor
-        self._now = now or (lambda: datetime.now(UTC))
+        self._now = now or store.now
 
     def plan(self, tenant_id: str, workspace_id: str) -> CompilePlan:
         """What compile() would do and how many calls it would cost. Changes nothing."""
@@ -117,10 +111,9 @@ class WikiCompiler:
             except Exception as error:  # noqa: BLE001 - one page that fails must not stop the others
                 failed[group.page_id] = type(error).__name__
                 continue
-            current, conflicts, superseded = resolve(claims, self._now().astimezone(UTC).date())
             self._store.put(WikiPage(
                 page_id=group.page_id, group=group, input_digest=input_digest(sources, identity), compiler=identity,
-                sources=tuple(sources), claims=current, conflicts=conflicts, superseded=superseded))
+                sources=tuple(sources), **resolve(claims, to_utc(self._now()).date())))
             compiled.append(group.page_id)
         return CompileReport(plan=plan, compiled=tuple(compiled), failed=failed, compiler_calls=calls,
                              rejected=tuple(rejected))
@@ -134,7 +127,7 @@ class WikiCompiler:
             if doc.status != DocumentStatus.ACTIVE:
                 continue
             text = self._store.source_text(doc)
-            if doc.source_type.strip().casefold() == DERIVED_WIKI:
+            if is_derived(doc):
                 skipped[doc.id] = "derived_wiki"
             elif not text:
                 skipped[doc.id] = "no_text"
@@ -165,11 +158,11 @@ class WikiCompiler:
             draft = ClaimDraft.model_validate(draft)
         except ValidationError:
             return RejectedClaim(source_id=ref.source_id, reason="invalid_draft")
-        start = text.find(draft.excerpt)
-        if start < 0:
+        if draft.excerpt not in text:
             return RejectedClaim(source_id=ref.source_id, reason="excerpt_not_in_source")
-        if draft.value not in draft.excerpt:
-            return RejectedClaim(source_id=ref.source_id, reason="value_not_in_excerpt")
+        start = _find_evidence(text, draft)
+        if start is None:
+            return RejectedClaim(source_id=ref.source_id, reason="pair_not_in_excerpt")
         return WikiClaim(
             subject=draft.subject, value=draft.value, source_id=ref.source_id, source_sha=ref.source_sha,
             excerpt_start=start, excerpt_digest=digest_of(draft.excerpt),
