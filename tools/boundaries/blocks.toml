@@ -7,7 +7,8 @@ order = ["core", "plug", "ops", "host"]  # a module imports only from its own la
 isolated = ["plug", "ops"]  # blocks of these layers do not import each other
 
 [core]
-forbidden_packages = [
+allowed_packages = ["pydantic"]  # with the standard library, all that core may import
+forbidden_packages = [  # blocked by --runtime-check, also when another package would load them
     "psycopg", "psycopg_pool", "fastapi", "uvicorn", "starlette", "httpx",
     "jwt", "webauthn", "pywebpush", "pdfplumber", "markdown_it",
 ]
@@ -200,6 +201,11 @@ modules = [
     "knowgate.eval.company_web",
     "knowgate.eval.review_web",
 ]
+
+[blocks.company-types]  # types that evaluation and skills share. Empty until 5.1g moves them out of evaluation.
+layer = "ops"
+shared = true
+modules = []
 planned = ["knowgate.eval.company_types"]
 
 [blocks.demo]
