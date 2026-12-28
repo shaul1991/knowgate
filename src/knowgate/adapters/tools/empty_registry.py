@@ -12,16 +12,22 @@ _NOW = re.compile(
     r"지금|현재|실시간|라이브|이\s?시각"
     r"|(?<![a-z0-9])(?:now|current(?:ly)?|live|real[- ]?time|at the moment)(?![a-z0-9])")
 _METRIC = (
-    r"(?:(?:에러|오류|실패|성공|사용)\s?율|가용\s?[률율]|사용\s?률|응답\s?(?:시간|속도)|레이턴시|지연|트래픽|처리량"
+    r"(?:(?:에러|오류|실패|성공|사용|가용)\s?[율률]|응답\s?(?:시간|속도)|레이턴시|지연|트래픽|처리량"
     r"|건수|메모리|상태|장애|헬스|지표|메트릭|모니터링|몇\s?(?:%|퍼센트|프로|건|ms|초)"
     r"|(?<![a-z0-9])(?:cpu|qps|tps|rps|p9[059]|error\s?rates?|latency|throughput|traffic|uptime|status|health|metrics?)"
     r"(?![a-z0-9]))")
 _LIVE_LOOKUP = re.compile(r"실시간.*(?:조회|확인|에러)|현재.*(?:라이브|실시간)")
-# "주문 상태 전환 방법"처럼 문서를 가리키는 말. 그 안의 지표나 대상 이름은 값을 묻는 말이 아니다.
+_BREAK = re.compile(
+    r"[;&]|,(?!\d)|[.!?。]+(?=\s|$)|그리고|(?<=하)고\s|(?<=\S)이?랑\s"
+    r"|(?:^|\s)(?:및|또한|또는|and|or|but|also|then)(?=\s)")
+# 문서나 안내를 찾는 말. 영어는 뒤에서 꾸미기도 하므로(guide for ...) 그때는 절 끝까지가 문서 이름이다.
 _DOCUMENT = re.compile(
-    r"(?:" + _METRIC + r"\s?(?:(?:대응|복구|처리|보고|전파|전환|관리|알림|저장|임계[치값]|response|alert)\s?)?)?"
-    r"(?:절차|런북|가이드|정책|방법|매뉴얼|프로세스|runbooks?|procedures?|polic(?:y|ies)|guides?)")
-_NOT_ITS_NAME = re.compile(_NOW.pattern + "|" + _METRIC + r"|조회|확인|에러|[.!?,;]")  # 문서 이름은 이 뒤에서 시작한다
+    r"(?:방법|절차|가이드(?:라인)?|정책|문서|매뉴얼|체크리스트|규정|지침|런북|프로세스)"
+    r"(?P<particle>(?:을|를|은|는|이|가|도|만|과|와|의|에서|에|으로|로)(?=\s|$))?"
+    r"|(?<![a-z])how to(?![a-z]).*"
+    r"|(?<![a-z])(?:guide(?:line)?|polic(?:y|ie)|runbook|procedure|manual|checklist|doc(?:ument(?:ation)?)?)s?(?![a-z])"
+    r"(?:\s(?:for|on|of|about|to)\s.*)?")
+_VALUE_ASKED = re.compile(r"몇\s?\S+|얼마\S*|(?:알려|보여)\s?(?:줘|주세요|주고|달라)\S*|어때\S*|how (?:many|much)")
 
 
 def normalized(query: str) -> str:
@@ -30,26 +36,44 @@ def normalized(query: str) -> str:
     return " ".join("".join(char for char in text if unicodedata.category(char) != "Cf").split())
 
 
-def live_part(query: str) -> str:
-    """문서를 가리키는 구절을 뺀 질문. 실시간 여부와 도구 선택은 둘 다 이것만 본다."""
-    text, kept, done = normalized(query), [], 0
-    for document in _DOCUMENT.finditer(text):
-        start = done
-        for other in _NOT_ITS_NAME.finditer(text, done, document.start()):
-            start = other.end()
-        kept.append(text[done:start])
-        done = document.end()
-    return " ".join([*kept, text[done:]])
+def _without_document(clause: str) -> str:
+    """절에서 문서 요청을 뺀 나머지. 문서를 찾는 말 앞의 대상·시간·지표는 모두 그 문서를 꾸미는 말로 본다.
+
+    다만 값을 이미 물은 말("지금 오류율 몇 %인지 문서에서")과, 문서 요청 뒤에 이어진 지표는 남긴다. 이것까지 빼면
+    실시간 질문에 문서로 답하게 된다.
+    """
+    rest = ""
+    while documents := list(_DOCUMENT.finditer(clause)):
+        document = documents[-1]
+        before, after = clause[:document.start()], clause[document.end():]
+        asked = max((match.end() for match in _VALUE_ASKED.finditer(before)), default=0)
+        if not _NOW.search(after) and re.search(_METRIC, after):
+            if not document["particle"]:  # "문서 서버 상태"는 문서를 찾는 말이 아니다
+                return f"{clause} {rest}".strip()
+            after = " ".join([*_NOW.findall(before), after])
+        rest = f"{after} {rest}".strip()
+        clause = before[:asked]
+    return f"{clause} {rest}".strip()
 
 
-def asks_about_now(query: str) -> bool:
-    return bool(_NOW.search(live_part(query)))
+def live_clauses(query: str) -> list[str]:
+    """문서 요청을 뺀 질문의 절들. 실시간 여부와 도구 선택은 둘 다 이것만 본다."""
+    clauses = [clause for line in query.splitlines() for clause in _BREAK.split(normalized(line))]
+    return [left for clause in clauses if (left := _without_document(clause.strip()))]
+
+
+def asks_about_now(text: str) -> bool:
+    return bool(_NOW.search(text))
+
+
+def names_live_value(text: str) -> bool:
+    """지금을 가리키는 말과 운영 지표가 어순·조사와 무관하게 함께 있는지."""
+    return bool(_NOW.search(text) and re.search(_METRIC, text) or _LIVE_LOOKUP.search(text))
 
 
 def is_live_query(query: str) -> bool:
-    """지금을 가리키는 말과 운영 지표가 어순·조사와 무관하게 함께 있으면 실시간 질문이다. 등록된 도구는 보지 않는다."""
-    text = live_part(query)
-    return bool(_NOW.search(text) and re.search(_METRIC, text) or _LIVE_LOOKUP.search(text))
+    """실시간 질문인지. 등록된 도구는 보지 않으며, 시간과 지표가 다른 절에 나뉘어 있어도 실시간으로 본다."""
+    return names_live_value(" ".join(live_clauses(query)))
 
 
 class EmptyToolRegistry:

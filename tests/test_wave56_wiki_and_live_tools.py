@@ -734,7 +734,10 @@ def orders_only():
 @pytest.mark.parametrize("question", [
     "현재 주문 상태 전환 방법", "현재 주문 장애 대응 절차 알려줘", "지금 주문 API 에러율 알림 정책은?",
     "현재 주문 취소 정책 알려줘", "주문 API 에러율 임계값 알려줘", "주문 HTTP status code 정의",
-    "What is the current 주문 incident status runbook?"])
+    "What is the current 주문 incident status runbook?",
+    "주문 API의 현재 상태 전환 방법", "현재 주문 상태 조회 방법", "현재 주문 상태 확인 방법을 지금 알려줘",
+    "실시간 주문 조회 가이드", "지금 주문 상태 점검 체크리스트 좀", "현재 주문 장애 보고 규정 문서 찾아줘",
+    "how to check the current 주문 status", "guide for the current 주문 error rate", "현재 주문 상태 조회 방법, 장애 대응 절차"])
 def test_a_question_for_a_document_is_searched_and_runs_no_tool(question):
     service, tool, searches = orders_only()
     answer = service.ask(OPS, question)
@@ -744,7 +747,18 @@ def test_a_question_for_a_document_is_searched_and_runs_no_tool(question):
 @pytest.mark.parametrize("question", [
     "현재 주문 상태 전환 방법 그리고 지금 결제 API 오류율 몇 %야?",
     "지금 결제 API 오류율 몇 %야? 그리고 주문 상태 전환 방법",
-    "지금 결제 API 에러 율 주문 장애 대응 절차",
+    "주문 API의 현재 상태 전환 방법 그리고 지금 결제 API 오류율 몇 %야?",
+    "현재 주문 상태 조회 방법 그리고 지금 결제 API 오류율 몇 %야?",
+    "현재 주문 상태 조회 방법, 지금 결제 API 오류율 몇 %야?",
+    "현재 주문 상태 조회 방법\n지금 결제 API 오류율 몇 %야?",
+    "현재 주문 상태 조회 방법; 지금 결제 API 오류율 몇 %야?",
+    "how to check the current 주문 status and what is the 결제 error rate now",
+    "주문 장애 대응 절차 지금 결제 API 오류율 몇 %야?",
+    "지금 결제 API 오류율 몇 %인지 문서에서 알려줘",
+    "지금 결제 문서 서버 상태 어때?", "지금 이 정책이 적용된 결제 API 오류율은?",
+    "지금 결제 API 오류율이랑 장애 대응 절차 알려줘",
+    "주문 목록 보여줘, 지금 결제 API 오류율 몇 %야?",
+    "지금 주문 성공률 몇 %야? 지금 결제 API 오류율은?",
     "주문 취소 정책이랑 지금 결제 API 오류율 알려줘"])
 def test_the_name_of_a_document_does_not_choose_the_tool(question):
     service, tool, searches = orders_only()
@@ -754,7 +768,8 @@ def test_the_name_of_a_document_does_not_choose_the_tool(question):
 
 
 @pytest.mark.parametrize("question", [
-    "지금 주문 건수 몇 건이야?", "현재 주문 상태 전환 방법 그리고 지금 주문 건수는?", "실시간 주문 조회하고 장애 대응 절차 알려줘"])
+    "지금 주문 건수 몇 건이야?", "주문 API의 현재 상태 전환 방법 그리고 지금 주문 성공률 몇 %야?",
+    "지금 주문 성공률 몇 %인지 문서 말고 알려줘", "현재의\n주문\n성공률은?", "현재 주문 상태 전환 방법 그리고 지금 주문 건수는?", "실시간 주문 조회하고 장애 대응 절차 알려줘"])
 def test_the_tool_still_answers_its_own_live_question(question):
     service, tool, searches = orders_only()
     assert "0.42 %" in service.ask(OPS, question).answer

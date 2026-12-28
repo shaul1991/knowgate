@@ -10,7 +10,8 @@ from datetime import UTC, datetime
 from knowgate.adapters.tools.empty_registry import (
     asks_about_now,
     is_live_query,
-    live_part,
+    live_clauses,
+    names_live_value,
     normalized,
 )
 from knowgate.domain.knowledge_engine import (
@@ -26,8 +27,7 @@ from knowgate.domain.models import Principal
 MAX_READS_PER_TOOL = 4  # a read that hangs keeps its thread, so this also bounds the threads of a broken tool
 
 
-def _matches(spec: LiveToolSpec, query: str) -> bool:
-    text = live_part(query)
+def _matches(spec: LiveToolSpec, text: str) -> bool:
     return all(normalized(term) in text for term in spec.match_terms)
 
 
@@ -50,11 +50,16 @@ class InMemoryLiveToolRegistry:
 
     def is_live_query(self, query: str) -> bool:
         """Also true for "<what a tool measures> now", in any order and whoever asks."""
-        return is_live_query(query) or bool(
-            asks_about_now(query) and any(_matches(spec, query) for spec, _, _ in self._tools.values()))
+        text = " ".join(live_clauses(query))
+        return is_live_query(query) or (
+            asks_about_now(text) and any(_matches(spec, text) for spec, _, _ in self._tools.values()))
 
     def find_live_tool(self, principal: Principal, query: str) -> LiveToolSpec | None:
-        found = [spec for spec, _, _ in self._tools.values() if _allows(spec, principal) and _matches(spec, query)]
+        """The one tool that fits every live clause. What another clause names does not choose a tool."""
+        clauses = live_clauses(query)
+        asked = [clause for clause in clauses if names_live_value(clause)] or [" ".join(clauses)]
+        found = [spec for spec, _, _ in self._tools.values()
+                 if _allows(spec, principal) and all(_matches(spec, clause) for clause in asked)]
         return found[0] if len(found) == 1 else None
 
     def read_live(self, principal: Principal, name: str, args: Mapping[str, str]) -> LiveReading:
