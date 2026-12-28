@@ -1,12 +1,17 @@
 """Persistence and write permissions for company skills."""
 
-from collections.abc import Iterator
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.eval.company_store import Reviewer
+from knowgate.eval.company_types import Reviewer
 from knowgate.skills.models import RepoSkillRoles, SkillChange, SkillContext, SkillDelete, SkillIdentity, SkillRole, SkillTarget
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI, Request
 
 PAGE_SIZE = 10
 
@@ -18,6 +23,18 @@ class SkillConflict(ValueError):
 class CompanySkillStore:
     def __init__(self, repo: PostgresKnowledgeRepository) -> None:
         self.repo = repo
+
+    def register_routes(
+        self,
+        app: FastAPI,
+        reviewer_for: Callable[[Request], Reviewer | None],
+        origin: str | None,
+        domains: frozenset[str],
+    ) -> None:
+        """The SkillRoutes contract: evaluation adds the skill pages without importing this block."""
+        from knowgate.skills.web import register_skills  # skills.web imports this module
+
+        register_skills(app, self, reviewer_for, origin, domains)
 
     @contextmanager
     def _cursor(self, tenant: str) -> Iterator[Any]:

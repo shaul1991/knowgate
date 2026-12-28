@@ -36,7 +36,8 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import jwt
 
-from knowgate.adapters.connectors.saas import _open_safe_http_client, _validate_https_base_url
+from knowgate.adapters.egress import open_safe_http_client as _open_safe_http_client
+from knowgate.adapters.egress import validate_https_base_url as _validate_https_base_url
 from knowgate.auth.oidc import pkce_s256_challenge
 
 logger = logging.getLogger("knowgate.auth.rustsso_oidc")

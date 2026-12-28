@@ -6,13 +6,15 @@ import threading
 from collections import deque
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from knowgate.adapters.ai.usage import ModelCall
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.config import Settings
 from knowgate.status.activity import sanitize_summary
 from knowgate.status.incidents import Incidents
+
+if TYPE_CHECKING:
+    from knowgate.config import Settings
 
 WINDOWS = {"24h": 24, "7d": 168, "30d": 720}
 _METRICS = ("input_tokens", "output_tokens", "total_tokens", "cost_usd")

@@ -11,7 +11,8 @@ from typing import Any
 import jwt
 from fastapi import FastAPI, HTTPException, Request
 
-from knowgate.adapters.connectors.saas import _open_safe_http_client, _validate_https_base_url
+from knowgate.adapters.egress import open_safe_http_client as _open_safe_http_client
+from knowgate.adapters.egress import validate_https_base_url as _validate_https_base_url
 from knowgate.domain.models import AskResponse
 from knowgate.integrations.common import (
     MAX_WEBHOOK_BODY_BYTES,

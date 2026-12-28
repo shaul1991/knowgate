@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -18,11 +17,11 @@ from knowgate.domain.models import AbstainReason, AskResponse, ChatRequest, Chat
 from knowgate.domain.ports import ChatModelPort, RerankerPort
 from knowgate.eval.dataset import EvalCase, load_eval_suite
 from knowgate.eval.runner import evaluate_answer
+from knowgate.resources import seed_dir
 from knowgate.services.seed_loader import load_seed_pack
 
 SUITE = "answer_targeting"
 DATABASE_ENV = "KNOWGATE_EVAL_DATABASE_URL"
-SEED_DIR = Path(__file__).resolve().parents[3] / "seed" / SUITE
 
 
 class EvaluationError(RuntimeError):
@@ -202,6 +201,7 @@ def run_live(settings: Settings, database_url: str) -> dict:
         raise EvaluationError("Set KNOWGATE_CHAT_PROVIDER to a real chat adapter.")
 
     cases, _ = load_eval_suite(SUITE)
+    suite_seed = seed_dir(SUITE)
     tenant = f"eval-{uuid4().hex}"
     tokens = {token_urlsafe(24): case for case in cases}
     cfg = _evaluation_settings(settings, database_url, tenant, tokens)
@@ -214,8 +214,8 @@ def run_live(settings: Settings, database_url: str) -> dict:
     ask.chat_model = chat
     with repo, TestClient(app) as client:
         database = _database_info(database_url)
-        expected = len(json.loads((SEED_DIR / "manifest.json").read_text(encoding="utf-8")))
-        seeded = load_seed_pack(app.state.knowledge_service, SEED_DIR, tenant_id=tenant)
+        expected = len(json.loads((suite_seed / "manifest.json").read_text(encoding="utf-8")))
+        seeded = load_seed_pack(app.state.knowledge_service, suite_seed, tenant_id=tenant)
         if not seeded or seeded != expected:
             raise EvaluationError(f"Incomplete synthetic seed: loaded {seeded} of {expected} documents.")
         rows = [

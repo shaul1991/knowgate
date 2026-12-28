@@ -37,6 +37,39 @@ dev = [
 docling = [
     "docling>=2.0.0",
 ]
+# One extra for each group of blocks in tools/boundaries/blocks.toml. The default dependencies above still
+# hold everything, so these add nothing yet; they name what to ask for before the default gets smaller.
+models = [
+    "httpx>=0.27.0",
+]
+pg = [
+    "psycopg[binary]>=3.2.0",
+    "psycopg-pool>=3.2.0",
+]
+wiki = [
+    "pyyaml>=6.0.2",
+]
+server = [
+    "knowgate[models,pg]",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic-settings>=2.6.0",
+    "python-multipart>=0.0.12",
+    "pyjwt[crypto]>=2.9.0",
+    "anyio>=4.4.0",
+    "pyyaml>=6.0.2",
+    "pdfplumber>=0.11.0",
+]
+ops = [
+    "knowgate[server]",
+    "webauthn>=2.5,<3",
+    "pywebpush>=2,<3",
+    "markdown-it-py>=4.3.0",
+]
+# Without docling: once installed it becomes the default PDF parser, and it is large.
+all = [
+    "knowgate[models,pg,wiki,server,ops]",
+]
 
 [project.scripts]
 knowgate = "knowgate.cli:main"
@@ -48,8 +81,47 @@ Homepage = "https://github.com/shaul1991/knowgate"
 Repository = "https://github.com/shaul1991/knowgate"
 Issues = "https://github.com/shaul1991/knowgate/issues"
 
+# The wheel and the sdist hold the package and the files named here, so that a local .env, dump or draft in
+# seed/ or eval_suites/ is never published. Add a new data file here. knowgate.resources finds them in the wheel.
+[tool.hatch.build]
+only-include = [
+    "src/knowgate",
+    "eval_suites/answer_targeting/01_wrong_target.jsonl",
+    "eval_suites/answer_targeting/gate.json",
+    "eval_suites/eng_ops/01_acl_isolation.jsonl",
+    "eval_suites/eng_ops/02_freshness.jsonl",
+    "eval_suites/eng_ops/03_hybrid_lookup.jsonl",
+    "eval_suites/eng_ops/04_citation.jsonl",
+    "eval_suites/eng_ops/05_abstention_live.jsonl",
+    "eval_suites/eng_ops/06_prompt_injection.jsonl",
+    "eval_suites/eng_ops/07_scope_intersection.jsonl",
+    "eval_suites/eng_ops/gate.json",
+    "seed/answer_targeting/manifest.json",
+    "seed/answer_targeting/starlight-summer.md",
+    "seed/answer_targeting/willow-api.md",
+    "seed/eng_ops/01_coupon_policy_v1_2024.md",
+    "seed/eng_ops/02_coupon_policy_v2_2026.md",
+    "seed/eng_ops/03_order_error_codes.md",
+    "seed/eng_ops/04_settlement_architecture.md",
+    "seed/eng_ops/05_sev_escalation_matrix.md",
+    "seed/eng_ops/06_settlement_manual_recovery_runbook.md",
+    "seed/eng_ops/07_big_event_traffic_fallback.md",
+    "seed/eng_ops/08_prod_breakglass_policy.md",
+    "seed/eng_ops/09_postmortem_cache_incident.md",
+    "seed/eng_ops/10_memo_minsu_local_tips.md",
+    "seed/eng_ops/11_staging_test_exception.md",
+    "seed/eng_ops/12_bigsmile_prod_exception.md",
+    "seed/eng_ops/manifest.json",
+    "seed/eng_ops/scope_extras.json",
+]
+
 [tool.hatch.build.targets.wheel]
-packages = ["src/knowgate"]
+dev-mode-dirs = ["src"]
+
+[tool.hatch.build.targets.wheel.sources]
+"src/knowgate" = "knowgate"
+"seed" = "knowgate/seed"
+"eval_suites" = "knowgate/eval_suites"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

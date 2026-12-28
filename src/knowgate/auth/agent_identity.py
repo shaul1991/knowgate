@@ -148,6 +148,12 @@ class AgentAuthConfig:
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
 
 
+def build_agent_auth_config(*, identities: Mapping[tuple[str, str, str], tuple[str, str, str]], **values: Any) -> AgentAuthConfig:
+    """설정에서 읽은 `(iss, client_id, sub) -> (tenant, workspace, principal)` 표로 설정을 만든다. 도구는 NHI 상한으로 고정한다."""
+    principals = {key: AgentPrincipal(*identity, NHI_TOOL_CEILING) for key, identity in identities.items()}
+    return AgentAuthConfig(principals=principals, **values)
+
+
 @dataclass(frozen=True)
 class VerifiedAgent:
     """판정을 통과한 rustsso 신원. `grant`가 KnowGate에서 할 수 있는 일의 전부다."""

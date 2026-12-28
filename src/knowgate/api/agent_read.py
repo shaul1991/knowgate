@@ -35,14 +35,19 @@ from knowgate.auth.agent_identity import (
     RustssoIntrospectionClient,
     VerifiedAgent,
     bearer_token,
+    build_agent_auth_config,
 )
+from knowgate.auth.agent_mcp_grants import parse_agent_mcp_grants
 from knowgate.auth.agent_scope import ToolGrant, is_clean_text
-from knowgate.config import Settings
+from knowgate.config import Settings, register_agent_nhi_builders
 from knowgate.domain.models import Principal
 from knowgate.tasks.models import ListTasksInput
 from knowgate.tasks.service import TaskHubService
 
 logger = logging.getLogger(__name__)
+
+# 설정 모듈은 auth를 읽지 않는다. 두 NHI 경로(agent_mcp_read도 이 모듈을 읽는다)의 조립 함수를 여기서 잇는다.
+register_agent_nhi_builders(build_agent_auth_config, parse_agent_mcp_grants)
 
 TOOL = "list_tasks"
 ROUTE = "/api/v1/agent-read/{tool}"

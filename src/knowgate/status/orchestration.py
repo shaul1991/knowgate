@@ -8,14 +8,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Lock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from psycopg.types.json import Jsonb
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.config import Settings
 from knowgate.domain.run_usage import MinimalUsage, RunUsage, TokenCounts
 from knowgate.status.usage import WINDOWS
+
+if TYPE_CHECKING:
+    from knowgate.config import Settings
 
 DIMENSIONS = ("task_key", "model", "role", "effort", "device", "source")
 CACHE_MODES = ("all", "exclude_read", "exclude")

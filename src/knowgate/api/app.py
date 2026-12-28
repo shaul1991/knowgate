@@ -7,7 +7,6 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from datetime import date
-from pathlib import Path
 from typing import Any, Literal
 from uuid import UUID
 
@@ -63,6 +62,7 @@ from knowgate.domain.models import (
 from knowgate.eval.company_members import CompanyMemberStore
 from knowgate.eval.company_store import CompanyEvaluationStore, Reviewer
 from knowgate.mcp.server import SUPPORTED_PROTOCOL_VERSIONS, IdentityDefaults, KnowGateMCPAdapter
+from knowgate.resources import ResourceNotInstalledError, seed_dir
 from knowgate.security import MIN_SERVER_PEPPER_LENGTH, validate_runtime_settings
 from knowgate.services.ask_service import AskService
 from knowgate.services.jev_classifier import (
@@ -223,6 +223,16 @@ def _build_postgres_repo(database_url: str, pool_max_size: int) -> PostgresKnowl
     return PostgresKnowledgeRepository(database_url)
 
 
+def _load_demo_seed(knowledge_service: KnowledgeService) -> int:
+    """데모 문서를 올린다. 데이터가 빠진 설치본은 문서 없이 기동하고, 잘못 지정한 경로는 기동을 막는다."""
+    try:
+        directory = seed_dir("eng_ops")
+    except ResourceNotInstalledError as exc:
+        logging.getLogger(__name__).warning("Demo documents were not loaded: %s", exc)
+        return 0
+    return load_seed_pack(knowledge_service, directory)
+
+
 def _is_direct_loopback(request: Request) -> bool:
     """프록시를 거치지 않고 같은 호스트(컨테이너)에서 온 요청인지. 프록시 헤더가 하나라도 있으면 아니다."""
     return (
@@ -312,8 +322,7 @@ def create_app(
     )
 
     if cfg.knowgate_auto_seed and cfg.knowgate_storage_backend == "memory":
-        seed_dir = Path(__file__).resolve().parents[3] / "seed" / "eng_ops"
-        load_seed_pack(knowledge_svc, seed_dir)
+        _load_demo_seed(knowledge_svc)
 
     evaluation_store: CompanyEvaluationStore | None = None
     member_store: CompanyMemberStore | None = None
@@ -475,8 +484,7 @@ def create_app(
         if should_seed_postgres:
             def _seed_postgres_if_empty() -> None:
                 if not repo.list_documents(tenant_id="default", workspace_id="eng-ops"):
-                    seed_dir = Path(__file__).resolve().parents[3] / "seed" / "eng_ops"
-                    loaded = load_seed_pack(knowledge_svc, seed_dir)
+                    loaded = _load_demo_seed(knowledge_svc)
                     logging.getLogger(__name__).info(
                         "Auto-seeded %d eng_ops demo documents into PostgreSQL", loaded
                     )

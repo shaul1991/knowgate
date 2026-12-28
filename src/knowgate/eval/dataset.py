@@ -5,6 +5,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from knowgate.resources import eval_suites_dir
+
 
 class EvalCase(BaseModel):
     id: str
@@ -28,7 +30,7 @@ class GateConfig(BaseModel):
 
 
 def default_suites_root() -> Path:
-    return Path(__file__).resolve().parents[3] / "eval_suites"
+    return eval_suites_dir()
 
 
 def load_eval_suite(suite: str = "eng_ops", root: Path | None = None) -> tuple[list[EvalCase], GateConfig]:

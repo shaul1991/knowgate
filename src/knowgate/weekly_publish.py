@@ -11,10 +11,8 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from knowgate.adapters.connectors.saas import (
-    _build_pinned_transport,
-    _validate_https_base_url,
-)
+from knowgate.adapters.egress import build_pinned_transport as _build_pinned_transport
+from knowgate.adapters.egress import validate_https_base_url as _validate_https_base_url
 from knowgate.status.weekly import KST, parse_report, unique_fields
 from knowgate.usage_collect import _private
 

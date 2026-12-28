@@ -22,6 +22,7 @@ from knowgate.adapters.tools.empty_registry import EmptyToolRegistry
 from knowgate.domain.models import AskResponse, DocumentCreateRequest, Principal
 from knowgate.domain.ports import embed_for_query
 from knowgate.eval.dataset import EvalCase, GateConfig, load_eval_suite
+from knowgate.resources import seed_dir
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.seed_loader import load_seed_pack
@@ -189,9 +190,9 @@ def run_benchmark(suite: str = "eng_ops") -> tuple[EvalSummary, EvalSummary, Gat
         embedder=embedder,
         freshness=GitHashFreshnessAdapter(),
     )
-    seed_dir = Path(__file__).resolve().parents[3] / "seed" / suite
-    load_seed_pack(knowledge_svc, seed_dir)
-    _load_extra_scope_docs(knowledge_svc, seed_dir)
+    suite_seed = seed_dir(suite)
+    load_seed_pack(knowledge_svc, suite_seed)
+    _load_extra_scope_docs(knowledge_svc, suite_seed)
 
     ask_svc = AskService(
         repo=repo,

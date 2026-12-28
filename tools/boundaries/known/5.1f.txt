@@ -1,9 +1,0 @@
-# 5.1f: settings: what config loads, and who reads Settings from below.
-knowgate.config -> knowgate.auth.agent_identity
-knowgate.config -> knowgate.auth.agent_mcp_grants
-knowgate.config -> knowgate.auth.agent_scope
-knowgate.adapters.ai.registry -> knowgate.config
-knowgate.status.incidents -> knowgate.config
-knowgate.status.instructions -> knowgate.config
-knowgate.status.orchestration -> knowgate.config
-knowgate.status.usage -> knowgate.config

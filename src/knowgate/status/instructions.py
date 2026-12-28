@@ -8,7 +8,7 @@ import json
 import re
 import time
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -16,8 +16,10 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
-from knowgate.config import Settings
 from knowgate.status.cf_access import VerifiedAccessIdentity
+
+if TYPE_CHECKING:
+    from knowgate.config import Settings
 
 DEVICE = r"^[a-z][a-z0-9-]{0,31}$"
 

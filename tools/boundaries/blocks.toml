@@ -1,6 +1,6 @@
 # Block map of src/knowgate, checked by tools/check_boundaries.py. The rules are at the top of that file.
-# Every module is in exactly one block. `planned` names modules that the 5.1 work will add, so that
-# parallel branches do not have to edit this file.
+# Every module is in exactly one block. `planned` names modules that later work will add, so that
+# parallel branches do not have to edit this file; move a name to `modules` once the module exists.
 
 [layers]
 order = ["core", "plug", "ops", "host"]  # a module imports only from its own layer or one to the left
@@ -24,11 +24,14 @@ modules = [
     "knowgate.adapters.freshness.git_signal",
     "knowgate.adapters.storage.memory_repo",
     "knowgate.adapters.tools.empty_registry",
+    "knowgate.domain.access",
     "knowgate.domain.models",
     "knowgate.domain.ports",
     "knowgate.domain.run_usage",
+    "knowgate.domain.secret_text",
     "knowgate.eval.dataset",
     "knowgate.eval.runner",
+    "knowgate.resources",
     "knowgate.services.ask_service",
     "knowgate.services.jev_classifier",
     "knowgate.services.knowledge_service",
@@ -44,13 +47,14 @@ modules = [
     "knowgate.tasks.plan",
     "knowgate.tasks.policy",
 ]
-planned = ["knowgate.domain.access", "knowgate.domain.secret_text", "knowgate.resources", "knowgate.tasks.ledger_types", "knowgate.tasks.retro_types"]
+planned = ["knowgate.tasks.ledger_types", "knowgate.tasks.retro_types"]
 
-[blocks.egress]  # outgoing HTTPS with the SSRF guard. Empty until 5.1c moves it out of connectors.saas.
+[blocks.egress]  # outgoing HTTPS with the SSRF guard.
 layer = "plug"
 shared = true  # any block may import it
-modules = []
-planned = ["knowgate.adapters.egress"]
+modules = [
+    "knowgate.adapters.egress",
+]
 
 [blocks.models]  # AI providers.
 layer = "plug"
@@ -96,9 +100,9 @@ modules = [
     "knowgate.auth.service",
     "knowgate.auth.store",
     "knowgate.auth.web",
+    "knowgate.auth.web_guard",
     "knowgate.user_tags",
 ]
-planned = ["knowgate.auth.web_guard"]
 
 [blocks.mcp]
 layer = "plug"
@@ -202,11 +206,12 @@ modules = [
     "knowgate.eval.review_web",
 ]
 
-[blocks.company-types]  # types that evaluation and skills share. Empty until 5.1g moves them out of evaluation.
+[blocks.company-types]  # types that evaluation and skills share.
 layer = "ops"
 shared = true
-modules = []
-planned = ["knowgate.eval.company_types"]
+modules = [
+    "knowgate.eval.company_types",
+]
 
 [blocks.demo]
 layer = "ops"
