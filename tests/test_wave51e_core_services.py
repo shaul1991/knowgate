@@ -26,7 +26,7 @@ def test_auth_exports_the_same_objects(name):
 
 def test_trace_service_uses_the_domain_check_and_the_role_lists_agree():
     assert trace_service.require_workspace is access.require_workspace
-    assert access.ACCESS_ROLES == policy.ACCESS_ROLES  # defined twice: core cannot import auth
+    assert access.ACCESS_ROLES is policy.ACCESS_ROLES  # defined once, in core
 
 
 @pytest.mark.parametrize("status, grants, workspace, roles", [

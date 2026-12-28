@@ -9,6 +9,8 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import urlsplit
 
+from knowgate.domain.access import ACCESS_ROLES  # noqa: F401 - re-exported
+
 if TYPE_CHECKING:
     from knowgate.config import Settings
 
@@ -29,7 +31,6 @@ TOKEN_BYTES = 32
 _ISSUED_TOKEN_RE = re.compile(r"kg_[A-Za-z0-9_-]{43}")
 # 관리자 역할(이메일 로그인 토큰에는 server 모드에서 줄 수 없다)
 ADMIN_ROLE = "sec_admin"
-ACCESS_ROLES = frozenset({"dev", "design"})
 CAPABILITY_ROLES = frozenset({"manager", "admin"})
 AuthzMode = Literal["token_roles", "membership"]
 # 횟수 제한 집계에서 IPv6 주소를 묶는 단위(보통 한 가입자에게 /64 이상이 할당된다)

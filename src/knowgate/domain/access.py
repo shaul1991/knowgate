@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-# Same value as knowgate.auth.policy.ACCESS_ROLES; core cannot import auth. A test keeps the two equal.
+# knowgate.auth.policy re-exports it; core cannot import auth.
 ACCESS_ROLES = frozenset({"dev", "design"})
 
 
