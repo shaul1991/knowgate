@@ -29,10 +29,6 @@ PATH = "/api/v1/improvements/candidates"
 ROUTES = [("GET", PATH), *(("POST", f"{PATH}/c1/{action}") for action in ("approve", "reject", "rollback"))]
 
 
-class LoopSettings(Settings):
-    improvement_mode: str = "off"
-
-
 class Applier:
     """Changes public.target of test_wave53b_improve_store.py. rollback is (version it writes, what it returns)."""
 
@@ -60,7 +56,7 @@ class Applier:
         return result
 
 
-def inbox(dsn="postgresql://nobody@127.0.0.1:1/none", tenant_id="acme", *, applier=True, relay=None, settings=Settings, **changes):
+def inbox(dsn="postgresql://nobody@127.0.0.1:1/none", tenant_id="acme", *, applier=True, relay=None, **changes):
     """The app of one tenant with a session for its owner. The database is only reached by a request that needs it."""
     auth, *_ = make_service(tenant_id=tenant_id)
     values = {
@@ -71,7 +67,7 @@ def inbox(dsn="postgresql://nobody@127.0.0.1:1/none", tenant_id="acme", *, appli
         "knowgate_auth_pepper": PEPPER, "knowgate_smtp_host": "smtp.example.com", "knowgate_smtp_from": "kg@example.com",
         "knowgate_public_base_url": URL, "approval_owner_tenant": tenant_id, "approval_owner_email": OWNER, **changes}
     applier = Applier() if applier is True else applier
-    app = create_app(settings(_env_file=None, **values), email_auth=auth, improvement_applier=applier, approval_relay=relay)
+    app = create_app(Settings(_env_file=None, **values), email_auth=auth, improvement_applier=applier, approval_relay=relay)
     client = TestClient(app, base_url=URL)
 
     def send(method, path, body=None, *, email=OWNER, headers=None):
@@ -89,7 +85,7 @@ def expected(made, **changes):
 
 @pytest.fixture
 def box(tenant):  # noqa: F811
-    made = inbox(tenant.pg.dsn, tenant.id, settings=LoopSettings, improvement_mode="propose")
+    made = inbox(tenant.pg.dsn, tenant.id, improvement_mode="propose")
     yield made
     made.app.state.repo.close()
 
@@ -109,12 +105,11 @@ def no_database(monkeypatch):
 # --- closed unless everything is there ---
 
 @pytest.mark.parametrize("changes", [
-    {}, {"settings": LoopSettings}, {"settings": LoopSettings, "improvement_mode": "on"},
-    {"settings": LoopSettings, "improvement_mode": "propose", "applier": None},
-    {"settings": LoopSettings, "improvement_mode": "propose", "approval_owner_email": ""},
-    {"settings": LoopSettings, "improvement_mode": "propose", "approval_owner_tenant": " "},
-    {"settings": LoopSettings, "improvement_mode": "propose", "knowgate_storage_backend": "memory"},
-], ids=["no_setting", "default", "unknown_mode", "no_applier", "no_owner", "no_tenant", "no_postgres"])
+    {}, {"applier": None},
+    {"improvement_mode": "propose", "approval_owner_email": ""},
+    {"improvement_mode": "propose", "approval_owner_tenant": " "},
+    {"improvement_mode": "propose", "knowgate_storage_backend": "memory"},
+], ids=["default", "default_without_applier", "no_owner", "no_tenant", "no_postgres"])
 def test_every_route_is_404_without_touching_the_database(no_database, changes):
     closed = inbox(**changes)
     for method, path in ROUTES:
@@ -124,7 +119,7 @@ def test_every_route_is_404_without_touching_the_database(no_database, changes):
 
 
 def test_nobody_but_the_owner_gets_in_and_nothing_is_read_for_them(no_database):
-    opened = inbox(settings=LoopSettings, improvement_mode="observe")
+    opened = inbox(improvement_mode="observe")
     other_tenant = make_service(tenant_id="other")[0].open_manage_session(OWNER).session
     for method, path in ROUTES:
         assert opened.send(method, path, email="colleague@example.com").status_code == 403
@@ -135,7 +130,7 @@ def test_nobody_but_the_owner_gets_in_and_nothing_is_read_for_them(no_database):
 
 
 def test_an_owner_of_another_tenant_is_refused(no_database):
-    opened = inbox(settings=LoopSettings, improvement_mode="propose", approval_owner_tenant="elsewhere")
+    opened = inbox(improvement_mode="propose", approval_owner_tenant="elsewhere")
     assert {opened.send(method, path).status_code for method, path in ROUTES} == {403}
     assert no_database == []
 
@@ -145,14 +140,14 @@ def test_an_owner_of_another_tenant_is_refused(no_database):
     ({"Sec-Fetch-Site": "same-site"}, 403), ({"Content-Type": "text/plain"}, 415),
 ])
 def test_another_site_cannot_decide_for_the_owner(no_database, headers, status):
-    opened = inbox(settings=LoopSettings, improvement_mode="propose")
+    opened = inbox(improvement_mode="propose")
     for _, path in ROUTES[1:]:
         assert opened.send("POST", path, headers=headers).status_code == status
     assert no_database == []
 
 
 def test_a_body_that_does_not_say_what_the_owner_saw_is_refused(no_database):
-    opened = inbox(settings=LoopSettings, improvement_mode="propose")
+    opened = inbox(improvement_mode="propose")
     digest = "sha256:" + "0" * 64
     full = {"expected_content_digest": digest, "expected_evidence_digest": digest, "expected_target_version": "v1",
             "expected_policy_version": POLICY_VERSION}
@@ -311,7 +306,7 @@ def test_a_credential_approval_is_worth_nothing_here(tenant):  # noqa: F811
     relay = ApprovalRelayService(store=InMemoryApprovalStore(), notifiers=[], public_base_url=URL, token_pepper=PEPPER)
     record, _ = relay.create_approval(tenant_id=tenant.id, user_id=OWNER, req=ApprovalCreateRequest(
         item_name="item", requester="agent", target="example.com", mode="cli"))
-    both = inbox(tenant.pg.dsn, tenant.id, settings=LoopSettings, improvement_mode="propose", relay=relay)
+    both = inbox(tenant.pg.dsn, tenant.id, improvement_mode="propose", relay=relay)
     before = tenant.state()
     try:
         assert both.post("approve", expected(made), str(record.id)).status_code == 404

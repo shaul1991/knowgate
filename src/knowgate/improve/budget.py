@@ -9,7 +9,7 @@ The caller reserves the most a call can cost, makes the call only if `may_call` 
 The rules are in MonthlyBudgetGuard. A store only keeps rows and runs one transaction at a time for a tenant.
 Every caller of one API key has to use the same tenant and store, or each of them gets a limit of its own.
 An approval_id is only checked for presence: the host has to verify it against the approval before it reserves.
-No migration creates the table of PostgresBudgetStore yet; tests/test_wave54b_improve_budget.py has its definition.
+db/migrations/043_paid_call_reservations.sql creates the table of PostgresBudgetStore.
 Without the table every reservation is refused.
 """
 

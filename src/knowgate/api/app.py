@@ -1665,17 +1665,19 @@ def create_app(
     app.state.approval_relay = approval_relay_service
 
     # 개선 후보 승인함(/api/v1/improvements/*). 기본 off이거나 전제가 하나라도 빠지면 경로를 걸지 않는다(404 fail-closed).
-    if serve_http and getattr(cfg, "improvement_mode", "off") in ("observe", "propose"):
+    if serve_http and cfg.improvement_mode != "off":
         improvement_tenant = cfg.approval_owner_tenant.strip()
         improvement_email = normalize_email(cfg.approval_owner_email)
         if (
             auth_mode == "token" and auth_service is not None and isinstance(repo, PostgresKnowledgeRepository)
-            and improvement_applier is not None and improvement_tenant and improvement_email
+            and improvement_tenant and improvement_email
         ):
+            from knowgate.improve.apply_rules import LearnedRuleTargetApplier
             from knowgate.improve.store import ObservedSignals, PostgresImprovementStore
 
             register_improvement_routes(
-                app, auth=auth_service, repo=repo, store=PostgresImprovementStore(repo), applier=improvement_applier,
+                app, auth=auth_service, repo=repo, store=PostgresImprovementStore(repo),
+                applier=improvement_applier or LearnedRuleTargetApplier(),
                 owner_rejection=ObservedSignals(
                     same_signal_recurrence=0, safety_gate_failed=None, p0_incident=False, owner_rejected=True,
                     owner_modified_after_apply=False,
@@ -1684,7 +1686,7 @@ def create_app(
             )
         else:
             logger.warning(
-                "개선 승인함에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, 적용 어댑터, APPROVAL_OWNER_TENANT와 "
+                "개선 승인함에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, APPROVAL_OWNER_TENANT와 "
                 "APPROVAL_OWNER_EMAIL이 모두 필요해 /api/v1/improvements/* 라우트를 등록하지 않습니다(404 fail-closed)."
             )
 

@@ -21,6 +21,7 @@ from cycle_pg import PRIVILEGES, apply_migrations
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from test_wave53a_improve_contracts import scope
 from test_wave54b_improve_budget import TABLE
+from test_wave55b_improvement_inbox import OWNER, PATH, expected, inbox
 
 from knowgate import cli
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
@@ -428,6 +429,53 @@ def test_a_revision_changes_only_the_description_of_the_loops_own_rule(tenant):
     tenant.apply(tenant.store.get_candidate(tenant.id, "c2"))
     now = tenant.rule()
     assert (now.id, now.title, now.tags, now.description) == (rule.id, rule.title, rule.tags, text)
+
+
+def test_the_whole_way_through_the_app(pg, tenant):
+    """run_once, the owner's inbox and operating_rules together: nothing is passed in but the signals."""
+    def open_inbox(**changes):
+        made = inbox(pg.dsn, tenant.id, applier=None, **changes)
+        opened.append(made)
+        return made
+
+    opened = []
+    try:
+        candidate = tenant.waiting()
+        before = tenant.rows()
+        closed = open_inbox()  # the default is off
+        assert closed.send("GET", PATH).status_code == closed.post("approve", expected(candidate), candidate.candidate_id).status_code == 404
+        assert closed.app.state.repo._pool is None and tenant.rows() == before
+
+        box = open_inbox(improvement_mode="propose")
+        [shown] = box.send("GET", PATH).json()["candidates"]
+        assert (shown["candidate_id"], shown["status"], shown["target_version"]) == (candidate.candidate_id, "awaiting_owner", ABSENT)
+        name = shown["candidate_id"]
+        assert box.post("approve", expected(candidate), name).json()["to_status"] == "applied"
+        rule = tenant.rule()
+        assert (rule.enabled, rule.description) == (True, TEMPLATES["timeout"].description)
+        assert tenant.value("SELECT owner_id FROM public.improvement_approvals WHERE tenant_id = %s AND consumed_at IS NOT NULL") == OWNER
+        assert box.post("approve", expected(candidate), name).status_code == 409
+
+        [shown] = box.send("GET", PATH).json()["candidates"]
+        answer = box.post("rollback", {"expected_applied_version": shown["applied_version"]}, name)
+        assert (answer.json()["to_status"], answer.json()["force_mode"]) == ("rolled_back", None)
+        assert (tenant.rule().id, tenant.rule().enabled) == (rule.id, False)
+
+        tenant.signals = [tenant.signal(number, "unsafe") for number in (1, 2)]
+        [other] = [item for item in tenant.run().candidates if item.status is S.AWAITING_OWNER]
+        assert box.post("reject", name=other.candidate_id).json()["to_status"] == "rejected"
+
+        before = tenant.rows()
+        for acl in ("acl-1", "acl-2"):  # the same candidates, then the same ideas under new ids
+            tenant.scope = scope(tenant_id=tenant.id, acl_signature=acl)
+            tenant.signals = [tenant.signal(number, reason) for number in (7, 8) for reason in ("timeout", "unsafe")]
+            found = tenant.run().candidates
+            assert {item.status for item in found} == ({S.ROLLED_BACK, S.REJECTED} if acl == "acl-1" else {None})
+            assert acl == "acl-1" or all("previously_refused" in item.reasons for item in found)
+        assert len(before["improvement_blocked_digests"]) == 2 and tenant.rows() == before
+    finally:
+        for made in opened:
+            made.app.state.repo.close()
 
 
 # --- command line and settings ---

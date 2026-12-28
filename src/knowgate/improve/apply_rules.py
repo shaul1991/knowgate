@@ -1,13 +1,7 @@
 """Changes `operating_rules` for the improvement loop, inside the transaction of PostgresImprovementStore.
 
 Each function takes the open cursor of the store and never commits, so the rule, its history, the approval and the
-status of the candidate are saved together or not at all. The host passes them on like this:
-
-    read = lambda cur: read_rule_version(cur, tenant_id, target_key)
-    store.apply_with_approval(None, ..., read_version_fn=read,
-                              apply_target_fn=lambda cur: apply_learned_rule_in_tx(cur, tenant_id, candidate))
-    store.record_rollback(..., read_version_fn=read, rollback_target_fn=lambda cur: rollback_learned_rule_in_tx(
-        cur, tenant_id, target_key, applied_version)[0])
+status of the candidate are saved together or not at all. The owner's inbox gets them as LearnedRuleTargetApplier.
 
 The rules are those of the manage_learned_rule tool (status/learned.py): the maintenance policy has to be on, only a
 `learned-` key with narrow tags, never a text there already was. The owner's approval takes the place of its task claim.
@@ -177,3 +171,16 @@ def rollback_learned_rule_in_tx(
     except Exception as exc:
         logger.warning("the rollback of a learned rule failed: %s", type(exc).__name__)
         return RollbackResult.UNKNOWN if cur.connection.closed else RollbackResult.FAILED, before, None
+
+
+class LearnedRuleTargetApplier:
+    """The ImprovementTargetApplier of approvals/improvements.py for learned rules. Another kind of target is an error."""
+
+    def read_version(self, cur: Cursor[Row], tenant_id: str, target_key: str) -> str:
+        return read_rule_version(cur, tenant_id, target_key)
+
+    def apply_in_tx(self, cur: Cursor[Row], tenant_id: str, candidate: ImprovementCandidate) -> None:
+        apply_learned_rule_in_tx(cur, tenant_id, candidate)
+
+    def rollback_in_tx(self, cur: Cursor[Row], tenant_id: str, target_key: str, applied_version: str) -> RollbackResult:
+        return rollback_learned_rule_in_tx(cur, tenant_id, target_key, applied_version)[0]
