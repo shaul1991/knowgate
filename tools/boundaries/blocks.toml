@@ -224,6 +224,12 @@ modules = [
     "knowgate.eval.company_types",
 ]
 
+[blocks.improve-ops]  # what the improvement loop needs beyond its core contracts.
+layer = "ops"
+modules = [
+    "knowgate.improve.budget",
+]
+
 [blocks.demo]
 layer = "ops"
 modules = [
