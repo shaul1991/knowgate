@@ -33,7 +33,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from knowgate.adapters.connectors.saas import _open_safe_http_client, _validate_https_base_url
+from knowgate.adapters.egress import open_safe_http_client as _open_safe_http_client
+from knowgate.adapters.egress import validate_https_base_url as _validate_https_base_url
 from knowgate.auth.policy import ADMIN_ROLE, is_allowed_email, normalize_email
 from knowgate.auth.service import EmailAuthService
 from knowgate.auth.web import BROWSER_SESSION_COOKIE, CODEX_TOKEN_ENV, LOGIN_CSS, SECURITY_HEADERS
