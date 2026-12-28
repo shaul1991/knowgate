@@ -44,6 +44,7 @@ from knowgate.improve.types import (
     ObservationDecision,
     ObservationOutcome,
     ObservationSnapshot,
+    Reason,
     RollbackResult,
     VerificationReport,
 )
@@ -53,7 +54,7 @@ _ROLLING_BACK = "rollback_in_progress:"
 Row = dict[str, Any]
 TargetFn = Callable[[Cursor[Row]], Any]
 _S, _O = CandidateStatus, ObservationOutcome
-_NAME = TypeAdapter(Name)
+_NAME, _REASON = TypeAdapter(Name), TypeAdapter(Reason)
 MAX_APPROVAL_TTL = timedelta(days=7)
 # The changes that need no proof from outside. The others have a method of their own that collects it.
 _PLAIN_MOVES = frozenset({_S.PROPOSED, _S.AWAITING_OWNER, _S.REJECTED, _S.EXPIRED})
@@ -210,6 +211,34 @@ class PostgresImprovementStore:
             if not policy.can_transition_mode(self._mode(cur, tenant_id), mode, actor):
                 raise PermissionError("only the owner may switch the loop on")
             self._set_mode(cur, tenant_id, mode, reason or f"{actor.value}_off:{uuid4().hex}")
+
+    def switch_mode(
+        self, tenant_id: str, target: ImprovementMode, *, expected: ImprovementMode, ceiling: ImprovementMode, reason: str,
+        acknowledge_halt: bool = False, expected_halted_reason: str | None = None,
+    ) -> Row:
+        """The owner's switch: compare, change and record in one transaction. Returns what was saved.
+
+        The caller has authenticated the owner. A refusal is a ForbiddenTransition. The owner's reason goes to the
+        history only: the halt always gets a token of its own, so no text can bring back that of a running rollback.
+        """
+        target, expected, ceiling = (ImprovementMode(mode) for mode in (target, expected, ceiling))
+        reason, owner = _REASON.validate_python(reason), Actor.OWNER
+        with self._tx(tenant_id) as cur:
+            row = cur.execute("SELECT mode, halted_reason FROM public.improvement_control_state WHERE tenant_id = %s",
+                              (tenant_id,)).fetchone() or {"mode": "off", "halted_reason": None}
+            current, halted = ImprovementMode(row["mode"]), row["halted_reason"]
+            if refused := policy.validate_mode_switch(
+                    current, halted, target, expected=expected, ceiling=ceiling, acknowledge_halt=acknowledge_halt,
+                    expected_halted_reason=expected_halted_reason):
+                raise ForbiddenTransition(None, target, refused)
+            self._set_mode(cur, tenant_id, target, f"{owner.value}_off:{uuid4().hex}")
+            reasons = [reason, *([f"halt:{halted}"] if halted else [])]
+            cur.execute("""INSERT INTO public.improvement_events
+                               (tenant_id, from_status, to_status, actor, occurred_at, policy_version, reasons, force_mode)
+                           VALUES (%s, %s, %s, %s, clock_timestamp(), %s, %s, %s)""",
+                        (tenant_id, f"mode:{current}", f"mode:{target}", owner.value, POLICY_VERSION, reasons, target.value))
+            return cur.execute("SELECT mode, halted_reason, halted_at, updated_at FROM public.improvement_control_state"
+                               " WHERE tenant_id = %s", (tenant_id,)).fetchone()
 
     @staticmethod
     def _set_mode(cur: Cursor[Row], tenant_id: str, mode: ImprovementMode, reason: str) -> None:

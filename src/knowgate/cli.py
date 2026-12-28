@@ -283,11 +283,20 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_improve = sub.add_parser(
         "improve", help="자가개선 루프를 한 번 실행 (적용·유료 모델 호출 없음, 꺼짐·완료 시 exit 0, 중단 시 1, 오류 시 2)",
     )
-    p_improve.add_argument("--once", action="store_true", required=True, help="한 번만 실행하고 끝낸다 (필수, 상주 실행은 없음)")
+    p_improve.add_argument("--once", action="store_true", help="한 번만 실행하고 끝낸다 (상주 실행은 없음)")
     p_improve.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
     p_improve.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.improvement_mode,
                            help="이번 실행의 모드. KNOWGATE_IMPROVEMENT_MODE보다 높일 수 없다")
     p_improve.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+    p_mode = p_improve.add_subparsers(dest="improve_command").add_parser(
+        "mode", help="소유자가 테넌트의 루프 스위치를 바꾼다 (성공 0, 현재 상태와 맞지 않아 거부 1, 오류 2)")
+    p_mode.add_argument("--tenant", required=True, help="테넌트 ID")
+    p_mode.add_argument("--set", choices=IMPROVE_MODES, required=True, dest="target_mode",
+                        help="바꿀 모드. KNOWGATE_IMPROVEMENT_MODE보다 높일 수 없다")
+    p_mode.add_argument("--expected-mode", choices=IMPROVE_MODES, required=True, help="지금 모드로 알고 있는 값. 다르면 거부한다")
+    p_mode.add_argument("--reason", required=True, help="감사 기록에 남길 이유 (비밀값 금지)")
+    p_mode.add_argument("--ack-halt", help="정지를 풀 때 필요: 확인한 halted_reason 전체")
+    p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_mpub = sub.add_parser(
         "memory-publish",
@@ -667,6 +676,40 @@ def _run_improve(args: argparse.Namespace, cfg: Settings) -> int:
     return 1 if result.get("stopped") else 0
 
 
+def _run_improve_mode(args: argparse.Namespace, cfg: Settings) -> int:
+    """서버에서 명령을 실행할 수 있는 사람이 소유자다. 규칙은 API와 같은 store.switch_mode가 정한다."""
+    if cfg.improvement_mode == "off" or cfg.knowgate_storage_backend != "postgres":
+        print("ERROR: improve mode에는 KNOWGATE_IMPROVEMENT_MODE=observe|propose와 KNOWGATE_STORAGE_BACKEND=postgres가 필요합니다.",
+              file=sys.stderr)
+        return 2
+    from knowgate.improve.store import PostgresImprovementStore
+    from knowgate.improve.types import ForbiddenTransition, ImprovementMode
+
+    refused: tuple[str, ...] = ()
+    try:
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+            store = PostgresImprovementStore(repo)
+            try:
+                state = store.switch_mode(
+                    args.tenant, ImprovementMode(args.target_mode), expected=ImprovementMode(args.expected_mode),
+                    ceiling=ImprovementMode(cfg.improvement_mode), reason=args.reason,
+                    acknowledge_halt=args.ack_halt is not None, expected_halted_reason=args.ack_halt)
+            except ForbiddenTransition as exc:
+                refused, state = exc.reasons, store.get_control_state(args.tenant)
+    except ValidationError:  # 입력값을 되풀이하지 않는다
+        print("ERROR: --reason은 비밀값이 없는 1~500자 한 줄이어야 합니다.", file=sys.stderr)
+        return 2
+    except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps({**state, "refused": refused}, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(f"improve mode: {'거부 (' + ', '.join(refused) + '), 현재 ' if refused else ''}{state['mode']}"
+              f"{', halted_reason=' + state['halted_reason'] if state['halted_reason'] else ''}")
+    return 1 if refused else 0
+
+
 def _improve_once(args: argparse.Namespace, cfg: Settings) -> dict[str, Any]:
     from functools import cache
 
@@ -674,6 +717,7 @@ def _improve_once(args: argparse.Namespace, cfg: Settings) -> dict[str, Any]:
     from knowgate.eval.runner import run_benchmark
     from knowgate.improve.gates import OfflineGateRunner
     from knowgate.improve.loop import ImprovementLoopRunner, SignalBatch
+    from knowgate.improve.plan_binding import ledger_signals
     from knowgate.improve.signals import SignalReader, acl_signature
     from knowgate.improve.store import PostgresImprovementStore
     from knowgate.improve.types import AccessScope, ImprovementMode
@@ -684,12 +728,13 @@ def _improve_once(args: argparse.Namespace, cfg: Settings) -> dict[str, Any]:
     with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=max(2, cfg.knowgate_db_pool_max)) as repo:
 
         def read_signals(tenant: str) -> SignalBatch:
-            # 작업 원장(3E) 신호는 실행 계획이 있어야 읽는데 계획은 DB에 없다. 그래서 여기서는 오답 신고와 문서 신호만 읽는다.
             principal = Principal(user_id=user, roles=cfg.default_roles_list(), tenant_id=tenant, workspace_id=workspace)
             scope = AccessScope(
                 tenant_id=tenant, workspace_id=workspace, status=DocumentStatus.ACTIVE, effective_date=None,
                 acl_signature=acl_signature(tenant, workspace, KnowledgeTier.PERSONAL, owner_id=user))
-            return SignalBatch(scope, SignalReader(repo._connect).read(principal).signals)
+            # 후보는 작업 원장(3E) 신호에서만 나온다. 오답 신고와 문서 신호는 건수로만 보인다.
+            return SignalBatch(scope, (*ledger_signals(repo, principal, profile=cfg.knowgate_jev_profile),
+                                       *SignalReader(repo._connect).read(principal).signals))
 
         gates = OfflineGateRunner(run_eng_ops=cache(lambda: run_benchmark("eng_ops")[1]))
         found = ImprovementLoopRunner(PostgresImprovementStore(repo), gates, read_signals, TEMPLATES).run_once(
@@ -928,7 +973,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         return 2
 
     if args.command == "improve":
-        return _run_improve(args, cfg)
+        if args.once is (args.improve_command == "mode"):
+            parser.error("improve에는 --once와 mode 중 하나만 필요합니다")
+        return _run_improve_mode(args, cfg) if args.improve_command else _run_improve(args, cfg)
 
     if args.command == "members":
         return _run_members(args, cfg)

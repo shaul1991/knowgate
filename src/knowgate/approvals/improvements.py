@@ -10,13 +10,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from datetime import timedelta
-from typing import Any, Protocol
+from typing import Annotated, Any, Protocol
 
 from fastapi import FastAPI, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from knowgate.auth.service import EmailAuthService
 from knowgate.auth.web_guard import (
@@ -35,11 +35,14 @@ from knowgate.improve.types import (
     ForbiddenTransition,
     ImprovementCandidate,
     ImprovementEvent,
+    ImprovementMode,
     Name,
+    Reason,
     RollbackResult,
 )
 
 logger = logging.getLogger(__name__)
+MODE_PATH = "/api/v1/improvements/mode"
 PREFIX = "/api/v1/improvements/candidates"
 APPROVAL_TTL = timedelta(minutes=1)  # used in the same transaction
 # The open ones come first, so that history never pushes a waiting candidate off the list.
@@ -79,12 +82,25 @@ class RollbackInput(_Input):
     expected_applied_version: Name
 
 
+_Mode = Annotated[ImprovementMode, Field(strict=False)]  # JSON has no enums
+
+
+class ModeInput(_Input):
+    """The switch the owner wants, and the state they saw."""
+
+    target_mode: _Mode
+    expected_current_mode: _Mode
+    reason: Reason
+    acknowledge_halt: bool = False
+    expected_halted_reason: str | None = None
+
+
 def _reply(status: int, content: object) -> Response:
     return secure(JSONResponse(jsonable_encoder(content), status_code=status))
 
 
 def _conflict(*reasons: str) -> Response:
-    return _reply(409, {"detail": "the candidate does not allow this now", "reasons": reasons})
+    return _reply(409, {"detail": "the current state does not allow this", "reasons": reasons})
 
 
 def _saved(event: ImprovementEvent) -> Response:
@@ -94,13 +110,14 @@ def _saved(event: ImprovementEvent) -> Response:
 
 def register_improvement_routes(
     app: FastAPI, *, auth: EmailAuthService, repo: Any, store: Any, applier: ImprovementTargetApplier,
-    owner_rejection: Any, owner: tuple[str, str], public_url: str, observe_only: bool,
+    owner_rejection: Any, owner: tuple[str, str], public_url: str, ceiling: ImprovementMode,
 ) -> None:
     """store is a PostgresImprovementStore on repo, and owner_rejection its ObservedSignals for a rollback that the
     owner asks for. The host passes them in, because this block does not import the improve block.
-    owner is (tenant, normalized email). With observe_only the owner can still look and roll back, but not decide."""
+    owner is (tenant, normalized email). ceiling is the setting of the server: no switch goes above it,
+    and below propose the owner can still look and roll back, but not decide."""
     tenant, _ = owner
-    origin = origin_of(public_url)
+    origin, observe_only = origin_of(public_url), ceiling is not ImprovementMode.PROPOSE
 
     def rows(query: str, *params: str) -> list[dict[str, Any]]:
         with repo._connect() as conn, conn.cursor() as cur:
@@ -145,6 +162,11 @@ def register_improvement_routes(
             read_version_fn=lambda cur: applier.read_version(cur, tenant, target),
             rollback_target_fn=lambda cur: applier.rollback_in_tx(cur, tenant, target, applied)))
 
+    def switch(_id: str, seen: ModeInput) -> Response:
+        return _reply(200, store.switch_mode(
+            tenant, seen.target_mode, expected=seen.expected_current_mode, ceiling=ceiling, reason=seen.reason,
+            acknowledge_halt=seen.acknowledge_halt, expected_halted_reason=seen.expected_halted_reason))
+
     def guarded(
         work: Callable[[str, Any], Response], model: type[_Input] | None = None, *, decides: bool = False,
     ) -> Callable[..., Any]:
@@ -167,7 +189,7 @@ def register_improvement_routes(
                     try:
                         body = model.model_validate(await read_json_object(request))
                     except ValidationError:
-                        return json_error(422, f"the body must have exactly {', '.join(model.model_fields)}")
+                        return json_error(422, f"the body takes only valid {', '.join(model.model_fields)}")
                 return await run_in_threadpool(work, candidate_id, body)
             except ForbiddenTransition as refused:
                 return _conflict(*refused.reasons)
@@ -178,6 +200,7 @@ def register_improvement_routes(
 
     for method, path, route in (
         ("GET", PREFIX, guarded(list_candidates)),
+        ("POST", MODE_PATH, guarded(switch, ModeInput)),
         ("POST", PREFIX + "/{candidate_id}/approve", guarded(approve, ApproveInput, decides=True)),
         ("POST", PREFIX + "/{candidate_id}/reject", guarded(reject, decides=True)),
         ("POST", PREFIX + "/{candidate_id}/rollback", guarded(rollback, RollbackInput)),

@@ -57,6 +57,18 @@ def _plain(text: str) -> str:
     return " ".join(folded.split())
 
 
+def _harmless(text: str) -> str:
+    # Imported here, because the contracts load with nothing but the models.
+    from knowgate.domain.secret_text import has_any_secret
+
+    if not _plain(text) or has_any_secret(text) or any(unicodedata.category(char) in ("Cc", "Cs") for char in text):
+        raise ValueError("a reason is one line of visible text without a secret")
+    return text
+
+
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500), AfterValidator(_harmless)]
+
+
 class ImprovementMode(StrEnum):
     """How far the loop may go. No mode applies a change without the owner."""
 

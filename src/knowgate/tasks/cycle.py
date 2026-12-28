@@ -27,6 +27,7 @@ import psycopg
 from knowgate.adapters.storage.drift_refresh import read_snapshot, refresh_drift
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.domain.models import DriftStatus, GitSyncSignal, Principal
+from knowgate.improve.plan_binding import record_plan
 from knowgate.status.execution import ExecutionCounts, ExecutionReadPort, ExecutionWait
 from knowgate.tasks.breaker import (
     FOLLOWUP_NODE,
@@ -43,10 +44,32 @@ from knowgate.tasks.breaker import (
     record_failure,
 )
 from knowgate.tasks.collect import CollectError, Expectation, collect_ci, collect_local
-from knowgate.tasks.completion import CHECK, CompletionRefused, TaskStopped, open_stops, require_control_ledger, task_faults
-from knowgate.tasks.cycle_types import ClaimRef, CycleOutcome, DriftOutcome, FaultCode, FaultRef, FollowupOutcome, ReconcileOutcome, RunRef
+from knowgate.tasks.completion import (
+    CHECK,
+    CompletionRefused,
+    TaskStopped,
+    open_stops,
+    require_control_ledger,
+    task_faults,
+)
+from knowgate.tasks.cycle_types import (
+    ClaimRef,
+    CycleOutcome,
+    DriftOutcome,
+    FaultCode,
+    FaultRef,
+    FollowupOutcome,
+    ReconcileOutcome,
+    RunRef,
+)
 from knowgate.tasks.decision import ApprovalAnswer, DecisionToken
-from knowgate.tasks.dispatch import DEFAULT_LEASE_SECONDS, AwaitingDecision, DiffRejected, ExecutionGrant, PolicyDenied
+from knowgate.tasks.dispatch import (
+    DEFAULT_LEASE_SECONDS,
+    AwaitingDecision,
+    DiffRejected,
+    ExecutionGrant,
+    PolicyDenied,
+)
 from knowgate.tasks.drift import DriftObservation, DriftSnapshot, assess_drift
 from knowgate.tasks.effects import EffectBlocked
 from knowgate.tasks.evidence import EvidenceBinding, EvidenceOutcome, EvidenceRecord
@@ -60,7 +83,7 @@ from knowgate.tasks.execution_store import (
     _digest,
 )
 from knowgate.tasks.jira_client import JiraClientError
-from knowgate.tasks.models import CompleteTaskInput
+from knowgate.tasks.models import CompleteTaskInput, TaskItem
 from knowgate.tasks.plan import plan_digest, validate_actual_diff, validate_plan
 from knowgate.tasks.reconcile import (
     EXTERNAL_EFFECTS,
@@ -73,7 +96,12 @@ from knowgate.tasks.reconcile import (
     inspect_jira,
     resume_completion,
 )
-from knowgate.tasks.retrospective import Candidate, PostgresRetrospectiveReader, TaskIdentity, extract_candidates
+from knowgate.tasks.retrospective import (
+    Candidate,
+    PostgresRetrospectiveReader,
+    TaskIdentity,
+    extract_candidates,
+)
 from knowgate.tasks.runner import ExecutionRunner, PlanBinding, RunnerRefused
 from knowgate.tasks.scheduler import NodeState
 from knowgate.tasks.service import TaskHubService
@@ -93,7 +121,7 @@ _P0 = (FaultCode.INTEGRITY, FaultCode.SCOPE, FaultCode.UNSAFE)
 # What the app role must be able to do, and what it must not: a role that can rewrite the control ledger can lift a stop.
 _ROLE = """SELECT count(*) FILTER (WHERE c.oid IS NULL OR NOT has_table_privilege(c.oid, wanted.may)) AS missing,
                   count(*) FILTER (WHERE has_table_privilege(c.oid, wanted.may_not)) AS excess
-           FROM (VALUES %s) wanted(name, may, may_not) LEFT JOIN pg_class c ON c.oid = to_regclass('public.' || wanted.name)""" % ", ".join(
+           FROM (VALUES %s) wanted(name, may, may_not) LEFT JOIN pg_class c ON c.oid = to_regclass('public.' || wanted.name)""" % ", ".join(  # noqa: UP031 - as in the other queries
     f"('{name}', '{privilege}', {forbidden})"
     for names, privileges, forbidden in (
         ("task_execution_jira_intents task_execution_faults", "SELECT INSERT", "'UPDATE, DELETE, TRUNCATE'"),
@@ -271,13 +299,16 @@ class ExecutionCycle:
 
     def __init__(
         self, runner: ExecutionRunner | None, hub: TaskHubService | None, repo: object, *, tenant_id: str,
-        projects: Iterable[str], profile: str = "",
+        projects: Iterable[str], profile: str = "", record_plans: bool = False,
     ) -> None:
-        """Refuses unless everything the cycle relies on is there. `repo` holds the documents, the ledger and the Task Hub."""
+        """Refuses unless everything the cycle relies on is there. `repo` holds the documents, the ledger and the Task Hub.
+
+        `record_plans` keeps the plans of personal tasks for the improvement loop (improve/plan_binding.py).
+        """
         if type(runner) is not ExecutionRunner or runner.mode != "enforce" or runner._key is None:
             raise RuntimeError("The execution cycle needs an execution runner in enforce mode with its signing key.")
         if not isinstance(hub, TaskHubService):
-            raise RuntimeError("The execution cycle needs the Task Hub.")
+            raise RuntimeError("The execution cycle needs the Task Hub.")  # noqa: TRY004 - a missing part, like the others
         state = hub.state_store
         if not isinstance(repo, PostgresKnowledgeRepository) or not isinstance(state, PostgresTaskStateStore) or not (
             state.repo is repo and runner.store.repo is repo
@@ -299,6 +330,7 @@ class ExecutionCycle:
         if runner._guard is not self.guard:
             raise RuntimeError("The execution cycle needs its guard on the runner.")
         self.runner, self.hub, self.repo, self.tenant_id, self.profile = runner, hub, repo, tenant_id, profile
+        self.record_plans = record_plans
         self.port = ExecutionReadPort(repo, mode=runner.mode)
         self._enrolled: dict[str, tuple[PlanBinding, Mapping[str, EffectTerms]]] = {}  # and the external effects it was given
         self._ordinary = hub.complete_task
@@ -311,7 +343,8 @@ class ExecutionCycle:
         if not cfg.execution_cycle_enabled:
             return None
         projects = (hub.default_project,) if isinstance(hub, TaskHubService) else ()
-        return cls(runner, hub, repo, tenant_id=cfg.knowgate_default_tenant, projects=projects, profile=cfg.knowgate_jev_profile)
+        return cls(runner, hub, repo, tenant_id=cfg.knowgate_default_tenant, projects=projects, profile=cfg.knowgate_jev_profile,
+                   record_plans=cfg.improvement_mode != "off")
 
     def complete_task(
         self, principal: Principal, params: CompleteTaskInput, *, allowed_workspaces: list[str] | None = None,
@@ -389,8 +422,20 @@ class ExecutionCycle:
             tuple(one.notes), **end.found,
         )
 
+    def _record(self, one: _Pass) -> None:
+        """Keep the enrolled plan for the improvement loop. The task goes on without it: then it only teaches nothing."""
+        if not self.record_plans:
+            return
+        try:
+            issue = self.hub.tracker.get_issue(one.claim.task_key)
+            record_plan(self.runner.store, one.principal, self._vouch(one.claim, issue), one.binding, issue)
+        except Exception as exc:  # noqa: BLE001 - the text may hold private data
+            logger.warning("The plan was not kept for the improvement loop: %s", type(exc).__name__)
+
     def _identity(self, claim: ClaimRef, key: str) -> TaskIdentity | None:
-        issue = self.hub.tracker.get_issue(key)
+        return self._vouch(claim, self.hub.tracker.get_issue(key))
+
+    def _vouch(self, claim: ClaimRef, issue: TaskItem) -> TaskIdentity | None:
         if issue.key != claim.task_key or issue.key.partition("-")[0] not in self.projects:
             return None
         return TaskIdentity(claim.tenant_id, issue.key, claim.user_id, self.profile, tuple(issue.labels))
@@ -477,6 +522,7 @@ class _Pass:
         except ExecutionError:
             raise _held(_R.PLAN_MISMATCH.value) from None
         self.cycle._enrolled[self.claim.task_key] = (self.binding, self.calls)
+        self.cycle._record(self)
 
     # 2. The documents
 
