@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Protocol
 from uuid import UUID
 
+from knowgate.domain.knowledge_engine import LiveReading, LiveToolSpec
 from knowgate.domain.models import (
     ChatRequest,
     ChatResponse,
@@ -87,11 +89,19 @@ class FreshnessSignalPort(Protocol):
 
 
 class ToolRegistryPort(Protocol):
-    """Port 4: L4_LIVE 실시간 도구 / MCP 레지스트리 (1차 MVP는 0개 등록)."""
+    """Port 4: L4_LIVE 실시간 도구 / MCP 레지스트리 (기본 구성은 0개 등록)."""
 
     def is_live_query(self, query: str) -> bool: ...
 
     def available_tools(self) -> list[str]: ...
+
+    def find_live_tool(self, principal: Principal, query: str) -> LiveToolSpec | None:
+        """이 사용자가 읽을 수 있고 질문에 맞는 도구 하나. 없거나 하나로 정해지지 않으면 None."""
+        ...
+
+    def read_live(self, principal: Principal, name: str, args: Mapping[str, str]) -> LiveReading:
+        """권한·타임아웃·신선도를 통과한 값만 돌려주고, 아니면 LiveToolError를 낸다."""
+        ...
 
 
 class KnowledgeRepositoryPort(Protocol):

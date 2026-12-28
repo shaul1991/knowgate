@@ -25,6 +25,7 @@ modules = [
     "knowgate.adapters.storage.memory_repo",
     "knowgate.adapters.tools.empty_registry",
     "knowgate.domain.access",
+    "knowgate.domain.knowledge_engine",
     "knowgate.domain.models",
     "knowgate.domain.ports",
     "knowgate.domain.run_usage",
@@ -81,6 +82,23 @@ modules = [
 layer = "plug"
 modules = [
     "knowgate.adapters.storage.postgres_repo",
+]
+
+[blocks.wiki]  # pages compiled from the documents of a repository port. No database.
+layer = "plug"
+only = ["core"]
+modules = [
+    "knowgate.wiki",
+    "knowgate.wiki.compiler",
+    "knowgate.wiki.store",
+]
+
+[blocks.live-tools]  # read-only tools for questions about the present.
+layer = "plug"
+only = ["core"]
+modules = [
+    "knowgate.live_tools",
+    "knowgate.live_tools.registry",
 ]
 
 [blocks.auth-rls]
