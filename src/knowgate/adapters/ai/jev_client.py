@@ -1,29 +1,16 @@
 from __future__ import annotations
 
 import math
-import re
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from knowgate.adapters.ai.usage import Recorder, track
+from knowgate.domain.secret_text import contains_secret as _contains_secret
 
 DEFAULT_JEV_API_URL = "https://api.typesafe.ai/v1/systemone"
 MAX_STATE_CHARS = 2000
-
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{16,}\b"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
-    re.compile(r"\bATATT3x[A-Za-z0-9_=-]{10,}\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\bBearer\s+[A-Za-z0-9._-]{16,}\b", re.IGNORECASE),
-    re.compile(r"-----BEGIN\s+(?:[A-Z0-9 ]+\s+)?PRIVATE KEY-----"),
-)
 
 
 @dataclass(frozen=True)
@@ -38,10 +25,6 @@ class JevDecisionResult:
     ok: bool
     answers: dict[str, JevAnswer] = field(default_factory=dict)
     reason: str = "ok"  # ok | no_api_key | empty_input | blocked_secret | request_error | invalid_response
-
-
-def _contains_secret(text: str) -> bool:
-    return any(pat.search(text) for pat in _SECRET_PATTERNS)
 
 
 def _parse_confidence(raw_conf: Any) -> float | None:

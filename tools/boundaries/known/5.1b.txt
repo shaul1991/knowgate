@@ -1,5 +1,0 @@
-# 5.1b: secret detection, and the settings read by memory_writer.
-knowgate.status.learned -> knowgate.status.activity
-knowgate.approvals.models -> knowgate.status.activity
-knowgate.services.memory_writer -> knowgate.adapters.ai.jev_client
-knowgate.services.memory_writer -> knowgate.config

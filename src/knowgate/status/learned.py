@@ -10,7 +10,7 @@ from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from knowgate.status.activity import _has_any_secret
+from knowgate.domain.secret_text import has_any_secret as _has_any_secret
 
 if TYPE_CHECKING:
     from knowgate.status.rules import OperatingRule
