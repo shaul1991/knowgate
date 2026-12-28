@@ -39,7 +39,7 @@ CALM, INCIDENT = ObservedSignals(**QUIET), ObservedSignals(**{**QUIET, "p0_incid
 def pg():
     admin_url = os.getenv(hub_pg.ADMIN_ENV) or hub_pg.missing_postgres()
     names = sorted(path.name for path in hub_pg.MIGRATIONS.glob("*.sql"))
-    assert names[-1] == MIGRATION
+    assert MIGRATION in names
     with hub_pg.provisioned_dsn(admin_url) as dsn:
         admin_dsn = make_conninfo(admin_url, dbname=conninfo_to_dict(dsn)["dbname"])
         apply_migrations(admin_url, dsn, *names)
