@@ -1704,6 +1704,7 @@ def create_app(
         ):
             from knowgate.improve.apply_rules import LearnedRuleTargetApplier
             from knowgate.improve.store import ObservedSignals, PostgresImprovementStore
+            from knowgate.improve.types import ImprovementMode
 
             register_improvement_routes(
                 app, auth=auth_service, repo=repo, store=PostgresImprovementStore(repo),
@@ -1713,7 +1714,7 @@ def create_app(
                     owner_modified_after_apply=False,
                 ),
                 owner=(improvement_tenant, improvement_email), public_url=cfg.knowgate_public_base_url,
-                observe_only=cfg.improvement_mode == "observe",
+                ceiling=ImprovementMode(cfg.improvement_mode),
             )
         else:
             logger.warning(

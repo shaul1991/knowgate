@@ -118,7 +118,7 @@ def auto_promotion_blocks(candidate: ImprovementCandidate) -> tuple[str, ...]:
 
 
 def validate_evidence_eligibility(
-    candidate: ImprovementCandidate, limits: LoopLimits = LoopLimits()
+    candidate: ImprovementCandidate, limits: LoopLimits = LoopLimits()  # noqa: B008 - frozen
 ) -> tuple[str, ...]:
     """Enough independent occurrences, and access no wider than that of any evidence.
 
@@ -175,7 +175,7 @@ def validate_approval_binding(
 
 def evaluate_limits(
     action: LimitedAction, candidate: ImprovementCandidate, budget: BudgetSnapshot,
-    limits: LoopLimits = LoopLimits(), *, now: datetime,
+    limits: LoopLimits = LoopLimits(), *, now: datetime,  # noqa: B008 - frozen
 ) -> tuple[str, ...]:
     """Which limits stop this action. They hold for the owner too."""
     action, candidate = LimitedAction(action), _checked(ImprovementCandidate, candidate)
@@ -203,7 +203,7 @@ def evaluate_limits(
 
 
 def evaluate_observation(
-    seen: ObservationSnapshot, limits: LoopLimits = LoopLimits(), *, now: datetime
+    seen: ObservationSnapshot, limits: LoopLimits = LoopLimits(), *, now: datetime  # noqa: B008 - frozen
 ) -> ObservationDecision:
     """What to do with an applied candidate. A failed or unclear rollback comes first, then a person's edit."""
     seen, limits, now = _checked(ObservationSnapshot, seen), _checked(LoopLimits, limits), to_utc(now)
@@ -258,6 +258,24 @@ def can_transition_mode(current: ImprovementMode, target: ImprovementMode, actor
     return actor is Actor.OWNER or target is ImprovementMode.OFF
 
 
+def validate_mode_switch(
+    current: ImprovementMode, halted_reason: str | None, target: ImprovementMode, *, expected: ImprovementMode,
+    version: int, expected_version: int, ceiling: ImprovementMode, acknowledge_halt: bool, expected_halted_reason: str | None,
+) -> tuple[str, ...]:
+    """Why the owner may not switch now. `ceiling` is the setting of the server.
+
+    Every 'off' has a reason. To leave it the owner has to name exactly that one, so a halt nobody looked at stays.
+    """
+    order, on = list(ImprovementMode), target is not ImprovementMode.OFF
+    return _failed(
+        above_server_setting=order.index(target) > order.index(ceiling),
+        mode_changed=current is not expected,
+        state_version_mismatch=version != expected_version,
+        halt_not_acknowledged=on and halted_reason is not None and acknowledge_halt is not True,
+        halted_reason_mismatch=on and acknowledge_halt is True and expected_halted_reason != halted_reason,
+    )
+
+
 def validate_verification(report: VerificationReport, candidate: ImprovementCandidate) -> tuple[str, ...]:
     """Is this report about exactly this candidate, under these rules and without a paid call? Not whether it passed."""
     report, candidate = _checked(VerificationReport, report), _checked(ImprovementCandidate, candidate)
@@ -292,7 +310,7 @@ def verify_report_completeness(kind: CandidateKind, report: VerificationReport) 
 
 
 def authorize_proposal(
-    candidate: ImprovementCandidate, budget: BudgetSnapshot, limits: LoopLimits = LoopLimits(), *,
+    candidate: ImprovementCandidate, budget: BudgetSnapshot, limits: LoopLimits = LoopLimits(), *,  # noqa: B008 - frozen
     actor: Actor = Actor.LOOP, now: datetime,
 ) -> ImprovementEvent:
     """Allow a new candidate, or raise ForbiddenTransition."""
@@ -309,7 +327,7 @@ def authorize_proposal(
 
 def authorize_transition(
     candidate: ImprovementCandidate, target: CandidateStatus, *, actor: Actor, now: datetime,
-    limits: LoopLimits = LoopLimits(), budget: BudgetSnapshot | None = None,
+    limits: LoopLimits = LoopLimits(), budget: BudgetSnapshot | None = None,  # noqa: B008 - frozen
     report: VerificationReport | None = None, approval: ApprovalBinding | None = None,
     issued: IssuedApprovalRecord | None = None, context: ApprovalContext | None = None,
     seen: ObservationSnapshot | None = None,

@@ -54,12 +54,16 @@ def contains_secret(text: str) -> bool:
 
 
 def has_any_secret(text: str) -> bool:
-    """contains_secret plus URL passwords and `key: value` pairs, in the first 2048 characters. For short fields."""
-    sample = text[:_MAX_SCAN_CHARS]
+    """has_any_secret_in_full for the first 2048 characters. For short fields."""
+    return has_any_secret_in_full(text[:_MAX_SCAN_CHARS])
+
+
+def has_any_secret_in_full(text: str) -> bool:
+    """contains_secret plus URL passwords and `key: value` pairs, anywhere in the text. Blocks what would be stored."""
     return bool(
-        contains_secret(sample)
-        or _ASCII_SECRET_RE.search(sample)
-        or _DSN_SECRET_RE.search(sample)
-        or _BEARER_SECRET_RE.search(sample)
-        or _SECRET_KV_RE.search(sample)
+        contains_secret(text)
+        or _ASCII_SECRET_RE.search(text)
+        or _DSN_SECRET_RE.search(text)
+        or _BEARER_SECRET_RE.search(text)
+        or _SECRET_KV_RE.search(text)
     )

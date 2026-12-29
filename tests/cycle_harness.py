@@ -29,7 +29,14 @@ from test_execution_3e import RULE_MIGRATIONS
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.domain.models import Principal
 from knowgate.tasks import PostgresTaskStateStore, TaskHubService
-from knowgate.tasks.cycle import CycleInputs, CycleResult, ExecutionCycle, LocalEvidence, NodeInput, WorkResult
+from knowgate.tasks.cycle import (
+    CycleInputs,
+    CycleResult,
+    ExecutionCycle,
+    LocalEvidence,
+    NodeInput,
+    WorkResult,
+)
 from knowgate.tasks.cycle_types import ClaimRef
 from knowgate.tasks.drift import DriftSnapshot
 from knowgate.tasks.evidence import EvidenceBinding
@@ -153,12 +160,12 @@ class World:
         self.repos.append(PostgresKnowledgeRepository(self.dsn, pool_max_size=1, pool_timeout=5))
         return self.repos[-1]
 
-    def process(self, *, cycle: bool = True) -> Process:
+    def process(self, *, cycle: bool = True, **options: Any) -> Process:
         repo = self.open()
         hub = TaskHubService(self.jira.client, PostgresTaskStateStore(repo), default_project=self.project)
         runner = ExecutionRunner(PostgresExecutionStore(repo), mode="enforce", signing_key=KEY)
         runner.attach(hub)
-        made = ExecutionCycle(runner, hub, repo, tenant_id=self.tenant, projects=[self.project], profile="personal") if cycle else None
+        made = ExecutionCycle(runner, hub, repo, tenant_id=self.tenant, projects=[self.project], profile="personal", **options) if cycle else None
         return Process(repo, hub, runner, made)
 
     def task(self, process: Process, *nodes: PlanNode | tuple[PlanNode, dict[str, Any]], effects: Any = None, **extra: Any) -> Task:

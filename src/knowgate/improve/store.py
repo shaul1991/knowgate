@@ -44,6 +44,7 @@ from knowgate.improve.types import (
     ObservationDecision,
     ObservationOutcome,
     ObservationSnapshot,
+    Reason,
     RollbackResult,
     VerificationReport,
 )
@@ -53,7 +54,7 @@ _ROLLING_BACK = "rollback_in_progress:"
 Row = dict[str, Any]
 TargetFn = Callable[[Cursor[Row]], Any]
 _S, _O = CandidateStatus, ObservationOutcome
-_NAME = TypeAdapter(Name)
+_NAME, _REASON = TypeAdapter(Name), TypeAdapter(Reason)
 MAX_APPROVAL_TTL = timedelta(days=7)
 # The changes that need no proof from outside. The others have a method of their own that collects it.
 _PLAIN_MOVES = frozenset({_S.PROPOSED, _S.AWAITING_OWNER, _S.REJECTED, _S.EXPIRED})
@@ -66,6 +67,10 @@ _DAILY = """SELECT count(*) FILTER (WHERE from_status IS NULL) AS create,
                    count(*) FILTER (WHERE to_status = 'applied') AS apply
             FROM public.improvement_events
             WHERE tenant_id = %s AND occurred_at >= date_trunc('day', clock_timestamp(), 'UTC')"""
+_STATE = """SELECT COALESCE(s.mode, 'off') AS mode, s.halted_reason, s.halted_at, s.updated_at, v.halt_id::text AS halt_id,
+                   COALESCE(v.state_version, 0) AS state_version
+            FROM (SELECT %s::text AS tenant_id) AS t LEFT JOIN public.improvement_control_state s USING (tenant_id)
+                 LEFT JOIN public.improvement_mode_versions v USING (tenant_id)"""
 _APPROVAL = f"SELECT {', '.join(IssuedApprovalRecord.model_fields)} FROM public.improvement_approvals" \
             " WHERE tenant_id = %s AND approval_id = %s"
 
@@ -168,10 +173,15 @@ class PostgresImprovementStore:
             blocked_proposal_digests=frozenset({digest} if self._blocked(cur, tenant_id, digest) else ()))
 
     def get_control_state(self, tenant_id: str) -> Row:
+        """The switch without its version: a rollback that goes back to an earlier state still counts as a write."""
+        state = self.get_versioned_state(tenant_id)
+        del state["state_version"]
+        return state
+
+    def get_versioned_state(self, tenant_id: str) -> Row:
+        """The switch with the state_version that switch_mode asks for. 0 is a switch that was never written."""
         with self._tx(tenant_id, write=False) as cur:
-            row = cur.execute("SELECT mode, halted_reason, halted_at, updated_at FROM public.improvement_control_state"
-                              " WHERE tenant_id = %s", (tenant_id,)).fetchone()
-            return row or {"mode": "off", "halted_reason": None, "halted_at": None, "updated_at": None}
+            return cur.execute(_STATE, (tenant_id,)).fetchone()
 
     def get_candidate(self, tenant_id: str, candidate_id: str) -> ImprovementCandidate | None:
         with self._tx(tenant_id, write=False) as cur:
@@ -204,16 +214,44 @@ class PostgresImprovementStore:
     # --- writing ---
 
     def set_mode(self, tenant_id: str, mode: ImprovementMode, *, actor: Actor, reason: str | None = None) -> None:
-        """Switch the loop. Every 'off' replaces the reason of the one before, with a unique one if none is given, so
-        that a rollback that is still running does not undo it."""
+        """Switch the loop from inside the host, whatever the state is. The owner's commands go through switch_mode.
+
+        Every 'off' is a halt with an id of its own, also with the same reason, so a running rollback does not undo it."""
         with self._tx(tenant_id) as cur:
             if not policy.can_transition_mode(self._mode(cur, tenant_id), mode, actor):
                 raise PermissionError("only the owner may switch the loop on")
             self._set_mode(cur, tenant_id, mode, reason or f"{actor.value}_off:{uuid4().hex}")
 
+    def switch_mode(
+        self, tenant_id: str, target: ImprovementMode, *, expected: ImprovementMode, expected_version: int,
+        ceiling: ImprovementMode, reason: str, acknowledge_halt: bool = False, expected_halted_reason: str | None = None,
+    ) -> Row:
+        """The owner's switch: compare, change and record in one transaction. Returns what was saved.
+
+        expected_version is the state_version the owner saw. Any write since then refuses the switch, also one that left
+        the mode as it was. The caller has authenticated the owner. A refusal is a ForbiddenTransition. The owner's
+        reason goes to the history only: the halt gets a reason of its own.
+        """
+        target, expected, ceiling = (ImprovementMode(mode) for mode in (target, expected, ceiling))
+        reason, owner = _REASON.validate_python(reason), Actor.OWNER
+        with self._tx(tenant_id) as cur:
+            row = cur.execute(_STATE, (tenant_id,)).fetchone()
+            current, halted = ImprovementMode(row["mode"]), row["halted_reason"]
+            if refused := policy.validate_mode_switch(
+                    current, halted, target, expected=expected, version=row["state_version"], expected_version=expected_version,
+                    ceiling=ceiling, acknowledge_halt=acknowledge_halt, expected_halted_reason=expected_halted_reason):
+                raise ForbiddenTransition(None, target, refused)
+            self._set_mode(cur, tenant_id, target, f"{owner.value}_off:{uuid4().hex}")
+            reasons = [reason, *([f"halt:{halted}"] if halted else [])]
+            cur.execute("""INSERT INTO public.improvement_events
+                               (tenant_id, from_status, to_status, actor, occurred_at, policy_version, reasons, force_mode)
+                           VALUES (%s, %s, %s, %s, clock_timestamp(), %s, %s, %s)""",
+                        (tenant_id, f"mode:{current}", f"mode:{target}", owner.value, POLICY_VERSION, reasons, target.value))
+            return cur.execute(_STATE, (tenant_id,)).fetchone()
+
     @staticmethod
     def _set_mode(cur: Cursor[Row], tenant_id: str, mode: ImprovementMode, reason: str) -> None:
-        """The reason is kept only with 'off'."""
+        """The reason is kept only with 'off'. A trigger counts the write and gives an 'off' its halt_id."""
         cur.execute(
             """INSERT INTO public.improvement_control_state AS s (tenant_id, mode, halted_reason, halted_at)
                VALUES (%(tenant)s, %(mode)s, %(reason)s::text, CASE WHEN %(reason)s::text IS NOT NULL THEN clock_timestamp() END)
@@ -391,31 +429,34 @@ class PostgresImprovementStore:
         return result if isinstance(result, RollbackResult) else RollbackResult.UNKNOWN
 
     def _halt_for_rollback(self, tenant_id: str, candidate_id: str) -> Row | None:
-        """Commit a halt with a token of its own before the target is touched, also if the loop is off already.
-        Returns the state to go back to and the token."""
+        """Commit a halt before the target is touched, also if the loop is off already.
+        Returns the state to go back to and, as own_halt_id, the halt that this rollback started."""
         with self._tx(tenant_id) as cur:
             candidate, _ = self._locked(cur, tenant_id, candidate_id)
             if candidate.status is not _S.APPLIED:
                 raise ForbiddenTransition(candidate.status, _S.ROLLED_BACK, ("not_applied",))
-            before = cur.execute("SELECT mode, halted_reason, halted_at, updated_at FROM public.improvement_control_state"
-                                 " WHERE tenant_id = %s", (tenant_id,)).fetchone()
-            if before is None:  # off, and no other rollback has a halt to undo
+            before = cur.execute(_STATE, (tenant_id,)).fetchone()
+            if before["updated_at"] is None:  # off, and no other rollback has a halt to undo
                 return None
-            token = f"{_ROLLING_BACK}{candidate_id}:{uuid4().hex}"
-            self._set_mode(cur, tenant_id, ImprovementMode.OFF, token)
-            return {**before, "token": token}
+            self._set_mode(cur, tenant_id, ImprovementMode.OFF, f"{_ROLLING_BACK}{candidate_id}:{uuid4().hex}")
+            return {**before, "own_halt_id": cur.execute(_STATE, (tenant_id,)).fetchone()["halt_id"]}
 
     @staticmethod
     def _undo_halt(cur: Cursor[Row], tenant_id: str, before: Row | None) -> None:
         """Go back to the state before the rollback, but only from this very halt: another one stays.
 
-        The token of another rollback is not brought back either, because that one would then undo this halt."""
+        The halt of another rollback is not brought back either, because that one would then undo this halt."""
         if before and not (before["halted_reason"] or "").startswith(_ROLLING_BACK):
-            cur.execute("""UPDATE public.improvement_control_state
-                           SET mode = %(mode)s, updated_at = %(updated_at)s, halted_reason = %(halted_reason)s,
-                               halted_at = %(halted_at)s
-                           WHERE tenant_id = %(tenant)s AND mode = 'off' AND halted_reason = %(token)s""",
-                        {**before, "tenant": tenant_id})
+            undone = cur.execute(
+                """UPDATE public.improvement_control_state AS s
+                   SET mode = %(mode)s, updated_at = %(updated_at)s, halted_reason = %(halted_reason)s, halted_at = %(halted_at)s
+                   WHERE tenant_id = %(tenant)s AND mode = 'off' AND EXISTS (
+                       SELECT FROM public.improvement_mode_versions v
+                       WHERE v.tenant_id = s.tenant_id AND v.halt_id = %(own_halt_id)s::uuid)""",
+                {**before, "tenant": tenant_id}).rowcount
+            if undone and before["halt_id"]:  # it is the halt of before again, not a new one
+                cur.execute("UPDATE public.improvement_mode_versions SET halt_id = %s::uuid WHERE tenant_id = %s",
+                            (before["halt_id"], tenant_id))
 
     def _seen(
         self, cur: Cursor[Row], candidate: ImprovementCandidate, row: Row, signals: ObservedSignals, read_version_fn: TargetFn,

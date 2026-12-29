@@ -173,6 +173,7 @@ modules = [
     "knowgate.tasks.service",
     "knowgate.tasks.store",
     "knowgate.adapters.storage.drift_refresh",
+    "knowgate.improve.plan_binding",
     "knowgate.improve.signals",
 ]
 
