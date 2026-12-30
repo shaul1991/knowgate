@@ -7,6 +7,7 @@ GeminiJsonError if it may have been. Nothing is tried twice, because the first a
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Mapping
 from decimal import Decimal
@@ -26,6 +27,7 @@ from knowgate.domain.budget import (
 from knowgate.domain.secret_text import contains_secret
 
 Number = float | int | Decimal
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")  # one segment of the URL path
 
 
 class GeminiJsonError(Exception):
@@ -52,6 +54,15 @@ def _body(request: PaidJsonRequest) -> bytes:
     }, ensure_ascii=False, allow_nan=False).encode()
 
 
+def _validated(request: PaidJsonRequest) -> tuple[PaidJsonRequest, bytes]:
+    """The request and its body, validated again because model_copy() and model_construct() skip validation."""
+    try:
+        request = PaidJsonRequest.model_validate(request)
+        return request, _body(request)
+    except (TypeError, ValueError, RecursionError):  # not chained: it can hold the text of the request
+        raise EstimateUnknownError("the request is not valid") from None
+
+
 def _used_tokens(answer: dict) -> tuple[int, int] | None:
     """Input and output tokens. Models that do not reason leave out thoughtsTokenCount."""
     usage = answer.get("usageMetadata")
@@ -67,25 +78,30 @@ class GeminiJsonAdapter:
     def __init__(
         self, *, api_key: str, model: str = "gemini-3.8-flash", usage_rates: Mapping[str, tuple[Number, Number]],
         krw_per_usd: Number | None, timeout: float = 30.0, recorder: Recorder | None = None,
-        transport: httpx.BaseTransport | None = None, base_url: str = GEMINI_BASE_URL,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._api_key, self._model, self._usage_rates, self._krw_per_usd = api_key, model, usage_rates, krw_per_usd
-        self._timeout, self._recorder, self._transport, self._base_url = timeout, recorder, transport, base_url
+        self._timeout, self._recorder, self._transport = timeout, recorder, transport
 
     @property
     def model_id(self) -> str:
         return self._model
 
     def estimate_max_cost_krw(self, request: PaidJsonRequest) -> Decimal:
+        if not isinstance(self._model, str) or ".." in self._model or not _MODEL.fullmatch(self._model):
+            raise EstimateUnknownError("the model name is not valid")
+        request, body = _validated(request)
         # A token is at least one byte of the text. The API counts reasoning tokens in maxOutputTokens.
-        return self._cost(len(_body(request)), request.max_output_tokens)
+        return self._cost(len(body), request.max_output_tokens)
 
     def generate_json(self, request: PaidJsonRequest) -> PaidJsonResponse:
+        body = self._checked_body(request)
         with httpx.Client(timeout=self._timeout, transport=self._transport) as client:
-            http_request = self._checked_request(client, request)
             try:
                 with track(self._recorder, "gemini", self._model, "chat") as call:
-                    response = client.send(http_request)
+                    response = client.post(
+                        f"{GEMINI_BASE_URL}/models/{self._model}:generateContent", content=body,
+                        headers={"x-goog-api-key": self._api_key, "Content-Type": "application/json"})
                     response.raise_for_status()
                     answer = response.json()
                     call.read(answer)
@@ -103,22 +119,24 @@ class GeminiJsonAdapter:
                 raise GeminiJsonError(f"the call failed: {reason}, HTTP status {status}") from None
 
     def _cost(self, input_tokens: int, output_tokens: int) -> Decimal:
-        rates = self._usage_rates.get(f"gemini/{self._model}") or (None, None)
+        rates = self._usage_rates.get(f"gemini/{self._model}")
+        if not isinstance(rates, (tuple, list)) or len(rates) != 2:
+            raise EstimateUnknownError("the price of the model is not set")
         return max_cost_krw(
             input_tokens, output_tokens, (_positive(rates[0]), _positive(rates[1])), _positive(self._krw_per_usd))
 
-    def _checked_request(self, client: httpx.Client, request: PaidJsonRequest) -> httpx.Request:
-        if not re.fullmatch(r"[!-~]+", self._api_key):  # anything else cannot stand in a header
-            raise PaidCallNotStartedError("the API key is missing or malformed")
+    def _checked_body(self, request: PaidJsonRequest) -> bytes:
+        """What is sent, after every check that can be made without the network."""
+        if not isinstance(self._api_key, str) or not re.fullmatch(r"[!-~]+", self._api_key):
+            raise PaidCallNotStartedError("the API key is missing or cannot stand in a header")
+        if type(self._timeout) not in (int, float) or not math.isfinite(self._timeout) or self._timeout <= 0:
+            raise PaidCallNotStartedError("the timeout is not a number of seconds above zero")
+        try:
+            self.estimate_max_cost_krw(request)
+            request, body = _validated(request)
+        except EstimateUnknownError as exc:
+            raise PaidCallNotStartedError(str(exc)) from None
         if any(contains_secret(text) for text in (
                 request.system_prompt, request.user_prompt, json.dumps(request.response_schema, ensure_ascii=False))):
             raise PaidCallNotStartedError("the request contains a secret")
-        try:
-            self.estimate_max_cost_krw(request)
-            return client.build_request(
-                "POST", f"{self._base_url}/models/{self._model}:generateContent", content=_body(request),
-                headers={"x-goog-api-key": self._api_key, "Content-Type": "application/json"})
-        except EstimateUnknownError as exc:
-            raise PaidCallNotStartedError(str(exc)) from None
-        except (TypeError, ValueError, httpx.InvalidURL):
-            raise PaidCallNotStartedError("the request cannot be built") from None
+        return body

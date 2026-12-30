@@ -38,8 +38,8 @@ def adapter(reply, sent=None, **kwargs):
             raise reply
         return reply if isinstance(reply, httpx.Response) else httpx.Response(200, json=reply)
 
-    settings = {"api_key": FAKE_GEMINI_KEY, "usage_rates": {TEST_RATE_KEY: RATES}, "krw_per_usd": D(1450)} | kwargs
-    return GeminiJsonAdapter(model=TEST_MODEL, transport=httpx.MockTransport(handler), **settings)
+    settings = {"model": TEST_MODEL, "api_key": FAKE_GEMINI_KEY, "usage_rates": {TEST_RATE_KEY: RATES}, "krw_per_usd": D(1450)} | kwargs
+    return GeminiJsonAdapter(transport=httpx.MockTransport(handler), **settings)
 
 
 def compost(reply, guard):
@@ -91,6 +91,54 @@ def test_request_that_cannot_be_sent_is_refused_and_not_recorded(case):
         adapter({}, sent, api_key=key, recorder=recorded.append).generate_json(request)
     assert sent == recorded == []
     assert FAKE_GEMINI_KEY not in str(caught.value)
+
+
+def refused_before_sending(request, *, estimate_too=True, **settings):
+    sent, recorded = [], []
+    model = adapter(_gemini_ok_body(ANSWER), sent, recorder=recorded.append, **settings)
+    if estimate_too:
+        with pytest.raises(core_budget.EstimateUnknownError):
+            model.estimate_max_cost_krw(request)
+    with pytest.raises(core_budget.PaidCallNotStartedError):
+        model.generate_json(request)
+    assert sent == recorded == []
+
+
+@pytest.mark.parametrize("name", [
+    "", "../../v1/files", "a/b", "a..b", ".hidden", "gemini-3.8-flash?alt=sse#", "gemini-3.8-flash%2F", "gemini-3.8-flash ",
+    "gemini-3.8-flash\n", "모델", "a" * 129, None])
+def test_model_name_that_could_change_the_address_is_refused(name):
+    refused_before_sending(_sample_paid_request(), model=name, usage_rates={f"gemini/{name}": RATES})
+
+
+def test_address_of_the_provider_is_fixed():
+    with pytest.raises(TypeError):
+        adapter({}, base_url="https://example.com")
+    sent = []
+    adapter(_gemini_ok_body(ANSWER), sent).generate_json(_sample_paid_request())
+    assert str(sent[0].url) == (
+        f"https://generativelanguage.googleapis.com/v1beta/models/{TEST_MODEL}:generateContent")
+
+
+@pytest.mark.parametrize("change", [
+    {"max_output_tokens": 0}, {"max_output_tokens": True}, {"response_schema": {}}, {"response_schema": {"x": object()}},
+    {"system_prompt": "   "}, {"user_prompt": "\n"}, {"temperature": float("nan")}])
+def test_request_changed_after_its_validation_is_refused(change):
+    request = _sample_paid_request()
+    refused_before_sending(request.model_copy(update=change))
+    refused_before_sending(core_budget.PaidJsonRequest.model_construct(**dict(request) | change))
+
+
+@pytest.mark.parametrize("rates", [(D("0.3"),), (), RATES + RATES, "12", D("0.3"), None])
+def test_price_that_is_not_a_pair_is_refused(rates):
+    refused_before_sending(_sample_paid_request(), usage_rates={TEST_RATE_KEY: rates})
+
+
+@pytest.mark.parametrize("settings", [
+    {"api_key": None}, {"api_key": 12345}, {"api_key": FAKE_GEMINI_KEY.encode()},
+    *({"timeout": value} for value in (None, 0, -1, float("nan"), float("inf"), True, "30"))])
+def test_unusable_key_or_timeout_is_refused(settings):
+    refused_before_sending(_sample_paid_request(), estimate_too=False, **settings)
 
 
 @pytest.mark.parametrize("reply", [
