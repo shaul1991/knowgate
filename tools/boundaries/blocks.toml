@@ -67,6 +67,7 @@ modules = [
 layer = "plug"
 modules = [
     "knowgate.adapters.ai.gemini",
+    "knowgate.adapters.ai.gemini_json",
     "knowgate.adapters.ai.jev_client",
     "knowgate.adapters.ai.local_cli",
     "knowgate.adapters.ai.openai_compat",
@@ -252,6 +253,7 @@ modules = [
     "knowgate.metabolism.apply",
     "knowgate.metabolism.composter",
     "knowgate.metabolism.ledger",
+    "knowgate.metabolism.model_bridge",
     "knowgate.metabolism.pruner",
     "knowgate.metabolism.purge",
     "knowgate.metabolism.rebuild",

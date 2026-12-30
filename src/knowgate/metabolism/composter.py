@@ -28,6 +28,7 @@ from knowgate.domain.budget import (
     EstimateUnknownError,
     Krw,
     MonthlyPreApproval,
+    PaidCallNotStartedError,
 )
 from knowgate.domain.metabolism import (
     POLICY_VERSION,
@@ -165,7 +166,7 @@ class ComposterModelPort(Protocol):
         """The most that analyze() can cost for this request. Makes no paid call."""
 
     def analyze(self, request: CompostModelRequest) -> CompostModelResponse:
-        """Raise only if nothing was charged: the reservation is then given back in full."""
+        """PaidCallNotStartedError gives the reservation back. After any other error the cost counts as unknown."""
 
 
 def _checked_sources(sources: Sequence[CompostSourceDocument]) -> tuple[CompostSourceDocument, ...]:
@@ -286,16 +287,15 @@ class SecondPassComposter:
 
         request = build_compost_model_request(sources, model_id=self._model.model_id)
         reservation_id = self._reserve(request, monthly_approval, request_id or uuid4().hex)
-        analyze_returned = False
+        response = None
         try:
             response = self._model.analyze(request)
-            analyze_returned = True
             answer, summary = _checked_answer(response, request.allowed_document_ids, access)
-        except BaseException:
-            if analyze_returned:
-                self._settle_refused(reservation_id, getattr(response, "actual_cost_krw", None))
-            else:
-                self._budget.release(reservation_id)
+        except PaidCallNotStartedError:
+            self._budget.release(reservation_id)
+            raise
+        except BaseException:  # a timeout or an interrupt too: the provider may have charged for the call
+            self._settle_refused(reservation_id, getattr(response, "actual_cost_krw", None))
             raise
         settled = self._budget.settle(reservation_id, answer.actual_cost_krw)
 
@@ -327,6 +327,6 @@ class SecondPassComposter:
         return reservation.reservation_id
 
     def _settle_refused(self, reservation_id: str, cost: object) -> None:
-        """A refused answer still costs what the provider charged. An unknown cost stops further calls."""
+        """A failed call or a refused answer costs what the provider charged. An unknown cost stops further calls."""
         known = isinstance(cost, Decimal) and cost.is_finite() and cost >= 0
         self._budget.settle(reservation_id, cost if known else None)

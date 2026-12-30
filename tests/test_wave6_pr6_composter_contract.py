@@ -12,8 +12,8 @@ Decision 4: incinerated fingerprints are permanently barred as compost sources):
    - Refuses Fail-Closed with 0 LLM calls on missing/expired/other-month/wrong-scope/wrong-tenant `MonthlyPreApproval`,
      approval cap exceeded, 30,000 KRW metabolism cap exceeded, 50,000 KRW total cap exceeded, unsettled prior call,
      invalid/unknown cost estimate, or replayed (`may_call=False`) reservation.
-   - Settles actual cost via `BudgetPort.settle(...)` on success; calls `BudgetPort.release(...)` on model exception
-     and closes the reservation on invalid model output so 0 pending reservations leak.
+   - Settles actual cost via `BudgetPort.settle(...)` on success; calls `BudgetPort.release(...)` only on
+     `PaidCallNotStartedError`, and closes the reservation as unknown on any other model exception (HUB-744 PR 6).
 2. Mode (`KNOWGATE_METABOLISM_MODE` in `off|observe|propose`) & Zero Room 2 Writes:
    - `off` and `observe`: 0 budget calls, 0 LLM calls, 0 writes (`proposal=None`, `budget_reserved=False`, `paid_calls=0`).
    - `propose`: requires valid `MonthlyPreApproval`; returns structured `CompostProposal` (`requires_owner_approval=True`,
@@ -502,7 +502,7 @@ def test_budget_denials_and_invalid_pre_approvals_fail_closed_with_zero_llm_call
     assert spy_second.analyze_calls == 0
 
 
-def test_model_exception_releases_reservation_with_zero_pending_leak():
+def test_model_exception_settles_reservation_as_unknown_with_zero_pending_leak():
     mod = _composter_mod()
     timeline: list[str] = []
     guard = _make_guard()
@@ -518,18 +518,19 @@ def test_model_exception_releases_reservation_with_zero_pending_leak():
         composter.propose(
             _make_pair(mod),
             monthly_approval=_make_monthly_approval(),
-            request_id="fail-release-1",
+            request_id="fail-unknown-1",
             now=NOW,
         )
 
-    assert timeline == ["reserve", "analyze", "release"]
-    assert len(spy_budget.released) == 1
-    assert spy_budget.settled == []
+    # The provider may have charged for the call, so the full estimate stays held (HUB-744 PR 6).
+    assert timeline == ["reserve", "analyze", "settle"]
+    assert spy_budget.released == []
+    assert [cost for _, cost in spy_budget.settled] == [None]
 
     snap = guard.snapshot()
-    assert snap.held_krw == D("0")
+    assert snap.held_krw == D("20.00")
     assert snap.actual_spent_krw == D("0")
-    assert snap.has_unsettled is False
+    assert snap.has_unsettled is True
 
 
 def test_invalid_model_output_closes_reservation_with_zero_pending_leak():

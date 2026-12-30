@@ -5,6 +5,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Iterable, Mapping
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -218,6 +219,8 @@ class Settings(BaseSettings):
     knowgate_discord_webhook: SecretStr = SecretStr("")
     # 공급자/모델 → 입력·출력 100만 토큰당 USD. 미설정 시 비용은 미상이다.
     knowgate_usage_rates: dict[str, tuple[UsageRate, UsageRate]] = Field(default_factory=dict)
+    # 월 한도(원)를 지키는 유료 호출의 환율. 기본값이 없으며, 미설정이면 그 호출을 거부한다.
+    knowgate_krw_per_usd: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     knowgate_weekly_owner: str = ""
     knowgate_weekly_tenant: str = ""
     knowgate_weekly_writers: dict[str, str] = Field(default_factory=dict)
@@ -414,6 +417,13 @@ class Settings(BaseSettings):
         except ValueError:
             logger.warning("KNOWGATE_RUSTSSO_CONSOLE_ENABLED is not a boolean; the RustSSO console stays disabled")
             return False
+
+    @field_validator("knowgate_krw_per_usd", mode="before")
+    @classmethod
+    def _refuse_bool_krw_per_usd(cls, v: object) -> object:
+        if isinstance(v, bool):  # True는 1원으로 읽힌다
+            raise ValueError("KNOWGATE_KRW_PER_USD must be a number")  # noqa: TRY004 - pydantic은 ValueError만 검증 오류로 바꾼다
+        return v
 
     @field_validator("metabolism_mode", mode="before")
     @classmethod
