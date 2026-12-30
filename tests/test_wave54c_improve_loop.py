@@ -54,7 +54,7 @@ from knowgate.status.learned import POLICY_KEY
 from knowgate.status.rules import PostgresOperatingRulesStore
 from knowgate.tasks.retrospective import TEMPLATES
 
-MIGRATION = "043_paid_call_reservations.sql"
+MIGRATION, SCOPE_MIGRATION = "043_paid_call_reservations.sql", "046_paid_call_automatic_scope.sql"
 NOW = datetime(2027, 1, 15, 12, tzinfo=UTC)
 KEY = "rule:learned-timeout"
 INCIDENT = ObservedSignals(same_signal_recurrence=0, safety_gate_failed=False, p0_incident=True, owner_rejected=False,
@@ -163,6 +163,7 @@ def test_043_is_repeatable_and_equals_the_table_the_budget_was_tested_with(pg):
     with pg.admin.transaction(force_rollback=True):
         pg.admin.execute(f"DROP TABLE {RESERVATIONS}")
         pg.admin.execute(TABLE)
+        pg.admin.execute((hub_pg.MIGRATIONS / SCOPE_MIGRATION).read_text(encoding="utf-8"))
         assert schema(pg.admin) == before
 
 
@@ -183,6 +184,19 @@ def test_043_gives_the_app_role_only_its_own_tenant(pg, tenant):
         with pytest.raises(psycopg.errors.InsufficientPrivilege, match="row-level security"):
             app.execute(f"INSERT INTO {RESERVATIONS} SELECT 't-other', 'x', 'x', month_key, caller_path, model_id, approval_id,"
                         f" max_estimated_krw, actual_krw, status, reserved_at FROM {RESERVATIONS}")
+
+
+def test_046_refuses_automatic_rows_without_a_monthly_approval_of_cleanup(pg, tenant):
+    insert = f"""INSERT INTO {RESERVATIONS} (tenant_id, reservation_id, request_id, month_key, caller_path, model_id,
+                     approval_id, max_estimated_krw, status, reserved_at, is_automatic, budget_scope,
+                     pre_approval_month_kst, pre_approval_cap_krw)
+                 VALUES (%s, 'x', 'x', '2026-12', 'p', 'm', 'a', 1, 'pending', now(), %s, %s, %s, %s)"""
+    for row in ((True, "metabolism", None, None), (True, "improve", "2026-12", 1), (True, "general", "2026-12", 1),
+                (False, "other", None, None), (False, "metabolism", "2026-12", None), (False, "metabolism", None, 1),
+                (True, "metabolism", "2026-13", 1), (True, "metabolism", "2026-12", 50001)):
+        with pytest.raises(psycopg.errors.CheckViolation):
+            pg.admin.execute(insert, (tenant.id, *row))
+    pg.admin.execute(insert, (tenant.id, True, "metabolism", "2026-12", 50000))
 
 
 # --- how far a run goes ---
