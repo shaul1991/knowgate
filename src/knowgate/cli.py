@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 
 
 PURGE_RULE_KEY = "ops-archive-purge"
-IMPROVE_MODES = ("off", "observe", "propose")  # 낮은 것부터
+IMPROVE_MODES = ("off", "observe", "propose")  # 낮은 것부터. metabolism도 같은 모드를 쓴다
 
 
 def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassifier]:
@@ -303,6 +303,20 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_mode.add_argument("--reason", required=True, help="감사 기록에 남길 이유 (비밀값 금지)")
     p_mode.add_argument("--ack-halt", help="정지를 풀 때 필요: 확인한 halted_reason 전체")
     p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+
+    p_metabolism = sub.add_parser(
+        "metabolism", help="지식 1차 가지치기 후보를 읽기 전용으로 조회 (저장·적용·유료 모델 호출 없음, postgres 전용)")
+    metabolism_sub = p_metabolism.add_subparsers(dest="metabolism_command", required=True)
+    p_prune = metabolism_sub.add_parser("prune", help="설정된 모드로 실행. propose면 승인용 제안 묶음도 출력 (성공 0, 오류 2)")
+    p_prune.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.metabolism_mode,
+                         help="이번 실행의 모드. KNOWGATE_METABOLISM_MODE보다 높일 수 없다")
+    p_observe = metabolism_sub.add_parser("observe", help="prune --mode observe와 같다")
+    p_observe.set_defaults(mode="observe")
+    for command in (p_prune, p_observe):
+        command.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
+        command.add_argument("--workspace", default=workspace,
+                             help=f"워크스페이스 ID (기본: {workspace_h}, KNOWGATE_DEFAULT_WORKSPACE)")
+        command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_mpub = sub.add_parser(
         "memory-publish",
@@ -750,6 +764,41 @@ def _improve_once(args: argparse.Namespace, cfg: Settings) -> dict[str, Any]:
     return {**asdict(found), "status": status}
 
 
+def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
+    if IMPROVE_MODES.index(args.mode) > IMPROVE_MODES.index(cfg.metabolism_mode):
+        print(f"ERROR: 모드 {args.mode}는 설정({cfg.metabolism_mode})보다 높습니다. KNOWGATE_METABOLISM_MODE는 소유자가 바꿉니다.",
+              file=sys.stderr)
+        return 2
+    if args.mode != "off" and cfg.knowgate_storage_backend != "postgres":
+        print("ERROR: metabolism은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.", file=sys.stderr)
+        return 2
+    from knowgate.metabolism.ledger import PostgresMetabolismLedger
+    from knowgate.metabolism.pruner import FirstPassPruner
+    from knowgate.metabolism.signals import InMemoryMetabolismSignalReader, PostgresMetabolismSignalReader
+
+    try:
+        if args.mode == "off":
+            report = FirstPassPruner(InMemoryMetabolismSignalReader(mode="off"), mode="off").run(
+                args.tenant, workspace_id=args.workspace)
+        else:
+            with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+                source = PostgresMetabolismSignalReader(
+                    repo, ledger=PostgresMetabolismLedger(repo, mode=args.mode), mode=args.mode)
+                report = FirstPassPruner(source, mode=args.mode).run(args.tenant, workspace_id=args.workspace)
+    except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(report.model_dump_json(indent=2))
+    else:
+        print(f"metabolism ({report.mode}): 문서 {report.scanned_documents}건 중 후보 {report.candidate_count}건")
+        for proposal in report.proposals:
+            print(f"  {proposal.document_id}: {proposal.recommended_action} ({', '.join(proposal.reasons)})")
+        if report.bundle:
+            print(f"  제안 묶음 {report.bundle.bundle_id} (저장·적용하지 않음)")
+    return 0
+
+
 def _build_auth_store(cfg: Settings, *, command: str = "tokens") -> PostgresAuthStore:
     """운영 CLI용 auth 저장소와 풀. 영속 저장이 필요한 명령이므로 memory 백엔드는 거부한다."""
     if str(cfg.knowgate_storage_backend).strip().lower() != "postgres":
@@ -983,6 +1032,9 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
         if args.once is bool(args.improve_command):
             parser.error("improve에는 --once, state, mode 중 하나만 필요합니다")
         return _run_improve_mode(args, cfg) if args.improve_command else _run_improve(args, cfg)
+
+    if args.command == "metabolism":
+        return _run_metabolism(args, cfg)
 
     if args.command == "members":
         return _run_members(args, cfg)
