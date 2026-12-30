@@ -26,6 +26,7 @@ modules = [
     "knowgate.adapters.tools.empty_registry",
     "knowgate.domain.access",
     "knowgate.domain.knowledge_engine",
+    "knowgate.domain.metabolism",
     "knowgate.domain.models",
     "knowgate.domain.ports",
     "knowgate.domain.run_usage",
