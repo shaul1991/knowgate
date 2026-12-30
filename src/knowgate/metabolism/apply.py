@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 ProposalStatus = Literal["pending", "applied", "rolled_back"]
 BatchStatus = Literal["applied", "rolled_back"]
 _SUMMARY_SOURCE = "upload"  # unlike a memory or a synced file, no later save looks it up by its name
+_ACCESS_COLUMNS = ("workspace_id", "tier", "owner_id", "allowed_roles", "scope_labels")
 _CONTENT_EVENTS = frozenset({LedgerEventKind.RECORDED, LedgerEventKind.COMPOST_PROMOTED})
 
 
@@ -193,6 +194,13 @@ class _Rows(Protocol):
     def active_since(self, moment: datetime, filenames: list[str]) -> list[DocumentRecord]: ...
     def set_status(self, document_id: str, status: DocumentStatus, metabolism_status: Room2Status | None) -> None: ...
     def add_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> None: ...
+    def all_documents(self, *, lock: bool) -> list[DocumentRecord]: ...
+    def misaligned(self) -> set[UUID]:
+        """Documents with a chunk that has another status or access than its document. Search looks at the chunk."""
+    def update_guards(self, doc: DocumentRecord) -> None:
+        """Write the status and the access of doc to the document and all its chunks."""
+    def remove_document(self, document_id: UUID) -> int | None:
+        """The number of chunks that went with it, or None if there was no such document."""
     def staged(self) -> list[StagedProposal]: ...
     def stage(self, item: StagedProposal) -> bool: ...
     def mark_proposals(self, proposal_ids: list[str], status: ProposalStatus) -> None: ...
@@ -546,6 +554,31 @@ class _MemoryRows:
     def add_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> None:
         self._repo.save_document(doc.model_copy(update={"created_at": self.stamp, "updated_at": self.stamp}), chunks)
 
+    def all_documents(self, *, lock: bool) -> list[DocumentRecord]:
+        return self._all()
+
+    def misaligned(self) -> set[UUID]:
+        docs = {doc.id: doc for doc in self._all()}
+        return {chunk.document_id for chunk in self._repo._chunks.values() if (doc := docs.get(chunk.document_id)) and (
+            any(getattr(chunk, name) != getattr(doc, name) for name in _ACCESS_COLUMNS) or chunk.doc_status != doc.status)}
+
+    def update_guards(self, doc: DocumentRecord) -> None:
+        access = {name: getattr(doc, name) for name in _ACCESS_COLUMNS}
+        self._repo._docs[doc.id] = self._repo._docs[doc.id].model_copy(update=access | {
+            "status": doc.status, "metabolism_status": doc.metabolism_status, "updated_at": self.stamp})
+        for chunk_id, chunk in self._repo._chunks.items():
+            if chunk.document_id == doc.id:
+                self._repo._chunks[chunk_id] = chunk.model_copy(update=access | {"doc_status": doc.status})
+
+    def remove_document(self, document_id: UUID) -> int | None:
+        if not self.documents([document_id]):
+            return None
+        chunk_ids = [chunk.id for chunk in self._repo._chunks.values() if chunk.document_id == document_id]
+        for chunk_id in chunk_ids:
+            del self._repo._chunks[chunk_id]
+        del self._repo._docs[document_id]
+        return len(chunk_ids)
+
     def staged(self) -> list[StagedProposal]:
         return list(self._staged.values())
 
@@ -621,6 +654,34 @@ class _PostgresRows:
 
     def add_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> None:
         self._repo.insert_document(self._cur, doc, chunks)
+
+    def all_documents(self, *, lock: bool) -> list[DocumentRecord]:
+        return [DocumentRecord(**row) for row in self._cur.execute(
+            f"SELECT * FROM documents WHERE tenant_id = %s ORDER BY id{' FOR UPDATE' if lock else ''}",
+            (self._tenant_id,)).fetchall()]
+
+    def misaligned(self) -> set[UUID]:
+        chunk, doc = (", ".join(f"{table}.{name}" for name in _ACCESS_COLUMNS) for table in "cd")
+        return {row["id"] for row in self._cur.execute(
+            f"""SELECT DISTINCT d.id FROM documents d JOIN document_chunks c ON c.document_id = d.id
+                WHERE d.tenant_id = %s AND (c.doc_status, {chunk}) IS DISTINCT FROM (d.status, {doc})""",
+            (self._tenant_id,)).fetchall()}
+
+    def update_guards(self, doc: DocumentRecord) -> None:
+        values = doc.model_dump(include={"id", "tenant_id", "status", "metabolism_status", *_ACCESS_COLUMNS}) | {
+            "scope_labels": Jsonb(doc.scope_labels)}
+        access = ", ".join(f"{name} = %({name})s" for name in _ACCESS_COLUMNS)
+        self._cur.execute(
+            f"""UPDATE documents SET {access}, status = %(status)s, metabolism_status = %(metabolism_status)s,
+                updated_at = now() WHERE tenant_id = %(tenant_id)s AND id = %(id)s""", values)
+        self._cur.execute(f"""UPDATE document_chunks SET {access}, doc_status = %(status)s
+                              WHERE tenant_id = %(tenant_id)s AND document_id = %(id)s""", values)
+
+    def remove_document(self, document_id: UUID) -> int | None:
+        this = (self._tenant_id, document_id)
+        chunks = self._cur.execute("DELETE FROM document_chunks WHERE tenant_id = %s AND document_id = %s", this).rowcount
+        removed = self._cur.execute("DELETE FROM documents WHERE tenant_id = %s AND id = %s", this).rowcount
+        return chunks if removed else None
 
     def staged(self) -> list[StagedProposal]:
         return [StagedProposal(

@@ -253,6 +253,8 @@ modules = [
     "knowgate.metabolism.composter",
     "knowgate.metabolism.ledger",
     "knowgate.metabolism.pruner",
+    "knowgate.metabolism.purge",
+    "knowgate.metabolism.rebuild",
     "knowgate.metabolism.signals",
     "knowgate.metabolism.web",
 ]
