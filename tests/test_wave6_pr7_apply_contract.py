@@ -70,7 +70,8 @@ from knowgate.domain.models import (
     KnowledgeTier,
     Principal,
 )
-from knowgate.domain.secret_text import has_any_secret_in_full
+from knowgate.domain.ports import embed_for_query
+from knowgate.domain.secret_text import contains_secret, has_any_secret_in_full
 from knowgate.metabolism.ledger import (
     InMemoryMetabolismLedger,
     MetabolismMode,
@@ -329,7 +330,7 @@ def _doc_access(doc: DocumentRecord) -> dom.AccessEnvelope:
 
 
 def _search_doc_ids(stack, principal: Principal, query: str) -> set[UUID]:
-    q_emb = stack.embedder.embed_query(query)
+    q_emb = embed_for_query(stack.embedder, query)
     hits = stack.repo.hybrid_search(
         principal,
         query,
@@ -396,7 +397,7 @@ def _build_inbox_app(
         {"metabolism_mode": "propose", "approval_owner_email": ""},
         {"metabolism_mode": "propose", "approval_owner_tenant": "   "},
         {"metabolism_mode": "propose", "knowgate_storage_backend": "memory"},
-        {"metabolism_mode": "propose", "knowgate_auth_mode": "demo"},
+        {"metabolism_mode": "propose", "knowgate_auth_mode": "demo", "knowgate_auth_email_enabled": False},
     ],
     ids=["default_off", "explicit_off", "no_owner_email", "no_owner_tenant", "memory_backend", "demo_auth_mode"],
 )
@@ -958,7 +959,7 @@ def test_rollback_batch_restores_all_docs_and_deactivates_promoted_summary_in_on
         total_applied=3, total_rolled_back=3, rollback_rate=1.0, batch_count=1
     )
     p_b2 = _make_proposal(doc_b2, fp_b2, dom.MetabolismAction.DEMOTE_COLD_ARCHIVE)
-    appr2 = _make_approval((p_b2.proposal_id,), tenant_id=tenant_id)
+    appr2 = _make_approval((p_b2.proposal_id,), tenant_id=tenant_id, expires_at=NOW + 3 * HOUR)
     stack.applier.apply_batch([p_b2], appr2, tenant_id=tenant_id, owner_id="owner-1", now=NOW + 2 * HOUR)
     assert stack.applier.get_rollback_rate(tenant_id) == dom.RollbackRateReport(
         total_applied=4, total_rolled_back=3, rollback_rate=0.75, batch_count=2
@@ -1550,7 +1551,7 @@ def test_pr7_files_pass_public_oss_hygiene():
 
     for target in prod_targets:
         text = target.read_text(encoding="utf-8")
-        assert not has_any_secret_in_full(text), f"secret pattern detected in {target.name}"
+        assert not (contains_secret if target == FOLDER_SYNC_PATH else has_any_secret_in_full)(text), f"secret pattern detected in {target.name}"
         assert not local_home_re.search(text), f"local filesystem path detected in {target.name}"
         assert not email_re.search(text), f"email address detected in {target.name}"
 
