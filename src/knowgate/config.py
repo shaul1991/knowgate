@@ -365,6 +365,12 @@ class Settings(BaseSettings):
         default="off", validation_alias=AliasChoices("improvement_mode", "knowgate_improvement_mode"),
     )
 
+    # Opt-in 지식 대사 1차 가지치기(metabolism/pruner.py, `knowgate metabolism` — 기본 off: DB를 읽지도 쓰지도 않음)
+    # - observe: 강등 후보를 읽기 전용으로 보고 | propose: 후보를 승인용 묶음으로도 출력. 어떤 값에서도 저장·적용·유료 호출이 없다.
+    metabolism_mode: Literal["off", "observe", "propose"] = Field(
+        default="off", validation_alias=AliasChoices("metabolism_mode", "knowgate_metabolism_mode"),
+    )
+
     # Opt-in 격리 rustsso NHI 읽기 실험(api/agent_read.py — 기본 꺼짐: 켜지 않으면 경로가 없고 기존 동작 그대로)
     # 켜면 POST /api/v1/agent-read/list_tasks 하나가 열리고, 아래 값이 하나라도 빠지거나 틀리면 기동을 거부한다.
     agent_nhi_read_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_read_enabled"))
@@ -407,6 +413,12 @@ class Settings(BaseSettings):
         except ValueError:
             logger.warning("KNOWGATE_RUSTSSO_CONSOLE_ENABLED is not a boolean; the RustSSO console stays disabled")
             return False
+
+    @field_validator("metabolism_mode", mode="before")
+    @classmethod
+    def _normalize_metabolism_mode(cls, v: object) -> object:
+        # metabolism/ledger.py의 resolve_metabolism_mode와 같은 규칙: 빈 값은 off, 모르는 값은 거부
+        return (v.strip().lower() or "off") if isinstance(v, str) else v
 
     @field_validator("agent_nhi_mcp_write_enabled")
     @classmethod
