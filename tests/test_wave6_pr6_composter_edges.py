@@ -115,11 +115,11 @@ def test_cost_with_more_decimals_than_the_budget_keeps_is_rounded_up():
     assert report.proposal.actual_cost_krw == guard.snapshot().actual_spent_krw == D("1.234568")
 
 
-def test_interrupted_call_leaves_nothing_reserved():
+def test_interrupted_call_has_an_unknown_cost_and_stops_further_calls():
     guard = _make_guard()
     with pytest.raises(KeyboardInterrupt):
         run(_make_pair(mod), guard=guard, model=SpyModelPort(error=KeyboardInterrupt()))
-    assert guard.snapshot().held_krw == D(0)
+    assert_cost_unknown_and_calls_stopped(guard)
 
 
 def test_reused_request_id_leaves_the_earlier_reservation_open():

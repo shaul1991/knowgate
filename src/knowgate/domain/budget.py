@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import datetime
 from decimal import ROUND_CEILING, Context, Decimal
 from enum import StrEnum
-from typing import Annotated, Protocol, runtime_checkable
+from typing import Annotated, Any, Protocol, runtime_checkable
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -62,6 +62,10 @@ class RequestConflictError(BudgetDeniedError):
 
 class ReservationStateError(BudgetError):
     """The reservation does not exist, or its status does not allow this change."""
+
+
+class PaidCallNotStartedError(Exception):
+    """The request never reached the provider, so nothing can have been charged. Only this allows a release."""
 
 
 class BudgetScope(StrEnum):
@@ -145,6 +149,46 @@ class BudgetPort(Protocol):
     def reserve(self, request: BudgetReservationRequest) -> BudgetReservation: ...
     def settle(self, reservation_id: str, actual_krw: Decimal | None) -> BudgetReservation: ...
     def release(self, reservation_id: str) -> BudgetReservation: ...
+
+
+class PaidJsonRequest(_Frozen):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    system_prompt: Annotated[str, Field(pattern=r"\S")]
+    user_prompt: Annotated[str, Field(pattern=r"\S", repr=False)]
+    response_schema: Annotated[dict[str, Any], Field(min_length=1)]
+    max_output_tokens: Annotated[int, Field(ge=1)]  # reasoning tokens count too
+    temperature: Annotated[float, Field(ge=0, le=2)] = 0.0
+
+
+class PaidJsonResponse(_Frozen):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    payload: Annotated[dict[str, Any], Field(repr=False)]
+    model_id: Name
+    input_tokens: Count | None = None
+    output_tokens: Count | None = None  # with the reasoning tokens
+    actual_cost_krw: Krw | None = None  # None: the provider did not say what was used
+
+
+@runtime_checkable
+class PaidJsonModelPort(Protocol):
+    """A paid model that answers with one JSON object."""
+
+    @property
+    def model_id(self) -> str: ...
+
+    def estimate_max_cost_krw(self, request: PaidJsonRequest) -> Decimal:
+        """The most that generate_json() can cost. Makes no call; EstimateUnknownError if it cannot be known."""
+
+    def generate_json(self, request: PaidJsonRequest) -> PaidJsonResponse:
+        """One attempt. PaidCallNotStartedError if nothing was sent; after any other error the cost is unknown."""
+
+
+@runtime_checkable
+class MonthlyApprovalPort(Protocol):
+    def get_active_approval(self, tenant_id: str, month_kst: str, *,
+                            scope: BudgetScope = BudgetScope.METABOLISM) -> MonthlyPreApproval | None: ...
 
 
 def kst_month_key(now_utc: datetime) -> str:
