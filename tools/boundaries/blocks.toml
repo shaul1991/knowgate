@@ -244,6 +244,13 @@ modules = [
     "knowgate.improve.store",
 ]
 
+[blocks.metabolism]  # the knowledge metabolism beyond its core contracts.
+layer = "ops"
+modules = [
+    "knowgate.metabolism",
+    "knowgate.metabolism.ledger",
+]
+
 [blocks.company-types]  # types that evaluation and skills share.
 layer = "ops"
 shared = true
