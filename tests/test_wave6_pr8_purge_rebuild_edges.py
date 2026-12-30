@@ -21,13 +21,19 @@ from test_wave6_pr8_purge_rebuild_contract import (  # noqa: F401  (the fixtures
     _make_incineration_approval,
     _open_stack,
     _room2_snapshot,
+    _search_doc_ids,
     backend,
     pg_048,
     pg_admin_url,
 )
 
 from knowgate.domain import metabolism as dom
-from knowgate.domain.models import DocumentPatchRequest, DocumentStatus, KnowledgeTier
+from knowgate.domain.models import (
+    DocumentPatchRequest,
+    DocumentStatus,
+    KnowledgeTier,
+    Principal,
+)
 from knowgate.metabolism import apply as apply_mod
 from knowgate.metabolism.rebuild import RebuildActionKind as Kind
 
@@ -186,6 +192,22 @@ def test_rebuild_does_not_show_what_was_hidden_or_narrowed_outside_the_ledger(bo
         str(narrowed.id): (Kind.UNCHANGED, "ledger_access_is_wider"),
         str(scoped.id): (Kind.UNCHANGED, "ledger_access_is_wider")}
     assert box.repo.get_document(unknown.id) is not None
+    assert everything(box) == before
+
+
+@pytest.mark.parametrize("roles", [["secops"], []])
+def test_rebuild_does_not_give_a_group_document_back_to_an_owner_outside_the_group(box, roles):
+    doc, _ = add(box, "alice private note", tier=KnowledgeTier.PERSONAL, owner_id="alice", allowed_roles=[])
+    box.svc.patch_document(doc.id, DocumentPatchRequest(tier=KnowledgeTier.GROUP, allowed_roles=roles))
+    alice = Principal(user_id="alice", roles=["dev"], tenant_id=box.tenant, workspace_id="ws-core",
+                      context={"env": "prod", "region": "kr"})
+    before = everything(box)
+    assert _search_doc_ids(box, alice, "alice private note") == set()
+
+    report = rebuild(box)
+    item, = report.items
+    assert (item.action, item.reason, report.writes_performed) == (Kind.UNCHANGED, "ledger_access_is_wider", 0)
+    assert _search_doc_ids(box, alice, "alice private note") == set()
     assert everything(box) == before
 
 

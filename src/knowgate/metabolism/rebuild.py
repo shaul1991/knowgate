@@ -64,7 +64,6 @@ if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 
 _MAX_TITLE_CHARS = 120
-_TIER_READERS = (KnowledgeTier.PERSONAL, KnowledgeTier.GROUP, KnowledgeTier.COMPANY)  # from few to many
 
 
 class RebuildActionKind(StrEnum):
@@ -126,11 +125,13 @@ def _widens(current: AccessEnvelope, target: AccessEnvelope) -> bool:
     """Whether target could show the document to somebody who cannot read it with current."""
     if current.workspace_id != target.workspace_id or not set(current.scope_labels) <= set(target.scope_labels):
         return True
-    if current.tier is not target.tier:
-        return _TIER_READERS.index(target.tier) > _TIER_READERS.index(current.tier)
+    if current.tier is KnowledgeTier.COMPANY:
+        return False
+    if current.tier is not target.tier:  # also from a group to its owner, who need not be in the group
+        return True
     if current.tier is KnowledgeTier.PERSONAL:
         return current.owner_id != target.owner_id
-    return current.tier is KnowledgeTier.GROUP and not set(target.allowed_roles) <= set(current.allowed_roles)
+    return not set(target.allowed_roles) <= set(current.allowed_roles)
 
 
 def _guards(status: Room2Status, access: AccessEnvelope) -> dict[str, Any]:
