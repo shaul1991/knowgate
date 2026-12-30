@@ -27,6 +27,7 @@ modules = [
     "knowgate.domain.access",
     "knowgate.domain.claude_usage",
     "knowgate.domain.knowledge_engine",
+    "knowgate.domain.metabolism",
     "knowgate.domain.models",
     "knowgate.domain.ports",
     "knowgate.domain.run_usage",
