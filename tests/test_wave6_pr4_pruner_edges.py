@@ -119,7 +119,8 @@ def test_an_explicit_signal_on_the_document_itself_counts():
 
 def test_age_never_counts_against_a_document_the_ledger_does_not_know():
     old = {"created_at": NOW - 400 * DAY, "updated_at": NOW - 300 * DAY}
-    quiet, drifting = _pg_doc_row(**old), _pg_doc_row(**old | {"updated_at": NOW - 3 * DAY}, drift_status="needs_review")
+    quiet = _pg_doc_row(**old)
+    drifting = _pg_doc_row(**old | {"updated_at": NOW - 3 * DAY}, drift_status="needs_review")
     found = proposed(read([quiet, drifting], [*two_reports(quiet["id"]), *two_reports(drifting["id"])]))
     assert found == {str(drifting["id"]): (Action.DEMOTE_QUARANTINE, "wrong_answer_reports", "code_drift")}
 

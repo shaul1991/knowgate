@@ -27,7 +27,12 @@ from knowgate.domain.metabolism import (
     fingerprint_content,
 )
 from knowgate.metabolism.ledger import MetabolismMode, resolve_metabolism_mode
-from knowgate.metabolism.signals import CollectedSignals, MetabolismSignalSource, ScopeViolation, require_scope
+from knowgate.metabolism.signals import (
+    CollectedSignals,
+    MetabolismSignalSource,
+    ScopeViolation,
+    require_scope,
+)
 
 
 class _Value(BaseModel):

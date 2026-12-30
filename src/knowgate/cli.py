@@ -774,7 +774,10 @@ def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
         return 2
     from knowgate.metabolism.ledger import PostgresMetabolismLedger
     from knowgate.metabolism.pruner import FirstPassPruner
-    from knowgate.metabolism.signals import InMemoryMetabolismSignalReader, PostgresMetabolismSignalReader
+    from knowgate.metabolism.signals import (
+        InMemoryMetabolismSignalReader,
+        PostgresMetabolismSignalReader,
+    )
 
     try:
         if args.mode == "off":

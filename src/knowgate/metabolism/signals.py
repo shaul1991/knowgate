@@ -28,7 +28,11 @@ from knowgate.domain.metabolism import (
     rebuild_room2_state,
 )
 from knowgate.domain.models import DocumentStatus, DriftStatus, KnowledgeTier
-from knowgate.metabolism.ledger import MetabolismLedgerPort, MetabolismMode, resolve_metabolism_mode
+from knowgate.metabolism.ledger import (
+    MetabolismLedgerPort,
+    MetabolismMode,
+    resolve_metabolism_mode,
+)
 
 if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
