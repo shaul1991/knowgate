@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field, field_validator
-
 
 # save_memory 문서의 latest_code_sha가 이 접두사로 시작하면 GitHub 커밋을 미룬 상태다.
 GITHUB_PENDING_PREFIX = "github-pending:"
@@ -86,8 +85,10 @@ class DocumentRecord(BaseModel):
     drift_status: DriftStatus = DriftStatus.SYNCED
     drift_pr_url: str | None = None
     drift_summary: str | None = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    # 대사로 강등된 문서만 값이 있다(status는 archived). 일반 보관본과 구분하며 metabolism/apply.py만 바꾼다.
+    metabolism_status: Literal["quarantine", "cold_archive", "composted"] | None = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @field_validator("tags")
     @classmethod
@@ -207,7 +208,7 @@ class QueryTrace(BaseModel):
     feedback: str | None = None
     feedback_reason: str | None = None
     feedback_note: str | None = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 class GitSyncSignal(BaseModel):

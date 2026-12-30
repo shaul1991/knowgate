@@ -6,6 +6,7 @@ import os
 import re
 import stat
 from datetime import date, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -57,7 +58,7 @@ class SyncFileResult(BaseModel):
     path: str
     # created | updated | unchanged | archived | archive_blocked | skipped_ignored | skipped_security
     # | skipped_outside_root | skipped_unreadable | skipped_invalid_frontmatter | skipped_invalid_pdf
-    # | skipped_invalid_text
+    # | skipped_invalid_text | skipped_demoted
     action: str
     title: str | None = None
     tier: str | None = None
@@ -370,6 +371,21 @@ def sync_markdown_folder(
         if d.source_type == "local_sync" and d.linked_repo == root_key and d.status == DocumentStatus.ACTIVE
     ]
     active_mcp_memory_paths = _active_mcp_memory_paths(all_ws_docs, workspace_id)
+    # 대사로 강등된 문서. 임베딩 모델만 바뀐 것을 새 내용으로 보지 않도록 색인할 때의 모델도 함께 둔다.
+    demoted_docs = [
+        d
+        for d in all_ws_docs
+        if d.source_type == "local_sync" and d.linked_repo == root_key
+        and d.metabolism_status is not None and d.status != DocumentStatus.ACTIVE
+    ]
+    demoted_models = (
+        knowledge_service.repo.document_embedding_models([d.id for d in demoted_docs]) if demoted_docs else {}
+    )
+    demoted_versions = {
+        (d.source_filename, model, d.verified_commit_sha)
+        for d in demoted_docs
+        for model in {embedding_model_id, *demoted_models.get(d.id, ())}
+    }
     existing_by_path: dict[str, list[Any]] = {}
     for d in existing_docs:
         existing_by_path.setdefault(d.source_filename, []).append(d)
@@ -447,7 +463,10 @@ def sync_markdown_folder(
             continue
 
         if file_path.suffix.lower() == ".pdf":
-            from knowgate.adapters.connectors.pdf_parser import DEFAULT_MAX_PDF_BYTES, extract_pdf_to_markdown
+            from knowgate.adapters.connectors.pdf_parser import (
+                DEFAULT_MAX_PDF_BYTES,
+                extract_pdf_to_markdown,
+            )
 
             try:
                 if resolved_file.stat().st_size > DEFAULT_MAX_PDF_BYTES:
@@ -568,8 +587,8 @@ def sync_markdown_folder(
             continue
 
         seen_active_paths.add(rel_posix)
-        sync_sha = _compute_sync_sha(
-            embedding_model=embedding_model_id,
+        hash_for_model = partial(
+            _compute_sync_sha,
             title=title,
             tier=tier,
             owner_id=owner_id,
@@ -582,6 +601,7 @@ def sync_markdown_folder(
             doc_version=doc_version,
             body=body,
         )
+        sync_sha = hash_for_model(embedding_model=embedding_model_id)
 
         prev_docs = existing_by_path.get(rel_posix, [])
         if len(prev_docs) == 1 and prev_docs[0].verified_commit_sha == sync_sha:
@@ -596,6 +616,22 @@ def sync_markdown_folder(
             )
             continue
 
+        if any(
+            path == rel_posix and sha == hash_for_model(embedding_model=model)
+            for path, model, sha in demoted_versions
+        ):
+            # 파일이 강등된 내용 그대로다. 되살리지 않고, 그사이의 다른 버전은 더 이상 파일과 같지 않으므로 보관한다.
+            for old_doc in prev_docs:
+                if not dry_run:
+                    knowledge_service.patch_document(old_doc.id, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
+                report.archived += 1
+            report.skipped += 1
+            report.files.append(
+                SyncFileResult(path=rel_posix, action="skipped_demoted", title=title, tier=tier.value,
+                               reason="승인된 대사로 강등된 내용과 같음")
+            )
+            continue
+
         action = "updated" if prev_docs else "created"
         recommendation: DocumentClassificationRecommendation | None = None
         if recommend and jev_classifier is not None:
@@ -605,7 +641,7 @@ def sync_markdown_folder(
                     excerpt=body,
                     source_hint=rel_posix,
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - 추천이 실패해도 동기화는 계속한다
                 recommendation = DocumentClassificationRecommendation(source="fallback:classifier_error")
 
         chunk_count = 0
@@ -700,7 +736,9 @@ def sync_markdown_folder(
 
 class RestoreItem(BaseModel):
     path: str
-    action: str  # restored | skipped_active_exists | skipped_newer_archive | skipped_embedding_model | skipped_changed
+    # restored | skipped_active_exists | skipped_newer_archive | skipped_demoted | skipped_embedding_model
+    # | skipped_changed
+    action: str
     title: str
     archived_at: datetime
 
@@ -758,6 +796,8 @@ def restore_archived_folder(
             reason = "skipped_active_exists"
         elif in_range[0] is not docs[0]:
             reason = "skipped_newer_archive"
+        elif in_range[0].metabolism_status is not None:
+            reason = "skipped_demoted"  # 되돌리기는 대사 승인함의 묶음 롤백으로만 한다
         picks.append((path, in_range[0], reason))
 
     repo = knowledge_service.repo

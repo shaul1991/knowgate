@@ -249,10 +249,12 @@ layer = "ops"
 modules = [
     "knowgate.metabolism",
     "knowgate.metabolism.ablation",
+    "knowgate.metabolism.apply",
     "knowgate.metabolism.composter",
     "knowgate.metabolism.ledger",
     "knowgate.metabolism.pruner",
     "knowgate.metabolism.signals",
+    "knowgate.metabolism.web",
 ]
 
 [blocks.company-types]  # types that evaluation and skills share.

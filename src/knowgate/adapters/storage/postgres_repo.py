@@ -5,7 +5,7 @@ import math
 import threading
 import weakref
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Self
 from uuid import UUID
 
 import psycopg
@@ -188,7 +188,7 @@ class PostgresKnowledgeRepository:
         if finalizer is not None:
             finalizer()
 
-    def __enter__(self) -> PostgresKnowledgeRepository:
+    def __enter__(self) -> Self:
         self.open()
         return self
 
@@ -251,45 +251,50 @@ class PostgresKnowledgeRepository:
             "멤버십을 회수(REVOKE)하거나 권한 롤의 멤버가 아닌 앱 롤(knowgate_app)로 접속하세요."
         )
 
+    @staticmethod
+    def insert_document(cur: psycopg.Cursor[Any], doc: DocumentRecord, chunks: list[ChunkRecord]) -> None:
+        """호출한 쪽의 트랜잭션에서 문서와 청크를 추가한다. 커밋하지 않는다."""
+        cur.execute(
+            """
+            INSERT INTO documents (
+                id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels, tags,
+                status, doc_version, effective_date, valid_until, source_type, source_filename, raw_content,
+                linked_repo, linked_paths, verified_commit_sha, latest_code_sha,
+                drift_status, drift_pr_url, drift_summary
+            ) VALUES (
+                %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+            )
+            """,
+            (
+                doc.id, doc.tenant_id, doc.workspace_id, doc.title, doc.tier.value,
+                doc.owner_id, doc.allowed_roles, json.dumps(doc.scope_labels), doc.tags,
+                doc.status.value, doc.doc_version,
+                doc.effective_date, doc.valid_until, doc.source_type, doc.source_filename, doc.raw_content,
+                doc.linked_repo, doc.linked_paths, doc.verified_commit_sha, doc.latest_code_sha,
+                doc.drift_status.value, doc.drift_pr_url, doc.drift_summary,
+            ),
+        )
+        for ch in chunks:
+            cur.execute(
+                """
+                INSERT INTO document_chunks (
+                    id, document_id, tenant_id, workspace_id, chunk_index, section_path,
+                    page_number, raw_text, contextual_text, embedding, embedding_model,
+                    tier, owner_id, allowed_roles, scope_labels, tags, doc_status
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s::jsonb,%s,%s)
+                """,
+                (
+                    ch.id, ch.document_id, ch.tenant_id, ch.workspace_id, ch.chunk_index,
+                    ch.section_path, ch.page_number, ch.raw_text, ch.contextual_text,
+                    _vec_literal(ch.embedding), ch.embedding_model, ch.tier.value, ch.owner_id,
+                    ch.allowed_roles, json.dumps(ch.scope_labels), ch.tags, ch.doc_status.value,
+                ),
+            )
+
     def save_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> DocumentRecord:
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO documents (
-                        id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels, tags,
-                        status, doc_version, effective_date, valid_until, source_type, source_filename, raw_content,
-                        linked_repo, linked_paths, verified_commit_sha, latest_code_sha,
-                        drift_status, drift_pr_url, drift_summary
-                    ) VALUES (
-                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
-                    )
-                    """,
-                    (
-                        doc.id, doc.tenant_id, doc.workspace_id, doc.title, doc.tier.value,
-                        doc.owner_id, doc.allowed_roles, json.dumps(doc.scope_labels), doc.tags,
-                        doc.status.value, doc.doc_version,
-                        doc.effective_date, doc.valid_until, doc.source_type, doc.source_filename, doc.raw_content,
-                        doc.linked_repo, doc.linked_paths, doc.verified_commit_sha, doc.latest_code_sha,
-                        doc.drift_status.value, doc.drift_pr_url, doc.drift_summary,
-                    ),
-                )
-                for ch in chunks:
-                    cur.execute(
-                        """
-                        INSERT INTO document_chunks (
-                            id, document_id, tenant_id, workspace_id, chunk_index, section_path,
-                            page_number, raw_text, contextual_text, embedding, embedding_model,
-                            tier, owner_id, allowed_roles, scope_labels, tags, doc_status
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s::jsonb,%s,%s)
-                        """,
-                        (
-                            ch.id, ch.document_id, ch.tenant_id, ch.workspace_id, ch.chunk_index,
-                            ch.section_path, ch.page_number, ch.raw_text, ch.contextual_text,
-                            _vec_literal(ch.embedding), ch.embedding_model, ch.tier.value, ch.owner_id,
-                            ch.allowed_roles, json.dumps(ch.scope_labels), ch.tags, ch.doc_status.value,
-                        ),
-                    )
+                self.insert_document(cur, doc, chunks)
             conn.commit()
         return doc
 
@@ -331,43 +336,7 @@ class PostgresKnowledgeRepository:
                 prev_sync = prev_rows[0]["latest_code_sha"] if prev_rows else None
                 new_doc, new_chunks = builder(prev_raw, prev_tags, prev_sync)
 
-                cur.execute(
-                    """
-                    INSERT INTO documents (
-                        id, tenant_id, workspace_id, title, tier, owner_id, allowed_roles, scope_labels, tags,
-                        status, doc_version, effective_date, valid_until, source_type, source_filename, raw_content,
-                        linked_repo, linked_paths, verified_commit_sha, latest_code_sha,
-                        drift_status, drift_pr_url, drift_summary
-                    ) VALUES (
-                        %s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
-                    )
-                    """,
-                    (
-                        new_doc.id, new_doc.tenant_id, new_doc.workspace_id, new_doc.title, new_doc.tier.value,
-                        new_doc.owner_id, new_doc.allowed_roles, json.dumps(new_doc.scope_labels), new_doc.tags,
-                        new_doc.status.value, new_doc.doc_version,
-                        new_doc.effective_date, new_doc.valid_until, new_doc.source_type, new_doc.source_filename,
-                        new_doc.raw_content, new_doc.linked_repo, new_doc.linked_paths,
-                        new_doc.verified_commit_sha, new_doc.latest_code_sha,
-                        new_doc.drift_status.value, new_doc.drift_pr_url, new_doc.drift_summary,
-                    ),
-                )
-                for ch in new_chunks:
-                    cur.execute(
-                        """
-                        INSERT INTO document_chunks (
-                            id, document_id, tenant_id, workspace_id, chunk_index, section_path,
-                            page_number, raw_text, contextual_text, embedding, embedding_model,
-                            tier, owner_id, allowed_roles, scope_labels, tags, doc_status
-                        ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s,%s,%s,%s,%s::jsonb,%s,%s)
-                        """,
-                        (
-                            ch.id, ch.document_id, ch.tenant_id, ch.workspace_id, ch.chunk_index,
-                            ch.section_path, ch.page_number, ch.raw_text, ch.contextual_text,
-                            _vec_literal(ch.embedding), ch.embedding_model, ch.tier.value, ch.owner_id,
-                            ch.allowed_roles, json.dumps(ch.scope_labels), ch.tags, ch.doc_status.value,
-                        ),
-                    )
+                self.insert_document(cur, new_doc, new_chunks)
 
                 archived = 0
                 if archive_previous and prev_rows:

@@ -666,3 +666,23 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 ### 8-5. 되돌리기
 
 테넌트를 `off`로 바꾼 뒤 서버 상한을 `off`로 내려 재기동합니다. 042~044·046의 테이블과 기록은 그대로 둡니다. 이미 적용된 규칙은 남으므로 필요하면 끄기 전에 롤백합니다.
+
+## 9. 지식 대사 승인함 (`KNOWGATE_METABOLISM_MODE`)
+
+오래되거나 틀린 문서를 검색에서 내리는 제안을 소유자가 묶음으로 승인하고, 한 번의 호출로 되돌립니다. 자동 적용은 없습니다.
+
+| 값 | 승인함 `/api/v1/metabolism/*` |
+| --- | --- |
+| `off`(기본) | 404. DB를 읽지 않음 |
+| `observe` | 조회와 되돌리기만. 적용은 409 `observe_only` |
+| `propose` | 소유자가 승인한 묶음 적용까지 |
+
+전제는 마이그레이션 047·048(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
+
+1. `GET /proposals`로 대기 중인 제안, 요약안, 지난 묶음, 되돌림 비율을 봅니다.
+2. `POST /batches/apply`에 `proposal_ids`와 본 그대로의 `expected_policy_version`, `expected_fingerprints`를 넣습니다. 하나라도 맞지 않으면 묶음 전체가 적용되지 않습니다.
+3. `POST /batches/{batch_id}/rollback`에 `expected_batch_version`을 넣어 되돌립니다. 적용 뒤 문서나 요약을 고쳤거나 같은 파일의 새 버전이 생겼으면 409이고 아무것도 바뀌지 않습니다.
+
+- 원장(`knowledge_events`)에 기록되지 않은 문서는 승인한 내용과 같은지 확인할 수 없어 `document_not_in_ledger`로 거부합니다.
+- 강등된 문서는 `status=archived`이고 `metabolism_status`에 이유가 남습니다. 파일이 그대로면 폴더 동기화가 `skipped_demoted`로 건너뜁니다.
+- `purge-archived`는 강등된 문서도 지웁니다. 지운 문서가 든 묶음은 되돌릴 수 없으므로, 되돌릴 수 있어야 하는 동안에는 실행하지 않습니다.
