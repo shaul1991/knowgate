@@ -195,6 +195,7 @@ class LedgerEvent(_Frozen):
     knowledge_kind: KnowledgeKind
     access: AccessEnvelope
     occurred_at: Moment
+    completed_at: Moment | None = None  # when the task of a working document was completed
     target_status: Room2Status | None = None
     source_document_ids: tuple[Name, ...] = ()
     approval_id: Name | None = None
@@ -383,6 +384,8 @@ def _judge(
 ) -> tuple[MetabolismAction, tuple[str, ...]]:
     if record.status is not Room2Status.ACTIVE:
         return MetabolismAction.KEEP, ("not_active",)
+    # A verification settles what was observed before it.
+    signals = [signal for signal in signals if record.last_verified_at <= signal.observed_at <= now]
     explicit = {signal.kind.value for signal in signals if signal.kind in _EXPLICIT}
     if explicit:
         return MetabolismAction.DEMOTE_QUARANTINE, tuple(sorted(explicit))
@@ -512,40 +515,46 @@ def rebuild_room2_state(events: Sequence[LedgerEvent]) -> RebuiltRoom2State:
 
     records: dict[str, Room2Record] = {}
     tombstones: dict[tuple[str, str], IncinerationTombstone] = {}
+    burned_so_far: set[str] = set()
     for event in ordered:
         if event.kind is LedgerEventKind.INCINERATED:
             tombstones.setdefault((event.content_fingerprint, event.document_id), IncinerationTombstone(
                 document_id=event.document_id, content_fingerprint=event.content_fingerprint,
                 reason=event.reason, incinerated_at=event.occurred_at, approval_id=event.approval_id))
+            burned_so_far.add(event.content_fingerprint)
         else:
-            _replay(records, event)
+            _replay(records, event, burned_so_far)
 
-    burned = frozenset(fingerprint for fingerprint, _ in tombstones)
     return RebuiltRoom2State(
-        records=tuple(record for _, record in sorted(records.items()) if record.content_fingerprint not in burned),
+        records=tuple(
+            record for _, record in sorted(records.items()) if record.content_fingerprint not in burned_so_far),
         tombstones=tuple(tombstone for _, tombstone in sorted(tombstones.items())),
-        incinerated_fingerprints=burned,
+        incinerated_fingerprints=frozenset(burned_so_far),
     )
 
 
-def _replay(records: dict[str, Room2Record], event: LedgerEvent) -> None:
+def _replay(records: dict[str, Room2Record], event: LedgerEvent, burned_so_far: set[str]) -> None:
     current = records.get(event.document_id)
     same_content = current is not None and current.content_fingerprint == event.content_fingerprint
     changes: dict[str, object]
     if event.kind is LedgerEventKind.RECORDED and same_content:
         # A sync records the same content again. That may change its access, but neither verifies nor revives it.
         changes = {"access": event.access, "knowledge_kind": event.knowledge_kind}
+        if event.completed_at is not None:  # a sync that does not know the time leaves it as it is
+            changes["completed_at"] = event.completed_at
     elif event.kind in (LedgerEventKind.RECORDED, LedgerEventKind.COMPOST_PROMOTED):
         if event.kind is LedgerEventKind.COMPOST_PROMOTED:
             if not records.keys() >= set(event.source_document_ids):
                 raise ValueError(f"event {event.sequence} composts a document that was never recorded")
+            if any(records[source].content_fingerprint in burned_so_far for source in event.source_document_ids):
+                raise ValueError(f"event {event.sequence} composts content that was already burned")
             validate_compost_access([records[source].access for source in event.source_document_ids], event.access)
             for source in event.source_document_ids:
                 records[source] = records[source].model_copy(update={"status": Room2Status.COMPOSTED})
         records[event.document_id] = Room2Record(
             document_id=event.document_id, content_fingerprint=event.content_fingerprint,
             knowledge_kind=event.knowledge_kind, status=Room2Status.ACTIVE, access=event.access,
-            last_verified_at=event.occurred_at)
+            last_verified_at=event.occurred_at, completed_at=event.completed_at)
         return
     elif not same_content:
         raise ValueError(f"event {event.sequence} is about content that is not the current one of its document")
