@@ -863,7 +863,7 @@ def test_ledger_failure_does_not_break_normal_writes_and_logs_without_raw_conten
         assert sync_markdown_folder(svc, tmp_path, tenant_id=tenant_id, workspace_id="main").created == 1
         t0 = datetime.now(UTC) - timedelta(seconds=1)
         md.unlink()
-        assert sync_markdown_folder(svc, tmp_path, tenant_id=tenant_id, workspace_id="main", prune=True).archived == 1
+        assert sync_markdown_folder(svc, tmp_path, tenant_id=tenant_id, workspace_id="main", prune=True, allow_mass_archive=True).archived == 1
         t1 = datetime.now(UTC) + timedelta(seconds=1)
         assert restore_archived_folder(svc, tmp_path, since=t0, until=t1, tenant_id=tenant_id, workspace_id="main", dry_run=False).restored == 1
 
