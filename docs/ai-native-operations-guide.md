@@ -650,7 +650,11 @@ pg psql -c "select occurred_at, from_status, to_status, reasons from improvement
 
 첫 적용 직후 한 번 되돌려 봅니다. 목록의 `applied_version`을 `expected_applied_version`으로 넣어 `/{id}/rollback`을 부르고 `to_status: rolled_back`, 규칙의 `enabled=false`, 테넌트 모드가 그대로인지 확인합니다. 같은 제안은 다시 나오지 않으므로 훈련에는 버려도 되는 후보를 씁니다. `rollback_failed_halt`면 루프가 꺼진 것이므로 8-3을 따릅니다.
 
-월 상한은 5,000원(한국 시간 기준 월)입니다. 루프 실행 전후로 행이 늘지 않아야 합니다.
+월 상한은 50,000원(한국 시간 기준 월)이고, 그중 정리(metabolism) 작업의 몫은 기본 30,000원입니다. 월 상한은 설정으로 낮출 수만 있고, 정리 몫은 월 상한 안에서 조정할 수 있습니다. 검색과 저장은 이 가드가 막지 않습니다.
+
+자동 유료 호출은 정리 작업만, 그 달(한국 시간)의 월간 사전 승인이 있을 때 할 수 있습니다. 승인이 없거나 다른 달·다른 용도이거나 승인 금액을 넘으면 거부됩니다. 개선 루프(`improve`)의 자동 유료 호출은 계속 0회이므로 루프 실행 전후로 행이 늘지 않아야 합니다.
+
+정리 용도 예약은 마이그레이션 046을 3-3과 같은 명령으로 두 번 적용한 뒤에만 됩니다. 043만 있는 DB에서는 수동 일반 호출만 예약되고 나머지는 거부됩니다. 046은 열만 추가하므로 이전 버전 앱도 그대로 동작합니다.
 
 ```bash
 pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)) as krw from paid_call_reservations
@@ -661,4 +665,4 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 
 ### 8-5. 되돌리기
 
-테넌트를 `off`로 바꾼 뒤 서버 상한을 `off`로 내려 재기동합니다. 042~044의 테이블과 기록은 그대로 둡니다. 이미 적용된 규칙은 남으므로 필요하면 끄기 전에 롤백합니다.
+테넌트를 `off`로 바꾼 뒤 서버 상한을 `off`로 내려 재기동합니다. 042~044·046의 테이블과 기록은 그대로 둡니다. 이미 적용된 규칙은 남으므로 필요하면 끄기 전에 롤백합니다.

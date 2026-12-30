@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Protocol
 from uuid import UUID
 
+from knowgate.domain.budget import BudgetPort  # noqa: F401  (a port like the ones below)
 from knowgate.domain.knowledge_engine import LiveReading, LiveToolSpec
 from knowgate.domain.models import (
     ChatRequest,

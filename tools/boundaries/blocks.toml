@@ -25,6 +25,7 @@ modules = [
     "knowgate.adapters.storage.memory_repo",
     "knowgate.adapters.tools.empty_registry",
     "knowgate.domain.access",
+    "knowgate.domain.budget",
     "knowgate.domain.claude_usage",
     "knowgate.domain.knowledge_engine",
     "knowgate.domain.metabolism",

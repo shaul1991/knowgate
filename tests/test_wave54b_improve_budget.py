@@ -135,6 +135,22 @@ def test_automatic_work_never_gets_a_call(path):
             guard.reserve(request)
 
 
+def test_a_monthly_approval_on_a_manual_call_has_to_fit_as_well():
+    """The store keeps only the month and the cap of it, so one that is for something else would come back changed."""
+    approval = b.MonthlyPreApproval(approval_id="a1", tenant_id="t1", scope=b.BudgetScope.METABOLISM, month_kst="2026-12",
+                                    cap_krw=D(1000))
+    guard = b.MonthlyBudgetGuard(NoStore(), "t1")
+    for changes in ({}, {"budget_scope": b.BudgetScope.METABOLISM, "approval_id": "a2"}):
+        with pytest.raises(b.ApprovalRequiredError):
+            guard.reserve(ask(guard, monthly_approval=approval, **changes))
+    guard, _ = at(NOW)
+    cleanup = {"budget_scope": b.BudgetScope.METABOLISM}
+    guard.reserve(ask(guard, "600", **cleanup))
+    with pytest.raises(b.MonthlyCapExceededError):
+        guard.reserve(ask(guard, "400.01", monthly_approval=approval, **cleanup))
+    assert guard.reserve(ask(guard, "400", monthly_approval=approval, **cleanup)).may_call
+
+
 def test_a_call_needs_an_approval_and_the_tenant_of_the_guard():
     guard = b.MonthlyBudgetGuard(NoStore(), "t1")
     with pytest.raises(b.ApprovalRequiredError):
@@ -169,7 +185,7 @@ def test_an_unknown_price_or_exchange_rate_gives_no_estimate(arguments):
 def test_used_tokens_need_a_price_above_zero():
     """With 600 KRW left, a missing price would let a call of 700 KRW pass as one of 140 or 560."""
     guard, _ = at(NOW)
-    guard.reserve(ask(guard, "4400"))
+    guard.reserve(ask(guard, "49400"))
     for prices in ((PRICES[0], D(0)), (D(0), PRICES[1])):
         with pytest.raises(b.EstimateUnknownError):
             b.max_cost_krw(1_000_000, 1_000_000, prices, D(1400))
@@ -183,10 +199,10 @@ def test_used_tokens_need_a_price_above_zero():
 @pytest.mark.parametrize("trap", [False, True])
 def test_the_precision_of_the_caller_does_not_change_the_limit(guard, trap):
     with localcontext() as caller:
-        caller.prec, caller.rounding, caller.traps[Inexact] = 9, ROUND_DOWN, trap
-        for krw in ("4999.999999", "0.000001"):
+        caller.prec, caller.rounding, caller.traps[Inexact] = 10, ROUND_DOWN, trap
+        for krw in ("49999.999999", "0.000001"):
             assert guard.reserve(ask(guard, krw)).may_call
-        assert (guard.snapshot().held_krw, guard.snapshot().remaining_krw) == (5000, 0)
+        assert (guard.snapshot().held_krw, guard.snapshot().remaining_krw) == (50000, 0)
         with pytest.raises(b.MonthlyCapExceededError):
             guard.reserve(ask(guard, "0.000001"))
 
@@ -197,7 +213,7 @@ def test_the_precision_of_the_caller_does_not_change_costs(guard):
         assert b.max_cost_krw(1_234_567, 1, (D(1), D(1)), D(1000)) == D("1234.568")
         held = guard.reserve(ask(guard, "2000"))
         assert guard.settle(held.reservation_id, D("1234.5678901")).actual_krw == D("1234.567891")
-        assert guard.snapshot().remaining_krw == D("3765.432109")
+        assert guard.snapshot().remaining_krw == D("48765.432109")
 
 
 def test_a_limit_with_more_digits_is_rounded_down():
@@ -221,25 +237,25 @@ def test_a_failing_store_gives_no_call(broken):
 
 def test_exactly_the_limit_is_allowed_and_no_more(guard):
     with pytest.raises(b.MonthlyCapExceededError):
-        guard.reserve(ask(guard, "5000.01"))
-    assert guard.reserve(ask(guard, "5000")).may_call
+        guard.reserve(ask(guard, "50000.01"))
+    assert guard.reserve(ask(guard, "50000")).may_call
     with pytest.raises(b.MonthlyCapExceededError):
         guard.reserve(ask(guard, "0.000001"))
 
 
 def test_all_paths_share_one_limit(guard):
     for path in ("gemini_generate", "gemini_rerank", "reindex", "eval_live"):
-        held = guard.reserve(ask(guard, "1250", caller_path=path, model_id=path))
+        held = guard.reserve(ask(guard, "12500", caller_path=path, model_id=path))
         assert held.may_call
-        guard.settle(held.reservation_id, D("1249.99"))
+        guard.settle(held.reservation_id, D("12499.99"))
     status = guard.snapshot()
-    assert (status.actual_spent_krw, status.held_krw, status.remaining_krw) == (D("4999.96"), 0, D("0.04"))
+    assert (status.actual_spent_krw, status.held_krw, status.remaining_krw) == (D("49999.96"), 0, D("0.04"))
     for path in PATHS:
         with pytest.raises(b.MonthlyCapExceededError):
             guard.reserve(ask(guard, "0.05", caller_path=path))
 
 
-@pytest.mark.parametrize("cap", [D("5000.01"), D(-1), D("NaN"), D("Infinity"), 5000, None])
+@pytest.mark.parametrize("cap", [D("50000.01"), D(-1), D("NaN"), D("Infinity"), 50000, None])
 def test_configuration_can_only_lower_the_limit(cap):
     with pytest.raises(ValueError):
         b.MonthlyBudgetGuard(NoStore(), "t1", monthly_cap_krw=cap)
@@ -256,22 +272,22 @@ def test_an_unclear_result_stops_further_calls_until_it_is_settled(guard, cost):
         guard.release(held.reservation_id)
     assert (guard.snapshot().held_krw, guard.snapshot().has_unsettled) == (10, True)
     guard.settle(held.reservation_id, D(3))
-    assert guard.reserve(ask(guard, "4997")).may_call
+    assert guard.reserve(ask(guard, "49997")).may_call
 
 
 def test_a_cost_over_the_estimate_is_recorded_in_full(guard):
     held = guard.reserve(ask(guard, "10"))
-    guard.settle(held.reservation_id, D(6000))
-    assert (guard.snapshot().actual_spent_krw, guard.snapshot().remaining_krw) == (6000, 0)
+    guard.settle(held.reservation_id, D(60000))
+    assert (guard.snapshot().actual_spent_krw, guard.snapshot().remaining_krw) == (60000, 0)
     with pytest.raises(b.MonthlyCapExceededError):
         guard.reserve(ask(guard, "0.01"))
 
 
 def test_release_gives_the_amount_back_but_a_later_cost_still_counts(guard):
-    held = guard.reserve(ask(guard, "5000"))
+    held = guard.reserve(ask(guard, "50000"))
     guard.release(held.reservation_id)
-    assert guard.snapshot().remaining_krw == 5000
-    guard.settle(held.reservation_id, D(4000))
+    assert guard.snapshot().remaining_krw == 50000
+    guard.settle(held.reservation_id, D(49000))
     assert guard.snapshot().remaining_krw == 1000
 
 
@@ -304,7 +320,7 @@ def race(store, tenant, request=None):
         guard = b.MonthlyBudgetGuard(store, tenant)
         barrier.wait()
         try:
-            return guard.reserve(request or ask(guard, "1000"))
+            return guard.reserve(request or ask(guard, "10000"))
         except b.MonthlyCapExceededError:
             return None
 
@@ -315,7 +331,7 @@ def race(store, tenant, request=None):
 def test_twenty_threads_cannot_go_over_the_limit(store, tenant):
     held = race(store, tenant)
     assert len(held) == len({item.reservation_id for item in held}) == 5
-    assert b.MonthlyBudgetGuard(store, tenant).snapshot().held_krw == 5000
+    assert b.MonthlyBudgetGuard(store, tenant).snapshot().held_krw == 50000
 
 
 def test_twenty_threads_with_one_request_get_one_call(guard, store, tenant):
@@ -328,13 +344,13 @@ def test_a_new_month_starts_empty_but_open_reservations_move_along():
     guard.settle(guard.reserve(ask(guard, "4000")).reservation_id, D(4000))
     held = guard.reserve(ask(guard, "1000"))
     clock[0] += timedelta(seconds=1)
-    assert (guard.snapshot().month_key, guard.snapshot().remaining_krw) == ("2027-01", 4000)
+    assert (guard.snapshot().month_key, guard.snapshot().remaining_krw) == ("2027-01", 49000)
     guard.settle(held.reservation_id, None)
     clock[0] += timedelta(days=60)
     with pytest.raises(b.UnsettledReservationError):
         guard.reserve(ask(guard, "1"))
     assert guard.settle(held.reservation_id, D(900)).month_key == "2026-12"
-    assert guard.snapshot().remaining_krw == 5000
+    assert guard.snapshot().remaining_krw == 50000
 
 
 def test_an_abandoned_reservation_counts_as_unclear():
@@ -358,13 +374,13 @@ def reindex(guard, **changes):
 def test_the_reindex_report_states_cost_rest_and_doubts():
     guard, _ = at(NOW)
     report = reindex(guard)
-    assert (report.estimated_krw, report.remaining_krw, report.fits_budget, report.uncertainties) == (210, 5000, True, ())
-    assert reindex(guard, input_tokens=100_000_000).fits_budget is False
+    assert (report.estimated_krw, report.remaining_krw, report.fits_budget, report.uncertainties) == (210, 50000, True, ())
+    assert reindex(guard, input_tokens=1_000_000_000).fits_budget is False
     for unknown in ({"input_tokens": None}, {"input_tokens": 0}, {"usd_per_million_input": None}, {"krw_per_usd": None}):
         report = reindex(guard, **unknown)
         assert (report.estimated_krw, report.fits_budget, len(report.uncertainties)) == (None, None, 1)
     guard.settle(guard.reserve(ask(guard)).reservation_id, None)
-    assert (reindex(guard).remaining_krw, reindex(guard).fits_budget) == (4000, None)
+    assert (reindex(guard).remaining_krw, reindex(guard).fits_budget) == (49000, None)
     report = reindex(b.MonthlyBudgetGuard(NoStore("open"), "t1"))
     assert (report.remaining_krw, report.fits_budget, report.uncertainties) == (None, None, ("the budget store failed",))
 
