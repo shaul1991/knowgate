@@ -680,7 +680,9 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 `observe`와 `propose`에서는 문서를 저장·수정·보관·복원·재검증할 때마다 원장에도 기록합니다. 승인함 전제가 없어도 PostgreSQL이면 기록하며, `off`에서는 원장에 접속하지 않습니다.
 
 - 메모와 업로드는 원문도 `knowledge_bodies`에 남고, 폴더·SaaS·작업 로그 문서는 지문과 출처만 남습니다. 메모에 이어 쓰면 버전마다 전체 원문이 쌓입니다.
-- 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록을 채우는 명령은 아직 없습니다.
+- 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록은 `ledger-sync`나 다음 폴더 동기화가 채웁니다.
+- `knowgate metabolism ledger-sync`는 원장에 없는 문서를 미리 보여 주고 `--apply`로 기록합니다. 다시 실행해도 중복되지 않습니다. 원문이 남아 있지 않은 문서는 `missing_raw_content`로 알려 주기만 하며, 폴더 문서는 폴더 동기화가 파일을 읽어 채웁니다.
+- `knowgate metabolism complete <문서 ID>`는 메모와 업로드의 작업 완료 시각을 기록합니다. 작업 문서는 완료 14일 뒤부터 퇴비화 후보가 됩니다. 원장에 없거나 원장과 내용이 다른 문서는 거부하므로 먼저 `ledger-sync`를 실행합니다.
 
 전제는 마이그레이션 047·048(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
 
