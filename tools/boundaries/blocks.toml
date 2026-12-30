@@ -248,6 +248,7 @@ modules = [
 layer = "ops"
 modules = [
     "knowgate.metabolism",
+    "knowgate.metabolism.ablation",
     "knowgate.metabolism.ledger",
     "knowgate.metabolism.pruner",
     "knowgate.metabolism.signals",
