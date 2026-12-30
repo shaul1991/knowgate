@@ -658,14 +658,20 @@ def test_ops_metabolism_block_can_depend_on_core_budget_port_only_not_improve(tm
     shutil.copytree(ROOT / "tools" / "boundaries", tmp_path / "tools" / "boundaries")
 
     blocks_path = tmp_path / "tools" / "boundaries" / "blocks.toml"
-    blocks_path.write_text(
-        blocks_path.read_text(encoding="utf-8")
-        + '\n[blocks.metabolism]\nlayer = "ops"\nmodules = ["knowgate.metabolism", "knowgate.metabolism.composter"]\n',
-        encoding="utf-8",
-    )
+    blocks_text = blocks_path.read_text(encoding="utf-8")
+    block = tomllib.loads(blocks_text)["blocks"].get("metabolism")
+    if block is None:
+        blocks_text += (
+            '\n[blocks.metabolism]\nlayer = "ops"\nmodules = ["knowgate.metabolism", "knowgate.metabolism.composter"]\n')
+    elif "knowgate.metabolism.composter" not in block["modules"]:
+        blocks_text = blocks_text.replace(
+            '"knowgate.metabolism",', '"knowgate.metabolism",\n    "knowgate.metabolism.composter",', 1)
+    blocks_path.write_text(blocks_text, encoding="utf-8")
+    block = tomllib.loads(blocks_text)["blocks"]["metabolism"]
+    assert block["layer"] == "ops" and "knowgate.metabolism.composter" in block["modules"]
     meta_dir = tmp_path / "src" / "knowgate" / "metabolism"
-    meta_dir.mkdir(parents=True)
-    (meta_dir / "__init__.py").write_text("", encoding="utf-8")
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    (meta_dir / "__init__.py").touch()
     (meta_dir / "composter.py").write_text(
         "from knowgate.domain.budget import BudgetDeniedError, BudgetReservationRequest, BudgetScope, MonthlyPreApproval\n"
         "from knowgate.domain.ports import BudgetPort\n",
