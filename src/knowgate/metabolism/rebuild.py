@@ -1,7 +1,8 @@
 """Rebuilds room 2, the documents that search reads, from the ledger and the bodies of room 1.
 
 `rebuild` only plans unless dry_run=False. The rules are in _Rebuilder._plan:
-- A document the ledger knows gets its status and access back. One that is gone is made again from its body.
+- A document the ledger knows gets its status and access back. One that is gone is made again from its body, but only
+  if the caller names it: it may have been deleted on purpose before the ledger was in use. A retired one never is.
 - Content that was burned is removed, whatever document holds it.
 - A document the ledger does not know is left alone, because nothing says what it should be.
 
@@ -12,7 +13,7 @@ so and the item says why: a rebuild must not show a document to people who canno
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -111,9 +112,12 @@ class Room2RebuilderPort(Protocol):
     @property
     def mode(self) -> MetabolismMode: ...
 
-    def rebuild(self, tenant_id: str, *, dry_run: bool = True, now: datetime | None = None) -> RebuildReport:
+    def rebuild(
+        self, tenant_id: str, *, dry_run: bool = True, now: datetime | None = None,
+        allow_create_document_ids: Collection[str] | None = None,
+    ) -> RebuildReport:
         """While the mode is off, nothing is read and the report is empty. Only `propose` writes, all or nothing.
-        A second run on the same ledger writes nothing."""
+        A second run on the same ledger writes nothing. Without allow_create_document_ids no document is created."""
 
 
 class _Step(NamedTuple):
@@ -134,15 +138,16 @@ def _widens(current: AccessEnvelope, target: AccessEnvelope) -> bool:
     return not set(target.allowed_roles) <= set(current.allowed_roles)
 
 
-def _guards(status: Room2Status, access: AccessEnvelope) -> dict[str, Any]:
+def _guards(record: Room2Record) -> dict[str, Any]:
+    access = record.access
     labels = dict(access.scope_labels)
     if len(labels) != len(access.scope_labels):  # a document keeps one value for a key, so it would lose a condition
         raise AclViolationError("target_repeats_scope_label")
-    active = status is Room2Status.ACTIVE
+    active = record.status is Room2Status.ACTIVE
     return {
         "status": DocumentStatus.ACTIVE if active else DocumentStatus.ARCHIVED,
-        "metabolism_status": None if active else status.value, "workspace_id": access.workspace_id,
-        "tier": access.tier, "owner_id": access.owner_id, "allowed_roles": list(access.allowed_roles),
+        "metabolism_status": None if active or record.retired else record.status.value,
+        "workspace_id": access.workspace_id, "tier": access.tier, "owner_id": access.owner_id, "allowed_roles": list(access.allowed_roles),
         "scope_labels": labels}
 
 
@@ -152,7 +157,7 @@ def _document_from(record: Room2Record, body: KnowledgeBody, now: datetime) -> D
     return DocumentRecord(
         id=UUID(record.document_id), tenant_id=body.tenant_id, title=first_line[:_MAX_TITLE_CHARS] or record.document_id,
         source_type=body.source_type, source_filename=f"metabolism/rebuilt/{record.document_id}.md",
-        raw_content=body.raw_content, created_at=now, updated_at=now, **_guards(record.status, record.access))
+        raw_content=body.raw_content, created_at=now, updated_at=now, **_guards(record))
 
 
 def _repair(record: Room2Record, doc: DocumentRecord, misaligned: bool) -> _Step:
@@ -163,10 +168,12 @@ def _repair(record: Room2Record, doc: DocumentRecord, misaligned: bool) -> _Step
 
     if doc.raw_content is not None and fingerprint_content(doc.raw_content) != record.content_fingerprint:
         return step(RebuildActionKind.UNCHANGED, "content_differs_from_ledger")
-    guards, access, reasons = _guards(record.status, record.access), _access_of(doc), []
+    guards, access, reasons = _guards(record), _access_of(doc), []
     if record.status is Room2Status.ACTIVE and doc.status is not DocumentStatus.ACTIVE and doc.metabolism_status is None:
         guards["status"] = doc.status  # replaced by a newer version, or archived by hand
         reasons.append("not_active_outside_ledger")
+    if record.retired and doc.status is not DocumentStatus.ACTIVE:
+        guards["status"] = doc.status  # deprecated stays deprecated: purge-archived deletes what is archived
     if access == record.access or _widens(access, record.access):
         guards = {name: guards[name] for name in ("status", "metabolism_status")}
         if access != record.access:
@@ -189,7 +196,11 @@ class _Rebuilder:
     def mode(self) -> MetabolismMode:
         return self._mode
 
-    def rebuild(self, tenant_id: str, *, dry_run: bool = True, now: datetime | None = None) -> RebuildReport:
+    def rebuild(
+        self, tenant_id: str, *, dry_run: bool = True, now: datetime | None = None,
+        allow_create_document_ids: Collection[str] | None = None,
+    ) -> RebuildReport:
+        may_create = frozenset(allow_create_document_ids or ())
         now = now or datetime.now(UTC)
         if self._mode is MetabolismMode.OFF:
             return RebuildReport(
@@ -197,18 +208,20 @@ class _Rebuilder:
         if not dry_run and self._mode is not MetabolismMode.PROPOSE:
             raise MetabolismForbiddenTransition("observe_only")
         with self._transaction(tenant_id) as rows:
-            state, steps = self._plan(rows, now, lock=False)
+            state, steps = self._plan(rows, now, may_create, lock=False)
         if not dry_run:
             # Embedding can take long and cost money: not while the tenant is locked.
             prepared = {step.doc.id: (step.doc, self._chunks(step.doc)) for step in steps
                         if step.item.action is RebuildActionKind.CREATE}
             with self._transaction(tenant_id, write=True) as rows:
-                state, steps = self._plan(rows, now, lock=True)
+                state, steps = self._plan(rows, now, may_create, lock=True)
                 for step in steps:
                     self._write(rows, step, prepared)
         return self._report(tenant_id, state, [step.item for step in steps], dry_run, now)
 
-    def _plan(self, rows: Any, now: datetime, *, lock: bool) -> tuple[RebuiltRoom2State, list[_Step]]:
+    def _plan(
+        self, rows: Any, now: datetime, may_create: frozenset[str], *, lock: bool,
+    ) -> tuple[RebuiltRoom2State, list[_Step]]:
         events = rows.ledger.events(None)
         state = rebuild_room2_state(events)
         recorded = {event.document_id: event.content_fingerprint for event in events if event.kind in _CONTENT_EVENTS}
@@ -225,12 +238,19 @@ class _Rebuilder:
             if doc := documents.get(record.document_id):
                 steps.append(_repair(record, doc, doc.id in misaligned))
                 continue
-            body = rows.ledger.body(record.document_id, record.content_fingerprint)
+            body, action, reason = None, RebuildActionKind.UNCHANGED, "retired"
+            if not record.retired:
+                body = rows.ledger.body(record.document_id, record.content_fingerprint)
+                if body is None:
+                    action, reason = RebuildActionKind.SKIP_MISSING_BODY, "body_not_in_ledger"
+                elif record.document_id in may_create:
+                    action, reason = RebuildActionKind.CREATE, None
+                else:
+                    reason = "create_not_allowed"
             steps.append(_Step(RebuildItem(
-                document_id=record.document_id, content_fingerprint=record.content_fingerprint,
-                action=RebuildActionKind.CREATE if body else RebuildActionKind.SKIP_MISSING_BODY,
-                target_status=record.status, reason=None if body else "body_not_in_ledger",
-            ), body and _document_from(record, body, now)))
+                document_id=record.document_id, content_fingerprint=record.content_fingerprint, action=action,
+                target_status=record.status, reason=reason,
+            ), _document_from(record, body, now) if action is RebuildActionKind.CREATE else None))
         return state, steps
 
     def _chunks(self, doc: DocumentRecord) -> list[ChunkRecord]:

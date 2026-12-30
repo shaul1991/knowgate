@@ -1203,7 +1203,8 @@ def test_rebuild_dry_run_default_returns_plan_with_zero_room2_writes(backend, re
     events_before = stack.ledger.list_events(tenant_id)
 
     # Default dry_run MUST be True and perform 0 writes.
-    plan = stack.rebuilder.rebuild(tenant_id, now=NOW)
+    lost = (str(seeded.doc_active.id), str(seeded.summary_id))
+    plan = stack.rebuilder.rebuild(tenant_id, now=NOW, allow_create_document_ids=lost)
     assert plan.mode is MetabolismMode.PROPOSE
     assert plan.tenant_id == tenant_id
     assert plan.dry_run is True
@@ -1254,7 +1255,8 @@ def test_rebuild_reconstructs_room2_excludes_incinerated_and_is_idempotent_acros
     )
 
     # First rebuild (dry_run=False): applies full projection from Room 1 -> Room 2.
-    first = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW)
+    lost = (str(seeded.doc_active.id), str(seeded.summary_id))
+    first = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW, allow_create_document_ids=lost)
     assert first.dry_run is False
     assert first.db_touched is True
     assert first.created_count == 2
@@ -1311,7 +1313,9 @@ def test_rebuild_reconstructs_room2_excludes_incinerated_and_is_idempotent_acros
     chunk_ids_after_first = _chunk_ids_for_tenant(stack, tenant_id)
 
     # Second consecutive rebuild on the exact same ledger -> 100% deterministic & idempotent (0 writes, 0 duplicates)!
-    second = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW + HOUR)
+    second = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW + HOUR, allow_create_document_ids=lost
+    )
     assert second.dry_run is False
     assert second.db_touched is True
     assert second.writes_performed == 0

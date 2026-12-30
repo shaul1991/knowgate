@@ -172,7 +172,7 @@ def test_failure_in_a_rebuild_leaves_room_2_as_it_was(box, backend, monkeypatch)
 
     monkeypatch.setattr(rows_class(backend), "add_document", add_and_fail)
     with pytest.raises(RuntimeError, match="late failure"):
-        rebuild(box)
+        rebuild(box, allow_create_document_ids=[str(lost.id)])
     assert everything(box) == before
 
 
@@ -242,7 +242,7 @@ def test_rebuild_repairs_a_chunk_that_differs_from_its_document(box, backend):  
 def test_lost_demoted_document_comes_back_demoted_and_can_then_be_burned(box):
     doc, fingerprint = add_burnable(box, "# Runbook\nline")
     _delete_from_room2(box, doc.id)
-    assert rebuild(box).created_count == 1
+    assert rebuild(box, allow_create_document_ids=[str(doc.id)]).created_count == 1
     made = box.repo.get_document(doc.id)
     assert (made.title, made.status, made.metabolism_status) == ("Runbook", DocumentStatus.ARCHIVED, "cold_archive")
     assert burn(box, doc, fingerprint).room2_chunks_deleted >= 1
@@ -270,7 +270,7 @@ def test_rebuild_refuses_labels_that_a_document_cannot_hold(box):
     _delete_from_room2(box, doc.id)
     for dry_run in (True, False):
         with pytest.raises(dom.AclViolationError, match="target_repeats_scope_label"):
-            rebuild(box, dry_run=dry_run)
+            rebuild(box, dry_run=dry_run, allow_create_document_ids=[str(doc.id)])
     assert box.repo.get_document(doc.id) is None
 
 
@@ -286,10 +286,10 @@ def test_rebuild_stops_when_the_ledger_changes_while_it_embeds(box):
 
     box.rebuilder._chunks = narrow_meanwhile
     with pytest.raises(apply_mod.BatchConflictError, match="ledger_changed_during_rebuild"):
-        rebuild(box)
+        rebuild(box, allow_create_document_ids=[str(doc.id)])
     assert box.repo.get_document(doc.id) is None
     box.rebuilder._chunks = chunks_of
-    rebuild(box)
+    rebuild(box, allow_create_document_ids=[str(doc.id)])
     assert box.repo.get_document(doc.id).allowed_roles == ["admins"]
 
 
@@ -297,9 +297,9 @@ def test_dry_run_neither_embeds_nor_needs_an_embedder(box):
     doc, _ = add(box)
     _delete_from_room2(box, doc.id)
     box.rebuilder._embedder = None
-    assert rebuild(box, dry_run=True).created_count == 1
+    assert rebuild(box, dry_run=True, allow_create_document_ids=[str(doc.id)]).created_count == 1
     with pytest.raises(ValueError, match="embedder"):
-        rebuild(box)
+        rebuild(box, allow_create_document_ids=[str(doc.id)])
 
 
 def test_app_role_cannot_burn_a_body_without_the_event_or_touch_another_tenant(pg_048, request):  # noqa: F811

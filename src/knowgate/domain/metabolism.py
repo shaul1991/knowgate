@@ -27,9 +27,15 @@ from pydantic import (
     model_validator,
 )
 
-from knowgate.domain.models import KnowledgeTier, Principal
+from knowgate.domain.models import (
+    DocumentRecord,
+    DocumentStatus,
+    DriftStatus,
+    KnowledgeTier,
+    Principal,
+)
 
-POLICY_VERSION = "metabolism.v1"  # change it with any rule below: approvals given under the old rules then lapse
+POLICY_VERSION = "metabolism.v2"  # change it with any rule below: approvals given under the old rules then lapse
 EPHEMERAL_HALF_LIFE_MIN_DAYS = 14
 EPHEMERAL_HALF_LIFE_MAX_DAYS = 30
 DEFAULT_EPHEMERAL_HALF_LIFE_DAYS = 21
@@ -37,6 +43,10 @@ DEFAULT_WORKING_GRACE_DAYS = 14
 INCINERATION_GRACE_DAYS = 30
 MIN_WRONG_ANSWER_QUERIES = 2
 MIN_CORROBORATING_SIGNALS = 1
+# The other sources keep their text elsewhere, as a Git folder does. A second copy would fill a small database.
+SOURCES_WITH_BODY = frozenset({"mcp_memory", "upload"})
+_EVERGREEN_LABELS = frozenset({"ssot", "research", "career_note"})
+_RETIRED, _REINSTATED = "retired:", "reinstated:"
 
 
 def _to_utc(moment: datetime) -> datetime:
@@ -184,7 +194,11 @@ class AccessEnvelope(_Frozen):
 
 
 class LedgerEvent(_Frozen):
-    """One entry of room 1. It points to the body and never holds it, so the body can be burned and the entry stay."""
+    """One entry of room 1. It points to the body and never holds it, so the body can be burned and the entry stay.
+
+    A document that was archived, replaced or deleted without a batch approval is retired: `recorded` with the target
+    cold_archive and a reason that starts with "retired:". The target active and "reinstated:" take that back.
+    """
 
     event_id: Name
     sequence: int = Field(ge=1)
@@ -224,6 +238,7 @@ class Room2Record(_Frozen):
     completed_at: Moment | None = None
     incineration_requested_at: Moment | None = None
     room3_status: Room3Status | None = None
+    retired: bool = False  # not active for an everyday reason; without it, an approved batch demoted the document
 
 
 class MetabolismSignal(_Frozen):
@@ -354,6 +369,24 @@ class RebuiltRoom2State(_Frozen):
 
 def fingerprint_content(raw_content: str) -> str:
     return "sha256:" + hashlib.sha256(raw_content.encode("utf-8")).hexdigest()
+
+
+def access_of(doc: DocumentRecord) -> AccessEnvelope:
+    return AccessEnvelope(
+        tenant_id=doc.tenant_id, workspace_id=doc.workspace_id, tier=doc.tier, owner_id=doc.owner_id,
+        allowed_roles=tuple(doc.allowed_roles), scope_labels=tuple(doc.scope_labels.items()))
+
+
+def body_ref_of(doc: DocumentRecord, content_fingerprint: str) -> str:
+    if doc.source_type in SOURCES_WITH_BODY:
+        return f"body:{doc.id}/{content_fingerprint}"
+    return f"{doc.source_type}:{'/'.join(filter(None, (doc.linked_repo, doc.source_filename)))}"
+
+
+def default_knowledge_kind(doc: DocumentRecord) -> KnowledgeKind:
+    """Never ephemeral: age alone must not count against a document that nobody classified."""
+    labels = {*doc.tags, *doc.source_filename.lower().split("/")}
+    return KnowledgeKind.WORKING if labels.isdisjoint(_EVERGREEN_LABELS) else KnowledgeKind.EVERGREEN
 
 
 def evaluate_document(
@@ -506,6 +539,97 @@ def rebuild_room2_state(events: Sequence[LedgerEvent]) -> RebuiltRoom2State:
 
     A ledger that contradicts itself raises, because skipping an event could bring a demoted document back.
     """
+    records, tombstones = _fold(events)
+    burned = frozenset(fingerprint for fingerprint, _ in tombstones)
+    return RebuiltRoom2State(
+        records=tuple(record for _, record in sorted(records.items()) if record.content_fingerprint not in burned),
+        tombstones=tuple(tombstone for _, tombstone in sorted(tombstones.items())),
+        incinerated_fingerprints=burned,
+    )
+
+
+def replay_document_events(events: Sequence[LedgerEvent]) -> Room2Record | None:
+    """Replay the events of one document. None if there are none or its content was burned.
+
+    The events of its sources are not among them, so a summary is not checked against its sources, and a source does
+    not know that it was composted. Only rebuild_room2_state sees both.
+    """
+    record, burned = _replay_document(events)
+    return None if record is None or record.content_fingerprint in burned else record
+
+
+def plan_ledger_events(
+    doc: DocumentRecord,
+    existing_events: Sequence[LedgerEvent],
+    *,
+    raw_content: str | None = None,
+    knowledge_kind: KnowledgeKind | None = None,
+    occurred_at: datetime | None = None,
+    completed_at: datetime | None = None,
+    retire_reason: str = "archived",
+    reinstate_reason: str = "unarchived",
+    next_sequence: int | None = None,
+) -> tuple[LedgerEvent, ...]:
+    """The events that bring the ledger up to date with doc: none if it is, so planning again adds nothing.
+
+    existing_events are those of this document. A demotion belongs to its approved batch, so nothing is planned for a
+    demoted document. next_sequence has to be given when other documents of the tenant are in the ledger.
+    """
+    if doc.metabolism_status is not None:
+        return ()
+    current, burned = _replay_document(existing_events)
+    document_id, access = str(doc.id), access_of(doc)
+    if any((event.document_id, event.access.tenant_id) != (document_id, doc.tenant_id) for event in existing_events):
+        raise ValueError("an event belongs to another document")
+    if current is not None and _demoted(current):
+        return ()
+    content = doc.raw_content if raw_content is None else raw_content
+    if content is not None:
+        fingerprint = fingerprint_content(content)
+    elif current is not None:
+        fingerprint = current.content_fingerprint
+    else:
+        raise ValueError("the content is needed for its fingerprint")
+    if fingerprint in burned:  # recording it again would change nothing, however often it is planned
+        return ()
+
+    active = doc.status is DocumentStatus.ACTIVE
+    if current is not None and (current.content_fingerprint, current.access, current.retired) == (
+            fingerprint, access, not active) and completed_at in (None, current.completed_at):
+        return ()
+    target_status = reason = None
+    if not active:
+        target_status, reason = Room2Status.COLD_ARCHIVE, _RETIRED + retire_reason
+    elif current is not None and current.retired:
+        target_status, reason = Room2Status.ACTIVE, _REINSTATED + reinstate_reason
+    # The update of a drifting document may be the drift itself, so it does not count as a verification.
+    seen_at = doc.updated_at if doc.drift_status is DriftStatus.SYNCED else doc.created_at
+    event = LedgerEvent(
+        event_id="planned",
+        sequence=next_sequence or max((event.sequence for event in existing_events), default=0) + 1,
+        kind=LedgerEventKind.RECORDED, document_id=document_id, content_fingerprint=fingerprint,
+        body_ref=body_ref_of(doc, fingerprint),
+        knowledge_kind=current.knowledge_kind if current else knowledge_kind or default_knowledge_kind(doc),
+        access=access, occurred_at=occurred_at or seen_at, completed_at=completed_at,
+        target_status=target_status, reason=reason)
+    return (event.model_copy(update={"event_id": fingerprint_content(event.model_dump_json())}),)
+
+
+def _demoted(record: Room2Record) -> bool:
+    return record.status is not Room2Status.ACTIVE and not record.retired
+
+
+def _replay_document(events: Sequence[LedgerEvent]) -> tuple[Room2Record | None, set[str]]:
+    """The record, also if its content was burned, and the burned fingerprints."""
+    if len({event.document_id for event in events}) > 1:
+        raise ValueError("the events belong to more than one document")
+    records, tombstones = _fold(events, with_sources=False)
+    return next(iter(records.values()), None), {fingerprint for fingerprint, _ in tombstones}
+
+
+def _fold(
+    events: Sequence[LedgerEvent], *, with_sources: bool = True,
+) -> tuple[dict[str, Room2Record], dict[tuple[str, str], IncinerationTombstone]]:
     by_sequence = {event.sequence: LedgerEvent.model_validate(event) for event in events}
     if len(by_sequence) != len(events):
         raise ValueError("two events have the same sequence")
@@ -523,38 +647,57 @@ def rebuild_room2_state(events: Sequence[LedgerEvent]) -> RebuiltRoom2State:
                 reason=event.reason, incinerated_at=event.occurred_at, approval_id=event.approval_id))
             burned_so_far.add(event.content_fingerprint)
         else:
-            _replay(records, event, burned_so_far)
-
-    return RebuiltRoom2State(
-        records=tuple(
-            record for _, record in sorted(records.items()) if record.content_fingerprint not in burned_so_far),
-        tombstones=tuple(tombstone for _, tombstone in sorted(tombstones.items())),
-        incinerated_fingerprints=frozenset(burned_so_far),
-    )
+            _replay(records, event, burned_so_far, with_sources)
+    return records, tombstones
 
 
-def _replay(records: dict[str, Room2Record], event: LedgerEvent, burned_so_far: set[str]) -> None:
-    current = records.get(event.document_id)
+# A restored document starts a new grace period next time.
+_RESTORED: dict[str, object] = {
+    "status": Room2Status.ACTIVE, "retired": False, "incineration_requested_at": None, "room3_status": None}
+
+
+def _transition(event: LedgerEvent) -> Room2Status | None:
+    """COLD_ARCHIVE if the event retires its document, ACTIVE if it reinstates it."""
+    if event.kind is LedgerEventKind.RECORDED and event.approval_id is None:
+        for status, prefix in ((Room2Status.COLD_ARCHIVE, _RETIRED), (Room2Status.ACTIVE, _REINSTATED)):
+            if event.target_status is status and (event.reason or "").startswith(prefix):
+                return status
+    return None
+
+
+def _replay(
+    records: dict[str, Room2Record], event: LedgerEvent, burned_so_far: set[str], with_sources: bool,
+) -> None:
+    current, transition = records.get(event.document_id), _transition(event)
     same_content = current is not None and current.content_fingerprint == event.content_fingerprint
     changes: dict[str, object]
     if event.kind is LedgerEventKind.RECORDED and same_content:
-        # A sync records the same content again. That may change its access, but neither verifies nor revives it.
-        changes = {"access": event.access, "knowledge_kind": event.knowledge_kind}
+        # A sync records the same content again. That may change its access, but neither verifies, revives nor
+        # reclassifies it.
+        changes = {"access": event.access}
+        if transition is Room2Status.COLD_ARCHIVE and current.status is Room2Status.ACTIVE:
+            changes |= {"status": transition, "retired": True}
+        elif transition is Room2Status.ACTIVE and current.retired:  # what a batch demoted needs an approval
+            changes |= _RESTORED
         if event.completed_at is not None:  # a sync that does not know the time leaves it as it is
             changes["completed_at"] = event.completed_at
     elif event.kind in (LedgerEventKind.RECORDED, LedgerEventKind.COMPOST_PROMOTED):
-        if event.kind is LedgerEventKind.COMPOST_PROMOTED:
+        if event.kind is LedgerEventKind.COMPOST_PROMOTED and with_sources:
             if not records.keys() >= set(event.source_document_ids):
                 raise ValueError(f"event {event.sequence} composts a document that was never recorded")
             if any(records[source].content_fingerprint in burned_so_far for source in event.source_document_ids):
                 raise ValueError(f"event {event.sequence} composts content that was already burned")
             validate_compost_access([records[source].access for source in event.source_document_ids], event.access)
             for source in event.source_document_ids:
-                records[source] = records[source].model_copy(update={"status": Room2Status.COMPOSTED})
+                records[source] = records[source].model_copy(
+                    update={"status": Room2Status.COMPOSTED, "retired": False})
+        status, retired = transition or Room2Status.ACTIVE, transition is Room2Status.COLD_ARCHIVE
+        if transition and current is not None and _demoted(current):  # nor does it lift a demotion with other content
+            status, retired = current.status, False
         records[event.document_id] = Room2Record(
             document_id=event.document_id, content_fingerprint=event.content_fingerprint,
-            knowledge_kind=event.knowledge_kind, status=Room2Status.ACTIVE, access=event.access,
-            last_verified_at=event.occurred_at, completed_at=event.completed_at)
+            knowledge_kind=event.knowledge_kind, status=status, access=event.access,
+            last_verified_at=event.occurred_at, completed_at=event.completed_at, retired=retired)
         return
     elif not same_content:
         raise ValueError(f"event {event.sequence} is about content that is not the current one of its document")
@@ -563,7 +706,6 @@ def _replay(records: dict[str, Room2Record], event: LedgerEvent, burned_so_far: 
     elif event.kind is LedgerEventKind.INCINERATION_REQUESTED:
         changes = {"incineration_requested_at": event.occurred_at, "room3_status": Room3Status.GRACE_PENDING}
     else:
-        changes = {"status": event.target_status}
-        if event.target_status is Room2Status.ACTIVE:  # a restored document starts a new grace period next time
-            changes |= {"incineration_requested_at": None, "room3_status": None}
+        restored = event.target_status is Room2Status.ACTIVE
+        changes = _RESTORED if restored else {"status": event.target_status, "retired": False}
     records[event.document_id] = current.model_copy(update=changes)
