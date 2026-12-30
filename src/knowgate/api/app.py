@@ -1722,6 +1722,27 @@ def create_app(
                 "APPROVAL_OWNER_EMAIL이 모두 필요해 /api/v1/improvements/* 라우트를 등록하지 않습니다(404 fail-closed)."
             )
 
+    # 지식 대사 승인함(/api/v1/metabolism/*). 위와 같은 전제에서만 경로를 건다(404 fail-closed).
+    if serve_http and cfg.metabolism_mode != "off":
+        metabolism_owner = cfg.approval_owner_tenant.strip(), normalize_email(cfg.approval_owner_email)
+        if (
+            auth_mode == "token" and auth_service is not None and isinstance(repo, PostgresKnowledgeRepository)
+            and all(metabolism_owner)
+        ):
+            from knowgate.metabolism.apply import PostgresMetabolismApplier
+            from knowgate.metabolism.web import register_metabolism_routes
+
+            register_metabolism_routes(
+                app, auth=auth_service, owner=metabolism_owner, public_url=cfg.knowgate_public_base_url,
+                applier=PostgresMetabolismApplier(
+                    repo, mode=cfg.metabolism_mode, connector=connector, embedder=embedder),
+            )
+        else:
+            logger.warning(
+                "대사 승인함에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, APPROVAL_OWNER_TENANT와 "
+                "APPROVAL_OWNER_EMAIL이 모두 필요해 /api/v1/metabolism/* 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+
     if serve_http:
         # 기본 꺼짐이면 아무 경로도 걸지 않는다. 켜면 rustsso NHI 전용 읽기 경로 하나가 열린다.
         mount_agent_read(app, cfg, task_hub_svc)

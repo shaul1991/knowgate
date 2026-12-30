@@ -365,8 +365,9 @@ class Settings(BaseSettings):
         default="off", validation_alias=AliasChoices("improvement_mode", "knowgate_improvement_mode"),
     )
 
-    # Opt-in 지식 대사 1차 가지치기(metabolism/pruner.py, `knowgate metabolism` — 기본 off: DB를 읽지도 쓰지도 않음)
-    # - observe: 강등 후보를 읽기 전용으로 보고 | propose: 후보를 승인용 묶음으로도 출력. 어떤 값에서도 저장·적용·유료 호출이 없다.
+    # Opt-in 지식 대사(기본 off: DB를 읽지도 쓰지도 않고 승인함 /api/v1/metabolism/*은 404)
+    # - 1차 가지치기(metabolism/pruner.py, `knowgate metabolism`)는 어떤 값에서도 읽기 전용이고 유료 호출이 없다.
+    # - 승인함(metabolism/web.py): observe는 조회와 되돌리기만, propose는 소유자가 승인한 묶음 적용까지. 자동 적용은 없다.
     metabolism_mode: Literal["off", "observe", "propose"] = Field(
         default="off", validation_alias=AliasChoices("metabolism_mode", "knowgate_metabolism_mode"),
     )
