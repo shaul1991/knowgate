@@ -257,6 +257,7 @@ modules = [
     "knowgate.metabolism.pruner",
     "knowgate.metabolism.purge",
     "knowgate.metabolism.rebuild",
+    "knowgate.metabolism.recorder",
     "knowgate.metabolism.signals",
     "knowgate.metabolism.web",
 ]

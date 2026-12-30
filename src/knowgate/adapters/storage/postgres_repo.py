@@ -307,8 +307,12 @@ class PostgresKnowledgeRepository:
         source_filename: str,
         archive_previous: bool,
         builder: Callable[[str | None, list[str], str | None], tuple[DocumentRecord, list[ChunkRecord]]],
+        archived_doc_ids: list[UUID] | None = None,
     ) -> tuple[DocumentRecord, int, int]:
-        """단일 연결·단일 트랜잭션 + pg_advisory_xact_lock으로 동시 append/upsert 유실을 원천 차단한다."""
+        """단일 연결·단일 트랜잭션 + pg_advisory_xact_lock으로 동시 append/upsert 유실을 원천 차단한다.
+
+        archived_doc_ids를 주면 커밋한 뒤 보관한 이전본의 ID를 그 목록에 더한다.
+        """
         lock_key = f"mcp_memory:{tenant_id}:{workspace_id}:{owner_id}:{source_filename}"
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -338,9 +342,8 @@ class PostgresKnowledgeRepository:
 
                 self.insert_document(cur, new_doc, new_chunks)
 
-                archived = 0
-                if archive_previous and prev_rows:
-                    prev_ids = [r["id"] for r in prev_rows]
+                prev_ids = [r["id"] for r in prev_rows] if archive_previous else []
+                if prev_ids:
                     cur.execute(
                         "UPDATE documents SET status = 'archived', updated_at = now() WHERE id = ANY(%s)",
                         (prev_ids,),
@@ -349,9 +352,10 @@ class PostgresKnowledgeRepository:
                         "UPDATE document_chunks SET doc_status = 'archived' WHERE document_id = ANY(%s)",
                         (prev_ids,),
                     )
-                    archived = len(prev_ids)
             conn.commit()
-        return new_doc, len(new_chunks), archived
+        if archived_doc_ids is not None:
+            archived_doc_ids.extend(prev_ids)
+        return new_doc, len(new_chunks), len(prev_ids)
 
     def get_document(self, doc_id: UUID) -> DocumentRecord | None:
         with self._connect() as conn, conn.cursor() as cur:
@@ -720,11 +724,13 @@ class PostgresKnowledgeRepository:
         workspace_id: str,
         older_than_days: int | None = None,
         dry_run: bool = False,
+        doc_ids: list[UUID] | None = None,
     ) -> dict[str, int]:
         """보관(archived) 문서와 그 청크를 영구 삭제하고 {"documents": n, "chunks": m}을 돌려준다.
 
         - 대사로 강등된 문서(metabolism_status 있음)는 나이와 상관없이 남긴다. 그 소각은 metabolism/purge.py만 한다.
         - status='archived' 문서만 대상. older_than_days를 주면 updated_at이 그보다 오래된 문서만.
+        - doc_ids를 주면 그중에서만 지운다. 빈 목록이면 아무것도 지우지 않는다.
         - dry_run이면 아무것도 지우지 않고 삭제 예정 수만 센다.
         - FK ON DELETE CASCADE나 RLS 동작에 기대지 않고 청크를 먼저 명시적으로 지운 뒤 문서를 지운다.
         """
@@ -732,6 +738,8 @@ class PostgresKnowledgeRepository:
             raise ValueError(
                 f"older_than_days must be between 0 and {MAX_PURGE_OLDER_THAN_DAYS} (got {older_than_days})"
             )
+        if doc_ids == []:
+            return {"documents": 0, "chunks": 0}
         # 열 이름을 직접 쓰면 마이그레이션 048 전의 DB에서 실패한다. 열이 없으면 강등된 문서도 없으므로 NULL로 본다
         purgeable = "status = 'archived' AND to_jsonb(documents) ->> 'metabolism_status' IS NULL"
         where = f"tenant_id = %s AND workspace_id = %s AND {purgeable}"
@@ -739,6 +747,9 @@ class PostgresKnowledgeRepository:
         if older_than_days is not None:
             where += " AND updated_at < now() - (%s::int * interval '1 day')"
             params.append(older_than_days)
+        if doc_ids is not None:
+            where += " AND id = ANY(%s)"
+            params.append(doc_ids)
 
         with self._connect() as conn, conn.cursor() as cur:
             # 트랜잭션 로컬 관리자 플래그: SELECT RLS가 archived 청크를 숨겨 DELETE WHERE에서 빠지는 것을 막는다
@@ -747,24 +758,24 @@ class PostgresKnowledgeRepository:
             lock = "" if dry_run else " FOR UPDATE"
             # where·lock은 코드에 고정된 문자열이고 값은 모두 바인딩 파라미터로 넘긴다
             cur.execute(f"SELECT id FROM documents WHERE {where}{lock}", params)
-            doc_ids = [r["id"] for r in cur.fetchall()]
-            if not doc_ids:
+            target_ids = [r["id"] for r in cur.fetchall()]
+            if not target_ids:
                 return {"documents": 0, "chunks": 0}
 
             if dry_run:
                 cur.execute(
                     "SELECT count(*) AS n FROM document_chunks WHERE document_id = ANY(%s)",
-                    (doc_ids,),
+                    (target_ids,),
                 )
                 chunk_count = int(cur.fetchone()["n"])
                 conn.rollback()
-                return {"documents": len(doc_ids), "chunks": chunk_count}
+                return {"documents": len(target_ids), "chunks": chunk_count}
 
-            cur.execute("DELETE FROM document_chunks WHERE document_id = ANY(%s)", (doc_ids,))
+            cur.execute("DELETE FROM document_chunks WHERE document_id = ANY(%s)", (target_ids,))
             chunk_count = cur.rowcount
             cur.execute(
                 "SELECT count(*) AS n FROM document_chunks WHERE document_id = ANY(%s)",
-                (doc_ids,),
+                (target_ids,),
             )
             leftover = int(cur.fetchone()["n"])
             if leftover:
@@ -774,7 +785,7 @@ class PostgresKnowledgeRepository:
                 )
             cur.execute(
                 f"DELETE FROM documents WHERE id = ANY(%s) AND {purgeable}",
-                (doc_ids,),
+                (target_ids,),
             )
             doc_count = cur.rowcount
             conn.commit()

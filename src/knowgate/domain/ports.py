@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
 from knowgate.domain.budget import BudgetPort  # noqa: F401  (a port like the ones below)
@@ -102,6 +102,38 @@ class ToolRegistryPort(Protocol):
 
     def read_live(self, principal: Principal, name: str, args: Mapping[str, str]) -> LiveReading:
         """권한·타임아웃·신선도를 통과한 값만 돌려주고, 아니면 LiveToolError를 낸다."""
+        ...
+
+
+@runtime_checkable
+class DocumentLedgerPort(Protocol):
+    """문서의 저장·보관·복귀·재검증을 남기는 추가 전용 원장. 연결하지 않으면 아무것도 남기지 않는다.
+
+    문서를 저장한 뒤에 부른다. 실패는 예외로 알리고, 저장을 살릴지 삭제를 막을지는 호출한 쪽이 정한다.
+    승인된 묶음이 강등한 문서에는 어떤 메서드도 기록을 더하지 않는다.
+    """
+
+    def record_saved(self, doc: DocumentRecord, *, raw_content: str | None = None) -> None:
+        """raw_content는 doc에 본문이 남지 않는 출처(업로드, 외부 원본)의 저장한 원문이다."""
+        ...
+
+    def sync_document(
+        self,
+        doc: DocumentRecord,
+        *,
+        raw_content: str | None = None,
+        retire_reason: str = "archived",
+        reinstate_reason: str = "unarchived",
+    ) -> None:
+        """원장을 doc의 현재 상태와 권한에 맞춘다. 이미 같으면 기록하지 않는다."""
+        ...
+
+    def record_verified(self, doc: DocumentRecord, *, raw_content: str | None = None) -> None:
+        """사람이 내용을 다시 확인했다."""
+        ...
+
+    def retire_for_purge(self, doc: DocumentRecord, *, reason: str = "purged") -> None:
+        """보관 문서를 영구 삭제하기 전에 부른다. 예외가 나면 삭제하지 않는다."""
         ...
 
 

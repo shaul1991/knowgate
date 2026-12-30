@@ -64,11 +64,17 @@ def _build_services(cfg: Settings) -> tuple[KnowledgeService, KnowGateJevClassif
 
         recorder = UsageStore(cfg, repo).record
     embedder, _, _ = build_ai_ports(cfg, recorder)
+    document_ledger = None
+    if cfg.metabolism_mode != "off" and isinstance(repo, PostgresKnowledgeRepository):
+        from knowgate.metabolism.recorder import build_document_ledger
+
+        document_ledger = build_document_ledger(repo, mode=cfg.metabolism_mode)
     knowledge_svc = KnowledgeService(
         repo=repo,
         connector=MarkdownFileConnector(),
         embedder=embedder,
         freshness=GitHashFreshnessAdapter(),
+        ledger=document_ledger,
     )
     jev_classifier = KnowGateJevClassifier(build_jev_client(cfg, recorder), profile=cfg.knowgate_jev_profile)
     return knowledge_svc, jev_classifier

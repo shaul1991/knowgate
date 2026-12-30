@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -128,6 +128,13 @@ class MetabolismLedgerPort(Protocol):
         """Append a `recorded` event and store the body, both or neither. raw_content defaults to that of doc and
         knowledge_kind to default_knowledge_kind(doc)."""
 
+    def append_planned(
+        self, doc: DocumentRecord, plan: Callable[[tuple[LedgerEvent, ...], int], Sequence[LedgerEvent]], *,
+        raw_content: str | None = None,
+    ) -> tuple[LedgerEvent, ...]:
+        """Append what plan(events of doc, next sequence of the tenant) returns, and store the body of a `recorded`
+        event, all or nothing. No other write of the tenant comes between the reading and the appending."""
+
 
 class _Rows(Protocol):
     """The rows of one tenant inside one transaction."""
@@ -224,6 +231,32 @@ class _Ledger:
             if body is not None:
                 rows.add_body(body)
         return event
+
+    def append_planned(
+        self, doc: DocumentRecord, plan: Callable[[tuple[LedgerEvent, ...], int], Sequence[LedgerEvent]], *,
+        raw_content: str | None = None,
+    ) -> tuple[LedgerEvent, ...]:
+        if self._off:
+            return ()
+        content, now = doc.raw_content if raw_content is None else raw_content, datetime.now(UTC)
+        entries: list[tuple[LedgerEvent, KnowledgeBody | None]] = []
+        with self._transaction(doc.tenant_id, write=True) as rows:
+            for event in plan(rows.events(str(doc.id)), rows.last_sequence() + 1):
+                body = None
+                if should_persist_body(doc.source_type):
+                    if rows.is_burned(event.content_fingerprint):  # as above, the text does not come back
+                        event = event.model_copy(update={"body_ref": None})
+                    elif event.kind is LedgerEventKind.RECORDED and content is not None:
+                        body = KnowledgeBody(
+                            tenant_id=doc.tenant_id, document_id=event.document_id, body_ref=event.body_ref,
+                            content_fingerprint=event.content_fingerprint, source_type=doc.source_type,
+                            raw_content=content, recorded_at=now)
+                entries.append((event, body))
+            for event, body in entries:
+                rows.add_event(event)
+                if body is not None:
+                    rows.add_body(body)
+        return tuple(event for event, _ in entries)
 
 
 class InMemoryMetabolismLedger(_Ledger):

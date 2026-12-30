@@ -678,6 +678,7 @@ class PersonalMemoryWriter:
                 "next_step": next_step,
             }
 
+        replaced_ids: list[UUID] = []
         atomic_fn = getattr(self.knowledge_service.repo, "atomic_upsert_memory", None)
         if callable(atomic_fn):
             try:
@@ -688,6 +689,7 @@ class PersonalMemoryWriter:
                     source_filename=canonical,
                     archive_previous=(params.mode in ("upsert", "append")),
                     builder=_build_doc_and_chunks,
+                    archived_doc_ids=replaced_ids,
                 )
             except _MemoryConflict as conflict:
                 return _conflict_response(conflict)
@@ -718,11 +720,17 @@ class PersonalMemoryWriter:
             archived_previous = 0
             if params.mode in ("upsert", "append"):
                 for old_doc in existing_docs:
-                    self.knowledge_service.patch_document(
+                    self.knowledge_service.repo.patch_document(
                         old_doc.id,
                         DocumentPatchRequest(status=DocumentStatus.ARCHIVED),
                     )
+                    replaced_ids.append(old_doc.id)
                     archived_previous += 1
+
+        # 저장소에 직접 썼으므로 원장도 여기서 맞춘다
+        self.knowledge_service.write_ledger(saved_doc.id, lambda ledger: ledger.record_saved(saved_doc))
+        for replaced_id in replaced_ids:
+            self.knowledge_service.sync_ledger(replaced_id, retire_reason="replaced")
 
         # 4. 재해 복구(local_sync)로 색인된 동일 경로 문서가 남아있다면 즉시 아카이브해 중복 청크 방지
         # (append 모드에서는 위에서 dr_fallback_raw로 기존 본문을 무손실 병합한 뒤 아카이브)

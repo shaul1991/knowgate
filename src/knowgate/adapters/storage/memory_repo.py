@@ -106,8 +106,12 @@ class InMemoryKnowledgeRepository:
         source_filename: str,
         archive_previous: bool,
         builder: Callable[[str | None, list[str], str | None], tuple[DocumentRecord, list[ChunkRecord]]],
+        archived_doc_ids: list[UUID] | None = None,
     ) -> tuple[DocumentRecord, int, int]:
-        """동일 (tenant, workspace, owner, source_filename)에 대해 읽기·적재·아카이브를 원자적으로 직렬화한다."""
+        """동일 (tenant, workspace, owner, source_filename)에 대해 읽기·적재·아카이브를 원자적으로 직렬화한다.
+
+        archived_doc_ids를 주면 보관한 이전본의 ID를 그 목록에 더한다.
+        """
         with self._memory_lock:
             existing_docs = sorted(
                 (
@@ -133,6 +137,8 @@ class InMemoryKnowledgeRepository:
                 for old_doc in existing_docs:
                     self.patch_document(old_doc.id, DocumentPatchRequest(status=DocumentStatus.ARCHIVED))
                     archived += 1
+                if archived_doc_ids is not None:
+                    archived_doc_ids.extend(old_doc.id for old_doc in existing_docs)
             return new_doc, len(new_chunks), archived
 
     def get_document(self, doc_id: UUID) -> DocumentRecord | None:
@@ -341,8 +347,12 @@ class InMemoryKnowledgeRepository:
         workspace_id: str,
         older_than_days: int | None = None,
         dry_run: bool = False,
+        doc_ids: list[UUID] | None = None,
     ) -> dict[str, int]:
-        """PostgreSQL 저장소와 같은 규칙으로 보관(archived) 문서와 청크를 영구 삭제한다. 대사로 강등된 문서는 남긴다."""
+        """PostgreSQL 저장소와 같은 규칙으로 보관(archived) 문서와 청크를 영구 삭제한다. 대사로 강등된 문서는 남긴다.
+
+        doc_ids를 주면 그중에서만 지운다.
+        """
         if older_than_days is not None and not 0 <= older_than_days <= MAX_PURGE_OLDER_THAN_DAYS:
             raise ValueError(
                 f"older_than_days must be between 0 and {MAX_PURGE_OLDER_THAN_DAYS} (got {older_than_days})"
@@ -352,7 +362,7 @@ class InMemoryKnowledgeRepository:
             if older_than_days is not None
             else None
         )
-        doc_ids = {
+        target_ids = {
             d.id
             for d in self._docs.values()
             if d.tenant_id == tenant_id
@@ -360,15 +370,16 @@ class InMemoryKnowledgeRepository:
             and d.status == DocumentStatus.ARCHIVED
             and d.metabolism_status is None
             and (cutoff is None or d.updated_at < cutoff)
+            and (doc_ids is None or d.id in doc_ids)
         }
-        chunk_ids = [cid for cid, ch in self._chunks.items() if ch.document_id in doc_ids]
+        chunk_ids = [cid for cid, ch in self._chunks.items() if ch.document_id in target_ids]
         if not dry_run:
             # 청크를 먼저 지운 뒤 문서를 지운다(PostgreSQL 저장소와 같은 순서)
             for cid in chunk_ids:
                 del self._chunks[cid]
-            for did in doc_ids:
+            for did in target_ids:
                 del self._docs[did]
-        return {"documents": len(doc_ids), "chunks": len(chunk_ids)}
+        return {"documents": len(target_ids), "chunks": len(chunk_ids)}
 
     def save_trace(self, trace: QueryTrace) -> QueryTrace:
         self._traces[trace.trace_id] = trace
