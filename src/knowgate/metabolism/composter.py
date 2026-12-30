@@ -179,9 +179,19 @@ def _checked_sources(sources: Sequence[CompostSourceDocument]) -> tuple[CompostS
     return tuple(by_id[document_id] for document_id in sorted(by_id))
 
 
+def _refuse_incinerated(
+    sources: Sequence[CompostSourceDocument], burned: frozenset[str] = frozenset(),
+) -> None:
+    if any(source.room3_status is Room3Status.INCINERATED or source.content_fingerprint in burned
+           for source in sources):
+        raise IncineratedSourceError("a source was incinerated")
+
+
 def build_compost_model_request(sources: Sequence[CompostSourceDocument], *, model_id: str) -> CompostModelRequest:
     """The same request for the same documents in any order. Escaping keeps a text from closing its own tag."""
     sources = _checked_sources(sources)
+    _refuse_incinerated(sources)
+    validate_compost_access([source.access for source in sources], sources[0].access)
     documents = "\n".join(
         f'<doc id="{html.escape(source.document_id)}">\n{html.escape(source.raw_content)}\n</doc>'
         for source in sources)
@@ -259,6 +269,9 @@ class SecondPassComposter:
         `target_access` can only narrow who will see the summary. A request_id pays for one call: using it again is
         refused, also after a failure.
         """
+        if isinstance(incinerated_fingerprints, (str, bytes)):
+            raise TypeError("incinerated_fingerprints is a collection of fingerprints, not one text")
+        burned = frozenset(incinerated_fingerprints)  # an iterator would be used up by the first source
         sources = _checked_sources(sources)
         access = sources[0].access
         scope = {"mode": self._mode, "tenant_id": access.tenant_id, "workspace_id": access.workspace_id}
@@ -266,21 +279,23 @@ class SecondPassComposter:
         if self._mode is not MetabolismMode.PROPOSE:
             return idle
 
-        if any(source.room3_status is Room3Status.INCINERATED or source.content_fingerprint in incinerated_fingerprints
-               for source in sources):
-            raise IncineratedSourceError("a source was incinerated")
+        _refuse_incinerated(sources, burned)
         access = validate_compost_access([source.access for source in sources], target_access or access)
         if monthly_approval is None:
             raise ApprovalRequiredError("an automatic call needs an approval for the month")
 
         request = build_compost_model_request(sources, model_id=self._model.model_id)
         reservation_id = self._reserve(request, monthly_approval, request_id or uuid4().hex)
-        response = None
+        analyze_returned = False
         try:
             response = self._model.analyze(request)
+            analyze_returned = True
             answer, summary = _checked_answer(response, request.allowed_document_ids, access)
         except BaseException:
-            self._close_failed(reservation_id, getattr(response, "actual_cost_krw", None))
+            if analyze_returned:
+                self._settle_refused(reservation_id, getattr(response, "actual_cost_krw", None))
+            else:
+                self._budget.release(reservation_id)
             raise
         settled = self._budget.settle(reservation_id, answer.actual_cost_krw)
 
@@ -311,9 +326,7 @@ class SecondPassComposter:
             raise BudgetDeniedError("the request_id was already used for a call")
         return reservation.reservation_id
 
-    def _close_failed(self, reservation_id: str, cost: object) -> None:
-        """A refused answer still costs what the provider charged. Without a known cost the money is given back."""
-        if isinstance(cost, Decimal) and cost.is_finite() and cost >= 0:
-            self._budget.settle(reservation_id, cost)
-        else:
-            self._budget.release(reservation_id)
+    def _settle_refused(self, reservation_id: str, cost: object) -> None:
+        """A refused answer still costs what the provider charged. An unknown cost stops further calls."""
+        known = isinstance(cost, Decimal) and cost.is_finite() and cost >= 0
+        self._budget.settle(reservation_id, cost if known else None)

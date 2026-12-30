@@ -66,14 +66,35 @@ def test_budget_is_held_while_the_model_runs():
     assert guard.snapshot().held_krw == D(0)
 
 
-@pytest.mark.parametrize(("cost", "spent"), [(D("8.5"), D("8.5")), (D(0), D(0)), (None, D(0))])
-def test_refused_answer_costs_what_was_charged(cost, spent):
+@pytest.mark.parametrize("cost", [D("8.5"), D(0)])
+def test_refused_answer_costs_what_was_charged(cost):
     guard = _make_guard()
     model = SpyModelPort(response=_valid_response(mod, citations=(), actual_cost_krw=cost))
     with pytest.raises(mod.InvalidModelOutputError):
         run(_make_pair(mod), guard=guard, model=model)
     status = guard.snapshot()
-    assert (status.actual_spent_krw, status.held_krw, status.has_unsettled) == (spent, D(0), False)
+    assert (status.actual_spent_krw, status.held_krw, status.has_unsettled) == (cost, D(0), False)
+
+
+def assert_cost_unknown_and_calls_stopped(guard):
+    status = guard.snapshot()
+    assert (status.actual_spent_krw, status.held_krw, status.has_unsettled) == (D(0), D("15.00"), True)
+    second = SpyModelPort(response=_valid_response(mod))
+    with pytest.raises(core_budget.UnsettledReservationError):
+        run(_make_pair(mod), guard=guard, model=second)
+    assert second.analyze_calls == 0
+
+
+@pytest.mark.parametrize(("error", "answer"), [
+    (mod.InvalidModelOutputError, {"citations": ()}),
+    (dom.AclViolationError, {"proposed_access": _make_access(tier=KnowledgeTier.COMPANY)}),
+])
+def test_refused_answer_without_a_cost_stops_further_calls(error, answer):
+    guard = _make_guard()
+    model = SpyModelPort(response=_valid_response(mod, actual_cost_krw=None, **answer))
+    with pytest.raises(error):
+        run(_make_pair(mod), guard=guard, model=model)
+    assert_cost_unknown_and_calls_stopped(guard)
 
 
 def test_accepted_answer_without_a_cost_stops_further_calls():
@@ -146,6 +167,30 @@ def test_surrounding_whitespace_belongs_to_the_fingerprint():
                             incinerated_fingerprints=[dom.fingerprint_content(text)])
 
 
+def test_every_source_is_compared_with_fingerprints_from_a_generator():
+    sources = _make_pair(mod)
+    for burned in sources:
+        refused_before_any_call(mod.IncineratedSourceError, sources,
+                                incinerated_fingerprints=(item for item in [burned.content_fingerprint]))
+
+
+@pytest.mark.parametrize("as_text", [str, str.encode])
+def test_single_text_is_no_collection_of_fingerprints(as_text):
+    sources = _make_pair(mod)
+    refused_before_any_call(TypeError, sources, incinerated_fingerprints=as_text(sources[0].content_fingerprint))
+
+
+@pytest.mark.parametrize(("error", "second"), [
+    (dom.AclViolationError, {"access": _make_access(tenant_id="tenant-beta")}),
+    (dom.AclViolationError, {"access": _make_access(allowed_roles=("dev",))}),
+    (mod.IncineratedSourceError, {"room3_status": dom.Room3Status.INCINERATED}),
+])
+def test_request_builder_refuses_the_same_sources_on_its_own(error, second):
+    sources = (_make_source(mod), _make_source(mod, document_id="doc-2", **second))
+    with pytest.raises(error):
+        mod.build_compost_model_request(sources, model_id="m")
+
+
 def test_errors_and_repr_do_not_show_the_text():
     text = "unmistakable-body"
     assert text not in repr(_make_source(mod, raw_content=text))
@@ -171,12 +216,13 @@ def test_text_and_ids_cannot_leave_their_frame(breakout):
 @pytest.mark.parametrize("answer", [
     None, {"verdict": "contradiction"}, "text",
     mod.CompostModelResponse.model_construct(verdict="apply", summary_lines=("x",), citations=("doc-1",)),
+    *(_valid_response(mod).model_copy(update={"actual_cost_krw": cost}) for cost in (D(-1), D("NaN"), D("Infinity"), 5)),
 ])
-def test_answer_of_another_form_is_refused_and_releases(answer):
+def test_answer_of_another_form_is_refused_and_stops_further_calls(answer):
     guard = _make_guard()
     with pytest.raises(mod.InvalidModelOutputError):
         run(_make_pair(mod), guard=guard, model=SpyModelPort(response=answer))
-    assert guard.snapshot().held_krw == D(0)
+    assert_cost_unknown_and_calls_stopped(guard)
 
 
 def test_refusal_does_not_carry_the_text_of_the_model():
