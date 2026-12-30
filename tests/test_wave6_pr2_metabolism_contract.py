@@ -151,7 +151,7 @@ def make_event(m, sequence: int, kind, **overrides):
 
 
 def test_three_room_enums_and_policy_constants(m):
-    assert m.POLICY_VERSION == "metabolism.v1"
+    assert m.POLICY_VERSION == "metabolism.v2"
     assert {r.value for r in m.KnowledgeRoom} == {
         "room1_ledger",
         "room2_active_view",

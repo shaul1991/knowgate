@@ -25,6 +25,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from knowgate.domain.metabolism import (
+    SOURCES_WITH_BODY,
     AccessEnvelope,
     Digest,
     KnowledgeKind,
@@ -33,6 +34,9 @@ from knowgate.domain.metabolism import (
     MetabolismForbiddenTransition,
     Moment,
     Name,
+    access_of,
+    body_ref_of,
+    default_knowledge_kind,
     fingerprint_content,
 )
 from knowgate.domain.models import DocumentRecord
@@ -41,8 +45,6 @@ if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 
 METABOLISM_MODE_ENV = "KNOWGATE_METABOLISM_MODE"
-# The other sources keep their text elsewhere, as a Git folder does. A second copy would fill a small database.
-_SOURCES_WITH_BODY = frozenset({"mcp_memory", "upload"})
 
 
 class MetabolismMode(StrEnum):
@@ -71,7 +73,7 @@ def deserialize_access_envelope(payload: Mapping[str, Any]) -> AccessEnvelope:
 
 
 def should_persist_body(source_type: str) -> bool:
-    return source_type in _SOURCES_WITH_BODY
+    return source_type in SOURCES_WITH_BODY
 
 
 class KnowledgeBody(BaseModel):
@@ -120,10 +122,11 @@ class MetabolismLedgerPort(Protocol):
 
     def record_document_saved(
         self, doc: DocumentRecord, *, raw_content: str | None = None,
-        knowledge_kind: KnowledgeKind = KnowledgeKind.EPHEMERAL,
+        knowledge_kind: KnowledgeKind | None = None,
         occurred_at: datetime | None = None, completed_at: datetime | None = None,
     ) -> LedgerEvent | None:
-        """Append a `recorded` event and store the body, both or neither. raw_content defaults to that of doc."""
+        """Append a `recorded` event and store the body, both or neither. raw_content defaults to that of doc and
+        knowledge_kind to default_knowledge_kind(doc)."""
 
 
 class _Rows(Protocol):
@@ -195,7 +198,7 @@ class _Ledger:
 
     def record_document_saved(
         self, doc: DocumentRecord, *, raw_content: str | None = None,
-        knowledge_kind: KnowledgeKind = KnowledgeKind.EPHEMERAL,
+        knowledge_kind: KnowledgeKind | None = None,
         occurred_at: datetime | None = None, completed_at: datetime | None = None,
     ) -> LedgerEvent | None:
         if self._off:
@@ -204,13 +207,8 @@ class _Ledger:
         if content is None:
             raise ValueError("the content is needed for its fingerprint")
         document_id, fingerprint, now = str(doc.id), fingerprint_content(content), datetime.now(UTC)
-        access = AccessEnvelope(
-            tenant_id=doc.tenant_id, workspace_id=doc.workspace_id, tier=doc.tier, owner_id=doc.owner_id,
-            allowed_roles=tuple(doc.allowed_roles), scope_labels=tuple(doc.scope_labels.items()))
-        body = None
-        body_ref = f"{doc.source_type}:{'/'.join(filter(None, (doc.linked_repo, doc.source_filename)))}"
+        body, body_ref = None, body_ref_of(doc, fingerprint)
         if should_persist_body(doc.source_type):
-            body_ref = f"body:{document_id}/{fingerprint}"
             body = KnowledgeBody(
                 tenant_id=doc.tenant_id, document_id=document_id, content_fingerprint=fingerprint, body_ref=body_ref,
                 source_type=doc.source_type, raw_content=content, recorded_at=now)
@@ -220,7 +218,8 @@ class _Ledger:
             event = LedgerEvent(
                 event_id=uuid4().hex, sequence=rows.last_sequence() + 1, kind=LedgerEventKind.RECORDED,
                 document_id=document_id, content_fingerprint=fingerprint, body_ref=body_ref,
-                knowledge_kind=knowledge_kind, access=access, occurred_at=occurred_at or now, completed_at=completed_at)
+                knowledge_kind=knowledge_kind or default_knowledge_kind(doc), access=access_of(doc),
+                occurred_at=occurred_at or now, completed_at=completed_at)
             rows.add_event(event)
             if body is not None:
                 rows.add_body(body)
