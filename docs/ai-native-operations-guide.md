@@ -685,4 +685,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 
 - 원장(`knowledge_events`)에 기록되지 않은 문서는 승인한 내용과 같은지 확인할 수 없어 `document_not_in_ledger`로 거부합니다.
 - 강등된 문서는 `status=archived`이고 `metabolism_status`에 이유가 남습니다. 파일이 그대로면 폴더 동기화가 `skipped_demoted`로 건너뜁니다.
-- `purge-archived`는 강등된 문서도 지웁니다. 지운 문서가 든 묶음은 되돌릴 수 없으므로, 되돌릴 수 있어야 하는 동안에는 실행하지 않습니다.
+- `purge-archived`는 강등된 문서를 나이나 `--all-ages`와 상관없이 지우지 않습니다.
+- 소각(`knowgate.metabolism.purge`)은 강등된 문서만, 요청 후 30일이 지나고 그 문서의 소각 승인이 있을 때 합니다. 원문과 검색 문서는 지워지고 지문·사유·시각·승인 ID만 남습니다. 되돌릴 수 없고, 그 문서가 든 묶음도 되돌릴 수 없습니다. 아직 API나 CLI는 없습니다.
+- 재조립(`knowgate.metabolism.rebuild`)은 기본이 계획만 보여주는 `dry_run`입니다. 적용 전에 계획의 `create`를 확인합니다. 원장은 문서의 교체·일반 보관·`purge-archived` 삭제를 모르므로, 그렇게 사라진 문서도 원문이 있으면 다시 만들려 합니다.
+- 제목과 파일명은 원장에 없어, 다시 만든 문서는 원문 첫 줄을 제목으로 씁니다. 원장의 접근 범위가 지금보다 넓으면 넓히지 않고 항목의 `reason`에 남깁니다.

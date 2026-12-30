@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from knowgate.adapters.ai.deterministic import char_ngrams, tokenize
@@ -153,7 +153,7 @@ class InMemoryKnowledgeRepository:
         if not doc:
             return None
         updates = patch.model_dump(exclude_none=True)
-        updated = doc.model_copy(update={**updates, "updated_at": datetime.now(timezone.utc)})
+        updated = doc.model_copy(update={**updates, "updated_at": datetime.now(UTC)})
         self._docs[doc_id] = updated
 
         # 청크 비정규화 RLS 가드 컬럼 즉시 동기화
@@ -210,7 +210,7 @@ class InMemoryKnowledgeRepository:
                 "drift_status": DriftStatus.STALE_SUSPECTED,
                 "drift_pr_url": pr_url,
                 "drift_summary": summary,
-                "updated_at": datetime.now(timezone.utc),
+                "updated_at": datetime.now(UTC),
             }
         )
         self._docs[doc_id] = updated
@@ -228,7 +228,7 @@ class InMemoryKnowledgeRepository:
                 "drift_status": DriftStatus.SYNCED,
                 "drift_pr_url": None,
                 "drift_summary": None,
-                "updated_at": datetime.now(timezone.utc),
+                "updated_at": datetime.now(UTC),
             }
         )
         self._docs[doc_id] = updated
@@ -342,13 +342,13 @@ class InMemoryKnowledgeRepository:
         older_than_days: int | None = None,
         dry_run: bool = False,
     ) -> dict[str, int]:
-        """PostgreSQL 저장소와 같은 규칙으로 보관(archived) 문서와 청크를 영구 삭제한다."""
+        """PostgreSQL 저장소와 같은 규칙으로 보관(archived) 문서와 청크를 영구 삭제한다. 대사로 강등된 문서는 남긴다."""
         if older_than_days is not None and not 0 <= older_than_days <= MAX_PURGE_OLDER_THAN_DAYS:
             raise ValueError(
                 f"older_than_days must be between 0 and {MAX_PURGE_OLDER_THAN_DAYS} (got {older_than_days})"
             )
         cutoff = (
-            datetime.now(timezone.utc) - timedelta(days=older_than_days)
+            datetime.now(UTC) - timedelta(days=older_than_days)
             if older_than_days is not None
             else None
         )
@@ -358,6 +358,7 @@ class InMemoryKnowledgeRepository:
             if d.tenant_id == tenant_id
             and d.workspace_id == workspace_id
             and d.status == DocumentStatus.ARCHIVED
+            and d.metabolism_status is None
             and (cutoff is None or d.updated_at < cutoff)
         }
         chunk_ids = [cid for cid, ch in self._chunks.items() if ch.document_id in doc_ids]
