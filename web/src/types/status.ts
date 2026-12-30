@@ -418,6 +418,25 @@ export interface SkillsCatalogResponse {
   };
 }
 
+export interface ClaudeUsageRow {
+  date: string;
+  account: string;
+  model: string;
+  agent: "main" | "subagent";
+  responses: number;
+  input_tokens: number;
+  cached_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+}
+
+export interface ClaudeUsageResponse {
+  days: number;
+  last_received_at: string | null;
+  rows: ClaudeUsageRow[];
+  storage: string;
+}
+
 export const EXECUTION_NODE_STATES = ["pending", "running", "expired", "blocked", "done", "failed"] as const;
 export type ExecutionNodeState = (typeof EXECUTION_NODE_STATES)[number];
 

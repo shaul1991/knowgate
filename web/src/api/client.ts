@@ -1,6 +1,7 @@
 import { EXECUTION_NODE_STATES } from "../types/status";
 import type {
   CacheMode,
+  ClaudeUsageResponse,
   ExecutionNodeState,
   ExecutionStatusResponse,
   InstructionStatusResponse,
@@ -102,6 +103,10 @@ export function fetchOrchestration(
   if (params.task?.trim()) qs.set("task", params.task.trim());
   if (params.cache) qs.set("cache", params.cache);
   return requestJson<OrchestrationApiResponse>(`/status/api/orchestration?${qs.toString()}`, { signal });
+}
+
+export function fetchClaudeUsage(days: 1 | 7 | 30, signal?: AbortSignal): Promise<ClaudeUsageResponse> {
+  return requestJson<ClaudeUsageResponse>(`/status/api/claude-usage?days=${days}`, { signal });
 }
 
 export function fetchRules(

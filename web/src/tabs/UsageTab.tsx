@@ -15,6 +15,7 @@ import {
   formatUsd,
 } from "../utils/format";
 import { StatusPill } from "../components/StatusPill";
+import { ClaudeAccounts } from "./ClaudeAccounts";
 
 const CACHE_LABELS: Record<CacheMode, { label: string; note: string }> = {
   all: {
@@ -48,7 +49,7 @@ export function UsageTab({
   layout: ViewportMode;
   refreshSeq: number;
 }) {
-  const [view, setView] = useState<"server" | "agents">("server");
+  const [view, setView] = useState<"server" | "agents" | "claude">("server");
   const [windowKey, setWindowKey] = useState<"24h" | "7d" | "30d">("24h");
   const [serverUsage, setServerUsage] = useState<UsageApiResponse | null>(null);
   const [serverLoading, setServerLoading] = useState(false);
@@ -128,28 +129,40 @@ export function UsageTab({
             >
               에이전트 작업
             </button>
+            <button
+              type="button"
+              className="seg-btn"
+              aria-pressed={view === "claude"}
+              onClick={() => setView("claude")}
+            >
+              Claude 계정별
+            </button>
           </div>
         )}
 
-        <div className="seg-group" role="group" aria-label="집계 기간">
-          {(["24h", "7d", "30d"] as const).map((w) => (
-            <button
-              key={w}
-              type="button"
-              className="seg-btn"
-              aria-pressed={windowKey === w}
-              onClick={() => {
-                setWindowKey(w);
-                setAgentOffset(0);
-              }}
-            >
-              {w === "24h" ? "최근 24시간" : w === "7d" ? "7일" : "30일"}
-            </button>
-          ))}
-        </div>
+        {view !== "claude" && (
+          <div className="seg-group" role="group" aria-label="집계 기간">
+            {(["24h", "7d", "30d"] as const).map((w) => (
+              <button
+                key={w}
+                type="button"
+                className="seg-btn"
+                aria-pressed={windowKey === w}
+                onClick={() => {
+                  setWindowKey(w);
+                  setAgentOffset(0);
+                }}
+              >
+                {w === "24h" ? "최근 24시간" : w === "7d" ? "7일" : "30일"}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
-      {view === "server" ? (
+      {view === "claude" ? (
+        <ClaudeAccounts layout={layout} refreshSeq={refreshSeq} />
+      ) : view === "server" ? (
         <section className="section-block">
           <div className="section-header">
             <h2>KnowGate LLM / 임베딩 사용량 ({windowKey})</h2>

@@ -13,8 +13,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter
 
+from knowgate.domain.claude_usage import DailyUsage
 from knowgate.domain.run_usage import MinimalUsage, RunBatch, RunUsage
 from knowgate.status.cf_access import CloudflareAccessVerifier, VerifiedAccessIdentity
+from knowgate.status.claude_usage import DAYS, ClaudeUsageStore
 from knowgate.status.execution import ExecutionCounts
 from knowgate.status.instructions import register_instruction_routes
 from knowgate.status.orchestration import (
@@ -271,6 +273,26 @@ def register_status_routes(
         run_store = OrchestrationStore(status_service.cfg, status_service.repo)
         app.state.orchestration_store = run_store
 
+        async def writer_body(request: Request) -> tuple[str, bytearray]:
+            """본문을 읽기 전에 기기 전용 Bearer 키를 확인하고, 기기명과 크기를 제한한 JSON 본문을 돌려준다."""
+            auth = request.headers.get("authorization", "")
+            device = None
+            if re.fullmatch(r"Bearer kgu_[A-Za-z0-9_-]{43,90}", auth):
+                digest = hashlib.sha256(auth[7:].encode()).hexdigest()
+                for name, expected in devices.items():
+                    if hmac.compare_digest(digest, expected):
+                        device = name
+            if not device:
+                raise HTTPException(401, "Usage writer token required")
+            if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+                raise HTTPException(415, "Expected JSON")
+            body = bytearray()
+            async for part in request.stream():
+                if len(body) + len(part) > 131072:
+                    raise HTTPException(413, "Batch too large")
+                body.extend(part)
+            return device, body
+
         intake = TypeAdapter(RunBatch | MinimalUsage)
         minimal_schema = MinimalUsage.model_json_schema()
         minimal_schema["properties"]["tokens"] = minimal_schema.pop("$defs")["TokenCounts"]
@@ -325,22 +347,7 @@ def register_status_routes(
         )
         async def ingest_runs(request: Request) -> JSONResponse:
             """기기별 전용 Bearer 키로 실행 수치만 수집한다. 본문 파싱 전에 인증한다."""
-            auth = request.headers.get("authorization", "")
-            device = None
-            if re.fullmatch(r"Bearer kgu_[A-Za-z0-9_-]{43,90}", auth):
-                digest = hashlib.sha256(auth[7:].encode()).hexdigest()
-                for name, expected in devices.items():
-                    if hmac.compare_digest(digest, expected):
-                        device = name
-            if not device:
-                raise HTTPException(401, "Usage writer token required")
-            if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-                raise HTTPException(415, "Expected JSON")
-            body = bytearray()
-            async for part in request.stream():
-                if len(body) + len(part) > 131072:
-                    raise HTTPException(413, "Batch too large")
-                body.extend(part)
+            device, body = await writer_body(request)
             try:
                 batch = intake.validate_json(body)
                 if isinstance(batch, MinimalUsage):
@@ -391,6 +398,32 @@ def register_status_routes(
                 )
             except UsageLimit:
                 raise HTTPException(413, "Narrow the window or select a task") from None
+            except Exception:  # noqa: BLE001 - 상세 정보 노출 방지
+                raise HTTPException(503, "Usage temporarily unavailable") from None
+            return JSONResponse(data, headers=_SECURITY_HEADERS)
+
+        claude_store = ClaudeUsageStore(status_service.repo)
+
+        @app.post("/api/v1/claude-usage")
+        async def ingest_claude_day(request: Request) -> JSONResponse:
+            """기기의 Claude 하루 합계를 새 값으로 바꾼다. 저장된 값보다 작으면 그대로 두고 stored=false."""
+            device, body = await writer_body(request)
+            try:
+                day = DailyUsage.model_validate_json(body)
+                stored = await run_in_threadpool(claude_store.replace, tenant_id, device, day)
+            except ValueError:
+                raise HTTPException(422, "Invalid daily usage") from None
+            except Exception:  # noqa: BLE001 - DB 오류에 포함된 인자도 반환하지 않는다.
+                raise HTTPException(503, "Usage storage unavailable") from None
+            return JSONResponse({"stored": stored}, headers=_SECURITY_HEADERS)
+
+        @app.get("/status/api/claude-usage")
+        async def claude_summary(request: Request, days: str = "7") -> JSONResponse:
+            await run_in_threadpool(_authenticate, request)
+            if days not in DAYS:
+                raise HTTPException(400, "days must be 1, 7 or 30")
+            try:
+                data = await run_in_threadpool(claude_store.summary, tenant_id, DAYS[days])
             except Exception:  # noqa: BLE001 - 상세 정보 노출 방지
                 raise HTTPException(503, "Usage temporarily unavailable") from None
             return JSONResponse(data, headers=_SECURITY_HEADERS)
