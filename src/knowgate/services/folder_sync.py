@@ -810,6 +810,9 @@ def restore_archived_folder(
     done = set(wanted) if dry_run or not wanted else set(
         repo.restore_archived_documents(tenant_id, workspace_id, wanted)
     )
+    if not dry_run:
+        for doc_id in done:
+            knowledge_service.sync_ledger(doc_id, reinstate_reason="folder_restore")
 
     report = RestoreReport(
         root_dir=root_key,

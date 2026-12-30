@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from knowgate.domain.models import (
@@ -7,14 +10,18 @@ from knowgate.domain.models import (
     DocumentCreateRequest,
     DocumentPatchRequest,
     DocumentRecord,
+    DocumentStatus,
     GitSyncSignal,
 )
 from knowgate.domain.ports import (
     ConnectorPort,
+    DocumentLedgerPort,
     EmbeddingPort,
     FreshnessSignalPort,
     KnowledgeRepositoryPort,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class KnowledgeService:
@@ -26,11 +33,35 @@ class KnowledgeService:
         connector: ConnectorPort,
         embedder: EmbeddingPort,
         freshness: FreshnessSignalPort,
+        *,
+        ledger: DocumentLedgerPort | None = None,
     ) -> None:
         self.repo = repo
         self.connector = connector
         self.embedder = embedder
         self.freshness = freshness
+        self.ledger = ledger
+
+    def write_ledger(self, doc_id: UUID, write: Callable[[DocumentLedgerPort], None]) -> bool:
+        """원장에 기록하고 성공했는지 돌려준다. 이미 끝난 저장을 실패로 만들지 않으며, 예외 문구에는 본문이나
+        비밀값이 섞일 수 있어 종류만 로그에 남긴다."""
+        if self.ledger is None:
+            return False
+        try:
+            write(self.ledger)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Ledger write failed for document %s (%s)", doc_id, type(exc).__name__)
+            return False
+        return True
+
+    def sync_ledger(self, doc_id: UUID, **reasons: str) -> None:
+        """저장소에서 직접 바꾼 문서를 다시 읽어 원장을 맞춘다."""
+
+        def write(ledger: DocumentLedgerPort) -> None:
+            if (doc := self.repo.get_document(doc_id)) is not None:
+                ledger.sync_document(doc, **reasons)
+
+        self.write_ledger(doc_id, write)
 
     def ingest_document(self, req: DocumentCreateRequest) -> tuple[DocumentRecord, int]:
         doc = DocumentRecord(
@@ -63,10 +94,14 @@ class KnowledgeService:
         )
         chunks = self.connector.parse_and_chunk(doc, req.content, self.embedder)
         saved = self.repo.save_document(doc, chunks)
+        self.write_ledger(saved.id, lambda ledger: ledger.record_saved(saved, raw_content=req.content))
         return saved, len(chunks)
 
     def patch_document(self, doc_id: UUID, patch: DocumentPatchRequest) -> DocumentRecord | None:
-        return self.repo.patch_document(doc_id, patch)
+        updated = self.repo.patch_document(doc_id, patch)
+        if updated is not None:
+            self.write_ledger(updated.id, lambda ledger: ledger.sync_document(updated))
+        return updated
 
     def list_documents(
         self,
@@ -105,7 +140,10 @@ class KnowledgeService:
         doc = self.repo.get_document(doc_id)
         if doc is not None and (doc.latest_code_sha or "").startswith(GITHUB_PENDING_PREFIX):
             commit_sha = None  # GitHub 커밋을 미룬 표시를 덮어쓰지 않는다
-        return self.repo.verify_document(doc_id, commit_sha=commit_sha)
+        updated = self.repo.verify_document(doc_id, commit_sha=commit_sha)
+        if updated is not None:
+            self.write_ledger(updated.id, lambda ledger: ledger.record_verified(updated))
+        return updated
 
     def purge_archived_documents(
         self,
@@ -114,10 +152,39 @@ class KnowledgeService:
         older_than_days: int | None = None,
         dry_run: bool = False,
     ) -> dict[str, int]:
-        """보관(archived) 문서와 그 청크를 영구 삭제한다. 활성·폐기 예정(deprecated) 문서는 대상이 아니다."""
-        return self.repo.purge_archived_documents(
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            older_than_days=older_than_days,
-            dry_run=dry_run,
+        """보관(archived) 문서와 그 청크를 영구 삭제한다. 활성·폐기 예정(deprecated) 문서는 대상이 아니다.
+
+        원장을 쓰면 은퇴를 먼저 기록하고, 기록하지 못한 문서는 지우지 않는다. 지운 뒤에는 되살아나는 것을 막을 근거가 없다.
+        """
+        if dry_run or self.ledger is None:
+            return self.repo.purge_archived_documents(
+                tenant_id=tenant_id,
+                workspace_id=workspace_id,
+                older_than_days=older_than_days,
+                dry_run=dry_run,
+            )
+        # 기간이 잘못됐으면 원장에 쓰기 전에 여기서 거부된다
+        preview = self.repo.purge_archived_documents(
+            tenant_id=tenant_id, workspace_id=workspace_id, older_than_days=older_than_days, dry_run=True
         )
+        if not preview["documents"]:
+            return preview
+        cutoff = None if older_than_days is None else datetime.now(UTC) - timedelta(days=older_than_days)
+        retired = [
+            doc.id
+            for doc in self.repo.list_documents(tenant_id=tenant_id, workspace_id=workspace_id)
+            if doc.status == DocumentStatus.ARCHIVED
+            and doc.metabolism_status is None
+            and (cutoff is None or doc.updated_at < cutoff)
+            and self.write_ledger(doc.id, lambda ledger, doc=doc: ledger.retire_for_purge(doc, reason="purged"))
+        ]
+        if not retired:
+            return {"documents": 0, "chunks": 0}
+        # 저장소가 조건을 다시 확인하므로 그사이 복원된 문서는 지워지지 않는다. 그런 문서의 원장은 다시 맞춘다
+        purged = self.repo.purge_archived_documents(
+            tenant_id=tenant_id, workspace_id=workspace_id, older_than_days=older_than_days, doc_ids=retired
+        )
+        if purged["documents"] < len(retired):
+            for doc_id in retired:
+                self.sync_ledger(doc_id)
+        return purged

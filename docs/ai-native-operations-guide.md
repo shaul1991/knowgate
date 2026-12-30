@@ -677,6 +677,11 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 | `observe` | 조회와 되돌리기만. 적용은 409 `observe_only` |
 | `propose` | 소유자가 승인한 묶음 적용까지 |
 
+`observe`와 `propose`에서는 문서를 저장·수정·보관·복원·재검증할 때마다 원장에도 기록합니다. 승인함 전제가 없어도 PostgreSQL이면 기록하며, `off`에서는 원장에 접속하지 않습니다.
+
+- 메모와 업로드는 원문도 `knowledge_bodies`에 남고, 폴더·SaaS·작업 로그 문서는 지문과 출처만 남습니다. 메모에 이어 쓰면 버전마다 전체 원문이 쌓입니다.
+- 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록을 채우는 명령은 아직 없습니다.
+
 전제는 마이그레이션 047·048(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
 
 1. `GET /proposals`로 대기 중인 제안, 요약안, 지난 묶음, 되돌림 비율을 봅니다.
@@ -685,7 +690,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 
 - 원장(`knowledge_events`)에 기록되지 않은 문서는 승인한 내용과 같은지 확인할 수 없어 `document_not_in_ledger`로 거부합니다.
 - 강등된 문서는 `status=archived`이고 `metabolism_status`에 이유가 남습니다. 파일이 그대로면 폴더 동기화가 `skipped_demoted`로 건너뜁니다.
-- `purge-archived`는 강등된 문서를 나이나 `--all-ages`와 상관없이 지우지 않습니다.
+- `purge-archived`는 강등된 문서를 나이나 `--all-ages`와 상관없이 지우지 않습니다. 모드가 켜져 있으면 지우기 전에 은퇴를 기록하고, 기록에 실패한 문서는 남깁니다.
 - 소각(`knowgate.metabolism.purge`)은 강등된 문서만, 요청 후 30일이 지나고 그 문서의 소각 승인이 있을 때 합니다. 원문과 검색 문서는 지워지고 지문·사유·시각·승인 ID만 남습니다. 되돌릴 수 없고, 그 문서가 든 묶음도 되돌릴 수 없습니다. 아직 API나 CLI는 없습니다.
-- 재조립(`knowgate.metabolism.rebuild`)은 기본이 계획만 보여주는 `dry_run`입니다. 적용 전에 계획의 `create`를 확인합니다. 원장은 문서의 교체·일반 보관·`purge-archived` 삭제를 모르므로, 그렇게 사라진 문서도 원문이 있으면 다시 만들려 합니다.
+- 재조립(`knowgate.metabolism.rebuild`)은 기본이 계획만 보여주는 `dry_run`입니다. 적용 전에 계획의 `create`를 확인합니다. 원장에 은퇴로 기록된 문서는 다시 만들지 않습니다. 모드가 꺼진 동안의 교체·보관·삭제는 원장이 모르므로, 새로 만들 문서는 ID로 지정한 것만 허용됩니다.
 - 제목과 파일명은 원장에 없어, 다시 만든 문서는 원문 첫 줄을 제목으로 씁니다. 원장의 접근 범위가 지금보다 넓으면 넓히지 않고 항목의 `reason`에 남깁니다.

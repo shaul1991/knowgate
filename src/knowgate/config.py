@@ -369,6 +369,8 @@ class Settings(BaseSettings):
     )
 
     # Opt-in 지식 대사(기본 off: DB를 읽지도 쓰지도 않고 승인함 /api/v1/metabolism/*은 404)
+    # - observe와 propose 모두 문서를 저장·보관·재검증할 때 원장(knowledge_events, knowledge_bodies)에 기록한다(postgres 전용).
+    #   메모와 업로드는 원문도 남긴다. purge-archived는 원장에 은퇴를 기록한 문서만 지운다.
     # - 1차 가지치기(metabolism/pruner.py, `knowgate metabolism`)는 어떤 값에서도 읽기 전용이고 유료 호출이 없다.
     # - 승인함(metabolism/web.py): observe는 조회와 되돌리기만, propose는 소유자가 승인한 묶음 적용까지. 자동 적용은 없다.
     metabolism_mode: Literal["off", "observe", "propose"] = Field(
