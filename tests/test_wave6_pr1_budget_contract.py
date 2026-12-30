@@ -1,4 +1,4 @@
-"""HUB-713 PR 1 contract tests: 50,000 KRW cap, core budget port, automatic metabolism pre-approval, and 045 migration.
+"""HUB-713 PR 1 contract tests: 50,000 KRW cap, core budget port, automatic metabolism pre-approval, and 046 migration.
 
 Written contract-first before PR 1 implementation. Every test verifies an owner-confirmed invariant:
 1. Monthly total cap is 50,000 KRW and metabolism/cleanup default monthly share is 30,000 KRW (downward-only).
@@ -6,7 +6,7 @@ Written contract-first before PR 1 implementation. Every test verifies an owner-
    blocks such as `metabolism` depend only on core, never on `knowgate.improve.budget`.
 3. Decision 2 automatic call separation: `improve` (D3-A) and `general` remain Fail-Closed on `is_automatic=True`;
    `metabolism` allows `is_automatic=True` only with a valid KST monthly pre-approval, Fail-Closed before DB write.
-4. `db/migrations/045_paid_call_automatic_scope.sql` is additive-only, 2x idempotent, keeps Forced RLS intact,
+4. `db/migrations/046_paid_call_automatic_scope.sql` is additive-only, 2x idempotent, keeps Forced RLS intact,
    preserves `is_automatic` and `budget_scope` across reload/retry, and behaves safely on a 043-only DB.
 5. Public OSS hygiene: zero secrets, local home paths, or personal email addresses in PR 1 files.
 """
@@ -45,7 +45,7 @@ from knowgate.improve import budget as improve_budget
 ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
 MIGRATION_043 = MIGRATIONS_DIR / "043_paid_call_reservations.sql"
-MIGRATION_045 = MIGRATIONS_DIR / "045_paid_call_automatic_scope.sql"
+MIGRATION_046 = MIGRATIONS_DIR / "046_paid_call_automatic_scope.sql"
 BLOCKS_TOML = ROOT / "tools" / "boundaries" / "blocks.toml"
 BOUNDARIES_SCRIPT = ROOT / "tools" / "check_boundaries.py"
 MIGRATION_CHECK_SCRIPT = ROOT / "tools" / "check_new_migrations.py"
@@ -69,13 +69,13 @@ COLUMNS_043 = frozenset({
     "status",
     "reserved_at",
 })
-COLUMNS_045 = COLUMNS_043 | frozenset({
+COLUMNS_046 = COLUMNS_043 | frozenset({
     "is_automatic",
     "budget_scope",
     "pre_approval_month_kst",
     "pre_approval_cap_krw",
 })
-DEFAULTS_045: dict[str, Any] = {
+DEFAULTS_046: dict[str, Any] = {
     "is_automatic": False,
     "budget_scope": "general",
     "pre_approval_month_kst": None,
@@ -230,7 +230,7 @@ class _ReadOnlySpyStore:
 
 
 class _FakePgCursor:
-    """Minimal PostgreSQL cursor simulator supporting 043-only and 045 schemas with strict column checks."""
+    """Minimal PostgreSQL cursor simulator supporting 043-only and 046 schemas with strict column checks."""
 
     _SELECT_RE = re.compile(r"^\s*SELECT\s+(.*?)\s+FROM\s+public\.paid_call_reservations\b(.*)$", re.I | re.S)
     _INSERT_RE = re.compile(r"^\s*INSERT\s+INTO\s+public\.paid_call_reservations\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)", re.I | re.S)
@@ -292,12 +292,12 @@ class _FakePgCursor:
                 target_col = None
                 if isinstance(params, (tuple, list)):
                     for value in params:
-                        if isinstance(value, str) and value in COLUMNS_045:
+                        if isinstance(value, str) and value in COLUMNS_046:
                             target_col = value
                 for col in ("is_automatic", "budget_scope", "pre_approval_month_kst", "pre_approval_cap_krw"):
                     if f"'{col}'" in norm:
                         target_col = col
-                present = (target_col in self._repo.columns) if target_col else (COLUMNS_045 <= self._repo.columns)
+                present = (target_col in self._repo.columns) if target_col else (COLUMNS_046 <= self._repo.columns)
                 self._rows = [{"exists": present}]
             elif "COUNT(" in upper:
                 expected = [
@@ -319,8 +319,8 @@ class _FakePgCursor:
             self._require_columns(cols)
             row: dict[str, Any] = {}
             for col in self._repo.columns:
-                if col in DEFAULTS_045:
-                    row[col] = DEFAULTS_045[col]
+                if col in DEFAULTS_046:
+                    row[col] = DEFAULTS_046[col]
             if isinstance(params, dict):
                 for col, expr in zip(cols, val_exprs):
                     key = re.sub(r"^%\(([^)]+)\)s$", r"\1", expr)
@@ -341,7 +341,7 @@ class _FakePgCursor:
 
         if m := self._SELECT_RE.match(norm):
             select_part, rest = m.group(1), m.group(2)
-            # Check for any 045-only column mentioned in WHERE or SELECT on a 043-only table.
+            # Check for any 046-only column mentioned in WHERE or SELECT on a 043-only table.
             for col in ("is_automatic", "budget_scope", "pre_approval_month_kst", "pre_approval_cap_krw"):
                 if re.search(rf"\b{col}\b", norm) and col not in self._repo.columns:
                     raise psycopg.errors.UndefinedColumn(
@@ -420,9 +420,9 @@ class _FakePgConn:
 
 
 class _FakePgRepo:
-    def __init__(self, *, schema: str = "045", now: datetime = NOW) -> None:
-        assert schema in ("043", "045")
-        self.columns = COLUMNS_045 if schema == "045" else COLUMNS_043
+    def __init__(self, *, schema: str = "046", now: datetime = NOW) -> None:
+        assert schema in ("043", "046")
+        self.columns = COLUMNS_046 if schema == "046" else COLUMNS_043
         self.clock = lambda: now
         self.rows: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -892,23 +892,23 @@ def test_metabolism_automatic_call_succeeds_with_valid_pre_approval_and_supports
 
 
 # =============================================================================
-# 4. Migration 045 contract & PostgresBudgetStore 045/043-only compatibility
+# 4. Migration 046 contract & PostgresBudgetStore 046/043-only compatibility
 # =============================================================================
 
 
-def test_migration_045_exists_and_prior_migrations_untouched():
-    assert MIGRATION_045.is_file(), "db/migrations/045_paid_call_automatic_scope.sql must exist"
-    files_045 = sorted(p.name for p in MIGRATIONS_DIR.glob("045_*.sql"))
-    assert files_045 == ["045_paid_call_automatic_scope.sql"]
+def test_migration_046_exists_and_prior_migrations_untouched():
+    assert MIGRATION_046.is_file(), "db/migrations/046_paid_call_automatic_scope.sql must exist"
+    files_046 = sorted(p.name for p in MIGRATIONS_DIR.glob("046_*.sql"))
+    assert files_046 == ["046_paid_call_automatic_scope.sql"]
 
-    # 043 must remain untouched (no in-place addition of 045 columns, Forced RLS intact).
+    # 043 must remain untouched (no in-place addition of 046 columns, Forced RLS intact).
     sql_043 = MIGRATION_043.read_text(encoding="utf-8")
     assert "FORCE ROW LEVEL SECURITY" in sql_043
     assert "paid_call_reservations_tenant" in sql_043
-    for col_045 in ("is_automatic", "budget_scope", "pre_approval_month_kst", "pre_approval_cap_krw"):
-        assert col_045 not in sql_043, f"043 must not be edited in place to add {col_045}"
+    for col_046 in ("is_automatic", "budget_scope", "pre_approval_month_kst", "pre_approval_cap_krw"):
+        assert col_046 not in sql_043, f"043 must not be edited in place to add {col_046}"
 
-    # When inside git with origin/main available, verify no 001..044 migration file was modified or deleted.
+    # When inside git with origin/main available, verify no 001..045 migration file was modified or deleted.
     base = subprocess.run(
         ["git", "merge-base", "HEAD", "origin/main"],
         cwd=ROOT,
@@ -923,31 +923,31 @@ def test_migration_045_exists_and_prior_migrations_untouched():
             text=True,
             check=True,
         ).stdout.splitlines()
-        prior_pattern = re.compile(r"^db/migrations/(0(?:[0-3][0-9]|4[0-4]))_.*\.sql$")
+        prior_pattern = re.compile(r"^db/migrations/(0(?:[0-3][0-9]|4[0-5]))_.*\.sql$")
         modified_prior = [path for path in changed if prior_pattern.match(path)]
-        assert modified_prior == [], f"Existing 001..044 migrations must not be modified: {modified_prior}"
+        assert modified_prior == [], f"Existing 001..045 migrations must not be modified: {modified_prior}"
 
 
-def test_migration_045_sql_is_additive_idempotent_and_preserves_forced_rls():
-    assert MIGRATION_045.is_file(), "db/migrations/045_paid_call_automatic_scope.sql must exist"
+def test_migration_046_sql_is_additive_idempotent_and_preserves_forced_rls():
+    assert MIGRATION_046.is_file(), "db/migrations/046_paid_call_automatic_scope.sql must exist"
     sql_043 = MIGRATION_043.read_text(encoding="utf-8")
-    sql_045 = MIGRATION_045.read_text(encoding="utf-8")
+    sql_046 = MIGRATION_046.read_text(encoding="utf-8")
 
     # Must pass tools/check_new_migrations.py with 0 risky statements and no breaks-previous-version exemptions.
     checker = _load_migration_checker()
     old_tables = checker.created_tables(sql_043)
-    new_tables = checker.created_tables(sql_045) - old_tables
+    new_tables = checker.created_tables(sql_046) - old_tables
     found_problems: list[tuple[int, str, str]] = []
-    for line, stmt, comments in checker.statements(sql_045):
+    for line, stmt, comments in checker.statements(sql_046):
         assert not any(checker.REASON.search(c) for c in comments), (
-            f"045 must be strictly additive without breaks-previous-version exemption (line {line})"
+            f"046 must be strictly additive without breaks-previous-version exemption (line {line})"
         )
         for problem in checker.problems(stmt, new_tables):
             found_problems.append((line, problem, stmt))
-    assert found_problems == [], f"045 failed migration safety checks: {found_problems}"
+    assert found_problems == [], f"046 failed migration safety checks: {found_problems}"
 
     # Strip SQL comments before checking structural clauses.
-    code_only = re.sub(r"--[^\n]*", " ", sql_045)
+    code_only = re.sub(r"--[^\n]*", " ", sql_046)
     code_only = re.sub(r"/\*.*?\*/", " ", code_only, flags=re.S)
     normalized = " ".join(code_only.split())
 
@@ -958,22 +958,22 @@ def test_migration_045_sql_is_additive_idempotent_and_preserves_forced_rls():
         r"\bADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+is_automatic\s+boolean\b[^;]*\bNOT\s+NULL\b[^;]*\bDEFAULT\s+false\b",
         normalized,
         re.I,
-    ), "045 must add is_automatic boolean NOT NULL DEFAULT false with IF NOT EXISTS"
+    ), "046 must add is_automatic boolean NOT NULL DEFAULT false with IF NOT EXISTS"
     assert re.search(
         r"\bADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+budget_scope\s+text\b[^;]*\bNOT\s+NULL\b[^;]*\bDEFAULT\s+'general'",
         normalized,
         re.I,
-    ), "045 must add budget_scope text NOT NULL DEFAULT 'general' with IF NOT EXISTS"
+    ), "046 must add budget_scope text NOT NULL DEFAULT 'general' with IF NOT EXISTS"
     assert re.search(
         r"\bADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+pre_approval_month_kst\s+text\b",
         normalized,
         re.I,
-    ), "045 must add nullable pre_approval_month_kst text with IF NOT EXISTS"
+    ), "046 must add nullable pre_approval_month_kst text with IF NOT EXISTS"
     assert re.search(
         r"\bADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+pre_approval_cap_krw\s+numeric\s*\(\s*18\s*,\s*6\s*\)",
         normalized,
         re.I,
-    ), "045 must add nullable pre_approval_cap_krw numeric(18, 6) with IF NOT EXISTS"
+    ), "046 must add nullable pre_approval_cap_krw numeric(18, 6) with IF NOT EXISTS"
 
     # Must not weaken Forced RLS, policies, or role grants from 043.
     forbidden_sql = (
@@ -987,12 +987,12 @@ def test_migration_045_sql_is_additive_idempotent_and_preserves_forced_rls():
         r"\bGRANT\b[^;]*\bTO\s+(?:PUBLIC|anon|authenticated|service_role)\b",
     )
     for pattern in forbidden_sql:
-        assert not re.search(pattern, normalized, re.I), f"045 must not contain forbidden SQL matching {pattern}"
+        assert not re.search(pattern, normalized, re.I), f"046 must not contain forbidden SQL matching {pattern}"
 
 
 def test_postgres_store_preserves_automatic_and_scope_across_reread_and_retry():
     core = _load_core_budget()
-    repo = _FakePgRepo(schema="045", now=NOW)
+    repo = _FakePgRepo(schema="046", now=NOW)
     store = improve_budget.PostgresBudgetStore(repo)
     guard = improve_budget.MonthlyBudgetGuard(store, "t1")
 
@@ -1003,7 +1003,7 @@ def test_postgres_store_preserves_automatic_and_scope_across_reread_and_retry():
     assert first.budget_scope is core.BudgetScope.METABOLISM
     assert first.monthly_approval == req.monthly_approval
 
-    # Stored row must persist the 045 columns accurately.
+    # Stored row must persist the 046 columns accurately.
     stored_row = repo.rows[("t1", first.reservation_id)]
     assert stored_row["is_automatic"] is True
     assert stored_row["budget_scope"] == "metabolism"
@@ -1076,14 +1076,14 @@ def test_postgres_store_is_safe_on_043_only_database():
         assert (replay.reservation_id, replay.may_call, replay.replayed) == (res.reservation_id, False, True)
 
 
-def test_live_postgres_045_idempotency_forced_rls_and_043_only_safety():
+def test_live_postgres_046_idempotency_forced_rls_and_043_only_safety():
     admin_url = os.getenv(hub_pg.ADMIN_ENV)
     if not admin_url:
         pytest.skip(f"needs {hub_pg.ADMIN_ENV}")
 
     core = _load_core_budget()
     all_names = sorted(p.name for p in hub_pg.MIGRATIONS.glob("*.sql"))
-    assert "045_paid_call_automatic_scope.sql" in all_names
+    assert "046_paid_call_automatic_scope.sql" in all_names
 
     schema_queries = (
         "SELECT relrowsecurity, relforcerowsecurity, relacl::text FROM pg_class WHERE oid = %s::regclass",
@@ -1097,13 +1097,13 @@ def test_live_postgres_045_idempotency_forced_rls_and_043_only_safety():
     def read_schema(conn):
         return [conn.execute(q, ("public.paid_call_reservations",)).fetchall() for q in schema_queries]
 
-    # Part A: Full 001..045 + 2x idempotent reapply of 045 + Forced RLS + automatic round-trip.
+    # Part A: Full 001..046 + 2x idempotent reapply of 046 + Forced RLS + automatic round-trip.
     with hub_pg.provisioned_dsn(admin_url) as dsn:
         apply_migrations(admin_url, dsn, *all_names)
         admin_dsn = make_conninfo(admin_url, dbname=conninfo_to_dict(dsn)["dbname"])
         with psycopg.connect(admin_dsn, autocommit=True) as admin:
             before = read_schema(admin)
-            apply_migrations(admin_url, dsn, "045_paid_call_automatic_scope.sql")
+            apply_migrations(admin_url, dsn, "046_paid_call_automatic_scope.sql")
             assert read_schema(admin) == before
             assert before[0][0][:2] == (True, True)
 
@@ -1129,7 +1129,7 @@ def test_live_postgres_045_idempotency_forced_rls_and_043_only_safety():
             other = improve_budget.MonthlyBudgetGuard(store, tenant + "-other")
             assert other.snapshot().held_krw == D(0)
 
-    # Part B: Real 043-only DB (without 045) refuses automatic metabolism calls cleanly.
+    # Part B: Real 043-only DB (without 046) refuses automatic metabolism calls cleanly.
     names_through_043 = [name for name in all_names if name <= "043_paid_call_reservations.sql"]
     with hub_pg.provisioned_dsn(admin_url) as dsn_043:
         apply_migrations(admin_url, dsn_043, *names_through_043)
@@ -1150,7 +1150,7 @@ def test_pr1_files_pass_public_oss_hygiene():
         Path(__file__).resolve(),
         ROOT / "src" / "knowgate" / "improve" / "budget.py",
         ROOT / "src" / "knowgate" / "domain" / "budget.py",
-        MIGRATION_045,
+        MIGRATION_046,
     )
     for path in targets:
         assert path.is_file(), f"expected PR 1 file to exist: {path.relative_to(ROOT)}"
