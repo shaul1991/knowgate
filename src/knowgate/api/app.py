@@ -3,11 +3,12 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
@@ -1755,6 +1756,31 @@ def create_app(
             logger.warning(
                 "대사 승인함에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, APPROVAL_OWNER_TENANT와 "
                 "APPROVAL_OWNER_EMAIL이 모두 필요해 /api/v1/metabolism/* 라우트를 등록하지 않습니다(404 fail-closed)."
+            )
+
+    # 자가회복 조회(/api/v1/healing/*, GET만). 위와 같은 전제에서만 경로를 건다(404 fail-closed).
+    if serve_http and cfg.healing_mode != "off":
+        healing_owner = cfg.approval_owner_tenant.strip(), normalize_email(cfg.approval_owner_email)
+        if (
+            auth_mode == "token" and auth_service is not None and isinstance(repo, PostgresKnowledgeRepository)
+            and all(healing_owner)
+            # 예산의 이름 규칙(improve.types.Name). 예약이 있을 수 없는 이름은 예산이 늘 정상으로 보인다
+            and re.fullmatch(r"[\x21-\x7e]{1,200}", healing_owner[0])
+        ):
+            from knowgate.healing.history import PostgresHealingHistory
+            from knowgate.healing.web import register_healing_routes
+            from knowgate.improve.budget import PostgresBudgetStore
+            from knowgate.improve.healing_probe import BudgetHealthProbe
+
+            register_healing_routes(
+                app, auth=auth_service, history=PostgresHealingHistory(repo), owner=healing_owner, mode=cfg.healing_mode,
+                # 문서나 원장 전체를 읽는 프로브는 넣지 않는다. 요청마다 돈다
+                probes=[BudgetHealthProbe(PostgresBudgetStore(repo, statement_timeout=timedelta(seconds=5)))],
+            )
+        else:
+            logger.warning(
+                "자가회복 조회에는 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, APPROVAL_OWNER_EMAIL과 공백 없는 ASCII인 "
+                "APPROVAL_OWNER_TENANT가 모두 필요해 /api/v1/healing/* 라우트를 등록하지 않습니다(404 fail-closed)."
             )
 
     if serve_http:

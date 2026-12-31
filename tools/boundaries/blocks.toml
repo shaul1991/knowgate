@@ -276,8 +276,10 @@ modules = [
 layer = "ops"
 modules = [
     "knowgate.healing",
+    "knowgate.healing.history",
     "knowgate.healing.ledger",
     "knowgate.healing.runner",
+    "knowgate.healing.web",
 ]
 
 [blocks.company-types]  # types that evaluation and skills share.
