@@ -119,6 +119,16 @@ def _aware_datetime(raw: str) -> datetime:
     return value
 
 
+def _batch_size(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"정수가 아닙니다: {raw}") from exc
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"1 이상이어야 합니다: {raw}")
+    return value
+
+
 def _ttl_days(raw: str) -> int:
     try:
         value = int(raw)
@@ -311,7 +321,7 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_metabolism = sub.add_parser(
-        "metabolism", help="지식 1차 가지치기 후보를 읽기 전용으로 조회 (저장·적용·유료 모델 호출 없음, postgres 전용)")
+        "metabolism", help="지식 가지치기 후보 조회와 원장 채우기 (유료 모델 호출 없음, postgres 전용)")
     metabolism_sub = p_metabolism.add_subparsers(dest="metabolism_command", required=True)
     p_prune = metabolism_sub.add_parser("prune", help="설정된 모드로 실행. propose면 승인용 제안 묶음도 출력 (성공 0, 오류 2)")
     p_prune.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.metabolism_mode,
@@ -322,6 +332,21 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
         command.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--workspace", default=workspace,
                              help=f"워크스페이스 ID (기본: {workspace_h}, KNOWGATE_DEFAULT_WORKSPACE)")
+        command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
+    p_ledger_sync = metabolism_sub.add_parser(
+        "ledger-sync", help="원장에 없는 문서를 찾아 기록 (기본: 미리 보기, --apply로 기록. 다시 실행해도 중복 없음)")
+    p_ledger_sync.add_argument("--apply", action="store_true", help="원장에 실제로 기록")
+    p_ledger_sync.add_argument("--batch-size", type=_batch_size, default=50, help="한 번에 읽을 문서 수 (기본: 50)")
+    p_ledger_sync.add_argument("--workspace-id", "--workspace", dest="workspace", default=None,
+                               help="워크스페이스 ID (기본: 테넌트의 모든 워크스페이스)")
+    p_complete = metabolism_sub.add_parser(
+        "complete", help="문서의 작업 완료 시각을 원장에 기록 (메모와 업로드 문서만. 거부 2)")
+    p_complete.add_argument("doc_id", type=_uuid_arg, help="문서 UUID")
+    p_complete.add_argument("--completed-at", type=_aware_datetime, default=None, metavar="TIME",
+                            help="완료 시각 (시간대 포함 ISO 8601, 기본: 지금)")
+    for command in (p_ledger_sync, p_complete):
+        command.add_argument("--tenant-id", "--tenant", dest="tenant", default=tenant,
+                             help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_mpub = sub.add_parser(
@@ -770,7 +795,62 @@ def _improve_once(args: argparse.Namespace, cfg: Settings) -> dict[str, Any]:
     return {**asdict(found), "status": status}
 
 
+def _without_row_values(exc: Exception) -> str:
+    """PostgreSQL의 DETAIL과 검증 오류의 입력값에는 문서 본문이 섞일 수 있어 뺀다."""
+    if isinstance(exc, ValidationError):
+        return f"{exc.title} 검증 실패 ({', '.join('.'.join(map(str, error['loc'])) for error in exc.errors())})"
+    if isinstance(exc, psycopg.Error) and exc.diag.message_primary:
+        return exc.diag.message_primary
+    return " ".join(str(exc).split())
+
+
+def _run_metabolism_ledger(args: argparse.Namespace, cfg: Settings) -> int:
+    if cfg.metabolism_mode == "off":
+        print("ERROR: KNOWGATE_METABOLISM_MODE가 off라 원장을 읽거나 쓰지 않습니다.", file=sys.stderr)
+        return 2
+    if cfg.knowgate_storage_backend != "postgres":
+        print("ERROR: metabolism은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.", file=sys.stderr)
+        return 2
+    from knowgate.metabolism.backfill import (
+        BackfillStatus,
+        backfill_ledger,
+        complete_document,
+    )
+    from knowgate.metabolism.ledger import PostgresMetabolismLedger
+
+    try:
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+            ledger = PostgresMetabolismLedger(repo, mode=cfg.metabolism_mode)
+            if args.metabolism_command == "complete":
+                result = complete_document(
+                    repo, ledger, tenant_id=args.tenant, document_id=args.doc_id, completed_at=args.completed_at)
+            else:
+                result = backfill_ledger(
+                    repo, ledger, tenant_id=args.tenant, workspace_id=args.workspace, apply=args.apply,
+                    batch_size=args.batch_size)
+    except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {_without_row_values(exc)}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(result.model_dump_json(indent=2))
+    elif args.metabolism_command == "complete":
+        print(f"{result.document_id}: 완료 시각 {result.completed_at.isoformat()} "
+              f"{'기록' if result.appended else '이미 기록됨'}")
+    else:
+        done = f"기록 {result.recorded_count}건" if result.apply else "미리 보기 (--apply로 기록)"
+        print(f"ledger-sync ({result.mode}): 문서 {result.scanned_documents}건, {done}")
+        print(f"  기록 대상 {result.recordable_count}, 이미 기록됨 {result.already_recorded_count}, "
+              f"원문 없음 {result.missing_raw_content_count}, 강등·소각 {result.skipped_demoted_count}, "
+              f"본문 {result.estimated_body_bytes} bytes")
+        for item in result.items:
+            if item.status is not BackfillStatus.ALREADY_RECORDED:
+                print(f"  {item.document_id} [{item.source_type}]: {item.status}{f' ({item.reason})' if item.reason else ''}")
+    return 0
+
+
 def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
+    if args.metabolism_command in ("ledger-sync", "complete"):
+        return _run_metabolism_ledger(args, cfg)
     if IMPROVE_MODES.index(args.mode) > IMPROVE_MODES.index(cfg.metabolism_mode):
         print(f"ERROR: 모드 {args.mode}는 설정({cfg.metabolism_mode})보다 높습니다. KNOWGATE_METABOLISM_MODE는 소유자가 바꿉니다.",
               file=sys.stderr)

@@ -606,6 +606,12 @@ def sync_markdown_folder(
         prev_docs = existing_by_path.get(rel_posix, [])
         if len(prev_docs) == 1 and prev_docs[0].verified_commit_sha == sync_sha:
             report.unchanged += 1
+            if not dry_run:
+                # 원장을 켜기 전에 색인된 파일도 여기서 채워진다. 이미 기록된 내용이면 아무것도 추가되지 않는다.
+                knowledge_service.write_ledger(
+                    prev_docs[0].id,
+                    lambda ledger, doc=prev_docs[0], text=body: ledger.sync_document(doc, raw_content=text),
+                )
             report.files.append(
                 SyncFileResult(
                     path=rel_posix,
