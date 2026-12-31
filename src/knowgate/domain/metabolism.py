@@ -377,6 +377,22 @@ def access_of(doc: DocumentRecord) -> AccessEnvelope:
         allowed_roles=tuple(doc.allowed_roles), scope_labels=tuple(doc.scope_labels.items()))
 
 
+def access_widens(current: AccessEnvelope, candidate: AccessEnvelope) -> bool:
+    """Whether candidate could show the document to somebody who cannot read it with current.
+
+    Both must belong to the same tenant: the tenants are not compared.
+    """
+    if current.workspace_id != candidate.workspace_id or not set(current.scope_labels) <= set(candidate.scope_labels):
+        return True
+    if current.tier is KnowledgeTier.COMPANY:
+        return False
+    if current.tier is not candidate.tier:  # also from a group to its owner, who need not be in the group
+        return True
+    if current.tier is KnowledgeTier.PERSONAL:
+        return current.owner_id != candidate.owner_id
+    return not set(candidate.allowed_roles) <= set(current.allowed_roles)
+
+
 def body_ref_of(doc: DocumentRecord, content_fingerprint: str) -> str:
     if doc.source_type in SOURCES_WITH_BODY:
         return f"body:{doc.id}/{content_fingerprint}"

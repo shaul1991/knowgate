@@ -36,6 +36,7 @@ from knowgate.domain.metabolism import (
     Room2Record,
     Room2Status,
     Text,
+    access_widens,
     fingerprint_content,
     rebuild_room2_state,
 )
@@ -43,7 +44,6 @@ from knowgate.domain.models import (
     ChunkRecord,
     DocumentRecord,
     DocumentStatus,
-    KnowledgeTier,
 )
 from knowgate.domain.ports import ConnectorPort, EmbeddingPort
 from knowgate.metabolism.apply import (
@@ -143,19 +143,6 @@ class _Step(NamedTuple):
     doc: DocumentRecord | None = None  # as it should be; for a removal, the one to remove
 
 
-def _widens(current: AccessEnvelope, target: AccessEnvelope) -> bool:
-    """Whether target could show the document to somebody who cannot read it with current."""
-    if current.workspace_id != target.workspace_id or not set(current.scope_labels) <= set(target.scope_labels):
-        return True
-    if current.tier is KnowledgeTier.COMPANY:
-        return False
-    if current.tier is not target.tier:  # also from a group to its owner, who need not be in the group
-        return True
-    if current.tier is KnowledgeTier.PERSONAL:
-        return current.owner_id != target.owner_id
-    return not set(target.allowed_roles) <= set(current.allowed_roles)
-
-
 def _guards(record: Room2Record) -> dict[str, Any]:
     access = record.access
     labels = dict(access.scope_labels)
@@ -193,7 +180,7 @@ def _repair(record: Room2Record, doc: DocumentRecord, misaligned: bool) -> _Step
         reasons.append("not_active_outside_ledger")
     if record.retired and doc.status is not DocumentStatus.ACTIVE:
         guards["status"] = doc.status  # deprecated stays deprecated: purge-archived deletes what is archived
-    if access == record.access or _widens(access, record.access):
+    if access == record.access or access_widens(access, record.access):
         guards = {name: guards[name] for name in ("status", "metabolism_status")}
         if access != record.access:
             reasons.append("ledger_access_is_wider")

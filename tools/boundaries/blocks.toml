@@ -27,6 +27,8 @@ modules = [
     "knowgate.domain.access",
     "knowgate.domain.budget",
     "knowgate.domain.claude_usage",
+    "knowgate.domain.healing",
+    "knowgate.domain.healing_policy",
     "knowgate.domain.knowledge_engine",
     "knowgate.domain.metabolism",
     "knowgate.domain.models",
