@@ -6,7 +6,7 @@ Pure functions. The caller passes the events of one tenant and the time.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from uuid import UUID
 
@@ -44,7 +44,7 @@ _ENDS = _SUCCESSES | {HealingEventKind.FAILED, HealingEventKind.SKIPPED}
 
 
 def compute_circuit_breaker_states(
-    events: Sequence[HealingEvent], *, now: datetime,
+    events: Iterable[HealingEvent], *, now: datetime,
 ) -> dict[tuple[HealingActionKind, str], CircuitBreakerState]:
     """The breaker of every action and target that has events, in whatever order the events come.
 
@@ -52,7 +52,7 @@ def compute_circuit_breaker_states(
     an attempt that is still running counts too. A retry_after in the past stays; plan_healing compares it.
     Events of more than one tenant are refused, because one tenant's reset would hide the failures of another.
     """
-    now = to_utc(now)
+    events, now = tuple(events), to_utc(now)  # an iterator can be read only once
     if len({event.tenant_id for event in events}) > 1:
         raise ValueError("the events must belong to one tenant")
     by_target: defaultdict[tuple[HealingActionKind, str], list[HealingEvent]] = defaultdict(list)
@@ -100,7 +100,7 @@ def detect_chronic_recurrence(events: Sequence[HealingEvent], *, now: datetime) 
 
 
 def plan_healing(
-    *, run_id: UUID, tenant_id: str, mode: HealingMode, probes: Sequence[HealthProbeResult],
+    *, run_id: UUID, tenant_id: str, mode: HealingMode, probes: Iterable[HealthProbeResult],
     breakers: Mapping[tuple[HealingActionKind, str], CircuitBreakerState], now: datetime,
 ) -> HealingPlan:
     """One decision for each anomaly, in the order given; none while the mode is off.
@@ -108,7 +108,7 @@ def plan_healing(
     observe and heal get the same plan: whether anything is written is up to the caller. The plan does not show that a
     probe was unavailable, so the caller has to look at the status of the probes too.
     """
-    now = to_utc(now)
+    probes, now = tuple(probes), to_utc(now)  # an iterator can be read only once
     if mode is HealingMode.OFF:
         return HealingPlan(run_id=run_id, tenant_id=tenant_id, decisions=())
     # Blocked and waiting targets count too: they are broken as well. A truncated list hides the real number.
