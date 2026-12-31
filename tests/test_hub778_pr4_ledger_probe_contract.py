@@ -2,7 +2,8 @@
 
 Written before the implementation. What they freeze:
 
-    LedgerHealthProbe(repo, *, mode)    a HealthProbePort, name "ledger", in knowgate.metabolism.healing_probe
+    LedgerHealthProbe(repo, *, mode, statement_timeout=timedelta(seconds=10))
+        a HealthProbePort, name "ledger", in knowgate.metabolism.healing_probe
 
 1. LEDGER_DOCUMENT_UNRECORDED and LEDGER_STATE_BEHIND are only what may be healed without a person: the text is stored, or
    the ledger is wider than the document. Everything else that differs is LEDGER_DRIFT_UNSAFE, one finding a document.
@@ -369,18 +370,20 @@ def test_pg_what_cannot_be_read_is_unavailable(box: Box, table: str) -> None:
     assert box.probe().status is h.ProbeStatus.OK
 
 
-def test_pg_a_locked_table_is_given_up_by_itself(box: Box) -> None:
+@pytest.mark.parametrize("table", ["documents", "knowledge_events"])
+def test_pg_a_locked_table_is_given_up_by_itself(box: Box, table: str) -> None:
     module = new_module()
     with PostgresKnowledgeRepository(box.pg.plain_dsn) as repo, psycopg.connect(box.pg.admin_dsn) as blocker:
-        blocker.execute("LOCK TABLE public.knowledge_events IN ACCESS EXCLUSIVE MODE")
+        blocker.execute(f"LOCK TABLE public.{table} IN ACCESS EXCLUSIVE MODE")
         found: list[h.HealthProbeResult] = []
         looking = threading.Thread(
-            target=lambda: found.append(module.LedgerHealthProbe(repo, mode="observe").probe(box.tenant)), daemon=True)
+            target=lambda: found.append(module.LedgerHealthProbe(
+                repo, mode="observe", statement_timeout=timedelta(milliseconds=300)).probe(box.tenant)), daemon=True)
         started = time.monotonic()
         looking.start()
-        looking.join(30)
+        looking.join(8)
         blocker.rollback()
-        assert found and time.monotonic() - started < 30, "it waits for as long as the lock is held"
+        assert found and time.monotonic() - started < 8, "it waits for as long as the lock is held"
         assert found[0].status is h.ProbeStatus.UNAVAILABLE
 
 

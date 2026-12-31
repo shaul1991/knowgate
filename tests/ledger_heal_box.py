@@ -7,6 +7,7 @@ Documents are changed with plain SQL that leaves `updated_at` alone, so that onl
 from __future__ import annotations
 
 import importlib
+import logging
 import os
 import traceback
 from collections.abc import Iterator
@@ -74,8 +75,6 @@ ACCESS = [dict(zip(("tier", "owner_id", "allowed_roles", "scope_labels"), values
 )]
 READERS = [Principal(user_id=user, roles=roles, tenant_id="t", workspace_id="w", context=context) for user, roles, context in product(
     ("ann", "bob", "eve"), ([], ["a"], ["b"]), ({}, {"env": "prod"}, {"env": "dev"}, {"env": "prod", "team": "x"}))]
-
-
 
 
 def _envelope(tenant: str, access: dict[str, Any]) -> AccessEnvelope:
@@ -247,5 +246,7 @@ def shown(error: BaseException) -> str:
 
 @pytest.fixture
 def box(ledger_pg: SimpleNamespace, caplog: pytest.LogCaptureFixture) -> Iterator[Box]:
+    caplog.set_level(logging.DEBUG, logger="knowgate")
     yield Box(ledger_pg)
-    assert CANARY not in caplog.text
+    logged = [logging.Formatter().format(record) for record in caplog.get_records("call")]  # caplog.text is empty again by now
+    assert not [text for text in logged if CANARY in text]

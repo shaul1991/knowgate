@@ -2,7 +2,8 @@
 
 Written before the implementation. What they freeze:
 
-    LedgerBackfillExecutor(repo, *, mode)    a HealingExecutorPort, action BACKFILL_LEDGER_DOCUMENTS
+    LedgerBackfillExecutor(repo, *, mode, statement_timeout=timedelta(seconds=10))
+        a HealingExecutorPort, action BACKFILL_LEDGER_DOCUMENTS
 
 1. The ledger can only be added to, so `execute` does not trust the probe. In the transaction that writes, with the ledger
    of the tenant and the row of the document locked, it checks again all that made the document a target.
@@ -11,7 +12,9 @@ Written before the implementation. What they freeze:
 3. `verify` reads both rooms again. True only if the ledger knows the document and says the same as it.
 4. `backfill_ledger(..., document_ids=...)` looks only at these documents. None is every document, as before, and an empty
    collection is none.
-5. No embedding, no paid call, no rebuild, no purge, no migration, no new exception to the boundaries.
+5. No statement of `execute` or `verify` waits longer than `statement_timeout`, and one document takes a few statements,
+   so a stuck session cannot keep every later run out. Saves and `ledger-sync` wait as before.
+6. No embedding, no paid call, no rebuild, no purge, no migration, no new exception to the boundaries.
 """
 
 # ruff: noqa: F811 - box and ledger_pg are fixtures
@@ -19,7 +22,9 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import json
+import os
 import re
 import subprocess
 import sys
@@ -66,8 +71,10 @@ from knowgate.domain.secret_text import contains_secret
 from knowgate.metabolism.backfill import BackfillReport, backfill_ledger
 from knowgate.metabolism.ledger import (
     InMemoryMetabolismLedger,
+    PostgresMetabolismLedger,
     deserialize_access_envelope,
 )
+from knowgate.metabolism.recorder import MetabolismLedgerRecorder
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "knowgate"
@@ -140,6 +147,15 @@ def test_pg_no_pair_of_access_makes_the_ledger_wider(box: Box) -> None:
             assert not lets_in(old, new), (old, new)
             assert deserialize_access_envelope(box.events(doc_id)[-1]["access_envelope"]) == new
     assert healed > 20
+
+
+def test_pg_any_tenant_that_the_ledger_takes_is_looked_at_and_healed(box: Box) -> None:
+    """The budget takes only printable ASCII without spaces. The ledger takes every name that is not blank."""
+    box.tenant = f"원장 테넌트 {uuid4().hex} " + "x" * 200
+    target = box.put()
+    assert box.found() == {target: UNRECORDED}
+    box.heal(target)
+    assert box.executor().verify(box.tenant, target) is True and box.found() == {}
 
 
 # --- 2. What it refuses ----------------------------------------------------------------------------------------------
@@ -378,6 +394,43 @@ def test_pg_an_error_of_the_database_is_no_change_of_the_target_and_shows_no_tex
     box.heal(target)
 
 
+_CHILD = """
+import os, sys
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
+from knowgate.metabolism.healing_probe import LedgerBackfillExecutor, LedgerHealthProbe
+
+tenant, *targets = sys.argv[1:]
+with PostgresKnowledgeRepository(os.environ["TEST_DSN"]) as repo:
+    print(LedgerHealthProbe(repo, mode="observe").probe(tenant).status)
+    executor = LedgerBackfillExecutor(repo, mode="observe")
+    for step in (executor.execute, executor.verify):
+        for target in targets:
+            try:
+                print(step(tenant, target))
+            except Exception as error:
+                print(type(error).__name__)
+"""
+
+
+@pytest.mark.parametrize("broken", ["", "knowledge_bodies", "knowledge_events", "documents"])
+def test_pg_nothing_is_written_to_stderr(box: Box, broken: str) -> None:
+    """In a process of its own: without a handler, Python prints warnings to stderr, and pytest would hide that."""
+    new_module()
+    wider = box.put(recorded=True)
+    box.change(wider, tier="company")
+    targets = [box.put(), wider, box.put(allowed_roles=[""]), f"docs/{CANARY}.md", str(uuid4())]
+    if broken:
+        box.admin.execute(f"ALTER TABLE public.{broken} RENAME TO moved_away")
+    try:
+        done = subprocess.run([sys.executable, "-c", _CHILD, box.tenant, *targets], capture_output=True, text=True, timeout=60,
+                              check=False, env={**os.environ, "TEST_DSN": box.pg.dsn, "PYTHONPATH": str(SRC.parent)})
+    finally:
+        if broken:
+            box.admin.execute(f"ALTER TABLE public.moved_away RENAME TO {broken}")
+    assert (done.returncode, done.stderr) == (0, "")
+    assert len(done.stdout.splitlines()) == 11 and CANARY not in done.stdout
+
+
 def test_pg_verify_reads_both_rooms_again(box: Box) -> None:
     target, executor = box.put(**GROUP), box.executor()
     executor.execute(box.tenant, target)
@@ -412,7 +465,97 @@ def test_pg_from_the_probe_to_a_tenant_in_order(box: Box) -> None:
         assert len(box.events()) == 3 + 3  # recorded before, healed
 
 
-# --- 5. The filter of backfill_ledger --------------------------------------------------------------------------------
+# --- 5. Waiting ------------------------------------------------------------------------------------------------------
+
+
+LOCKS = {
+    "the ledger of the tenant": "SELECT pg_advisory_xact_lock(hashtextextended('knowgate.metabolism.ledger:{tenant}', 0))",
+    "the documents": "SELECT 1 FROM public.documents WHERE tenant_id = '{tenant}' FOR UPDATE",
+    "all documents": "LOCK TABLE public.documents IN ACCESS EXCLUSIVE MODE",
+    "all events": "LOCK TABLE public.knowledge_events IN ACCESS EXCLUSIVE MODE",
+    "all bodies": "LOCK TABLE public.knowledge_bodies IN ACCESS EXCLUSIVE MODE",
+}
+
+
+@pytest.mark.parametrize("lock", LOCKS)
+def test_pg_a_lock_that_nobody_releases_is_given_up(box: Box, lock: str) -> None:
+    """Another session took it and hangs. That is a failure of the action and no change of the target."""
+    targets, module, before = [box.put() for _ in range(3)], new_module(), box.everything()
+    answers: list[Any] = []
+    with PostgresKnowledgeRepository(box.pg.plain_dsn, pool_max_size=1) as repo:
+        executor = module.LedgerBackfillExecutor(repo, mode="observe", statement_timeout=timedelta(milliseconds=300))
+
+        def run() -> None:
+            for step in (executor.execute, executor.verify):
+                for target in targets:
+                    try:
+                        answers.append(step(box.tenant, target))
+                    except Exception as error:  # noqa: BLE001 - judged below
+                        answers.append(error)
+
+        with psycopg.connect(box.pg.admin_dsn) as blocker:
+            blocker.execute(LOCKS[lock].format(tenant=box.tenant))
+            running = threading.Thread(target=run, daemon=True)
+            running.start()
+            running.join(15)
+            blocker.rollback()
+        assert len(answers) == 6, "it waits for as long as the lock is held"
+        for error in answers[:3]:
+            assert isinstance(error, Exception) and not isinstance(error, h.TargetChangedError)
+            assert CANARY not in shown(error)
+        assert all(answer is False or isinstance(answer, Exception) for answer in answers[3:])
+        assert box.everything() == before
+        executor.execute(box.tenant, targets[0])  # the connection is still good
+        assert executor.verify(box.tenant, targets[0]) is True
+
+
+def test_pg_one_slow_document_ends_within_minutes(box: Box, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The most that one can take: every statement uses up its time. Their number must not grow with the tenant.
+    With the limit of the whole run, no hourly run is still at work when the next one starts."""
+    module, counted, execute = new_module(), [], psycopg.Cursor.execute
+    for made in (module.LedgerBackfillExecutor, module.LedgerHealthProbe):
+        assert timedelta(0) < inspect.signature(made).parameters["statement_timeout"].default <= timedelta(seconds=10)
+    limit = inspect.signature(module.LedgerBackfillExecutor).parameters["statement_timeout"].default
+    target, executor = box.put(), box.executor()
+    for _ in range(60):
+        box.put(recorded=True)
+
+    def spy(cursor: Any, *args: Any, **kwargs: Any) -> Any:
+        counted.append(cursor)
+        return execute(cursor, *args, **kwargs)
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", spy)
+    executor.execute(box.tenant, target)
+    assert executor.verify(box.tenant, target) is True
+    monkeypatch.undo()
+    assert counted and len(counted) * limit <= timedelta(minutes=5), len(counted)
+
+
+def test_pg_a_save_and_a_ledger_sync_wait_as_before(box: Box) -> None:
+    """A save that gave up would leave a document without its event, which is what healing is there to repair."""
+    saved, synced = box.put(), box.put()
+    with PostgresKnowledgeRepository(box.pg.plain_dsn, pool_max_size=1) as repo:
+        ledger = PostgresMetabolismLedger(repo, "observe")
+        executor = new_module().LedgerBackfillExecutor(repo, mode="observe", statement_timeout=timedelta(milliseconds=200))
+        for wait in (
+            lambda: MetabolismLedgerRecorder(ledger).sync_document(repo.get_document(UUID(saved))),
+            lambda: backfill_ledger(repo, ledger, tenant_id=box.tenant, apply=True),
+        ):
+            with ThreadPoolExecutor(1) as pool:
+                with box.ledger._transaction(box.tenant, write=True):
+                    gave_up = pool.submit(executor.execute, box.tenant, synced).exception(8)
+                    assert gave_up is not None and not isinstance(gave_up, h.TargetChangedError)
+                    waiting = pool.submit(wait)
+                    time.sleep(0.8)
+                    assert not waiting.done(), "it gave up as well"
+                waiting.result(20)
+        with ledger._transaction(box.tenant, write=True) as rows:
+            limits = rows._cur.execute("SELECT current_setting('statement_timeout') AS a, current_setting('lock_timeout') AS b")
+            assert tuple(limits.fetchone().values()) == ("0", "0")
+    assert len(box.events(saved)) == len(box.events(synced)) == 1
+
+
+# --- 6. The filter of backfill_ledger --------------------------------------------------------------------------------
 
 
 REPORT_KEYS = {"mode", "tenant_id", "workspace_id", "apply", "batch_size", "batches_processed", "scanned_documents",
@@ -478,7 +621,7 @@ def test_pg_the_owner_can_still_record_what_healing_refuses(box: Box) -> None:
     assert box.events(target)[-1]["access_envelope"]["tier"] == "company" and box.found() == {}
 
 
-# --- 6. Boundaries and hygiene ---------------------------------------------------------------------------------------
+# --- 7. Boundaries and hygiene ---------------------------------------------------------------------------------------
 
 
 def _imports(path: Path) -> set[str]:
