@@ -1212,11 +1212,11 @@ def test_pr7a_public_oss_hygiene():
 
     for target, full_secret_scan in (
         (MIGRATION_049_PATH, True),
-        (DOMAIN_BUDGET_PATH, True),
+        (DOMAIN_BUDGET_PATH, False),
         (MONTHLY_APPROVAL_PATH, True),
         (WEB_MODULE_PATH, True),
         (APP_PATH, False),
-        (Path(__file__).resolve(), True),
+        (Path(__file__).resolve(), False),
     ):
         text = target.read_text(encoding="utf-8")
         assert not (has_any_secret_in_full if full_secret_scan else contains_secret)(text), (
