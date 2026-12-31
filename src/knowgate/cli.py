@@ -6,6 +6,7 @@ import sys
 from collections import Counter
 from dataclasses import asdict
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -126,6 +127,16 @@ def _batch_size(raw: str) -> int:
         raise argparse.ArgumentTypeError(f"정수가 아닙니다: {raw}") from exc
     if value < 1:
         raise argparse.ArgumentTypeError(f"1 이상이어야 합니다: {raw}")
+    return value
+
+
+def _krw_amount(raw: str) -> Decimal:
+    try:
+        value = Decimal(raw)
+    except InvalidOperation as exc:
+        raise argparse.ArgumentTypeError("금액이 숫자가 아닙니다") from exc
+    if not value.is_finite() or value < 0:
+        raise argparse.ArgumentTypeError("0 이상의 금액이어야 합니다")
     return value
 
 
@@ -321,8 +332,8 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_metabolism = sub.add_parser(
-        "metabolism", help="지식 가지치기 후보, 원장 채우기, 검색 문서 재조립, 소각 기록 조회 (postgres 전용. "
-                           "rebuild --apply --allow-create만 임베딩 모델을 호출)")
+        "metabolism", help="지식 가지치기 후보, 유료 퇴비화 요약, 원장 채우기, 검색 문서 재조립, 소각 기록 조회 (postgres 전용. "
+                           "유료 모델은 compost --once, 임베딩 모델은 rebuild --apply --allow-create만 호출)")
     metabolism_sub = p_metabolism.add_subparsers(dest="metabolism_command", required=True)
     p_prune = metabolism_sub.add_parser("prune", help="설정된 모드로 실행. propose면 승인용 제안 묶음도 출력 (성공 0, 오류 2)")
     p_prune.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.metabolism_mode,
@@ -356,7 +367,21 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
                            metavar="DOC_ID", help="없어진 문서 중 다시 만들 문서 UUID (반복 가능. 지정하지 않으면 만들지 않음)")
     p_tombstones = metabolism_sub.add_parser(
         "tombstones", help="소각된 문서의 지문·사유·시각 조회 (읽기 전용. 소각은 소유자 승인함에서만 한다)")
-    for command in (p_ledger_sync, p_complete, p_rebuild, p_tombstones):
+    p_compost = metabolism_sub.add_parser(
+        "compost", help="완료된 작업 문서를 유료 모델로 요약해 소유자 승인함에 올린다 (propose와 이번 달 월간 승인 필요. "
+                        "적용은 하지 않음. 거부 2)")
+    p_compost.add_argument("--once", action="store_true", help="한 번 실행 (필수)")
+    p_compost.add_argument("--max-bundles", type=_batch_size, default=None, metavar="N",
+                           help="이번에 요약할 묶음 수의 상한. 묶음 하나가 유료 호출 한 번이다 (기본: 모두)")
+    p_compost.add_argument("--workspace-id", "--workspace", dest="workspace", default=None,
+                           help="워크스페이스 ID (기본: 테넌트의 모든 워크스페이스)")
+    p_budget = metabolism_sub.add_parser("budget", help="비용이 확정되지 않은 유료 호출의 정산")
+    p_resolve = p_budget.add_subparsers(dest="budget_command", required=True).add_parser(
+        "resolve", help="청구서에서 확인한 금액으로 미확정(unsettled_unknown) 예약을 정산 (거부 2)")
+    p_resolve.add_argument("reservation_id", help="예약 ID")
+    p_resolve.add_argument("--actual-krw", type=_krw_amount, required=True, metavar="AMOUNT", help="실제 청구액(원)")
+    p_resolve.add_argument("--reason", default=None, help="확인한 근거 한 줄. 0원이면 필수이고 비밀값은 거부한다")
+    for command in (p_ledger_sync, p_complete, p_rebuild, p_tombstones, p_compost, p_resolve):
         command.add_argument("--tenant-id", "--tenant", dest="tenant", default=tenant,
                              help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
@@ -915,7 +940,117 @@ def _run_metabolism_rebuild(args: argparse.Namespace, cfg: Settings) -> int:
     return 0
 
 
+def _paid_metabolism_refusal(cfg: Settings) -> str | None:
+    if cfg.metabolism_mode != "propose":
+        return f"KNOWGATE_METABOLISM_MODE=propose에서만 동작합니다 (지금: {cfg.metabolism_mode})."
+    if cfg.knowgate_storage_backend != "postgres":
+        return "metabolism은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다."
+    return None
+
+
+def _run_metabolism_compost(args: argparse.Namespace, cfg: Settings) -> int:
+    refused, rate_key = _paid_metabolism_refusal(cfg), f"gemini/{cfg.gemini_chat_model}"
+    if not args.once:
+        refused = "compost에는 --once가 필요합니다."
+    elif not refused and not cfg.gemini_api_key.strip():
+        refused = "GEMINI_API_KEY가 없습니다."
+    elif not refused and cfg.knowgate_krw_per_usd is None:
+        refused = "KNOWGATE_KRW_PER_USD가 없어 비용을 계산할 수 없습니다."
+    elif not refused and rate_key not in cfg.knowgate_usage_rates:
+        refused = f"KNOWGATE_USAGE_RATES에 {rate_key} 단가가 없어 비용을 계산할 수 없습니다."
+    if refused:
+        print(f"ERROR: {refused}", file=sys.stderr)
+        return 2
+    from knowgate.adapters.ai.gemini_json import GeminiJsonAdapter, GeminiJsonError
+    from knowgate.domain.budget import (
+        METABOLISM_DEFAULT_MONTHLY_CAP_KRW,
+        MONTHLY_CAP_KRW,
+        BudgetError,
+        PaidCallNotStartedError,
+        UnsettledReservationError,
+    )
+    from knowgate.improve.budget import MonthlyBudgetGuard, PostgresBudgetStore
+    from knowgate.improve.monthly_approval import PostgresMonthlyApprovalStore
+    from knowgate.metabolism.apply import PostgresMetabolismApplier
+    from knowgate.metabolism.compost_runner import COST_UNKNOWN, CompostRunner
+    from knowgate.metabolism.composter import ComposterError, SecondPassComposter
+    from knowgate.metabolism.ledger import PostgresMetabolismLedger
+    from knowgate.metabolism.model_bridge import ComposterModelBridge
+    from knowgate.metabolism.pruner import FirstPassPruner
+    from knowgate.metabolism.signals import PostgresMetabolismSignalReader
+
+    mode = cfg.metabolism_mode
+    unsettled_hint = ("비용이 확정되지 않은 유료 호출이 있어 다음 호출이 막힙니다. 청구서를 확인한 뒤 "
+                      "`knowgate metabolism budget resolve <예약 ID> --actual-krw <금액>`으로 정산하세요 "
+                      "(예약 ID 찾기: docs/ai-native-operations-guide.md 9-3).")
+    try:
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+            ledger = PostgresMetabolismLedger(repo, mode=mode)
+            guard = MonthlyBudgetGuard(
+                PostgresBudgetStore(repo), args.tenant, monthly_cap_krw=MONTHLY_CAP_KRW,
+                metabolism_cap_krw=METABOLISM_DEFAULT_MONTHLY_CAP_KRW)
+            model = GeminiJsonAdapter(
+                api_key=cfg.gemini_api_key.strip(), model=cfg.gemini_chat_model, usage_rates=cfg.knowgate_usage_rates,
+                krw_per_usd=cfg.knowgate_krw_per_usd)
+            report = CompostRunner(
+                pruner=FirstPassPruner(PostgresMetabolismSignalReader(repo, ledger=ledger, mode=mode), mode=mode),
+                ledger=ledger, composter=SecondPassComposter(budget=guard, model=ComposterModelBridge(model), mode=mode),
+                applier=PostgresMetabolismApplier(repo, ledger, mode=mode),
+                monthly_approvals=PostgresMonthlyApprovalStore(repo), mode=mode,
+            ).run_once(args.tenant, workspace_id=args.workspace, max_bundles=args.max_bundles)
+    except Exception as exc:  # noqa: BLE001 - 모르는 오류의 문구에는 문서 본문이나 API 키가 섞일 수 있어 종류만 알린다
+        known = isinstance(exc, (BudgetError, ComposterError, PaidCallNotStartedError, GeminiJsonError, OSError,
+                                 RuntimeError, ValueError, psycopg.Error))
+        print(f"ERROR: {_without_row_values(exc) if known else type(exc).__name__}", file=sys.stderr)
+        if isinstance(exc, (UnsettledReservationError, GeminiJsonError)):
+            print(unsettled_hint, file=sys.stderr)
+        return 2
+    if report.stopped_reason == COST_UNKNOWN:
+        print(f"WARNING: {unsettled_hint}", file=sys.stderr)
+    if args.as_json:
+        print(report.model_dump_json(indent=2))
+        return 0
+    print(f"compost ({report.mode}): 묶음 {report.bundles_found}개 중 {report.bundles_processed}개 요약, "
+          f"유료 호출 {report.paid_calls}회, 확정 비용 {report.spent_krw}원")
+    print(f"  승인함에 새로 {report.staged_count}건 올림, 적용하지 않음 (전에 올린 {report.skipped_already_staged}건 제외)")
+    if report.stopped_reason:
+        print(f"  중단: {report.stopped_reason}")
+    return 0
+
+
+def _run_metabolism_budget_resolve(args: argparse.Namespace, cfg: Settings) -> int:
+    from knowgate.domain.budget import BudgetError
+    from knowgate.improve.budget import (
+        MonthlyBudgetGuard,
+        PostgresBudgetStore,
+        checked_resolution,
+    )
+
+    if refused := _paid_metabolism_refusal(cfg):
+        print(f"ERROR: {refused}", file=sys.stderr)
+        return 2
+    try:
+        _, reason = checked_resolution(args.reservation_id, args.actual_krw, args.reason)  # DB에 접속하기 전에
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+            settled = MonthlyBudgetGuard(PostgresBudgetStore(repo), args.tenant).resolve_unsettled(
+                args.reservation_id, args.actual_krw, reason=reason)
+    except (BudgetError, OSError, RuntimeError, ValueError, psycopg.Error) as exc:
+        print(f"ERROR: {_without_row_values(exc)}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps(settled.model_dump(
+            mode="json", include={"reservation_id", "tenant_id", "status", "actual_krw"}) | {"reason": reason},
+            ensure_ascii=False, indent=2))
+    else:
+        print(f"{settled.reservation_id}: {settled.month_key} 지출 {settled.actual_krw}원으로 정산")
+    return 0
+
+
 def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
+    if args.metabolism_command == "compost":
+        return _run_metabolism_compost(args, cfg)
+    if args.metabolism_command == "budget":
+        return _run_metabolism_budget_resolve(args, cfg)
     if args.metabolism_command in ("ledger-sync", "complete", "tombstones"):
         return _run_metabolism_ledger(args, cfg)
     if args.metabolism_command == "rebuild":

@@ -661,7 +661,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
             where tenant_id = '<tenant>' and month_key = to_char(now() at time zone 'Asia/Seoul', 'YYYY-MM') group by status"
 ```
 
-이 표에는 `MonthlyBudgetGuard`를 거친 호출만 남고, 현재 그 가드를 쓰는 운영 경로는 없습니다. 실제 청구액은 모델 제공자 콘솔에서 확인합니다.
+이 표에는 `MonthlyBudgetGuard`를 거친 호출만 남고, 그 가드를 쓰는 운영 경로는 `knowgate metabolism compost --once`(9-3) 하나입니다. 실제 청구액은 모델 제공자 콘솔에서 확인합니다.
 
 ### 8-5. 되돌리기
 
@@ -683,7 +683,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 - 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록은 `ledger-sync`나 다음 폴더 동기화가 채웁니다.
 - `knowgate metabolism ledger-sync`는 원장에 없는 문서를 미리 보여 주고 `--apply`로 기록합니다. 다시 실행해도 중복되지 않습니다. 원문이 남아 있지 않은 문서는 `missing_raw_content`로 알려 주기만 하며, 폴더 문서는 폴더 동기화가 파일을 읽어 채웁니다.
 - `knowgate metabolism complete <문서 ID>`는 메모와 업로드의 작업 완료 시각을 기록합니다. 작업 문서는 완료 14일 뒤부터 퇴비화 후보가 됩니다. 원장에 없거나 원장과 내용이 다른 문서는 거부하므로 먼저 `ledger-sync`를 실행합니다.
-- `knowgate metabolism prune --stage`는 가지치기 후보를 승인함에 올립니다. `propose`에서만 동작하고 문서는 바꾸지 않습니다. 이미 올린 제안은 다시 올리지 않습니다.
+- `knowgate metabolism prune --stage`는 가지치기 후보를 승인함에 올립니다. `propose`에서만 동작하고 문서는 바꾸지 않습니다. 이미 올린 제안은 다시 올리지 않습니다. 퇴비화 후보는 요약 없이 올라가 적용할 수 없고 9-3의 대상에서도 빠지므로, 퇴비화 후보가 있으면 `compost --once`를 먼저 실행합니다.
 
 전제는 마이그레이션 047~049(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
 
@@ -713,7 +713,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 
 ### 9-2. 월간 사전 승인
 
-정리 작업의 자동 유료 호출을 한 달(한국 시간) 단위로 미리 허락합니다. 발급과 철회는 소유자의 승인함에서만 하며 CLI와 MCP 도구는 없습니다. 지금은 승인을 저장만 하고, 이 승인으로 유료 호출을 하는 운영 경로는 아직 없습니다.
+정리 작업의 자동 유료 호출을 한 달(한국 시간) 단위로 미리 허락합니다. 발급과 철회는 소유자의 승인함에서만 하며 CLI와 MCP 도구는 없습니다. 이 승인으로 유료 호출을 하는 경로는 9-3의 `compost --once`뿐입니다.
 
 1. `POST /monthly-approvals`에 `reason`을 넣어 발급합니다. `month_kst`(`YYYY-MM`)를 빼면 이번 달, `cap_krw`를 빼면 30,000원입니다. `cap_krw`는 0보다 크고 50,000 이하여야 하며, 실제 한도는 8-4의 월 상한과 정리 몫 가운데 가장 작은 값입니다.
 2. `GET /monthly-approvals`에서 철회한 것까지 봅니다. `?month_kst=YYYY-MM`로 한 달만 볼 수 있고 `observe`에서도 됩니다.
@@ -721,3 +721,33 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 
 - 한 달에 유효한 승인은 하나입니다. 이미 있으면 409 `monthly_approval_already_active`이므로 금액을 바꾸려면 철회하고 다시 발급합니다. 없는 승인의 철회는 404, 이미 철회한 승인은 409 `monthly_approval_already_revoked`입니다.
 - 발급과 철회는 `metabolism_monthly_approvals`(049)에 한 줄씩 쌓이고, 앱 롤은 고치거나 지울 수 없습니다. 049를 적용하지 않으면 이 경로만 503이고 나머지 승인함은 그대로 동작합니다.
+
+### 9-3. 유료 퇴비화와 미확정 비용 정산
+
+`knowgate metabolism compost --once`는 완료 14일이 지난 작업 문서를 접근 범위가 같은 것끼리 묶어 Gemini로 요약하고, 요약안을 승인함에 올립니다. 묶음 하나가 유료 호출 한 번이고 자동 적용은 없습니다.
+
+전제는 `propose`, PostgreSQL, 마이그레이션 043과 046~049, `GEMINI_API_KEY`, `KNOWGATE_KRW_PER_USD`, `KNOWGATE_USAGE_RATES`의 `gemini/<GEMINI_CHAT_MODEL>` 단가, 이번 달 월간 승인(9-2)입니다. 하나라도 없으면 호출하지 않고 종료 코드 2로 끝납니다. 승인 ID나 금액을 넘기는 옵션은 없습니다.
+
+```bash
+knowgate metabolism compost --once --max-bundles 1 --json   # 처음에는 한 묶음만
+```
+
+1. `paid_calls`, `spent_krw`, `staged_proposal_ids`를 보고 `GET /proposals`에서 요약안을 확인한 뒤 9장 2번으로 적용합니다.
+2. 월간 승인은 묶음마다 다시 읽습니다. 도중에 철회하면 `stopped_reason`이 `monthly_approval_revoked`이고 다음 호출을 하지 않습니다.
+3. 오류로 멈춰도 그 전에 올린 요약안은 승인함에 남습니다.
+
+- 한 번이라도 승인함에 올린 제안은 적용하거나 되돌린 뒤에도 다시 요약하지 않습니다(`skipped_already_staged`). 요약이 인용하지 않은 문서는 올리지 않으므로 다음 실행의 대상입니다.
+- 원문이 원장에 없는 문서(폴더·SaaS 문서)와 소각한 내용은 보내지 않습니다. 비밀값이 든 묶음은 보내기 전에 거부하고 실행을 멈추므로, 그 문서를 고치거나 보관한 뒤 다시 실행합니다.
+
+응답 대기 시간 초과처럼 청구 여부를 알 수 없는 호출은 `unsettled_unknown`으로 남고, 달이 바뀌어도 정산할 때까지 모든 유료 호출을 막습니다. 예약 ID를 찾아 제공자 콘솔의 청구액으로 정산합니다.
+
+```bash
+pg psql -c "select reservation_id, status, reserved_at, model_id, max_estimated_krw from paid_call_reservations
+            where tenant_id = '<tenant>' and status in ('unsettled_unknown', 'pending') order by reserved_at"
+knowgate metabolism budget resolve <예약 ID> --actual-krw 12.34
+knowgate metabolism budget resolve <예약 ID> --actual-krw 0 --reason '청구서에 해당 호출 없음'
+```
+
+- `unsettled_unknown`만 정산합니다. 다른 상태, 없는 예약, 다른 테넌트의 예약은 종료 코드 2로 거부하고 아무것도 바꾸지 않습니다. 정산한 금액은 고칠 수 없습니다.
+- 금액은 호출한 달의 지출에 더해집니다. 0원이면 `--reason`이 필수이고 비밀값은 거부합니다. 사유는 DB에 저장되지 않으므로 `--json` 출력을 보관합니다.
+- 프로세스가 강제로 종료되면 예약이 `pending`으로 남고, 한 시간이 지나면 역시 유료 호출을 막습니다. 이 상태는 `budget resolve`로 정산할 수 없습니다.
