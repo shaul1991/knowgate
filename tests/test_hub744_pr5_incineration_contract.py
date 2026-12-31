@@ -58,6 +58,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import hashlib
 import importlib.util
 import json
 import os
@@ -129,6 +130,8 @@ WEB_MODULE_PATH = ROOT / "src" / "knowgate" / "metabolism" / "web.py"
 CLI_PATH = ROOT / "src" / "knowgate" / "cli.py"
 APP_PATH = ROOT / "src" / "knowgate" / "api" / "app.py"
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
+# Of the lines "<name> <sha256 of the file>", as they are on main at the base of PR 5.
+MIGRATIONS_001_048_SHA256 = "1995c3bf52d348266d80325e5963ecd6083b91a495910c263f865b25b9ec761f"
 BLOCKS_TOML_PATH = ROOT / "tools" / "boundaries" / "blocks.toml"
 CHECK_BOUNDARIES_SCRIPT = ROOT / "tools" / "check_boundaries.py"
 CHECK_INVARIANTS_SCRIPT = ROOT / "tools" / "check_invariants.py"
@@ -1773,12 +1776,20 @@ def test_zero_new_db_migrations_and_mcp_tools_unchanged():
     for name in sql_files:
         match = re.match(r"^(\d+)_", name)
         assert match is not None and int(match.group(1)) <= 48, f"No migration beyond 048 allowed, found {name}"
+    listing = "".join(
+        f"{name} {hashlib.sha256((MIGRATIONS_DIR / name).read_bytes()).hexdigest()}\n" for name in sql_files)
+    assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_048_SHA256, (
+        "a migration of 001..048 was edited, deleted, renamed or added")
 
     spec = importlib.util.spec_from_file_location("knowgate_check_invariants", CHECK_INVARIANTS_SCRIPT)
     assert spec is not None and spec.loader is not None
     invariants = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(invariants)
-    immutable_problems, added_migrations = invariants.check_migrations("origin/main", None)
+    # The shallow checkout of CI has no origin/main; the digest above needs no ref.
+    has_main = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "origin/main^{commit}"], cwd=ROOT, capture_output=True, check=False,
+    ).returncode == 0
+    immutable_problems, added_migrations = invariants.check_migrations("origin/main" if has_main else "HEAD", None)
     assert immutable_problems == [], f"Existing migrations were modified: {immutable_problems}"
     assert added_migrations == [], f"PR 5 must add 0 new migrations, found: {added_migrations}"
 
