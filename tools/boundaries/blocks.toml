@@ -242,6 +242,7 @@ modules = [
     "knowgate.improve.budget",
     "knowgate.improve.gates",
     "knowgate.improve.loop",
+    "knowgate.improve.monthly_approval",
     "knowgate.improve.store",
 ]
 

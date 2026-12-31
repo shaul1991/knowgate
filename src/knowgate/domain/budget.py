@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from knowgate.improve.types import Count, Moment, Name, to_utc
+from knowgate.improve.types import Count, Moment, Name, Reason, to_utc
 
 MONTHLY_CAP_KRW = Decimal(50000)  # the owner's decision; configuration can only lower it
 METABOLISM_DEFAULT_MONTHLY_CAP_KRW = Decimal(30000)  # the part of it that cleanup work may use unless configured
@@ -22,6 +22,7 @@ METABOLISM_DEFAULT_MONTHLY_CAP_KRW = Decimal(30000)  # the part of it that clean
 _CONTEXT = Context(prec=28, rounding=ROUND_CEILING, traps=[])
 Krw = Annotated[Decimal, Field(ge=0, max_digits=18, decimal_places=6)]
 Total = Annotated[Decimal, Field(ge=0)]
+MonthKst = Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
 
 
 class BudgetError(Exception):
@@ -64,6 +65,14 @@ class ReservationStateError(BudgetError):
     """The reservation does not exist, or its status does not allow this change."""
 
 
+class MonthlyApprovalConflictError(BudgetError):
+    """The month has an active approval already, or the approval was revoked before. The message is a reason code."""
+
+
+class MonthlyApprovalNotFoundError(BudgetError):
+    """The tenant has no such monthly approval."""
+
+
 class PaidCallNotStartedError(Exception):
     """The request never reached the provider, so nothing can have been charged. Only this allows a release."""
 
@@ -94,8 +103,32 @@ class MonthlyPreApproval(_Frozen):
     approval_id: Name
     tenant_id: Name
     scope: BudgetScope
-    month_kst: Annotated[str, StringConstraints(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")]
+    month_kst: MonthKst
     cap_krw: Annotated[Krw, Field(gt=0, le=MONTHLY_CAP_KRW)]
+
+
+class MonthlyApprovalStatus(StrEnum):
+    ACTIVE = "active"
+    REVOKED = "revoked"
+
+
+class MonthlyApprovalRecord(_Frozen):
+    """A monthly approval with who issued it and, if it was, who revoked it."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    approval_id: Name
+    tenant_id: Name
+    scope: BudgetScope = BudgetScope.METABOLISM
+    month_kst: MonthKst
+    cap_krw: Annotated[Krw, Field(gt=0, le=MONTHLY_CAP_KRW)]
+    actor: Name
+    reason: Reason
+    issued_at: Moment
+    status: MonthlyApprovalStatus
+    revoked_at: Moment | None = None
+    revoked_by: Name | None = None
+    revoked_reason: Reason | None = None
 
 
 class BudgetReservationRequest(_Frozen):
@@ -189,6 +222,17 @@ class PaidJsonModelPort(Protocol):
 class MonthlyApprovalPort(Protocol):
     def get_active_approval(self, tenant_id: str, month_kst: str, *,
                             scope: BudgetScope = BudgetScope.METABOLISM) -> MonthlyPreApproval | None: ...
+
+
+@runtime_checkable
+class MonthlyApprovalStorePort(MonthlyApprovalPort, Protocol):
+    """What the owner's inbox is given. Values that are not valid raise ValueError. A refusal writes nothing."""
+
+    def issue_approval(self, tenant_id: str, *, month_kst: str, cap_krw: Decimal, actor: str, reason: str,
+                       now: datetime | None = None) -> MonthlyApprovalRecord: ...
+    def revoke_approval(self, tenant_id: str, approval_id: str, *, actor: str, reason: str,
+                        now: datetime | None = None) -> MonthlyApprovalRecord: ...
+    def list_approvals(self, tenant_id: str, *, month_kst: str | None = None) -> tuple[MonthlyApprovalRecord, ...]: ...
 
 
 def kst_month_key(now_utc: datetime) -> str:

@@ -1736,6 +1736,7 @@ def create_app(
             auth_mode == "token" and auth_service is not None and isinstance(repo, PostgresKnowledgeRepository)
             and all(metabolism_owner)
         ):
+            from knowgate.improve.monthly_approval import PostgresMonthlyApprovalStore
             from knowgate.metabolism.apply import PostgresMetabolismApplier
             from knowgate.metabolism.purge import PostgresMetabolismPurger
             from knowgate.metabolism.rebuild import PostgresRoom2Rebuilder
@@ -1748,6 +1749,7 @@ def create_app(
                 rebuilder=PostgresRoom2Rebuilder(
                     repo, mode=cfg.metabolism_mode, connector=connector, embedder=embedder),
                 purger=PostgresMetabolismPurger(repo, mode=cfg.metabolism_mode),
+                monthly_approvals=PostgresMonthlyApprovalStore(repo),
             )
         else:
             logger.warning(
