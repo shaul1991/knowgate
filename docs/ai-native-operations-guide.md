@@ -652,7 +652,7 @@ pg psql -c "select occurred_at, from_status, to_status, reasons from improvement
 
 월 상한은 50,000원(한국 시간 기준 월)이고, 그중 정리(metabolism) 작업의 몫은 기본 30,000원입니다. 월 상한은 설정으로 낮출 수만 있고, 정리 몫은 월 상한 안에서 조정할 수 있습니다. 검색과 저장은 이 가드가 막지 않습니다.
 
-자동 유료 호출은 정리 작업만, 그 달(한국 시간)의 월간 사전 승인이 있을 때 할 수 있습니다. 승인이 없거나 다른 달·다른 용도이거나 승인 금액을 넘으면 거부됩니다. 개선 루프(`improve`)의 자동 유료 호출은 계속 0회이므로 루프 실행 전후로 행이 늘지 않아야 합니다.
+자동 유료 호출은 정리 작업만, 그 달(한국 시간)의 월간 사전 승인(9-2)이 있을 때 할 수 있습니다. 승인이 없거나 다른 달·다른 용도이거나 승인 금액을 넘으면 거부됩니다. 개선 루프(`improve`)의 자동 유료 호출은 계속 0회이므로 루프 실행 전후로 행이 늘지 않아야 합니다.
 
 정리 용도 예약은 마이그레이션 046을 3-3과 같은 명령으로 두 번 적용한 뒤에만 됩니다. 043만 있는 DB에서는 수동 일반 호출만 예약되고 나머지는 거부됩니다. 046은 열만 추가하므로 이전 버전 앱도 그대로 동작합니다.
 
@@ -674,8 +674,8 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 | 값 | 승인함 `/api/v1/metabolism/*` |
 | --- | --- |
 | `off`(기본) | 404. DB를 읽지 않음 |
-| `observe` | 조회, 되돌리기, 재조립 미리 보기만. 적용과 소각 요청·실행은 409 `observe_only` |
-| `propose` | 소유자가 승인한 묶음과 재조립 적용, 소각까지 |
+| `observe` | 조회, 되돌리기, 재조립 미리 보기만. 적용, 소각 요청·실행, 월간 승인 발급·철회는 409 `observe_only` |
+| `propose` | 소유자가 승인한 묶음과 재조립 적용, 소각, 월간 승인까지 |
 
 `observe`와 `propose`에서는 문서를 저장·수정·보관·복원·재검증할 때마다 원장에도 기록합니다. 승인함 전제가 없어도 PostgreSQL이면 기록하며, `off`에서는 원장에 접속하지 않습니다.
 
@@ -685,7 +685,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 - `knowgate metabolism complete <문서 ID>`는 메모와 업로드의 작업 완료 시각을 기록합니다. 작업 문서는 완료 14일 뒤부터 퇴비화 후보가 됩니다. 원장에 없거나 원장과 내용이 다른 문서는 거부하므로 먼저 `ledger-sync`를 실행합니다.
 - `knowgate metabolism prune --stage`는 가지치기 후보를 승인함에 올립니다. `propose`에서만 동작하고 문서는 바꾸지 않습니다. 이미 올린 제안은 다시 올리지 않습니다.
 
-전제는 마이그레이션 047·048(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
+전제는 마이그레이션 047~049(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
 
 1. `GET /proposals`로 대기 중인 제안, 요약안, 지난 묶음, 되돌림 비율을 봅니다.
 2. `POST /batches/apply`에 `proposal_ids`와 본 그대로의 `expected_policy_version`, `expected_fingerprints`를 넣습니다. 하나라도 맞지 않으면 묶음 전체가 적용되지 않습니다.
@@ -710,3 +710,14 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 - 내용이 같은 문서는 함께 지웁니다. 그중 하나라도 원장이나 검색에서 활성이면 요청과 실행을 모두 거부합니다(`sibling_still_active`). 다른 테넌트의 문서는 보지 않습니다.
 - 지우는 범위는 **지문이 정확히 같은 원장 원문과 검색 문서**뿐입니다. 이어쓰기로 다른 메모에 포함된 문구, GitHub 기록, DB 백업, 질의 기록은 지우지 않습니다.
 - 이미 소각한 내용이 다른 문서에 남아 있으면, 소각된 문서의 ID로 3번을 다시 호출해 나머지를 지웁니다. `expected_sibling_document_ids`에는 소각된 문서와 남은 문서를 모두 넣습니다. 남은 것이 없으면 `content_incinerated`로 거부합니다.
+
+### 9-2. 월간 사전 승인
+
+정리 작업의 자동 유료 호출을 한 달(한국 시간) 단위로 미리 허락합니다. 발급과 철회는 소유자의 승인함에서만 하며 CLI와 MCP 도구는 없습니다. 지금은 승인을 저장만 하고, 이 승인으로 유료 호출을 하는 운영 경로는 아직 없습니다.
+
+1. `POST /monthly-approvals`에 `reason`을 넣어 발급합니다. `month_kst`(`YYYY-MM`)를 빼면 이번 달, `cap_krw`를 빼면 30,000원입니다. `cap_krw`는 0보다 크고 50,000 이하여야 하며, 실제 한도는 8-4의 월 상한과 정리 몫 가운데 가장 작은 값입니다.
+2. `GET /monthly-approvals`에서 철회한 것까지 봅니다. `?month_kst=YYYY-MM`로 한 달만 볼 수 있고 `observe`에서도 됩니다.
+3. `POST /monthly-approvals/{approval_id}/revoke`에 `reason`을 넣어 철회합니다. 바로 효력을 잃고, 같은 달에 다시 발급할 수 있습니다. 이미 쓴 금액은 새 승인의 한도에서도 빠집니다.
+
+- 한 달에 유효한 승인은 하나입니다. 이미 있으면 409 `monthly_approval_already_active`이므로 금액을 바꾸려면 철회하고 다시 발급합니다. 없는 승인의 철회는 404, 이미 철회한 승인은 409 `monthly_approval_already_revoked`입니다.
+- 발급과 철회는 `metabolism_monthly_approvals`(049)에 한 줄씩 쌓이고, 앱 롤은 고치거나 지울 수 없습니다. 049를 적용하지 않으면 이 경로만 503이고 나머지 승인함은 그대로 동작합니다.

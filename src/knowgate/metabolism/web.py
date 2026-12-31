@@ -30,6 +30,17 @@ from knowgate.auth.web_guard import (
     resolve_web_session,
     secure,
 )
+from knowgate.domain.budget import (
+    METABOLISM_DEFAULT_MONTHLY_CAP_KRW,
+    MONTHLY_CAP_KRW,
+    Krw,
+    MonthKst,
+    MonthlyApprovalConflictError,
+    MonthlyApprovalNotFoundError,
+    MonthlyApprovalStorePort,
+    Reason,
+    kst_month_key,
+)
 from knowgate.domain.metabolism import (
     POLICY_VERSION,
     AclViolationError,
@@ -94,6 +105,20 @@ class IncinerationExecuteInput(_Input):
     reason: Annotated[Text, Field(max_length=500)]
 
 
+class MonthlyApprovalQuery(_Input):
+    month_kst: MonthKst | None = None
+
+
+class MonthlyApprovalIssueInput(_Input):
+    month_kst: MonthKst | None = None  # the current month in Korea
+    cap_krw: Annotated[Krw, Field(gt=0, le=MONTHLY_CAP_KRW)] = METABOLISM_DEFAULT_MONTHLY_CAP_KRW
+    reason: Reason
+
+
+class MonthlyApprovalRevokeInput(_Input):
+    reason: Reason
+
+
 def _cross_site(request: Request, origin: str | None) -> Response | None:
     """cross_site_rejection, and without an Origin the Referer, if there is one, has to be of this site too.
 
@@ -122,9 +147,11 @@ def _conflict(*reasons: str) -> Response:
 def register_metabolism_routes(
     app: FastAPI, *, auth: EmailAuthService, applier: MetabolismApplierPort, owner: tuple[str, str], public_url: str,
     rebuilder: Room2RebuilderPort | None = None, purger: MetabolismPurgerPort | None = None,
+    monthly_approvals: MonthlyApprovalStorePort | None = None,
 ) -> None:
     """owner is (tenant, normalized email). Below `propose` the owner can still look and roll back, but not apply.
-    Without a rebuilder there is no /rebuild, and without a purger nothing about incineration."""
+    Without a rebuilder there is no /rebuild, without a purger nothing about incineration, and without
+    monthly_approvals no /monthly-approvals."""
     tenant, email = owner
     origin = origin_of(public_url)
 
@@ -185,6 +212,20 @@ def register_metabolism_routes(
             expected_content_fingerprint=seen.expected_content_fingerprint,
             expected_sibling_document_ids=seen.expected_sibling_document_ids, expected_reason=seen.reason))
 
+    def list_monthly(_id: str, seen: MonthlyApprovalQuery) -> Response:
+        return _reply(200, {
+            "mode": applier.mode, "approvals": monthly_approvals.list_approvals(tenant, month_kst=seen.month_kst)})
+
+    def issue_monthly(_id: str, seen: MonthlyApprovalIssueInput) -> Response:
+        now = datetime.now(UTC)
+        return _reply(200, monthly_approvals.issue_approval(
+            tenant, month_kst=seen.month_kst or kst_month_key(now), cap_krw=seen.cap_krw, actor=email,
+            reason=seen.reason, now=now))
+
+    def revoke_monthly(approval_id: str, seen: MonthlyApprovalRevokeInput) -> Response:
+        return _reply(200, monthly_approvals.revoke_approval(
+            tenant, approval_id, actor=email, reason=seen.reason, now=datetime.now(UTC)))
+
     def guarded(
         work: Callable[[str, Any], Response], model: type[_Input] | None = None, *, applies: bool = False,
     ) -> Callable[..., Any]:
@@ -201,19 +242,27 @@ def register_metabolism_routes(
                     return _conflict("observe_only")
                 body = None
                 if model is not None:
-                    raw = await read_json_object(request, max_bytes=MAX_BODY_BYTES)
+                    if request.method == "GET":
+                        given = request.query_params.multi_items()
+                        raw = dict(given) if len(dict(given)) == len(given) else INVALID_BODY  # nothing given twice
+                    else:
+                        raw = await read_json_object(request, max_bytes=MAX_BODY_BYTES)
                     try:  # as JSON, because strict Python input takes no list for a tuple and no text for an enum
                         body = None if raw is INVALID_BODY else model.model_validate_json(json.dumps(raw))
                     except ValidationError:
                         pass
                     if body is None:
-                        return json_error(422, f"the body takes only valid {', '.join(model.model_fields)}")
-                named = request.path_params.get("batch_id") or request.path_params.get("document_id", "")
+                        return json_error(422, f"the request takes only valid {', '.join(model.model_fields)}")
+                named = next(iter(request.path_params.values()), "")  # no path has more than one
                 return await run_in_threadpool(work, named, body)
             except (BatchConflictError, MetabolismForbiddenTransition, AclViolationError) as refused:
                 if "unknown_batch" in refused.reasons:
                     return json_error(404, "unknown batch")
                 return _conflict(*refused.reasons)
+            except MonthlyApprovalNotFoundError:
+                return json_error(404, "unknown monthly approval")
+            except MonthlyApprovalConflictError as refused:
+                return _conflict(str(refused))
             except Exception as exc:  # noqa: BLE001 - a database error can quote its arguments
                 logger.warning("metabolism inbox request failed: %s", type(exc).__name__)
                 return json_error(503, "the request could not be completed; read the list again")
@@ -234,6 +283,13 @@ def register_metabolism_routes(
              guarded(request_incineration, IncinerationRequestInput, applies=True)),
             ("POST", "/documents/{document_id}/incineration/execute",
              guarded(execute_incineration, IncinerationExecuteInput, applies=True)),
+        ]
+    if monthly_approvals is not None:
+        routes += [
+            ("GET", "/monthly-approvals", guarded(list_monthly, MonthlyApprovalQuery)),
+            ("POST", "/monthly-approvals", guarded(issue_monthly, MonthlyApprovalIssueInput, applies=True)),
+            ("POST", "/monthly-approvals/{approval_id}/revoke",
+             guarded(revoke_monthly, MonthlyApprovalRevokeInput, applies=True)),
         ]
     for method, path, route in routes:
         app.add_api_route(PREFIX + path, route, methods=[method], include_in_schema=False, response_model=None)
