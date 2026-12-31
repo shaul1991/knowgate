@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Protocol, runtime_checkable
 from uuid import UUID
 
@@ -124,8 +124,13 @@ class DocumentLedgerPort(Protocol):
         raw_content: str | None = None,
         retire_reason: str = "archived",
         reinstate_reason: str = "unarchived",
+        requested: Collection[str] = (),
     ) -> None:
-        """원장을 doc의 현재 상태와 권한에 맞춘다. 이미 같으면 기록하지 않는다."""
+        """원장을 문서의 현재 상태와 권한에 맞춘다. 이미 같으면 기록하지 않는다.
+
+        권한이 원장보다 넓으면 requested에 든 항목만 기록하고 나머지는 원장에 있던 대로 둔다. requested는 이번
+        요청이 바꾼 권한 항목(tier, allowed_roles, scope_labels)이고, doc은 그 요청을 저장한 결과다.
+        """
         ...
 
     def record_verified(self, doc: DocumentRecord, *, raw_content: str | None = None) -> None:

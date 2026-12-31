@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Annotated, Literal, Self
@@ -47,6 +47,7 @@ MIN_CORROBORATING_SIGNALS = 1
 SOURCES_WITH_BODY = frozenset({"mcp_memory", "upload"})
 _EVERGREEN_LABELS = frozenset({"ssot", "research", "career_note"})
 _RETIRED, _REINSTATED = "retired:", "reinstated:"
+ACCESS_IS_WIDER = "access_is_wider"  # the code of a document that more people can read than the ledger says
 
 
 def _to_utc(moment: datetime) -> datetime:
@@ -393,6 +394,21 @@ def access_widens(current: AccessEnvelope, candidate: AccessEnvelope) -> bool:
     return not set(candidate.allowed_roles) <= set(current.allowed_roles)
 
 
+def access_is_wider(recorded: AccessEnvelope, current: AccessEnvelope) -> bool:
+    """Whether a document with the access `current` is open to somebody whom the ledger does not let in."""
+    return recorded.tenant_id != current.tenant_id or access_widens(recorded, current)
+
+
+def recordable_access(
+    recorded: AccessEnvelope, current: AccessEnvelope, requested: Collection[str] = (),
+) -> AccessEnvelope:
+    """What may be recorded without a person: current, unless it is wider. Then it is what was recorded, with only the
+    `requested` fields of current. A difference stays, so that LedgerHealthProbe keeps reporting it."""
+    if not access_is_wider(recorded, current):
+        return current
+    return recorded.model_copy(update={name: getattr(current, name) for name in requested})
+
+
 def body_ref_of(doc: DocumentRecord, content_fingerprint: str) -> str:
     if doc.source_type in SOURCES_WITH_BODY:
         return f"body:{doc.id}/{content_fingerprint}"
@@ -585,11 +601,15 @@ def plan_ledger_events(
     retire_reason: str = "archived",
     reinstate_reason: str = "unarchived",
     next_sequence: int | None = None,
+    requested: Collection[str] | None = None,
 ) -> tuple[LedgerEvent, ...]:
     """The events that bring the ledger up to date with doc: none if it is, so planning again adds nothing.
 
     existing_events are those of this document. A demotion belongs to its approved batch, so nothing is planned for a
     demoted document. next_sequence has to be given when other documents of the tenant are in the ledger.
+
+    Without `requested`, the access of doc is recorded as it is, which is for a person to decide. With it, also if it is
+    empty, a wider access is recorded only in these fields, as recordable_access says.
     """
     if doc.metabolism_status is not None:
         return ()
@@ -599,6 +619,8 @@ def plan_ledger_events(
         raise ValueError("an event belongs to another document")
     if current is not None and _demoted(current):
         return ()
+    if current is not None and requested is not None:
+        access = recordable_access(current.access, access, requested)
     content = doc.raw_content if raw_content is None else raw_content
     if content is not None:
         fingerprint = fingerprint_content(content)

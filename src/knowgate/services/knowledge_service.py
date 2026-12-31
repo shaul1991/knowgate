@@ -100,7 +100,10 @@ class KnowledgeService:
     def patch_document(self, doc_id: UUID, patch: DocumentPatchRequest) -> DocumentRecord | None:
         updated = self.repo.patch_document(doc_id, patch)
         if updated is not None:
-            self.write_ledger(updated.id, lambda ledger: ledger.sync_document(updated))
+            asked = [name for name in ("tier", "allowed_roles", "scope_labels") if getattr(patch, name) is not None]
+            # 권한을 요청하지 않은 변경은 그사이 넓어진 권한을 원장에 확정하지 않는다
+            options = {"requested": asked} if asked else {}
+            self.write_ledger(updated.id, lambda ledger: ledger.sync_document(updated, **options))
         return updated
 
     def list_documents(

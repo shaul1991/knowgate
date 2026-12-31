@@ -161,11 +161,11 @@ def test_a_document_without_known_content_is_skipped_and_can_still_be_purged(box
 def test_a_verification_first_records_what_the_ledger_missed(box):
     tenant = _fresh_tenant("behind")
     doc, _ = box.svc.ingest_document(_ingest_req(tenant, "Behind", "behind body"))
-    box.repo.patch_document(doc.id, DocumentPatchRequest(allowed_roles=["security"]))  # its hook was lost
+    box.repo.patch_document(doc.id, DocumentPatchRequest(scope_labels={"env": "prod"}))  # narrower, and its hook was lost
     verified = box.svc.verify_document(doc.id)
     events = events_of(box, doc)
     assert [event.kind for event in events] == [Kind.RECORDED, Kind.RECORDED, Kind.REVERIFIED]
-    assert events[-1].access.allowed_roles == ("security",) and events[-1].occurred_at == verified.updated_at
+    assert events[-1].access.scope_labels == (("env", "prod"),) and events[-1].occurred_at == verified.updated_at
 
 
 def test_drift_does_not_count_as_a_verification():

@@ -31,6 +31,7 @@ from test_wave6_pr7_apply_contract import (  # noqa: F401  (the fixtures are use
 from knowgate.domain import metabolism as dom
 from knowgate.domain.models import DocumentPatchRequest, DocumentStatus, KnowledgeTier
 from knowgate.metabolism import apply as mod
+from knowgate.metabolism.backfill import backfill_ledger
 from knowgate.services.folder_sync import restore_archived_folder, sync_markdown_folder
 
 QUARANTINE, COMPOST = dom.MetabolismAction.DEMOTE_QUARANTINE, dom.MetabolismAction.COMPOST
@@ -137,6 +138,7 @@ def test_summary_is_checked_against_the_access_the_document_has_now(box):
     with pytest.raises(dom.AclViolationError):
         apply(box, proposal, compost_promotions=summary_of(proposal, doc, access=recorded))
     doc = box.repo.get_document(doc.id)
+    backfill_ledger(box.repo, box.ledger, tenant_id=box.tenant, apply=True)  # the owner confirms who can read it
     apply(box, proposal, compost_promotions=summary_of(proposal, doc))
     assert replayed(box)[str(doc.id)] == "composted"  # replaying compares the same access
 

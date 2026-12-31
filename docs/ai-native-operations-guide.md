@@ -367,6 +367,7 @@ deploy/compose.sh up -d --build
 - env 파일에서 `EXECUTION_*`·`AGENT_NHI_*`를 지우거나 그대로 둬도 됩니다. 이전 버전은 모르는 키를 무시합니다(`extra="ignore"`).
 - **스키마는 되돌리지 않습니다.** `038_task_execution.sql`은 추가 전용이라 이전 버전은 새 테이블과 Nullable 열을 읽지 않고 그대로 동작합니다. `DROP TABLE`·`DROP COLUMN`을 실행하거나 기존 마이그레이션 파일을 고치지 않습니다. CI의 `migration-immutable` 검사와 `tools/check_new_migrations.py`가 이를 강제합니다.
 - 롤백 전에 미확정 외부 효과(아래)를 먼저 확인합니다. 이전 버전에는 그것을 이어받을 코드가 없습니다.
+- 이전 버전으로 되돌리기 전에 `access_is_wider`를 먼저 정리합니다(10-6). 넓어진 권한을 막는 기능이 없는 버전에서는 다음 폴더 동기화가 그 권한을 원장에 확정하고, 다시 올려도 경보가 돌아오지 않습니다.
 - 다시 올릴 때는 3-4부터 반복합니다. 마이그레이션은 이미 적용돼 있으므로 재실행해도 바뀌는 것이 없습니다.
 
 ### 정체 상태 복구
@@ -680,8 +681,9 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 `observe`와 `propose`에서는 문서를 저장·수정·보관·복원·재검증할 때마다 원장에도 기록합니다. 승인함 전제가 없어도 PostgreSQL이면 기록하며, `off`에서는 원장에 접속하지 않습니다.
 
 - 메모와 업로드는 원문도 `knowledge_bodies`에 남고, 폴더·SaaS·작업 로그 문서는 지문과 출처만 남습니다. 메모에 이어 쓰면 버전마다 전체 원문이 쌓입니다.
-- 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록은 `ledger-sync`나 다음 폴더 동기화가 채웁니다.
-- `knowgate metabolism ledger-sync`는 원장에 없는 문서를 미리 보여 주고 `--apply`로 기록합니다. 다시 실행해도 중복되지 않습니다. 원문이 남아 있지 않은 문서는 `missing_raw_content`로 알려 주기만 하며, 폴더 문서는 폴더 동기화가 파일을 읽어 채웁니다.
+- 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록은 `ledger-sync`나 다음 폴더 동기화가 채웁니다. 단, 원장보다 넓어진 권한은 폴더 동기화가 채우지 않습니다(다음 항목).
+- 문서 권한이 원장보다 넓으면 폴더 동기화, 검증, 태그·상태 변경, 완료 기록, 승인된 묶음은 그 권한을 원장에 적지 않습니다. 나머지 변경은 원래 권한으로 기록하고, 로그에 문서 ID와 `access_is_wider`를 남깁니다. 권한 변경 요청은 요청한 항목만 기록합니다. 할 일은 10-6의 "`access_is_wider`가 나왔을 때"에 있습니다.
+- `knowgate metabolism ledger-sync`는 원장에 없는 문서를 미리 보여 주고 `--apply`로 기록합니다. 다시 실행해도 중복되지 않습니다. **`--apply`는 원장보다 넓어진 권한도 모두 확정하므로**, 미리 보기에서 `access_is_wider`가 붙은 문서(`--json`은 항목의 `access_is_wider`와 `access_is_wider_count`)를 먼저 확인합니다. 원문이 남아 있지 않은 문서는 `missing_raw_content`로 알려 주기만 하며, 폴더 문서는 폴더 동기화가 파일을 읽어 채웁니다.
 - `knowgate metabolism complete <문서 ID>`는 메모와 업로드의 작업 완료 시각을 기록합니다. 작업 문서는 완료 14일 뒤부터 퇴비화 후보가 됩니다. 원장에 없거나 원장과 내용이 다른 문서는 거부하므로 먼저 `ledger-sync`를 실행합니다.
 - `knowgate metabolism prune --stage`는 가지치기 후보를 승인함에 올립니다. `propose`에서만 동작하고 문서는 바꾸지 않습니다. 이미 올린 제안은 다시 올리지 않습니다. 퇴비화 후보는 요약 없이 올라가 적용할 수 없고 9-3의 대상에서도 빠지므로, 퇴비화 후보가 있으면 `compost --once`를 먼저 실행합니다.
 
@@ -733,8 +735,9 @@ knowgate metabolism compost --once --max-bundles 1 --json   # 처음에는 한 �
 ```
 
 1. `paid_calls`, `spent_krw`, `staged_proposal_ids`를 보고 `GET /proposals`에서 요약안을 확인한 뒤 9장 2번으로 적용합니다.
-2. 월간 승인은 묶음마다 다시 읽습니다. 도중에 철회하면 `stopped_reason`이 `monthly_approval_revoked`이고 다음 호출을 하지 않습니다.
-3. 오류로 멈춰도 그 전에 올린 요약안은 승인함에 남습니다.
+2. 요약이 원장에 적힌 원문의 권한보다 넓게 보이거나 원문과 등급이 다르면 적용을 409로 거부하고 아무것도 바꾸지 않습니다(`reasons`에 `target_changes_tier`, `target_widens_allowed_roles` 등). 원문에 `access_is_wider` 경보가 있으면 10-6대로 먼저 정리합니다. 등급이 넓어진 원문을 그대로 확정하면 이미 올린 요약안은 계속 거부됩니다. 강등은 이 이유로 막지 않습니다.
+3. 월간 승인은 묶음마다 다시 읽습니다. 도중에 철회하면 `stopped_reason`이 `monthly_approval_revoked`이고 다음 호출을 하지 않습니다.
+4. 오류로 멈춰도 그 전에 올린 요약안은 승인함에 남습니다.
 
 - 한 번이라도 승인함에 올린 제안은 적용하거나 되돌린 뒤에도 다시 요약하지 않습니다(`skipped_already_staged`). 요약이 인용하지 않은 문서는 올리지 않으므로 다음 실행의 대상입니다.
 - 원문이 원장에 없는 문서(폴더·SaaS 문서)와 소각한 내용은 보내지 않습니다. 비밀값이 든 묶음은 보내기 전에 거부하고 실행을 멈추므로, 그 문서를 고치거나 보관한 뒤 다시 실행합니다.
@@ -980,7 +983,7 @@ PY
 바꾸기 전에 확인합니다.
 
 1. `items` 가운데 `kind`가 `budget_pending_stale`, `ledger_document_unrecorded`, `ledger_state_behind`인 줄을 모두 직접 확인했고 틀린 것이 없습니다. **`action`이 비어 있는 줄도 확인합니다.** 한 번에 고칠 수 있는 수를 넘으면(`reason_code`가 `blast_radius_exceeded`) `action`이 비지만, 수가 줄면 다음 `--apply`가 자동으로 고칩니다. `ledger`가 `잘림`이면 목록이 다가 아니므로 `ledger-sync` 미리 보기로 확인합니다.
-2. **결정 대기:** 정해진 방법 밖에서(예: SQL로) 넓어진 문서 권한은 `access_is_wider`로 알리지만, 다음 폴더 동기화가 넓어진 권한을 원장에 그대로 적어 경보가 사라집니다. 알려진 한계이고 처리 방법은 아직 정하지 않았습니다. **`heal`로 바꾸기 전에 정해야 합니다.**
+2. `access_is_wider`인 줄을 10-6의 "`access_is_wider`가 나왔을 때"대로 정리했습니다. 정해진 방법 밖에서(예: SQL로) 넓어진 문서 권한은 폴더 동기화, 검증, 태그 변경이 원장에 적지 않으므로, 사람이 정리할 때까지 경보가 남습니다. `heal`도 이 권한은 고치지 않습니다.
 3. 격리까지 쓰려면 `KNOWGATE_METABOLISM_MODE=propose`여야 합니다. 이 값은 승인함의 적용과 함께 **되돌릴 수 없는 소각(9-1)과 유료 퇴비화(9-3)도 허용합니다.** 격리만을 위해 켠다면 먼저 9장을 읽습니다. `propose`가 아니면 예약은 건너뛰고 원장 보정만 합니다. 나중에 `propose`로 올리면 그다음 `--apply`부터 확인 없이 격리하므로, 올리기 전에 1번을 다시 합니다.
 4. 10-8의 이벤트 건수 조회가 어떤 뜻인지 읽어 둡니다. 이 건수는 `heal`로 바꾼 뒤부터 늘어납니다.
 
@@ -1005,7 +1008,7 @@ knowgate heal --once --scope all --apply --tenant <테넌트> --json
 | `budget_pending_stale` | `pending_too_long` | 자동 격리 대상. 6건 이상이면 아래 "예약이 6건 이상일 때" |
 | `budget_unsettled` | `cost_unknown` | 아래 "정산 전 확인"을 하고 9-3대로 `budget resolve` |
 | `ledger_document_unrecorded`, `ledger_state_behind` | `never_recorded`, `ledger_is_wider` | 자동 보정 대상. 50건을 넘으면 `ledger-sync` 미리 보기부터 확인 |
-| `ledger_drift_unsafe` | 아래 표 | 문서의 권한과 내용이 맞는지 **먼저** 확인. `ledger-sync --apply`는 넓어진 권한도 그대로 적음 |
+| `ledger_drift_unsafe` | 아래 표 | 문서의 권한과 내용이 맞는지 **먼저** 확인. `ledger-sync --apply`는 넓어진 권한도 모두 확정함 |
 | `room2_guard_misaligned` | `guard_mismatch` | 문서와 청크(검색용 조각) 가운데 어느 권한이 맞는지 확인한 뒤 `rebuild` 미리 보기와 승인(9장). 맞추면 노출이 넓어질 수 있음 |
 | `embedding_gap` | `no_chunks` | 검색되지 않는 문서. 원본을 다시 저장하거나 업로드(유료 색인). 바뀌지 않은 파일은 폴더 동기화가 건너뜀 |
 | `embedding_gap` | `model_mismatch` | 두 임베딩 모델이 섞임. 모델 설정이 맞는지 본 뒤 비용을 확인하고 재색인([README](../README.ko.md#임베딩-공간과-재색인)). **알림이 사라져도 해결된 것이 아닐 수 있음.** 다른 모델이 막 저장한 뒤 하루는 꺼질 수 있으므로, 10-2의 마지막 표에 모델이 하나만 남았는지 확인 |
@@ -1022,7 +1025,7 @@ knowgate heal --once --scope all --apply --tenant <테넌트> --json
 
 | `detail_code` | 뜻 |
 | --- | --- |
-| `access_is_wider` | 문서의 권한이 원장보다 넓음 |
+| `access_is_wider` | 문서의 권한이 원장보다 넓음. 아래 "`access_is_wider`가 나왔을 때" |
 | `chunks_differ` | 청크의 권한이나 상태가 문서와 다름. `room2_guard_misaligned`와 같은 문서일 수 있음 |
 | `content_differs` | 문서 내용이 원장과 다름 |
 | `text_not_stored` | 원문이 없어 기록할 수 없는 문서들을 묶은 한 줄 |
@@ -1030,6 +1033,18 @@ knowgate heal --once --scope all --apply --tenant <테넌트> --json
 | `demotion_differs`, `active_again`, `changed_after_purge` | 강등·은퇴·삭제 예정으로 기록된 문서의 상태가 원장과 다름 |
 | `content_was_burned` | 소각한 내용이 문서에 남아 있음(9-1) |
 | `access_unreadable`, `time_unreadable` | 문서의 권한 값이나 시각이 원장에 적을 수 없는 값임 |
+
+**`access_is_wider`가 나왔을 때** — 정해진 방법 밖에서 권한이 넓어졌거나, 정상 변경의 원장 기록이 실패한 것입니다. `KNOWGATE_METABOLISM_MODE`가 `off`였던 동안 정상으로 넓힌 권한도 다시 켜면 나옵니다. 한꺼번에 많이 나와도 하나씩 확인한 뒤 확정합니다. 보관된 옛 버전도 복원하면 다시 넓게 열리므로 알립니다. 문서의 등급, 역할, 조건이 맞는지 확인합니다.
+
+- **틀리면** `PATCH /api/v1/documents/<문서 ID>`로 `tier`, `allowed_roles`, `scope_labels`를 되돌립니다. 원장과 같아지면 경보가 사라집니다.
+- **맞고 그 문서만 확정하려면** 같은 API로 지금의 권한 값을 다시 보냅니다. 보낸 항목만 확정하므로 넓어진 항목을 모두 넣습니다. 워크스페이스나 소유자가 바뀐 문서는 이 방법으로 확정할 수 없습니다.
+- **여러 문서를 확정하려면** `ledger-sync`를 씁니다. **`--apply`는 하나만 고를 수 없고, 지정한 워크스페이스 안의 넓은 문서를 모두 확정합니다.** `--workspace`를 빼면 테넌트 전체입니다. 미리 보기에서 `access_is_wider`가 붙은 문서를 모두 확인하고, 틀린 문서는 먼저 되돌립니다. 확정한 기록은 지울 수 없습니다.
+- **정리됐는지는 바로 `heal`로 판단하지 않습니다.** `heal`은 바뀐 지 10분이 안 된 문서를 건너뛰므로 넓은 항목이 남아 있어도 경보가 잠시 사라집니다. 고친 뒤 10분이 지나 `heal`을 다시 실행하거나, 기다릴 필요가 없는 `ledger-sync` 미리 보기로 확인합니다. 이때는 `--workspace`를 뺍니다. 워크스페이스가 바뀐 문서는 원래 워크스페이스의 미리 보기에 나오지 않습니다.
+
+```bash
+knowgate metabolism ledger-sync --tenant <테넌트> --workspace <워크스페이스>           # 미리 보기
+knowgate metabolism ledger-sync --tenant <테넌트> --workspace <워크스페이스> --apply   # 모두 확인한 뒤
+```
 
 **`execution_stuck`의 대상 찾기** — 과제 이름이 드러나지 않도록 `target_key`는 `lease_id`입니다.
 
@@ -1134,6 +1149,7 @@ pg psql -c "select count(*) from healing_events where tenant_id = '<테넌트>' 
 `KNOWGATE_HEALING_MODE=off`로 바꾸고 `deploy/compose.sh up -d api`를 실행한 뒤 cron 두 줄을 지웁니다. `off`에서는 cron이 남아 있어도 `disabled`, 종료 코드 0으로 끝납니다. `observe`로만 내리면 `--apply`가 붙은 실행이 2로 끝나므로 cron에서도 뺍니다. 050의 표와 기록은 그대로 둡니다. 격리한 예약은 9-3대로 정산합니다. 격리를 위해 `KNOWGATE_METABOLISM_MODE`를 `propose`로 올렸다면, 남은 예약을 정산한 뒤 이전 값으로 되돌립니다.
 
 - **푸는 기능이 없는 이상:** `task_stopped`와 `observation_overdue`는 푸는 명령이 없습니다. 하나라도 있으면 `--scope all`은 계속 종료 코드 1입니다.
+- **지금 보는 사람이 늘지 않는 권한 변경은 `access_is_wider`로 알리지 않습니다.** 예를 들어 개인용(`personal`) 문서의 역할만 SQL로 바뀌면 자동 기록뿐 아니라 `heal`의 자동 보정(`ledger_is_wider`)도 그 값을 원장에 적고, 나중에 등급을 `group`으로 바꾸면 그 역할에 열립니다. 개인용 문서의 등급을 바꿀 때는 `allowed_roles`도 함께 보냅니다.
 - **보지 않는 것:** 원장에는 있는데 문서가 사라진 경우. 원문을 저장하지 않는 문서의 내용이 바뀐 경우. `purge-archived`가 은퇴를 기록하지 못해 지우지 않은 문서(명령은 종료 코드 0이므로 로그의 `Ledger write failed`로 찾음).
 - **처음부터 저장소 매핑에 이름을 잘못 적은 워크스페이스**의 메모는 대기 표시가 남지 않아 알릴 수 없습니다.
 - **매일 덮어쓰는 메모만** 다른 임베딩 모델을 쓰면 `model_mismatch`로 알리지 못합니다. 하루가 지나야 알리기 때문입니다.

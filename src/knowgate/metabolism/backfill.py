@@ -6,6 +6,9 @@ run keeps what it recorded, and the next one does the rest.
 
 A document whose text is not known and that the ledger has never seen stays out of it. Joining its chunks would give
 the fingerprint of a text that nobody wrote.
+
+`backfill_ledger` is how a person confirms an access that is wider than the recorded one, so it records it as it is and
+the preview says which documents that are. `complete_document` does not confirm one.
 """
 
 from __future__ import annotations
@@ -31,6 +34,8 @@ from knowgate.domain.metabolism import (
     Name,
     Room2Record,
     Room2Status,
+    access_is_wider,
+    access_of,
     fingerprint_content,
     plan_ledger_events,
     replay_document_events,
@@ -40,6 +45,7 @@ from knowgate.metabolism.ledger import (
     MetabolismLedgerPort,
     MetabolismMode,
     should_persist_body,
+    warn_access_held_back,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +72,7 @@ class BackfillItem(_Value):
     estimated_body_bytes: Count = 0
     events_appended: Count = 0
     reason: str | None = None
+    access_is_wider: bool = False  # recording it lets more people in than the ledger does now
 
 
 class BackfillReport(_Value):
@@ -86,6 +93,7 @@ class BackfillReport(_Value):
     events_appended: Count = 0
     bodies_stored: Count = 0
     estimated_body_bytes: Count = 0
+    access_is_wider_count: Count = 0  # of the recordable ones
     items: tuple[BackfillItem, ...] = ()
 
 
@@ -124,6 +132,7 @@ def backfill_ledger(
             existing = tuple(known[str(doc.id)])
             status, reason = _classify(doc, existing)
             appended: tuple[LedgerEvent, ...] = ()
+            wider = status is BackfillStatus.RECORDABLE and _confirms_wider(doc, existing)
             new_body = status is BackfillStatus.RECORDABLE and _is_new_body(doc, burned, ledger)
             if apply and status is BackfillStatus.RECORDABLE:
                 appended = _record(doc, existing, ledger)
@@ -132,11 +141,12 @@ def backfill_ledger(
                     new_body = new_body and appended[-1].body_ref is not None  # None if burned since the start
                 else:
                     status, reason, new_body = BackfillStatus.ALREADY_RECORDED, "recorded_during_run", False
+                    wider = False
                 bodies_stored += new_body
             items.append(BackfillItem(
                 document_id=str(doc.id), workspace_id=doc.workspace_id, source_type=doc.source_type, status=status,
                 estimated_body_bytes=len(doc.raw_content.encode("utf-8")) if new_body else 0,
-                events_appended=len(appended), reason=reason))
+                events_appended=len(appended), reason=reason, access_is_wider=wider))
     counts = Counter(item.status for item in items)
     return BackfillReport(
         **scope, batches_processed=batches, scanned_documents=len(items),
@@ -146,7 +156,8 @@ def backfill_ledger(
         missing_raw_content_count=counts[BackfillStatus.MISSING_RAW_CONTENT],
         skipped_demoted_count=counts[BackfillStatus.SKIPPED_DEMOTED],
         events_appended=sum(item.events_appended for item in items), bodies_stored=bodies_stored,
-        estimated_body_bytes=sum(item.estimated_body_bytes for item in items), items=tuple(items))
+        estimated_body_bytes=sum(item.estimated_body_bytes for item in items),
+        access_is_wider_count=sum(item.access_is_wider for item in items), items=tuple(items))
 
 
 def complete_document(
@@ -169,20 +180,30 @@ def complete_document(
         raise MetabolismForbiddenTransition("document_demoted")
 
     current: Room2Record | None = None
+    held_back = False
 
-    def plan(existing: tuple[LedgerEvent, ...], next_sequence: int) -> Sequence[LedgerEvent]:
-        nonlocal current
+    def plan(
+        existing: tuple[LedgerEvent, ...], next_sequence: int, doc: DocumentRecord | None,
+    ) -> Sequence[LedgerEvent]:
+        nonlocal current, held_back
+        if doc is None:
+            raise MetabolismForbiddenTransition("document_not_found")
+        if doc.metabolism_status is not None:
+            raise MetabolismForbiddenTransition("document_demoted")
         if not existing:
             raise MetabolismForbiddenTransition("document_not_recorded")
         if refusal := _refusal(existing):
             raise MetabolismForbiddenTransition(refusal)
         current = replay_document_events(existing)
         if doc.raw_content is not None and fingerprint_content(doc.raw_content) != current.content_fingerprint:
-            # The ledger missed a save, or one came after doc was read. A completion must not record content.
+            # The ledger missed a save. A completion must not record content.
             raise MetabolismForbiddenTransition("content_differs_from_ledger")
-        return plan_ledger_events(doc, existing, completed_at=done_at, next_sequence=next_sequence)
+        held_back = access_is_wider(current.access, access_of(doc))
+        return plan_ledger_events(doc, existing, completed_at=done_at, next_sequence=next_sequence, requested=())
 
-    appended = ledger.append_planned(doc, plan)
+    appended = ledger.append_planned(doc, plan, reread=True)
+    if held_back:
+        warn_access_held_back(str(doc.id))
     return CompletionResult(
         tenant_id=tenant_id, document_id=str(doc.id), completed_at=done_at,
         event_id=appended[-1].event_id if appended else None, appended=bool(appended),
@@ -211,6 +232,10 @@ def _classify(doc: DocumentRecord, existing: tuple[LedgerEvent, ...]) -> tuple[B
             and event.content_fingerprint == fingerprint_content(doc.raw_content) for event in existing):
         return BackfillStatus.SKIPPED_DEMOTED, "content_incinerated"  # an earlier version, which came back
     return BackfillStatus.ALREADY_RECORDED, None
+
+
+def _confirms_wider(doc: DocumentRecord, existing: tuple[LedgerEvent, ...]) -> bool:
+    return plan_ledger_events(doc, existing) != plan_ledger_events(doc, existing, requested=())
 
 
 def _is_new_body(doc: DocumentRecord, burned: Collection[str], ledger: MetabolismLedgerPort) -> bool:
