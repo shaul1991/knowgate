@@ -29,7 +29,8 @@ _RESPONSE_SCHEMA = {
 
 
 class ComposterModelBridge:
-    def __init__(self, model: PaidJsonModelPort, *, max_output_tokens: int = 1024, temperature: float = 0.0) -> None:
+    # Reasoning tokens count against max_output_tokens: with 1024 they could cut off the JSON of the answer.
+    def __init__(self, model: PaidJsonModelPort, *, max_output_tokens: int = 2048, temperature: float = 0.0) -> None:
         self._model, self._max_output_tokens, self._temperature = model, max_output_tokens, temperature
 
     @property

@@ -5,6 +5,7 @@ The caller reserves the most a call can cost, makes the call only if `may_call` 
     held = guard.reserve(request)      # raises BudgetDeniedError: do not call
     guard.settle(held.reservation_id, cost)  # cost=None when the result is unclear, also after a timeout
     guard.release(held.reservation_id)       # only when the call was never started
+    guard.resolve_unsettled(reservation_id, cost, reason=...)  # the owner looked up what an unclear call cost
 
 The rules are in MonthlyBudgetGuard. A store only keeps rows and runs one transaction at a time for a tenant.
 Every caller of one API key has to use the same tenant and store, or each of them gets a limit of its own.
@@ -24,7 +25,7 @@ from decimal import ROUND_FLOOR, Decimal
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import uuid4
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from knowgate.domain.budget import (
     _CONTEXT,
@@ -55,7 +56,7 @@ from knowgate.domain.budget import (
     kst_month_key,
     max_cost_krw,
 )
-from knowgate.improve.types import Count, to_utc
+from knowgate.improve.types import Count, Reason, to_utc
 
 if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
@@ -88,6 +89,23 @@ def _cap_micro(name: str, cap: object, highest: Decimal) -> int:
     if not isinstance(cap, Decimal) or not cap.is_finite() or not 0 <= cap <= highest:
         raise ValueError(f"{name} must be a Decimal from 0 to {highest}")
     return _micro(cap.quantize(Decimal("0.000001"), ROUND_FLOOR, _CONTEXT))  # never up
+
+
+def checked_resolution(reservation_id: str, actual_krw: Decimal, reason: str | None) -> tuple[Decimal, str | None]:
+    """The amount as it is stored and the trimmed reason. ValueError, without the given text, if one is not valid."""
+    if not isinstance(reservation_id, str) or not reservation_id.strip():
+        raise ValueError("the reservation_id is blank")
+    amount = _rounded_up(actual_krw)
+    if amount is None or amount >= 10**12:  # rounding can reach the limit of the column
+        raise ValueError("actual_krw must be a Decimal from 0 to below 10^12")
+    if reason is None:
+        if amount == 0:
+            raise ValueError("an amount of 0 needs a reason, such as the invoice that shows it")
+        return amount, None
+    try:
+        return amount, TypeAdapter(Reason).validate_python(reason, strict=True)
+    except ValidationError:  # not chained: it holds the text, which may be a secret
+        raise ValueError("the reason must be one line of 1 to 500 visible characters without a secret") from None
 
 
 class MonthlyBudgetGuard:
@@ -186,11 +204,24 @@ class MonthlyBudgetGuard:
         """Give the reservation back. Only for a call that was never started."""
         return self._close(reservation_id, ReservationStatus.RELEASED, None)
 
-    def _close(self, reservation_id: str, status: ReservationStatus, amount: Decimal | None) -> BudgetReservation:
+    def resolve_unsettled(self, reservation_id: str, actual_krw: Decimal, *,
+                          reason: str | None = None) -> BudgetReservation:
+        """Settle a call of unknown cost with the amount the owner looked up. An amount of 0 needs a reason.
+
+        Only from unsettled_unknown, so that it cannot rewrite any other reservation. The reason is checked and not
+        stored: the table has no column for it.
+        """
+        amount, _ = checked_resolution(reservation_id, actual_krw, reason)
+        return self._close(reservation_id, ReservationStatus.SETTLED, amount, only=ReservationStatus.UNSETTLED_UNKNOWN)
+
+    def _close(self, reservation_id: str, status: ReservationStatus, amount: Decimal | None, *,
+               only: ReservationStatus | None = None) -> BudgetReservation:
         with self._transaction() as ledger:
             current = ledger.get(reservation_id)
             if current is None:
                 raise ReservationStateError("unknown reservation")
+            if only not in (None, current.status):
+                raise ReservationStateError(f"the reservation is {current.status}, not {only}")
             if (current.status, current.actual_krw) == (status, amount):
                 return current
             if status not in _NEXT[current.status]:
