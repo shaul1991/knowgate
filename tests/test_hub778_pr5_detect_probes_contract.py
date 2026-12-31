@@ -10,7 +10,7 @@ Written before the implementation. What they freeze:
 1. What is in order is never reported: the owner switches the automatic repair on only after 14 days without a false alarm.
 2. Every probe is one look in a READ ONLY transaction. It connects when it is asked and not when it is made, waits for
    nobody longer than its limit, and leaves no setting behind on the pooled connection.
-3. `WHERE tenant_id` as well as row security: the role of production has been seen to pass by the latter.
+3. `WHERE tenant_id` as well as row security: a role that bypasses row security must not see more.
 4. A target is a UUID, the id of a candidate, or the constant `improve-loop`. No title, path, repository, text or URL.
 5. What could not be read is `unavailable`. A long list is cut at 100 and says so.
 6. Many findings of one cause, and those that nobody can clear, are one finding that points at the newest: the documents of
