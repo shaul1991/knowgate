@@ -40,6 +40,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+from healing_pg import pg  # noqa: F401 - a fixture
 from ledger_heal_box import (  # noqa: F401 - box and ledger_pg are fixtures
     BEHIND,
     CANARY,

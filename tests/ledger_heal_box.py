@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 import traceback
 from collections.abc import Iterator
 from datetime import datetime, timedelta
@@ -17,10 +16,8 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
-import hub_pg
-import psycopg
 import pytest
-from cycle_pg import apply_migrations
+from healing_pg import pg  # noqa: F401 - a fixture
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from psycopg.types.json import Jsonb
 
@@ -94,21 +91,17 @@ def new_module() -> Any:
 
 
 @pytest.fixture(scope="module")
-def ledger_pg() -> Iterator[SimpleNamespace]:
-    """`repo` is of the unprivileged app role, `admin` a superuser in the same database."""
-    admin_url = os.getenv(hub_pg.ADMIN_ENV) or hub_pg.missing_postgres()
-    with hub_pg.provisioned_dsn(admin_url) as made:
-        apply_migrations(admin_url, made, *(path.name for path in sorted(hub_pg.MIGRATIONS.glob("*.sql"))))
-        dsn = make_conninfo(made, options="-c lock_timeout=10000")  # a lock that is never released fails the test
-        admin_dsn = make_conninfo(admin_url, dbname=conninfo_to_dict(made)["dbname"], options="-c lock_timeout=5000")
-        with psycopg.connect(admin_dsn, autocommit=True, row_factory=psycopg.rows.dict_row) as admin, \
-                PostgresKnowledgeRepository(dsn) as repo:
-            yield SimpleNamespace(dsn=dsn, plain_dsn=made, admin_dsn=admin_dsn, admin=admin, repo=repo,
-                                  role=conninfo_to_dict(made)["user"])
+def ledger_pg(pg: SimpleNamespace) -> Iterator[SimpleNamespace]:  # noqa: F811
+    """The database of tests/healing_pg.py. On `dsn` and `repo`, a lock that is never released fails the test."""
+    pg.admin.execute("SET lock_timeout = '5s'")
+    dsn = make_conninfo(pg.dsn, options="-c lock_timeout=10000")
+    with PostgresKnowledgeRepository(dsn) as repo:
+        yield SimpleNamespace(dsn=dsn, plain_dsn=pg.dsn, admin_dsn=pg.admin_dsn, admin=pg.admin, repo=repo,
+                              role=conninfo_to_dict(pg.dsn)["user"])
 
 
 class Box:
-    def __init__(self, pg: SimpleNamespace) -> None:
+    def __init__(self, pg: SimpleNamespace) -> None:  # noqa: F811
         self.pg, self.admin, self.repo = pg, pg.admin, pg.repo
         self.tenant = f"hub778-pr4-{uuid4().hex[:12]}"
         self.ledger = PostgresMetabolismLedger(pg.repo, "observe")
