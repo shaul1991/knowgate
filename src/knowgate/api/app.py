@@ -1737,11 +1737,14 @@ def create_app(
             and all(metabolism_owner)
         ):
             from knowgate.metabolism.apply import PostgresMetabolismApplier
+            from knowgate.metabolism.rebuild import PostgresRoom2Rebuilder
             from knowgate.metabolism.web import register_metabolism_routes
 
             register_metabolism_routes(
                 app, auth=auth_service, owner=metabolism_owner, public_url=cfg.knowgate_public_base_url,
                 applier=PostgresMetabolismApplier(
+                    repo, mode=cfg.metabolism_mode, connector=connector, embedder=embedder),
+                rebuilder=PostgresRoom2Rebuilder(
                     repo, mode=cfg.metabolism_mode, connector=connector, embedder=embedder),
             )
         else:

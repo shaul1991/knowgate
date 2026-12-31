@@ -321,13 +321,16 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_metabolism = sub.add_parser(
-        "metabolism", help="지식 가지치기 후보 조회와 원장 채우기 (유료 모델 호출 없음, postgres 전용)")
+        "metabolism", help="지식 가지치기 후보, 원장 채우기, 검색 문서 재조립 (postgres 전용. "
+                           "rebuild --apply --allow-create만 임베딩 모델을 호출)")
     metabolism_sub = p_metabolism.add_subparsers(dest="metabolism_command", required=True)
     p_prune = metabolism_sub.add_parser("prune", help="설정된 모드로 실행. propose면 승인용 제안 묶음도 출력 (성공 0, 오류 2)")
     p_prune.add_argument("--mode", choices=IMPROVE_MODES, default=cfg.metabolism_mode,
                          help="이번 실행의 모드. KNOWGATE_METABOLISM_MODE보다 높일 수 없다")
+    p_prune.add_argument("--stage", action="store_true",
+                         help="후보를 소유자 승인함에 올린다. propose에서만 동작하고 적용은 하지 않는다 (이미 올린 제안은 건너뜀)")
     p_observe = metabolism_sub.add_parser("observe", help="prune --mode observe와 같다")
-    p_observe.set_defaults(mode="observe")
+    p_observe.set_defaults(mode="observe", stage=False)
     for command in (p_prune, p_observe):
         command.add_argument("--tenant", default=tenant, help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--workspace", default=workspace,
@@ -344,7 +347,14 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_complete.add_argument("doc_id", type=_uuid_arg, help="문서 UUID")
     p_complete.add_argument("--completed-at", type=_aware_datetime, default=None, metavar="TIME",
                             help="완료 시각 (시간대 포함 ISO 8601, 기본: 지금)")
-    for command in (p_ledger_sync, p_complete):
+    p_rebuild = metabolism_sub.add_parser(
+        "rebuild", help="원장대로 검색 문서를 고칠 계획 (기본: 미리 보기, --apply --expected-plan으로 적용. 거부 2)")
+    p_rebuild.add_argument("--apply", action="store_true", help="계획을 적용 (propose에서만)")
+    p_rebuild.add_argument("--expected-plan", dest="expected_plan_hash", default=None, metavar="HASH",
+                           help="미리 보기의 plan_hash. 그 뒤에 계획이 달라졌으면 아무것도 바꾸지 않고 거부한다")
+    p_rebuild.add_argument("--allow-create", action="append", dest="allow_create_document_ids", default=None,
+                           metavar="DOC_ID", help="없어진 문서 중 다시 만들 문서 UUID (반복 가능. 지정하지 않으면 만들지 않음)")
+    for command in (p_ledger_sync, p_complete, p_rebuild):
         command.add_argument("--tenant-id", "--tenant", dest="tenant", default=tenant,
                              help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
@@ -848,16 +858,64 @@ def _run_metabolism_ledger(args: argparse.Namespace, cfg: Settings) -> int:
     return 0
 
 
+def _run_metabolism_rebuild(args: argparse.Namespace, cfg: Settings) -> int:
+    refused = None
+    if cfg.metabolism_mode == "off":
+        refused = "KNOWGATE_METABOLISM_MODE가 off라 재조립하지 않습니다."
+    elif cfg.knowgate_storage_backend != "postgres":
+        refused = "metabolism은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다."
+    elif args.apply and cfg.metabolism_mode != "propose":
+        refused = "rebuild --apply는 KNOWGATE_METABOLISM_MODE=propose에서만 동작합니다."
+    elif args.apply and not (args.expected_plan_hash or "").strip():
+        refused = "--apply에는 미리 보기에서 확인한 --expected-plan <plan_hash>가 필요합니다."
+    if refused:
+        print(f"ERROR: {refused}", file=sys.stderr)
+        return 2
+    from knowgate.metabolism.rebuild import PostgresRoom2Rebuilder, RebuildActionKind
+
+    try:
+        may_create = tuple(str(UUID(document_id)) for document_id in args.allow_create_document_ids or ())
+        parts = {}
+        if args.apply and may_create:
+            parts = {"connector": MarkdownFileConnector(), "embedder": build_ai_ports(cfg)[0]}
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+            report = PostgresRoom2Rebuilder(repo, mode=cfg.metabolism_mode, **parts).rebuild(
+                args.tenant, dry_run=not args.apply, allow_create_document_ids=may_create,
+                expected_plan_hash=args.expected_plan_hash)
+    except Exception as exc:  # noqa: BLE001 - 임베딩 제공자의 오류는 종류가 정해져 있지 않다
+        known = isinstance(exc, (OSError, RuntimeError, ValueError, psycopg.Error))
+        print(f"ERROR: {_without_row_values(exc) if known else type(exc).__name__}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(report.model_dump_json(indent=2))
+        return 0
+    print(f"rebuild ({report.mode}): "
+          f"{'미리 보기 (쓰기 없음)' if report.dry_run else f'문서 {report.writes_performed}건 적용'}")
+    print(f"  생성 {report.created_count}, 수정 {report.updated_count}, 소각 문서 제거 {report.removed_incinerated_count}, "
+          f"본문 없음 {report.skipped_missing_body_count}, 그대로 {report.unchanged_count}")
+    for item in report.items:
+        if item.action is not RebuildActionKind.UNCHANGED or item.reason:
+            print(f"  {item.document_id}: {item.action}{f' ({item.reason})' if item.reason else ''}")
+    print(f"  plan_hash {report.plan_hash}")
+    return 0
+
+
 def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
     if args.metabolism_command in ("ledger-sync", "complete"):
         return _run_metabolism_ledger(args, cfg)
+    if args.metabolism_command == "rebuild":
+        return _run_metabolism_rebuild(args, cfg)
     if IMPROVE_MODES.index(args.mode) > IMPROVE_MODES.index(cfg.metabolism_mode):
         print(f"ERROR: 모드 {args.mode}는 설정({cfg.metabolism_mode})보다 높습니다. KNOWGATE_METABOLISM_MODE는 소유자가 바꿉니다.",
               file=sys.stderr)
         return 2
+    if args.stage and args.mode != "propose":
+        print(f"ERROR: prune --stage는 propose에서만 동작합니다 (지금: {args.mode}).", file=sys.stderr)
+        return 2
     if args.mode != "off" and cfg.knowgate_storage_backend != "postgres":
         print("ERROR: metabolism은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.", file=sys.stderr)
         return 2
+    from knowgate.metabolism.apply import PostgresMetabolismApplier
     from knowgate.metabolism.ledger import PostgresMetabolismLedger
     from knowgate.metabolism.pruner import FirstPassPruner
     from knowgate.metabolism.signals import (
@@ -865,26 +923,35 @@ def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
         PostgresMetabolismSignalReader,
     )
 
+    staged = ()
     try:
         if args.mode == "off":
             report = FirstPassPruner(InMemoryMetabolismSignalReader(mode="off"), mode="off").run(
                 args.tenant, workspace_id=args.workspace)
         else:
             with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
-                source = PostgresMetabolismSignalReader(
-                    repo, ledger=PostgresMetabolismLedger(repo, mode=args.mode), mode=args.mode)
+                ledger = PostgresMetabolismLedger(repo, mode=args.mode)
+                source = PostgresMetabolismSignalReader(repo, ledger=ledger, mode=args.mode)
                 report = FirstPassPruner(source, mode=args.mode).run(args.tenant, workspace_id=args.workspace)
+                if args.stage:
+                    staged = PostgresMetabolismApplier(repo, ledger, mode=args.mode).stage_proposals(
+                        args.tenant, report.proposals)
     except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
-        print(f"ERROR: {' '.join(str(exc).split())}", file=sys.stderr)
+        print(f"ERROR: {_without_row_values(exc)}", file=sys.stderr)
         return 2
-    if args.as_json:
+    if args.as_json and args.stage:
+        print(json.dumps(report.model_dump(mode="json") | {
+            "staged": True, "staged_count": len(staged),
+            "staged_proposal_ids": [proposal.proposal_id for proposal in staged]}, ensure_ascii=False, indent=2))
+    elif args.as_json:
         print(report.model_dump_json(indent=2))
     else:
         print(f"metabolism ({report.mode}): 문서 {report.scanned_documents}건 중 후보 {report.candidate_count}건")
         for proposal in report.proposals:
             print(f"  {proposal.document_id}: {proposal.recommended_action} ({', '.join(proposal.reasons)})")
         if report.bundle:
-            print(f"  제안 묶음 {report.bundle.bundle_id} (저장·적용하지 않음)")
+            done = f"승인함에 새로 {len(staged)}건 올림, 적용하지 않음" if args.stage else "저장·적용하지 않음"
+            print(f"  제안 묶음 {report.bundle.bundle_id} ({done})")
     return 0
 
 

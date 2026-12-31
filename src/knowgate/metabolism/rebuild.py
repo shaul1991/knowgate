@@ -1,6 +1,6 @@
 """Rebuilds room 2, the documents that search reads, from the ledger and the bodies of room 1.
 
-`rebuild` only plans unless dry_run=False. The rules are in _Rebuilder._plan:
+`rebuild` only plans unless dry_run=False, which also takes the plan_hash of the plan the caller saw. The rules are in _Rebuilder._plan:
 - A document the ledger knows gets its status and access back. One that is gone is made again from its body, but only
   if the caller names it: it may have been deleted on purpose before the ledger was in use. A retired one never is.
 - Content that was burned is removed, whatever document holds it.
@@ -12,8 +12,9 @@ so and the item says why: a rebuild must not show a document to people who canno
 
 from __future__ import annotations
 
+import json
 from collections import Counter
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from contextlib import AbstractContextManager
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -75,6 +76,10 @@ class RebuildActionKind(StrEnum):
     UNCHANGED = "unchanged"
 
 
+class RebuildPlanConflictError(BatchConflictError):
+    """The plan is no longer the one the caller saw. Nothing was changed."""
+
+
 class _Value(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", strict=True, revalidate_instances="always")
 
@@ -84,6 +89,7 @@ class RebuildItem(_Value):
     content_fingerprint: Digest
     action: RebuildActionKind
     target_status: Room2Status | None = None
+    target_access: AccessEnvelope | None = None  # who may read the document afterwards; None for a removal
     reason: Text | None = None
 
 
@@ -96,6 +102,7 @@ class RebuildReport(_Value):
     db_touched: bool
     writes_performed: Count = 0
     rebuilt_at: Moment
+    plan_hash: Digest
     projected_documents: Count = 0
     incinerated_fingerprints: tuple[Digest, ...] = ()
     tombstones: tuple[IncinerationTombstone, ...] = ()
@@ -107,6 +114,16 @@ class RebuildReport(_Value):
     unchanged_count: Count = 0
 
 
+def compute_rebuild_plan_hash(
+    *, tenant_id: str, items: Sequence[RebuildItem], incinerated_fingerprints: Collection[str] = (),
+    allow_create_document_ids: Collection[str] = (),
+) -> Digest:
+    """The same for the same plan, whenever it is made and in whatever order its parts come."""
+    return fingerprint_content(json.dumps([
+        tenant_id, sorted(set(allow_create_document_ids)), sorted(set(incinerated_fingerprints)),
+        sorted(item.model_dump_json() for item in items)]))
+
+
 @runtime_checkable
 class Room2RebuilderPort(Protocol):
     @property
@@ -114,9 +131,10 @@ class Room2RebuilderPort(Protocol):
 
     def rebuild(
         self, tenant_id: str, *, dry_run: bool = True, now: datetime | None = None,
-        allow_create_document_ids: Collection[str] | None = None,
+        allow_create_document_ids: Collection[str] | None = None, expected_plan_hash: str | None = None,
     ) -> RebuildReport:
-        """While the mode is off, nothing is read and the report is empty. Only `propose` writes, all or nothing.
+        """While the mode is off, nothing is read and the report is empty. Only `propose` writes, all or nothing, and
+        only the plan whose hash is expected_plan_hash; otherwise RebuildPlanConflictError.
         A second run on the same ledger writes nothing. Without allow_create_document_ids no document is created."""
 
 
@@ -164,7 +182,8 @@ def _repair(record: Room2Record, doc: DocumentRecord, misaligned: bool) -> _Step
     def step(action: RebuildActionKind, *reasons: str, wanted: DocumentRecord | None = None) -> _Step:
         return _Step(RebuildItem(
             document_id=record.document_id, content_fingerprint=record.content_fingerprint, action=action,
-            target_status=record.status, reason=", ".join(reasons) or None), wanted)
+            target_status=record.status, target_access=_access_of(wanted or doc),
+            reason=", ".join(reasons) or None), wanted)
 
     if doc.raw_content is not None and fingerprint_content(doc.raw_content) != record.content_fingerprint:
         return step(RebuildActionKind.UNCHANGED, "content_differs_from_ledger")
@@ -198,26 +217,36 @@ class _Rebuilder:
 
     def rebuild(
         self, tenant_id: str, *, dry_run: bool = True, now: datetime | None = None,
-        allow_create_document_ids: Collection[str] | None = None,
+        allow_create_document_ids: Collection[str] | None = None, expected_plan_hash: str | None = None,
     ) -> RebuildReport:
         may_create = frozenset(allow_create_document_ids or ())
         now = now or datetime.now(UTC)
         if self._mode is MetabolismMode.OFF:
             return RebuildReport(
-                mode=self._mode, tenant_id=tenant_id, dry_run=dry_run, db_touched=False, rebuilt_at=now)
+                mode=self._mode, tenant_id=tenant_id, dry_run=dry_run, db_touched=False, rebuilt_at=now,
+                plan_hash=compute_rebuild_plan_hash(
+                    tenant_id=tenant_id, items=(), allow_create_document_ids=may_create))
         if not dry_run and self._mode is not MetabolismMode.PROPOSE:
             raise MetabolismForbiddenTransition("observe_only")
+        if not dry_run and (expected_plan_hash is None or not str(expected_plan_hash).strip()):
+            raise ValueError("expected_plan_hash is required to apply a rebuild")
         with self._transaction(tenant_id) as rows:
             state, steps = self._plan(rows, now, may_create, lock=False)
+        report = self._report(tenant_id, state, steps, may_create, dry_run, now)
         if not dry_run:
+            if report.plan_hash != expected_plan_hash:
+                raise RebuildPlanConflictError("plan_hash_mismatch")
             # Embedding can take long and cost money: not while the tenant is locked.
             prepared = {step.doc.id: (step.doc, self._chunks(step.doc)) for step in steps
                         if step.item.action is RebuildActionKind.CREATE}
             with self._transaction(tenant_id, write=True) as rows:
                 state, steps = self._plan(rows, now, may_create, lock=True)
+                report = self._report(tenant_id, state, steps, may_create, dry_run, now)
+                if report.plan_hash != expected_plan_hash:
+                    raise RebuildPlanConflictError("plan_hash_mismatch", "ledger_changed_during_rebuild")
                 for step in steps:
                     self._write(rows, step, prepared)
-        return self._report(tenant_id, state, [step.item for step in steps], dry_run, now)
+        return report
 
     def _plan(
         self, rows: Any, now: datetime, may_create: frozenset[str], *, lock: bool,
@@ -249,7 +278,7 @@ class _Rebuilder:
                     reason = "create_not_allowed"
             steps.append(_Step(RebuildItem(
                 document_id=record.document_id, content_fingerprint=record.content_fingerprint, action=action,
-                target_status=record.status, reason=reason,
+                target_status=record.status, target_access=record.access, reason=reason,
             ), _document_from(record, body, now) if action is RebuildActionKind.CREATE else None))
         return state, steps
 
@@ -267,21 +296,26 @@ class _Rebuilder:
             rows.update_guards(doc)
         elif action is RebuildActionKind.CREATE:
             planned, chunks = prepared.get(doc.id, (None, []))
-            if planned != doc:  # its access or status changed while the chunks were made
+            if planned != doc:  # the plan hash does not cover everything, such as the source type of the body
                 raise BatchConflictError("ledger_changed_during_rebuild")
             rows.add_document(doc, chunks)
             if doc.metabolism_status is not None:  # adding a document does not store this field
                 rows.update_guards(doc)
 
     def _report(
-        self, tenant_id: str, state: RebuiltRoom2State, items: list[RebuildItem], dry_run: bool, now: datetime,
+        self, tenant_id: str, state: RebuiltRoom2State, steps: list[_Step], may_create: frozenset[str],
+        dry_run: bool, now: datetime,
     ) -> RebuildReport:
+        items = tuple(step.item for step in steps)
         counts = Counter(item.action for item in items)
         written = (RebuildActionKind.CREATE, RebuildActionKind.UPDATE, RebuildActionKind.REMOVE_INCINERATED)
         return RebuildReport(
             mode=self._mode, tenant_id=tenant_id, dry_run=dry_run, db_touched=True, rebuilt_at=now,
             writes_performed=0 if dry_run else sum(counts[action] for action in written),
-            projected_documents=len(state.records), tombstones=state.tombstones, items=tuple(items),
+            projected_documents=len(state.records), tombstones=state.tombstones, items=items,
+            plan_hash=compute_rebuild_plan_hash(
+                tenant_id=tenant_id, items=items, incinerated_fingerprints=state.incinerated_fingerprints,
+                allow_create_document_ids=may_create),
             incinerated_fingerprints=tuple(sorted(state.incinerated_fingerprints)),
             created_count=counts[RebuildActionKind.CREATE], updated_count=counts[RebuildActionKind.UPDATE],
             removed_incinerated_count=counts[RebuildActionKind.REMOVE_INCINERATED],

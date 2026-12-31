@@ -890,7 +890,9 @@ def test_purge_archived_retires_before_delete_and_fails_closed_on_ledger_error(m
     assert len(evts_ok) == 2 and evts_ok[-1].target_status is dom.Room2Status.COLD_ARCHIVE
     if mode is MetabolismMode.PROPOSE:
         rebuilder = InMemoryRoom2Rebuilder(stack.repo, stack.ledger, mode=mode, connector=stack.connector, embedder=stack.embedder)
-        assert rebuilder.rebuild(tenant_id, dry_run=False, now=NOW).created_count == 0
+        assert rebuilder.rebuild(
+            tenant_id, dry_run=False, now=NOW, expected_plan_hash=rebuilder.rebuild(tenant_id).plan_hash
+        ).created_count == 0
 
     # 2) Fail-Closed: partial failure deletes ONLY succeeded doc; all-failing deletes 0 docs/chunks; demoted untouched.
     doc_fail, _ = stack.svc.ingest_document(_ingest_req(tenant_id, "Fail", "purge_fail_744", source_filename="mcp/event_log/f.md"))
@@ -996,7 +998,9 @@ def test_postgres_end_to_end_hooks_guc_non_leak_and_fail_closed_purge(pg_048):
     assert pg_ledger.list_events(tenant_a, document_id=str(upload_doc.id))[-1].target_status is dom.Room2Status.COLD_ARCHIVE
 
     rebuilder = PostgresRoom2Rebuilder(pg_048.repo, pg_ledger, mode=MetabolismMode.PROPOSE, connector=connector, embedder=embedder)
-    assert rebuilder.rebuild(tenant_a, dry_run=False, now=NOW).created_count == 0
+    assert rebuilder.rebuild(
+        tenant_a, dry_run=False, now=NOW, expected_plan_hash=rebuilder.rebuild(tenant_a).plan_hash
+    ).created_count == 0
     assert pg_048.repo.get_document(upload_doc.id) is None
 
 

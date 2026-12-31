@@ -68,7 +68,10 @@ def burn(box, doc, fingerprint, **kwargs):
 
 
 def rebuild(box, **kwargs):
-    return box.rebuilder.rebuild(box.tenant, **{"dry_run": False, "now": NOW} | kwargs)
+    kwargs = {"dry_run": False, "now": NOW} | kwargs
+    if not kwargs["dry_run"]:
+        kwargs["expected_plan_hash"] = box.rebuilder.rebuild(box.tenant, **kwargs | {"dry_run": True}).plan_hash
+    return box.rebuilder.rebuild(box.tenant, **kwargs)
 
 
 def everything(box):

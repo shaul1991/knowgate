@@ -46,6 +46,7 @@ from knowgate.metabolism.apply import (
     MetabolismApplierPort,
 )
 from knowgate.metabolism.ledger import MetabolismMode
+from knowgate.metabolism.rebuild import Room2RebuilderPort
 
 logger = logging.getLogger(__name__)
 PREFIX = "/api/v1/metabolism"
@@ -71,6 +72,31 @@ class RollbackInput(_Input):
     reason: Annotated[Text, Field(max_length=500)] = "owner_rollback"
 
 
+class RebuildInput(_Input):
+    """A preview unless dry_run is false, which needs the plan_hash of the preview the owner saw."""
+
+    dry_run: bool = True
+    expected_plan_hash: Digest | None = None
+    allow_create_document_ids: tuple[Name, ...] = ()
+
+
+def _cross_site(request: Request, origin: str | None) -> Response | None:
+    """cross_site_rejection, and without an Origin the Referer, if there is one, has to be of this site too.
+
+    This site is `origin`, scheme included. The Host header, which the caller writes, only counts if that is not set.
+    """
+    if (rejected := cross_site_rejection(request, origin)) is not None:
+        return rejected
+    origins, referers = request.headers.getlist("origin"), request.headers.getlist("referer")
+    if len(origins) <= 1 and len(referers) <= 1:  # of a repeated header only the first was looked at
+        if origins or not referers:
+            return None
+        site = origin or f"{request.url.scheme}://{request.headers.get('host', '').strip()}".lower()
+        if site.startswith(("http://", "https://")) and origin_of(referers[0]) == site:
+            return None
+    return json_error(403, "cross-site request rejected")
+
+
 def _reply(status: int, content: object) -> Response:
     return secure(JSONResponse(jsonable_encoder(content), status_code=status))
 
@@ -81,8 +107,10 @@ def _conflict(*reasons: str) -> Response:
 
 def register_metabolism_routes(
     app: FastAPI, *, auth: EmailAuthService, applier: MetabolismApplierPort, owner: tuple[str, str], public_url: str,
+    rebuilder: Room2RebuilderPort | None = None,
 ) -> None:
-    """owner is (tenant, normalized email). Below `propose` the owner can still look and roll back, but not apply."""
+    """owner is (tenant, normalized email). Below `propose` the owner can still look and roll back, but not apply.
+    Without a rebuilder there is no /rebuild."""
     tenant, email = owner
     origin = origin_of(public_url)
 
@@ -114,11 +142,18 @@ def register_metabolism_routes(
             batch_id, tenant_id=tenant, owner_id=email, expected_batch_version=seen.expected_batch_version,
             reason=seen.reason))
 
+    def rebuild(_id: str, seen: RebuildInput) -> Response:
+        if not seen.dry_run and seen.expected_plan_hash is None and rebuilder.mode is MetabolismMode.PROPOSE:
+            return json_error(422, "expected_plan_hash is required when dry_run is false")
+        return _reply(200, rebuilder.rebuild(
+            tenant, dry_run=seen.dry_run, expected_plan_hash=seen.expected_plan_hash,
+            allow_create_document_ids=seen.allow_create_document_ids))
+
     def guarded(
         work: Callable[[str, Any], Response], model: type[_Input] | None = None, *, applies: bool = False,
     ) -> Callable[..., Any]:
         async def route(request: Request) -> Response:
-            if request.method == "POST" and (rejected := cross_site_rejection(request, origin)) is not None:
+            if request.method == "POST" and (rejected := _cross_site(request, origin)) is not None:
                 return rejected
             try:
                 session = await run_in_threadpool(resolve_web_session, auth, request)
@@ -147,9 +182,12 @@ def register_metabolism_routes(
                 return json_error(503, "the request could not be completed; read the list again")
         return route
 
-    for method, path, route in (
+    routes = [
         ("GET", "/proposals", guarded(show)),
         ("POST", "/batches/apply", guarded(apply, ApplyInput, applies=True)),
         ("POST", "/batches/{batch_id}/rollback", guarded(rollback, RollbackInput)),
-    ):
+    ]
+    if rebuilder is not None:
+        routes.append(("POST", "/rebuild", guarded(rebuild, RebuildInput)))
+    for method, path, route in routes:
         app.add_api_route(PREFIX + path, route, methods=[method], include_in_schema=False, response_model=None)

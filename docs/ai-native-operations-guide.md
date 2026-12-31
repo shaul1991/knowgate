@@ -674,8 +674,8 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 | 값 | 승인함 `/api/v1/metabolism/*` |
 | --- | --- |
 | `off`(기본) | 404. DB를 읽지 않음 |
-| `observe` | 조회와 되돌리기만. 적용은 409 `observe_only` |
-| `propose` | 소유자가 승인한 묶음 적용까지 |
+| `observe` | 조회, 되돌리기, 재조립 미리 보기만. 적용은 409 `observe_only` |
+| `propose` | 소유자가 승인한 묶음과 재조립 적용까지 |
 
 `observe`와 `propose`에서는 문서를 저장·수정·보관·복원·재검증할 때마다 원장에도 기록합니다. 승인함 전제가 없어도 PostgreSQL이면 기록하며, `off`에서는 원장에 접속하지 않습니다.
 
@@ -683,6 +683,7 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 - 원장 기록에 실패해도 저장은 성공합니다. 로그에 `Ledger write failed for document <ID>`가 남고 원문과 오류 문구는 남기지 않습니다. 빠진 기록은 `ledger-sync`나 다음 폴더 동기화가 채웁니다.
 - `knowgate metabolism ledger-sync`는 원장에 없는 문서를 미리 보여 주고 `--apply`로 기록합니다. 다시 실행해도 중복되지 않습니다. 원문이 남아 있지 않은 문서는 `missing_raw_content`로 알려 주기만 하며, 폴더 문서는 폴더 동기화가 파일을 읽어 채웁니다.
 - `knowgate metabolism complete <문서 ID>`는 메모와 업로드의 작업 완료 시각을 기록합니다. 작업 문서는 완료 14일 뒤부터 퇴비화 후보가 됩니다. 원장에 없거나 원장과 내용이 다른 문서는 거부하므로 먼저 `ledger-sync`를 실행합니다.
+- `knowgate metabolism prune --stage`는 가지치기 후보를 승인함에 올립니다. `propose`에서만 동작하고 문서는 바꾸지 않습니다. 이미 올린 제안은 다시 올리지 않습니다.
 
 전제는 마이그레이션 047·048(3-3과 같은 명령으로 두 번씩, **새 버전 앱보다 먼저**), 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_TENANT`, `APPROVAL_OWNER_EMAIL`입니다. 하나라도 없으면 404입니다.
 
@@ -694,5 +695,6 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 - 강등된 문서는 `status=archived`이고 `metabolism_status`에 이유가 남습니다. 파일이 그대로면 폴더 동기화가 `skipped_demoted`로 건너뜁니다.
 - `purge-archived`는 강등된 문서를 나이나 `--all-ages`와 상관없이 지우지 않습니다. 모드가 켜져 있으면 지우기 전에 은퇴를 기록하고, 기록에 실패한 문서는 남깁니다.
 - 소각(`knowgate.metabolism.purge`)은 강등된 문서만, 요청 후 30일이 지나고 그 문서의 소각 승인이 있을 때 합니다. 원문과 검색 문서는 지워지고 지문·사유·시각·승인 ID만 남습니다. 되돌릴 수 없고, 그 문서가 든 묶음도 되돌릴 수 없습니다. 아직 API나 CLI는 없습니다.
-- 재조립(`knowgate.metabolism.rebuild`)은 기본이 계획만 보여주는 `dry_run`입니다. 적용 전에 계획의 `create`를 확인합니다. 원장에 은퇴로 기록된 문서는 다시 만들지 않습니다. 모드가 꺼진 동안의 교체·보관·삭제는 원장이 모르므로, 새로 만들 문서는 ID로 지정한 것만 허용됩니다.
+- 재조립은 `knowgate metabolism rebuild`나 `POST /rebuild`로 합니다. 기본은 계획만 보여주는 미리 보기이고 `observe`에서도 됩니다. 계획의 `create`와 `remove_incinerated`를 확인한 뒤, `propose`에서 그 `plan_hash`를 `--apply --expected-plan <plan_hash>`(API는 `dry_run=false`와 `expected_plan_hash`)로 넘겨 적용합니다. 그 사이 계획이 달라졌으면 `plan_hash_mismatch`(API는 409)로 거부하고 아무것도 바꾸지 않으므로 다시 미리 봅니다.
+- 원장에 은퇴로 기록된 문서는 다시 만들지 않습니다. 모드가 꺼진 동안의 교체·보관·삭제는 원장이 모르므로, 새로 만들 문서는 `--allow-create <문서 ID>`(API는 `allow_create_document_ids`)로 지정한 것만 허용됩니다. 미리 보기와 적용에 같은 ID를 넣어야 하고, 적용할 때 임베딩 모델을 호출합니다.
 - 제목과 파일명은 원장에 없어, 다시 만든 문서는 원문 첫 줄을 제목으로 씁니다. 원장의 접근 범위가 지금보다 넓으면 넓히지 않고 항목의 `reason`에 남깁니다.

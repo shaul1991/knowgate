@@ -1256,7 +1256,10 @@ def test_rebuild_reconstructs_room2_excludes_incinerated_and_is_idempotent_acros
 
     # First rebuild (dry_run=False): applies full projection from Room 1 -> Room 2.
     lost = (str(seeded.doc_active.id), str(seeded.summary_id))
-    first = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW, allow_create_document_ids=lost)
+    first = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=lost,
+        expected_plan_hash=stack.rebuilder.rebuild(tenant_id, allow_create_document_ids=lost).plan_hash,
+    )
     assert first.dry_run is False
     assert first.db_touched is True
     assert first.created_count == 2
@@ -1314,7 +1317,8 @@ def test_rebuild_reconstructs_room2_excludes_incinerated_and_is_idempotent_acros
 
     # Second consecutive rebuild on the exact same ledger -> 100% deterministic & idempotent (0 writes, 0 duplicates)!
     second = stack.rebuilder.rebuild(
-        tenant_id, dry_run=False, now=NOW + HOUR, allow_create_document_ids=lost
+        tenant_id, dry_run=False, now=NOW + HOUR, allow_create_document_ids=lost,
+        expected_plan_hash=stack.rebuilder.rebuild(tenant_id, allow_create_document_ids=lost).plan_hash,
     )
     assert second.dry_run is False
     assert second.db_touched is True
@@ -1364,7 +1368,9 @@ def test_incineration_and_rebuild_preserve_cross_tenant_isolation(backend, reque
     stack.purger.execute_incineration(str(doc_a.id), valid_a, tenant_id=tenant_a, owner_id="owner-1", now=NOW)
 
     # Rebuild tenant A (dry_run=False) -> MUST NOT touch tenant B even though fingerprint matches!
-    report_a = stack.rebuilder.rebuild(tenant_a, dry_run=False, now=NOW)
+    report_a = stack.rebuilder.rebuild(
+        tenant_a, dry_run=False, now=NOW, expected_plan_hash=stack.rebuilder.rebuild(tenant_a).plan_hash
+    )
     assert fp_a in report_a.incinerated_fingerprints
     assert stack.repo.get_document(doc_a.id) is None
     assert stack.ledger.get_body(tenant_a, str(doc_a.id), fp_a) is None
@@ -1384,7 +1390,9 @@ def test_incineration_and_rebuild_preserve_cross_tenant_isolation(backend, reque
     assert doc_b.id in _search_doc_ids(stack, principal_b, "eta_cross_tenant_shared_text_813")
 
     # Rebuilding tenant B preserves tenant B's document and sees 0 incinerated fingerprints.
-    report_b = stack.rebuilder.rebuild(tenant_b, dry_run=False, now=NOW)
+    report_b = stack.rebuilder.rebuild(
+        tenant_b, dry_run=False, now=NOW, expected_plan_hash=stack.rebuilder.rebuild(tenant_b).plan_hash
+    )
     assert report_b.incinerated_fingerprints == ()
     assert report_b.writes_performed == 0
     assert _room2_snapshot(stack, tenant_b) == snap_b_before
