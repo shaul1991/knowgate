@@ -6,7 +6,7 @@ import logging
 import shlex
 import sys
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta
@@ -389,23 +389,29 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
                            help="이번에 요약할 묶음 수의 상한. 묶음 하나가 유료 호출 한 번이다 (기본: 모두)")
     p_compost.add_argument("--workspace-id", "--workspace", dest="workspace", default=None,
                            help="워크스페이스 ID (기본: 테넌트의 모든 워크스페이스)")
-    p_budget = metabolism_sub.add_parser("budget", help="비용이 확정되지 않은 유료 호출의 정산")
-    p_resolve = p_budget.add_subparsers(dest="budget_command", required=True).add_parser(
-        "resolve", help="청구서에서 확인한 금액으로 미확정(unsettled_unknown) 예약을 정산 (거부 2)")
+    p_budget = metabolism_sub.add_parser("budget", help="비용이 확정되지 않은 유료 호출의 격리와 정산")
+    budget_sub = p_budget.add_subparsers(dest="budget_command", required=True)
+    p_resolve = budget_sub.add_parser(
+        "resolve", help="청구서에서 확인한 금액으로 미확정(unsettled_unknown) 예약을 정산 (거부 2)",
+        description="청구서에서 확인한 금액으로 미확정 예약을 정산한다. 그 호출의 프로세스가 끝났는지 먼저 확인한다. "
+                    "아직 돌고 있으면 나중에 확정되는 비용이 여기서 정한 금액과 다를 수 있다.")
     p_resolve.add_argument("reservation_id", help="예약 ID")
     p_resolve.add_argument("--actual-krw", type=_krw_amount, required=True, metavar="AMOUNT", help="실제 청구액(원)")
     p_resolve.add_argument("--reason", default=None, help="확인한 근거 한 줄. 0원이면 필수이고 비밀값은 거부한다")
-    for command in (p_ledger_sync, p_complete, p_rebuild, p_tombstones, p_compost, p_resolve):
+    p_quarantine = budget_sub.add_parser(
+        "quarantine", help="1시간 넘게 끝나지 않은(pending) 예약 하나를 미확정으로 격리. 금액은 바꾸지 않는다 (propose에서만. 거부 2)")
+    p_quarantine.add_argument("reservation_id", help="heal 출력의 예약 ID")
+    for command in (p_ledger_sync, p_complete, p_rebuild, p_tombstones, p_compost, p_resolve, p_quarantine):
         command.add_argument("--tenant-id", "--tenant", dest="tenant", default=tenant,
                              help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_heal = sub.add_parser(
-        "heal", help="고착된 유료 호출 예약을 격리하고 대사 원장의 누락을 보정 (기본: 미리 보기, postgres 전용. "
+        "heal", help="고착된 유료 호출 예약을 격리하고 대사 원장의 누락을 보정하며 그 밖의 이상을 알림 (기본: 미리 보기, postgres 전용. "
                      "이상 없음 0, 사람이 볼 것 있음 1, 실행 불가 2)")
     p_heal.add_argument("--once", action="store_true", help="한 번 실행 (필수)")
     p_heal.add_argument("--scope", choices=("budget", "ledger", "all"), default="budget",
-                        help="살펴볼 범위: budget 유료 호출 예약, ledger 대사 원장, all 모두 (기본: budget)")
+                        help="살펴볼 범위: budget 유료 호출 예약, ledger 대사 원장, all 둘 다와 알리기만 하는 점검 전부 (기본: budget)")
     p_heal.add_argument("--apply", action="store_true", help="실제로 격리·보정 (KNOWGATE_HEALING_MODE=heal에서만)")
     p_heal_reset = p_heal.add_subparsers(dest="heal_command").add_parser(
         "reset", help="연속 실패로 멈춘 대상을 다시 시도하게 한다. 원인을 확인한 소유자용 (heal에서만. 거부 2)")
@@ -1082,6 +1088,9 @@ def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
     if args.metabolism_command == "compost":
         return _run_metabolism_compost(args, cfg)
     if args.metabolism_command == "budget":
+        if args.budget_command == "quarantine":
+            with _without_logs():
+                return _run_metabolism_budget_quarantine(args, cfg)
         return _run_metabolism_budget_resolve(args, cfg)
     if args.metabolism_command in ("ledger-sync", "complete", "tombstones"):
         return _run_metabolism_ledger(args, cfg)
@@ -1182,10 +1191,10 @@ def _is_valid(kind: Any, value: str) -> bool:
     return True
 
 
-def _print_heal_errors(errors: Iterable[str]) -> None:
+def _print_heal_errors(errors: Iterable[str], messages: Mapping[str, str] = _HEAL_ERRORS) -> None:
     """예외 문구에는 행 내용이나 접속 정보가 섞일 수 있어 고정 문구만 쓴다."""
     for code in errors:
-        print(f"ERROR: {_HEAL_ERRORS[code]} ({code})", file=sys.stderr)
+        print(f"ERROR: {messages[code]} ({code})", file=sys.stderr)
 
 
 def _is_heal_tenant(tenant_id: str, *, budget: bool) -> bool:
@@ -1196,7 +1205,47 @@ def _is_heal_tenant(tenant_id: str, *, budget: bool) -> bool:
     return _is_valid(types.Name if budget else metabolism.Name, tenant_id)
 
 
-def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
+def _memory_workspaces(cfg: Settings) -> tuple[str, ...] | None:
+    """저장소가 연결된 워크스페이스. 매핑이 비어 있으면 게시 기능이 꺼진 것이다. None이면 설정이 깨져 알 수 없다.
+
+    저장 경로는 형식이 틀린 항목을 말없이 버리고, 토큰이 없으면 대기 표시도 남기지 않는다. 둘 다 여기서만 드러난다.
+    """
+    try:
+        repos = json.loads(cfg.knowgate_memory_github_repos.strip() or "{}")
+        if repos == {}:
+            return ()
+        sink = build_github_sink(cfg)
+    except (RuntimeError, ValueError):
+        return None
+    return None if sink is None or len(sink.workspace_repos) != len(repos) else tuple(sink.workspace_repos)
+
+
+def _heal_not_checked(scope: str, cfg: Settings) -> list[str]:
+    """all이 보지 않는 프로브. 그 기능이 꺼져 있어 볼 것이 없다. 켜져 있는데 읽지 못하면 probe_unavailable이다."""
+    off = {"ledger": cfg.metabolism_mode == "off", "memory_publish": _memory_workspaces(cfg) == (),
+           "execution": cfg.execution_mode == "off", "improvement": cfg.improvement_mode == "off"}
+    return [name for name, is_off in off.items() if is_off] if scope == "all" else []
+
+
+def _detect_only_probes(repo: PostgresKnowledgeRepository, cfg: Settings) -> list[HealthProbePort]:
+    """알리기만 하는 프로브. 자동으로 고칠 액션이 없다."""
+    from knowgate.improve.stall_probe import ImprovementHealthProbe
+    from knowgate.metabolism.guard_probe import GuardHealthProbe
+    from knowgate.status.healing_probe import (
+        EmbeddingHealthProbe,
+        ExecutionHealthProbe,
+        MemoryPublishHealthProbe,
+    )
+
+    limit = _HEAL_STATEMENT_TIMEOUT
+    return [
+        GuardHealthProbe(repo, statement_timeout=limit), EmbeddingHealthProbe(repo, statement_timeout=limit),
+        MemoryPublishHealthProbe(repo, workspaces=_memory_workspaces(cfg), statement_timeout=limit),
+        ExecutionHealthProbe(repo, cycle=cfg.execution_cycle_enabled, statement_timeout=limit),
+        ImprovementHealthProbe(repo, statement_timeout=limit)]
+
+
+def _heal_once(args: argparse.Namespace, cfg: Settings, not_checked: Collection[str]) -> HealingRunReport:
     from knowgate.healing.ledger import PostgresHealingLedger
     from knowgate.healing.runner import HealingRunner, HealingRunReport
     from knowgate.improve.budget import PostgresBudgetStore
@@ -1236,9 +1285,11 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
                 store = PostgresBudgetStore(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
                 probes.append(BudgetHealthProbe(store))
                 executors.append(StaleReservationQuarantine(store))
-            if args.scope in ("ledger", "all"):
+            if args.scope in ("ledger", "all") and "ledger" not in not_checked:
                 probes.append(LedgerHealthProbe(repo, mode=cfg.metabolism_mode, statement_timeout=_HEAL_STATEMENT_TIMEOUT))
                 executors.append(LedgerBackfillExecutor(repo, mode=cfg.metabolism_mode, statement_timeout=_HEAL_STATEMENT_TIMEOUT))
+            if args.scope == "all":
+                probes += [probe for probe in _detect_only_probes(repo, cfg) if probe.name not in not_checked]
             return HealingRunner(
                 PostgresHealingLedger(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT), probes, executors,
                 withheld=withheld).run_once(args.tenant, mode=mode, apply=args.apply)
@@ -1246,12 +1297,23 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
         return without_connection("database_unavailable")
 
 
+def _settle_hint(tenant_id: str) -> str:
+    """아직 도는 호출은 나중에 제 비용으로 정산하려 하므로, 소유자가 금액을 정하기 전에 끝났는지 확인해야 한다."""
+    return ("다음: 그 호출의 프로세스가 끝났는지 먼저 확인하세요. 그다음 청구서에서 금액을 확인해 `knowgate metabolism budget resolve <예약 ID> "
+            f"--tenant {shlex.quote(tenant_id)} --actual-krw <금액>`으로 정산하세요. 그때까지 유료 호출은 막혀 있습니다.")
+
+
 def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
-    report = _heal_once(args, cfg)
+    not_checked = _heal_not_checked(args.scope, cfg)
+    report = _heal_once(args, cfg, not_checked)
+    if report.run_id is None:  # 아무것도 보지 않았다
+        not_checked = []
     next_steps = []
     if cfg.metabolism_mode != "propose" and any(
             item.kind in (AnomalyKind.BUDGET_PENDING_STALE, AnomalyKind.BUDGET_UNSETTLED) for item in report.items):
         next_steps.append("set_metabolism_propose")
+    if any(item.kind is AnomalyKind.BUDGET_PENDING_STALE and item.reason_code == "blast_radius_exceeded" for item in report.items):
+        next_steps.append("quarantine_reservation")
     if any(item.status is HealingOutcomeStatus.CONTAINED or item.kind is AnomalyKind.BUDGET_UNSETTLED for item in report.items):
         next_steps.append("resolve_budget")
     if any(item.kind in _LEDGER_ANOMALIES and item.verdict is not HealingVerdict.HEAL for item in report.items):
@@ -1260,14 +1322,18 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
     if args.as_json:
         print(json.dumps({
             "schema_version": 1, "scope": args.scope, "metabolism_mode": cfg.metabolism_mode,
-            **report.model_dump(mode="json"), "next_steps": next_steps}, ensure_ascii=False, indent=2))
+            **report.model_dump(mode="json"),
+            "not_checked": [{"probe": name, "reason_code": "feature_off"} for name in not_checked],
+            "next_steps": next_steps}, ensure_ascii=False, indent=2))
         return report.exit_code
     print(f"heal ({report.mode}): {report.status}, {'적용' if report.apply else '미리 보기 (쓰기 없음)'}")
     for probe in report.probes:
         print(f"  {probe.probe}: {probe.status}, 이상 {probe.anomaly_count}건{' (더 있음)' if probe.truncated else ''}"
               f"{'' if probe.examined is None else f', 살펴봄 {probe.examined}건'}")
-        if probe.examined == 0:
-            print("    살펴본 문서가 0건입니다. 문서가 있어야 하는 테넌트라면 이름과 접속한 DB를 확인하세요.")
+    if any(probe.examined == 0 and probe.probe in ("ledger", "room2_guards") for probe in report.probes):
+        print("  살펴본 문서가 0건입니다. 문서가 있어야 하는 테넌트라면 이름과 접속한 DB를 확인하세요.")
+    for name in not_checked:
+        print(f"  {name}: 확인하지 않음 (기능이 꺼져 있음)")
     for item in report.items:
         many = f" 등 {item.count}건" if item.count > 1 else ""
         print(f"  {item.target_key}{many} [{item.kind}, {item.detail_code}]: {item.verdict} -> {item.status} ({item.reason_code})")
@@ -1275,13 +1341,69 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
         print(f"  {action}: 최근 7일 중 3일 이상 반복됐습니다. 근본 원인을 확인하세요.")
     if "set_metabolism_propose" in next_steps:
         print("  다음: KNOWGATE_METABOLISM_MODE=propose로 바꿔야 격리하고 정산할 수 있습니다.")
+    if "quarantine_reservation" in next_steps:
+        print("  다음: 고착된 예약이 많아 자동으로 격리하지 않았습니다. 그 호출의 프로세스가 끝났는지 확인한 뒤 "
+              f"`knowgate metabolism budget quarantine <예약 ID> --tenant {shlex.quote(report.tenant_id)}`으로 하나씩 격리하세요.")
     if "resolve_budget" in next_steps:
-        print("  다음: 청구서에서 금액을 확인한 뒤 `knowgate metabolism budget resolve <예약 ID> "
-              f"--tenant {shlex.quote(report.tenant_id)} --actual-krw <금액>`으로 정산하세요. 그때까지 유료 호출은 막혀 있습니다.")
+        print(f"  {_settle_hint(report.tenant_id)}")
     if "review_ledger_sync" in next_steps:
         print(f"  다음: `knowgate metabolism ledger-sync --tenant-id {shlex.quote(report.tenant_id)}` 미리 보기로 원장과 문서의 차이를 확인하세요. "
               "그 명령의 적용은 넓어진 권한도 그대로 기록하므로, 문서의 권한이 맞는지 먼저 확인해야 합니다.")
     return report.exit_code
+
+
+_QUARANTINE_ERRORS = {
+    "metabolism_mode_not_propose": "KNOWGATE_METABOLISM_MODE=propose에서만 동작합니다. 정산도 그때만 됩니다.",
+    "not_postgres": "KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.",
+    "invalid_tenant": "테넌트 ID는 공백 없는 ASCII 1~200자여야 합니다.",
+    "invalid_reservation_id": "예약 ID가 올바르지 않습니다.",
+    "not_quarantinable": "이 테넌트에 1시간 넘게 끝나지 않은 예약으로 있지 않아 아무것도 바꾸지 않았습니다.",
+    "database_unavailable": "PostgreSQL을 사용할 수 없습니다.",
+}
+
+
+def _budget_quarantine(args: argparse.Namespace, cfg: Settings) -> str | None:
+    """오류 코드. 성공이면 None."""
+    from knowgate.domain.budget import ReservationStateError
+    from knowgate.improve.budget import MonthlyBudgetGuard, PostgresBudgetStore
+
+    if cfg.metabolism_mode != "propose":  # 격리한 예약을 정산하는 budget resolve와 같은 조건
+        return "metabolism_mode_not_propose"
+    if cfg.knowgate_storage_backend != "postgres":
+        return "not_postgres"
+    if not _is_heal_tenant(args.tenant, budget=True):
+        return "invalid_tenant"
+    if not _is_valid(TargetKey, args.reservation_id):
+        return "invalid_reservation_id"
+    failed: str | None = "database_unavailable"
+    try:
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
+            store = PostgresBudgetStore(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
+            MonthlyBudgetGuard(store, args.tenant).quarantine_stale_pending(args.reservation_id)
+            failed = None
+    except ReservationStateError:
+        return "not_quarantinable"
+    except Exception:  # noqa: BLE001, S110 - 고정 문구만 알린다. 격리한 뒤의 오류는 결과를 바꾸지 않는다
+        pass
+    return failed
+
+
+def _run_metabolism_budget_quarantine(args: argparse.Namespace, cfg: Settings) -> int:
+    # 올바르지 않은 ID는 비밀값일 수 있어 어떤 오류로 끝나든 되풀이하지 않는다
+    reservation_id = args.reservation_id if _is_valid(TargetKey, args.reservation_id) else None
+    error = _budget_quarantine(args, cfg)
+    errors = [] if error is None else [error]
+    exit_code = 2 if errors else 0
+    _print_heal_errors(errors, _QUARANTINE_ERRORS)
+    if args.as_json:
+        print(json.dumps({
+            "schema_version": 1, "tenant_id": args.tenant, "reservation_id": reservation_id,
+            "status": "error" if errors else "quarantined", "exit_code": exit_code, "errors": errors,
+            "next_steps": [] if errors else ["resolve_budget"]}, ensure_ascii=False, indent=2))
+    elif not errors:
+        print(f"{reservation_id}: 미확정 예약으로 격리했습니다. 금액은 바꾸지 않았습니다.")
+        print(_settle_hint(args.tenant))
+    return exit_code
 
 
 def _heal_reset(args: argparse.Namespace, cfg: Settings) -> tuple[str | None, datetime | None]:

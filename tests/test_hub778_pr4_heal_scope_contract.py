@@ -5,7 +5,8 @@ Written before the implementation. What they freeze:
 1. `--scope budget` stays the default. `ledger` looks at the ledger, `all` at both. A scope that could not be looked at
    makes the run an error (2) and never hides what the other one found.
 2. The ledger may be healed while KNOWGATE_METABOLISM_MODE is observe or propose, the budget only in propose. When it is
-   off, there is no ledger to look at: 2, `probe_unavailable`, and the action is withheld as `metabolism_mode_off`.
+   off, there is no ledger to look at: `--scope ledger` is 2, `probe_unavailable`, and `all` names it in `not_checked`. The
+   action is withheld as `metabolism_mode_off`.
 3. The name of a tenant follows the rule of what is looked at: printable ASCII without spaces for the budget and `all`,
    anything that is not blank for the ledger. The same for `heal reset`, by its action.
 4. What a person has to look at in the ledger comes with the next step `review_ledger_sync`.
@@ -137,7 +138,8 @@ def test_pg_without_a_metabolism_the_ledger_is_not_ok_and_not_touched(
     before, cfg = ledger.everything(), budget.cfg("heal", "off")
     alone, both = budget.heal(cfg, *LEDGER_SCOPE, *extra), budget.heal(cfg, *ALL, *extra)
     assert (alone.code, alone.json["errors"], alone.json["items"]) == (2, ["probe_unavailable"], [])
-    assert (both.code, both.json["errors"]) == (2, ["probe_unavailable"])
+    assert (both.code, both.json["errors"]) == (1, []), "PR 5: in `all`, a feature that is off is no error"
+    assert {"probe": "ledger", "reason_code": "feature_off"} in both.json["not_checked"] and "ledger" not in _probes(both)
     assert _found(both) == {stale: ("skipped", "metabolism_mode_not_propose")}, "the budget is still looked at"
     assert ledger.everything() == before
 
