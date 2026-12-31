@@ -222,7 +222,7 @@ def _items(found: Any, *names: str) -> list[tuple[Any, ...]]:
     return [tuple(item[name] for name in names) for item in found.json["items"]]
 
 
-def test_pg_production_today_observes_and_would_not_quarantine(box: SimpleNamespace) -> None:
+def test_pg_with_metabolism_on_observe_nothing_is_quarantined(box: SimpleNamespace) -> None:
     """KNOWGATE_METABOLISM_MODE=observe: the owner could not settle a quarantined call, so it stays as it is."""
     healthy = box.heal(box.cfg("observe", "observe"), "--once")
     assert (healthy.code, healthy.json["status"], healthy.json["items"], healthy.json["next_steps"]) == (0, "ok", [], [])
