@@ -258,6 +258,7 @@ modules = [
     "knowgate.metabolism.backfill",
     "knowgate.metabolism.compost_runner",
     "knowgate.metabolism.composter",
+    "knowgate.metabolism.healing_probe",
     "knowgate.metabolism.ledger",
     "knowgate.metabolism.model_bridge",
     "knowgate.metabolism.pruner",

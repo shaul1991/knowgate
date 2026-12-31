@@ -41,6 +41,7 @@ from knowgate.domain.healing import (
     HealingActionKind,
     HealingMode,
     HealingOutcomeStatus,
+    HealingVerdict,
     TargetKey,
 )
 from knowgate.domain.models import KnowledgeTier
@@ -56,6 +57,7 @@ from knowgate.user_tags import normalize_tag, normalize_tags
 
 if TYPE_CHECKING:
     from knowgate.auth.postgres_store import PostgresAuthStore
+    from knowgate.domain.healing import HealingExecutorPort, HealthProbePort
     from knowgate.healing.runner import HealingRunReport
 
 
@@ -399,11 +401,12 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
         command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_heal = sub.add_parser(
-        "heal", help="고착된 유료 호출 예약을 찾아 격리 (기본: 미리 보기, postgres 전용. "
+        "heal", help="고착된 유료 호출 예약을 격리하고 대사 원장의 누락을 보정 (기본: 미리 보기, postgres 전용. "
                      "이상 없음 0, 사람이 볼 것 있음 1, 실행 불가 2)")
     p_heal.add_argument("--once", action="store_true", help="한 번 실행 (필수)")
-    p_heal.add_argument("--scope", choices=("budget",), default="budget", help="살펴볼 범위 (기본: budget)")
-    p_heal.add_argument("--apply", action="store_true", help="실제로 격리 (KNOWGATE_HEALING_MODE=heal에서만)")
+    p_heal.add_argument("--scope", choices=("budget", "ledger", "all"), default="budget",
+                        help="살펴볼 범위: budget 유료 호출 예약, ledger 대사 원장, all 모두 (기본: budget)")
+    p_heal.add_argument("--apply", action="store_true", help="실제로 격리·보정 (KNOWGATE_HEALING_MODE=heal에서만)")
     p_heal_reset = p_heal.add_subparsers(dest="heal_command").add_parser(
         "reset", help="연속 실패로 멈춘 대상을 다시 시도하게 한다. 원인을 확인한 소유자용 (heal에서만. 거부 2)")
     p_heal_reset.add_argument("action", choices=[action.value for action in HealingActionKind], help="멈춘 액션")
@@ -1138,7 +1141,8 @@ _HEAL_ERRORS = {
     "apply_needs_heal_mode": "--apply는 KNOWGATE_HEALING_MODE=heal에서만 동작합니다.",
     "reset_needs_heal_mode": "reset은 KNOWGATE_HEALING_MODE=heal에서만 동작합니다.",
     "not_postgres": "heal은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.",
-    "invalid_tenant": "테넌트 ID는 공백 없는 ASCII 1~200자여야 합니다.",
+    "invalid_tenant": "테넌트 ID는 공백 없는 ASCII 1~200자여야 합니다. 원장만 다루는 --scope ledger와 "
+                      "reset backfill_ledger_documents는 비어 있지 않으면 받습니다.",
     "invalid_reason": "사유는 비밀값이 없는, 눈에 보이는 1~500자 한 줄이어야 합니다.",
     "invalid_target": "대상 ID가 올바르지 않습니다.",
     "nothing_to_reset": "그 액션과 대상에는 해제할 실패가 없습니다. 액션, 대상, 테넌트를 확인하세요.",
@@ -1147,12 +1151,15 @@ _HEAL_ERRORS = {
     "run_lock_lost": "실행 잠금을 잃어 멈췄습니다. 다시 실행해 상태를 확인하세요.",
     "ledger_unreadable": "회복 원장을 읽지 못했습니다.",
     "ledger_write_failed": "회복 원장에 기록하지 못해 멈췄습니다.",
+    "time_limit_reached": "실행 시간 제한에 닿아 남은 대상을 시작하지 않았습니다. 다음 실행이 이어서 합니다.",
     "probe_unavailable": "확인하지 못한 항목이 있습니다. 이상이 없다는 뜻이 아닙니다.",
     "plan_refused": "계획이 규칙에 맞지 않아 아무것도 하지 않았습니다.",
 }
 
 
-# 문장 하나의 제한. 실행 하나는 대상마다 문장 몇 개를 쓰고 대상은 5건까지라, 모두 시간 초과여도 매시간 실행 안에 끝난다
+_LEDGER_ANOMALIES = (
+    AnomalyKind.LEDGER_DOCUMENT_UNRECORDED, AnomalyKind.LEDGER_STATE_BEHIND, AnomalyKind.LEDGER_DRIFT_UNSAFE)
+# 문장 하나의 제한. 대상 하나는 문장 몇 개라 몇 분 안에 끝나고, 실행 전체는 HealingRunner의 time_limit이 막는다
 _HEAL_STATEMENT_TIMEOUT = timedelta(seconds=10)
 
 
@@ -1181,6 +1188,14 @@ def _print_heal_errors(errors: Iterable[str]) -> None:
         print(f"ERROR: {_HEAL_ERRORS[code]} ({code})", file=sys.stderr)
 
 
+def _is_heal_tenant(tenant_id: str, *, budget: bool) -> bool:
+    """예산은 좁은 규칙을 쓴다. 예약이 있을 수 없는 이름은 늘 정상으로 보이므로 거부한다. 원장은 비어 있지 않으면 받는다."""
+    from knowgate.domain import metabolism
+    from knowgate.improve import types
+
+    return _is_valid(types.Name if budget else metabolism.Name, tenant_id)
+
+
 def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
     from knowgate.healing.ledger import PostgresHealingLedger
     from knowgate.healing.runner import HealingRunner, HealingRunReport
@@ -1189,7 +1204,10 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
         BudgetHealthProbe,
         StaleReservationQuarantine,
     )
-    from knowgate.improve.types import Name
+    from knowgate.metabolism.healing_probe import (
+        LedgerBackfillExecutor,
+        LedgerHealthProbe,
+    )
 
     mode = HealingMode(cfg.healing_mode)
 
@@ -1202,17 +1220,27 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
         return without_connection("apply_needs_heal_mode")
     if cfg.knowgate_storage_backend != "postgres":
         return without_connection("not_postgres")
-    if not _is_valid(Name, args.tenant):  # 예산과 같은 규칙. 예약이 있을 수 없는 이름은 늘 정상으로 보인다
+    if not _is_heal_tenant(args.tenant, budget=args.scope != "ledger"):
         return without_connection("invalid_tenant")
-    # 격리한 예약은 소유자가 budget resolve로 정산해야 풀리는데, 그 명령은 propose에서만 된다
-    withheld = {} if cfg.metabolism_mode == "propose" else {
-        HealingActionKind.QUARANTINE_STALE_RESERVATION: "metabolism_mode_not_propose"}
+    withheld = {}
+    if cfg.metabolism_mode != "propose":  # 격리한 예약을 소유자가 정산하는 budget resolve는 propose에서만 된다
+        withheld[HealingActionKind.QUARANTINE_STALE_RESERVATION] = "metabolism_mode_not_propose"
+    if cfg.metabolism_mode == "off":
+        withheld[HealingActionKind.BACKFILL_LEDGER_DOCUMENTS] = "metabolism_mode_off"
     try:
         # 연결 하나는 실행이 끝날 때까지 잠금을 쥐고 있다
         with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=max(2, cfg.knowgate_db_pool_max)) as repo:
-            store = PostgresBudgetStore(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
+            probes: list[HealthProbePort] = []
+            executors: list[HealingExecutorPort] = []
+            if args.scope in ("budget", "all"):
+                store = PostgresBudgetStore(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
+                probes.append(BudgetHealthProbe(store))
+                executors.append(StaleReservationQuarantine(store))
+            if args.scope in ("ledger", "all"):
+                probes.append(LedgerHealthProbe(repo, mode=cfg.metabolism_mode, statement_timeout=_HEAL_STATEMENT_TIMEOUT))
+                executors.append(LedgerBackfillExecutor(repo, mode=cfg.metabolism_mode, statement_timeout=_HEAL_STATEMENT_TIMEOUT))
             return HealingRunner(
-                PostgresHealingLedger(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT), [BudgetHealthProbe(store)], [StaleReservationQuarantine(store)],
+                PostgresHealingLedger(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT), probes, executors,
                 withheld=withheld).run_once(args.tenant, mode=mode, apply=args.apply)
     except Exception:  # noqa: BLE001 - 실행 중의 오류는 run_once가 보고에 담는다. 남는 것은 접속 오류다
         return without_connection("database_unavailable")
@@ -1226,6 +1254,8 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
         next_steps.append("set_metabolism_propose")
     if any(item.status is HealingOutcomeStatus.CONTAINED or item.kind is AnomalyKind.BUDGET_UNSETTLED for item in report.items):
         next_steps.append("resolve_budget")
+    if any(item.kind in _LEDGER_ANOMALIES and item.verdict is not HealingVerdict.HEAL for item in report.items):
+        next_steps.append("review_ledger_sync")
     _print_heal_errors(report.errors)
     if args.as_json:
         print(json.dumps({
@@ -1244,19 +1274,22 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
     if "resolve_budget" in next_steps:
         print("  다음: 청구서에서 금액을 확인한 뒤 `knowgate metabolism budget resolve <예약 ID> "
               f"--tenant {shlex.quote(report.tenant_id)} --actual-krw <금액>`으로 정산하세요. 그때까지 유료 호출은 막혀 있습니다.")
+    if "review_ledger_sync" in next_steps:
+        print(f"  다음: `knowgate metabolism ledger-sync --tenant-id {shlex.quote(report.tenant_id)}` 미리 보기로 원장과 문서의 차이를 확인하세요. "
+              "그 명령의 적용은 넓어진 권한도 그대로 기록하므로, 문서의 권한이 맞는지 먼저 확인해야 합니다.")
     return report.exit_code
 
 
 def _heal_reset(args: argparse.Namespace, cfg: Settings) -> tuple[str | None, datetime | None]:
     """오류 코드 또는 기록된 시각."""
     from knowgate.healing.ledger import PostgresHealingLedger
-    from knowgate.improve.types import Name, Reason
+    from knowgate.improve.types import Reason
 
     if cfg.healing_mode != "heal":
         return "reset_needs_heal_mode", None
     if cfg.knowgate_storage_backend != "postgres":
         return "not_postgres", None
-    if not _is_valid(Name, args.tenant):
+    if not _is_heal_tenant(args.tenant, budget=args.action != HealingActionKind.BACKFILL_LEDGER_DOCUMENTS):
         return "invalid_tenant", None
     if not _is_valid(Reason, args.reason):
         return "invalid_reason", None

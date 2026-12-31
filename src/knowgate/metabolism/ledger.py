@@ -241,24 +241,31 @@ class _Ledger:
         if self._off:
             return ()
         content, now = doc.raw_content if raw_content is None else raw_content, datetime.now(UTC)
-        entries: list[tuple[LedgerEvent, KnowledgeBody | None]] = []
         with self._transaction(doc.tenant_id, write=True) as rows:
-            for event in plan(rows.events(str(doc.id)), rows.last_sequence() + 1):
-                body = None
-                if should_persist_body(doc.source_type):
-                    if rows.is_burned(event.content_fingerprint):  # as above, the text does not come back
-                        event = event.model_copy(update={"body_ref": None})
-                    elif event.kind is LedgerEventKind.RECORDED and content is not None:
-                        body = KnowledgeBody(
-                            tenant_id=doc.tenant_id, document_id=event.document_id, body_ref=event.body_ref,
-                            content_fingerprint=event.content_fingerprint, source_type=doc.source_type,
-                            raw_content=content, recorded_at=now)
-                entries.append((event, body))
-            for event, body in entries:
-                rows.add_event(event)
-                if body is not None:
-                    rows.add_body(body)
-        return tuple(event for event, _ in entries)
+            return add_planned(rows, doc, plan(rows.events(str(doc.id)), rows.last_sequence() + 1), content, now)
+
+
+def add_planned(
+    rows: _Rows, doc: DocumentRecord, planned: Sequence[LedgerEvent], content: str | None, recorded_at: datetime,
+) -> tuple[LedgerEvent, ...]:
+    """The writing half of append_planned, for a caller that planned in the same transaction, with the tenant locked."""
+    entries: list[tuple[LedgerEvent, KnowledgeBody | None]] = []
+    for event in planned:
+        body = None
+        if should_persist_body(doc.source_type):
+            if rows.is_burned(event.content_fingerprint):  # the save goes on, but the text does not come back
+                event = event.model_copy(update={"body_ref": None})
+            elif event.kind is LedgerEventKind.RECORDED and content is not None:
+                body = KnowledgeBody(
+                    tenant_id=doc.tenant_id, document_id=event.document_id, body_ref=event.body_ref,
+                    content_fingerprint=event.content_fingerprint, source_type=doc.source_type,
+                    raw_content=content, recorded_at=recorded_at)
+        entries.append((event, body))
+    for event, body in entries:
+        rows.add_event(event)
+        if body is not None:
+            rows.add_body(body)
+    return tuple(event for event, _ in entries)
 
 
 class InMemoryMetabolismLedger(_Ledger):
@@ -339,12 +346,16 @@ class PostgresMetabolismLedger(_Ledger):
     @contextmanager
     def _transaction(self, tenant_id: str, *, write: bool = False) -> Iterator[_Rows]:
         with self._repo._connect() as conn, conn.cursor() as cur:
-            # Local to this transaction: the pool lends the connection to saves that set no tenant.
-            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
-            if write:  # a lock on the tenant, as its first event has no row that could be locked
-                cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                            (f"knowgate.metabolism.ledger:{tenant_id}",))
-            yield _PostgresRows(cur, tenant_id)
+            yield open_rows(cur, tenant_id, write=write)
+
+
+def open_rows(cur: Any, tenant_id: str, *, write: bool) -> _PostgresRows:
+    """The rows of the tenant in the transaction of cur. With write, it first waits for all other writes of the tenant."""
+    # Local to this transaction: the pool lends the connection to saves that set no tenant.
+    cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+    if write:  # a lock on the tenant, as its first event has no row that could be locked
+        cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"knowgate.metabolism.ledger:{tenant_id}",))
+    return _PostgresRows(cur, tenant_id)
 
 
 class _PostgresRows:

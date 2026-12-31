@@ -13,10 +13,11 @@ failed with `run_lock_lost`; the next run looks again.
 
 from __future__ import annotations
 
+import time
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
@@ -54,6 +55,8 @@ _SUCCESS = {
     HealingActionKind.QUARANTINE_STALE_RESERVATION: HealingOutcomeStatus.CONTAINED,
     HealingActionKind.BACKFILL_LEDGER_DOCUMENTS: HealingOutcomeStatus.HEALED,
 }
+# In a row, by one action: the cause is then hardly the targets, and going on would open the breaker of every one.
+_FAILURES_TO_GIVE_UP = 5
 _Breakers = Mapping[tuple[HealingActionKind, str], CircuitBreakerState]
 
 
@@ -126,6 +129,8 @@ class _Run:
     items: list[HealingItem] = field(default_factory=list)
     chronic: frozenset[HealingActionKind] = frozenset()
     stopped: bool = False
+    began: float = field(default_factory=time.monotonic)
+    failures: Counter[HealingActionKind] = field(default_factory=Counter)  # in a row, up to now
 
     def error(self, code: str) -> None:
         self.errors[code] = None
@@ -137,13 +142,19 @@ class _Run:
 
 class HealingRunner:
     def __init__(self, ledger: HealingRunLedger, probes: Sequence[HealthProbePort], executors: Iterable[HealingExecutorPort],
-                 *, withheld: Mapping[HealingActionKind, str] | None = None) -> None:
-        """`withheld`: actions that the host does not allow now, each with the reason code to report."""
+                 *, withheld: Mapping[HealingActionKind, str] | None = None,
+                 time_limit: timedelta = timedelta(minutes=30)) -> None:
+        """`withheld`: actions that the host does not allow now, each with the reason code to report.
+
+        After `time_limit` no further target is started, so that an hourly run finds the lock free. What was begun is
+        finished.
+        """
         if not probes:  # it would find nothing and look healthy
             raise ValueError("a run needs a probe")
         self._ledger, self._probes = ledger, tuple(probes)
         self._executors = {executor.action: executor for executor in executors}
         self._withheld = dict(withheld or {})
+        self._time_limit = time_limit.total_seconds()
 
     def run_once(self, tenant_id: str, *, mode: HealingMode, apply: bool) -> HealingRunReport:
         """Without `apply` it only reads. It still takes the lock: otherwise an attempt that is running counts as failed."""
@@ -226,8 +237,15 @@ class HealingRunner:
             item(HealingOutcomeStatus.PLANNED, decision.reason_code)
         elif run.stopped:
             item(HealingOutcomeStatus.SKIPPED, "run_stopped")
+        elif run.failures[action] >= _FAILURES_TO_GIVE_UP:
+            item(HealingOutcomeStatus.SKIPPED, "too_many_failures")
+        elif time.monotonic() - run.began >= self._time_limit:
+            run.stop("time_limit_reached")
+            item(HealingOutcomeStatus.SKIPPED, "run_stopped")
         else:
-            item(*self._attempt(run, action, target_key, decision.reason_code))
+            status, reason_code = self._attempt(run, action, target_key, decision.reason_code)
+            run.failures[action] = run.failures[action] + 1 if status is HealingOutcomeStatus.FAILED else 0
+            item(status, reason_code)
 
     def _attempt(self, run: _Run, action: HealingActionKind, target_key: str,
                  reason_code: str) -> tuple[HealingOutcomeStatus, str]:
