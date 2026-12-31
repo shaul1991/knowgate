@@ -1,6 +1,6 @@
 # AI-Native 실행 기반 운영 가이드 (Milestone 1)
 
-Milestone 1이 추가한 두 가지 옵트인 기능과, 그 위에서 도는 실행 사이클(7장)·자가개선 루프(8장)의 운영 절차입니다.
+Milestone 1이 추가한 두 가지 옵트인 기능과, 그 위에서 도는 실행 사이클(7장)·자가개선 루프(8장)·지식 대사 승인함(9장)·자가회복(10장)의 운영 절차입니다.
 
 - **실행 러너**(`src/knowgate/tasks/runner.py`): 계획·정책·증거·승인 증표·외부 효과·완료 게이트를 하나로 묶습니다. `EXECUTION_MODE`로 켭니다.
 - **격리 rustsso NHI 읽기 경로**(`src/knowgate/api/agent_read.py`): rustsso가 발급한 기계 신원(NHI) 토큰으로 `list_tasks` 하나만 읽습니다. `AGENT_NHI_READ_ENABLED`로 켭니다.
@@ -750,4 +750,394 @@ knowgate metabolism budget resolve <예약 ID> --actual-krw 0 --reason '청구�
 
 - `unsettled_unknown`만 정산합니다. 다른 상태, 없는 예약, 다른 테넌트의 예약은 종료 코드 2로 거부하고 아무것도 바꾸지 않습니다. 정산한 금액은 고칠 수 없습니다.
 - 금액은 호출한 달의 지출에 더해집니다. 0원이면 `--reason`이 필수이고 비밀값은 거부합니다. 사유는 DB에 저장되지 않으므로 `--json` 출력을 보관합니다.
-- 프로세스가 강제로 종료되면 예약이 `pending`으로 남고, 한 시간이 지나면 역시 유료 호출을 막습니다. 이 상태는 `budget resolve`로 정산할 수 없습니다.
+- 프로세스가 강제로 종료되면 예약이 `pending`으로 남고, 한 시간이 지나면 역시 유료 호출을 막습니다. 이 상태는 `budget resolve`로 정산할 수 없습니다. 먼저 `knowgate heal`로 격리합니다(10장). 정산은 그 호출의 프로세스가 끝난 것을 확인한 뒤에 합니다. 먼저 정산하면 늦게 온 실제 금액을 기록할 수 없습니다.
+
+## 10. 자가회복 (`KNOWGATE_HEALING_MODE`)
+
+`knowgate heal`은 멈춘 예약, 빠진 원장 기록, 색인이 없는 문서처럼 조용히 쌓이는 이상을 찾아 알립니다. 안전하다고 정해 둔 두 가지만 스스로 고치고, 나머지는 사람에게 넘깁니다. 유료 호출은 하지 않습니다.
+
+| 값 | `heal --once` | `heal --once --apply` |
+| --- | --- | --- |
+| `off`(기본) | 아무것도 읽지 않고 `disabled`, 종료 코드 0 | 같음 |
+| `observe` | 찾아서 알리기만 함. 쓰기 0건 | 종료 코드 2로 거부 |
+| `heal` | 미리 보기. 쓰기 0건 | 아래 두 가지를 실행하고 `healing_events`에 기록 |
+
+| 스스로 고치는 것 | 하는 일 | 한 번에 | 필요한 `KNOWGATE_METABOLISM_MODE` |
+| --- | --- | --- | --- |
+| 격리(`quarantine_stale_reservation`) | 1시간 넘게 `pending`인 예약을 `unsettled_unknown`으로 바꿈. 금액은 그대로이고 정산은 사람이 함(9-3) | 5건 | `propose` |
+| 원장 보정(`backfill_ledger_documents`) | 원장에 없거나 원장이 문서보다 넓은 문서를 지금 상태대로 기록 | 50건 | `observe` 또는 `propose` |
+
+대상이 "한 번에"보다 많으면 일부만 고치지 않고 **0건**을 고칩니다(`blast_radius_exceeded`).
+
+이 장의 `knowgate …`는 서버에서 `deploy/compose.sh run --rm --no-deps -T api` 뒤에 붙여 실행합니다. `pg`는 3-3에서 만든 함수입니다.
+
+### 10-1. 준비: 마이그레이션 `050_healing_ledger.sql`
+
+050은 회복 기록 표 `healing_events` 하나를 더합니다. **새 버전 앱보다 먼저**, 백업(3-2) 뒤에 3-3과 같은 명령으로 두 번 적용합니다. 오래 걸리는 조회가 있으면 적용이 그 조회를 기다리므로 한가할 때 합니다. 050이 없으면 `observe`에서도 늘 종료 코드 2(`ledger_unreadable`)입니다.
+
+적용한 뒤 확인합니다.
+
+```bash
+# 1) 한 행, 두 열 모두 t
+pg psql -c "select relrowsecurity, relforcerowsecurity from pg_class where oid = 'public.healing_events'::regclass"
+# 2) 정책은 healing_events_read(SELECT)와 healing_events_append(INSERT) 두 개뿐이고, 둘 다 knowgate_app과 app.tenant_id를 쓴다
+pg psql -c "select policyname, cmd, roles, coalesce(qual, with_check) as rule from pg_policies
+            where schemaname = 'public' and tablename = 'healing_events' order by 1"
+# 3) 표 소유자를 빼면 knowgate_app의 INSERT, SELECT 한 행뿐이다('-'는 PUBLIC)
+pg psql -c "select grantee::regrole, string_agg(privilege_type, ', ' order by privilege_type) as privileges
+            from pg_class, aclexplode(relacl) where oid = 'public.healing_events'::regclass and grantee <> relowner group by 1"
+```
+
+- **정책이 잘못되면 행이 보이지 않고, 빈 답은 정상처럼 보입니다.** 조회 API는 이때 `no_known_problem`이라고 답합니다. 그래서 6장의 매주 권한 조회를 할 때 2)와 3)도 함께 봅니다.
+- 050을 다시 적용해도 이름이 다른 정책과 다른 역할에 준 권한은 남습니다. 테넌트 격리가 깨졌을 때의 복구 수단이 아닙니다. 2)와 3)에 없어야 할 행이 보이면 누가 만들었는지 확인하고 관리자가 직접 지웁니다.
+
+### 10-2. 관찰 시작 (`off` → `observe`)
+
+**1. 이미 있는 이상을 셉니다.** 아래는 읽기 전용입니다. 큰 표를 훑으므로 한가할 때 실행합니다.
+
+```bash
+pg psql -X <<'SQL'
+\set tenant '<테넌트>'
+BEGIN TRANSACTION READ ONLY;
+SET LOCAL statement_timeout = '60s';
+SELECT set_config('app.tenant_id', :'tenant', true), set_config('app.admin_sync', 'on', true);
+SELECT 'room2_guards: guard_mismatch' AS found, count(*) FROM public.documents d
+WHERE d.tenant_id = :'tenant' AND EXISTS (SELECT FROM public.document_chunks c WHERE c.document_id = d.id
+  AND (c.tenant_id, c.doc_status, c.workspace_id, c.tier, c.owner_id, c.allowed_roles, c.scope_labels)
+      IS DISTINCT FROM (d.tenant_id, d.status, d.workspace_id, d.tier, d.owner_id, d.allowed_roles, d.scope_labels))
+UNION ALL
+SELECT CASE WHEN d.raw_content IS NULL AND d.source_type <> 'local_sync' THEN '(알리지 않음) 원문도 색인도 없는 문서'
+            ELSE 'embeddings: no_chunks' END, count(*) FROM public.documents d
+WHERE d.tenant_id = :'tenant' AND d.status = 'active' AND d.created_at < now() - interval '1 hour'
+  AND NOT EXISTS (SELECT FROM public.document_chunks c WHERE c.tenant_id = :'tenant' AND c.document_id = d.id) GROUP BY 1
+UNION ALL
+SELECT 'memory_publish: 게시를 기다리는 메모', count(*) FROM public.documents
+WHERE tenant_id = :'tenant' AND status = 'active' AND source_type = 'mcp_memory' AND starts_with(latest_code_sha, 'github-pending:')
+UNION ALL
+SELECT 'execution: task_stopped', count(*) FROM (SELECT FROM public.task_execution_faults WHERE tenant_id = :'tenant'
+  GROUP BY task_key, node_id HAVING bool_or(severity = 'P0') OR count(*) >= 4) stopped
+UNION ALL
+SELECT 'execution: effect_unconfirmed', count(DISTINCT (task_key, node_id)) FROM public.task_execution_effects
+WHERE tenant_id = :'tenant' AND node_id <> '@plan' AND status = 'intended' AND intended_at < now() - interval '1 hour'
+UNION ALL
+SELECT 'execution: retry_lease_expired', count(*) FROM public.task_execution_nodes n
+WHERE tenant_id = :'tenant' AND node_id <> '@plan' AND status = 'running' AND lease_expires_at < now() - interval '1 hour'
+  AND (attempt > 1 OR EXISTS (SELECT FROM public.task_execution_faults f WHERE f.tenant_id = :'tenant'
+       AND (f.task_key, f.node_id) = (n.task_key, n.node_id)))
+UNION ALL
+SELECT 'improvement: 멈춘 루프', count(*) FROM public.improvement_control_state
+WHERE tenant_id = :'tenant' AND NOT starts_with(halted_reason, 'owner_off:')
+UNION ALL
+SELECT 'improvement: observation_overdue', count(*) FROM public.improvement_candidates
+WHERE tenant_id = :'tenant' AND status = 'applied' AND observed_until < now() - interval '24 hours';
+-- 두 줄 이상이면 last_saved가 가장 늦은 것이 현재 모델이고, 나머지는 embeddings: model_mismatch 후보
+SELECT c.embedding_model, count(DISTINCT d.id) AS documents, max(d.created_at) AS last_saved FROM public.documents d
+JOIN public.document_chunks c ON c.document_id = d.id AND c.tenant_id = :'tenant'
+WHERE d.tenant_id = :'tenant' AND d.status = 'active' GROUP BY 1;
+ROLLBACK;
+SQL
+```
+
+- 이 숫자는 `heal`이 알리는 건수보다 **많거나 같습니다**(시각이 먼 미래로 잘못 적힌 행은 여기서 세지 않습니다). `heal`은 새로 저장한 메모나 아직 도는 실행처럼 기다리면 풀릴 것을 빼고, `task_stopped`와 `model_mismatch`는 몇 건이든 한 줄로 묶습니다.
+- **모든 줄이 0이고 마지막 표도 비어 있으면** 테넌트 이름부터 확인합니다.
+- 꺼 둔 기능의 줄은 보지 않습니다. 멈춘 예약은 9-3의 조회로, 원장에 없는 문서는 `ledger-sync` 미리 보기(9장)로 셉니다.
+- 원장과 어긋난 문서(`ledger_drift_unsafe`, `ledger_state_behind`)는 여기서 세지 않습니다. 첫 `heal` 실행에서 처음 보일 수 있습니다.
+
+**2. 설정을 바꿉니다.** `deploy/.env.server`(자체 호스팅은 `deploy/.env.selfhost`)에 적고 `deploy/compose.sh up -d api`를 실행합니다.
+
+```dotenv
+KNOWGATE_HEALING_MODE=observe
+KNOWGATE_DB_POOL_MAX=5
+```
+
+- 일회용 컨테이너로 도는 `heal`은 실행할 때마다 이 파일을 읽습니다. 모드에 없는 값을 적으면 api도 기동하지 않습니다.
+- `heal`과 api가 **같은 환경 파일**을 쓰는지 확인합니다. `KNOWGATE_EXECUTION_CYCLE_ENABLED`가 서로 다르면 만료된 실행(`retry_lease_expired`)을 놓치거나 잘못 알립니다.
+- `KNOWGATE_DB_POOL_MAX`는 3 이상이어야 합니다. 조회 API(10-8)가 연결을 두 개까지 쓰므로, 1이나 2면 그동안 다른 요청이 기다립니다.
+- 접두사 없는 환경 변수 `HEALING_MODE`가 있으면 그 값이 `KNOWGATE_HEALING_MODE`보다 우선합니다. 파일에 없는지 확인합니다.
+
+**3. 한 번 실행합니다.**
+
+```bash
+knowgate heal --once --scope all --tenant <테넌트> --json
+```
+
+JSON의 `mode`, `tenant_id`, `probes[].examined`를 꼭 봅니다. `mode`가 `off`면 아무것도 보지 않은 것입니다. **테넌트 이름의 철자가 틀려도 `ok`, 종료 코드 0입니다.** `ledger`나 `room2_guards`의 `examined`가 0이면 볼 문서가 없었다는 뜻이므로 이름과 접속한 DB를 확인합니다. `--scope budget`과 `all`은 공백 없는 ASCII 이름만 받고, `ledger`는 비어 있지 않으면 받습니다.
+
+### 10-3. 정기 실행과 감시
+
+매시간 `budget`을, 하루 한 번 `all`을 실행합니다. 결과를 파일로 남기지 않으면 관찰이 끝났을 때 판단할 자료가 없습니다. `observe`는 DB에 아무 기록도 남기지 않기 때문입니다.
+
+`sudo install -d -m 750 -o <배포-사용자> /var/log/knowgate/heal`로 폴더를 만든 뒤 cron을 겁니다. 폴더가 없으면 `exit.log`에도 아무것도 남지 않으므로, 건 다음 날 파일이 생겼는지 확인합니다.
+
+```cron
+# /etc/cron.d/knowgate-heal
+OUT=/var/log/knowgate/heal
+5 * * * * <배포-사용자> cd /opt/knowgate && flock -n -E 75 /tmp/knowgate-heal.lock deploy/compose.sh run --rm --no-deps -T api knowgate heal --once --scope budget --json >$OUT/budget-$(date -u +\%Y\%m\%dT\%H\%MZ).json 2>>$OUT/heal.err; echo "$? budget $(date -u +\%FT\%TZ)" >>$OUT/exit.log
+35 19 * * * <배포-사용자> cd /opt/knowgate && flock -n -E 75 /tmp/knowgate-heal.lock deploy/compose.sh run --rm --no-deps -T api knowgate heal --once --scope all --json >$OUT/all-$(date -u +\%Y\%m\%dT\%H\%MZ).json 2>>$OUT/heal.err; echo "$? all $(date -u +\%FT\%TZ)" >>$OUT/exit.log
+```
+
+`--tenant`를 빼면 `KNOWGATE_DEFAULT_TENANT`입니다. `flock`의 `-E 75`는 앞 실행이 아직 도는 경우의 코드입니다. 빼면 1이 되어 "사람이 볼 것이 있음"과 섞입니다.
+
+| `exit.log`의 코드 | 뜻 | 할 일 |
+| --- | --- | --- |
+| 0 | 살펴본 것 중에는 이상이 없거나 모두 고침. `off`여도 0 | `mode`가 `off`가 아닌지 확인. `not_checked`와 `examined`가 0인 프로브는 이상이 없다는 뜻이 아님(10-4) |
+| 1 | 사람이 볼 것이 남음 | 10-6 |
+| 2 | 읽거나 쓰지 못한 것이 있음. **이상이 없다는 뜻이 아님** | 아래 `errors` 표 |
+| 75 | 앞 실행이 아직 돌고 있어 시작하지 않음. 빈 JSON이 남음 | 되풀이되면 앞 실행이 왜 긴지 확인 |
+| 그 밖의 값, 또는 JSON이 없는 1·2 | 컨테이너나 설정의 문제로 `heal`이 돌지 않음 | `heal.err` 확인 |
+
+감시는 종료 코드만 보지 않습니다.
+
+- 가장 최근 JSON이 예정 시각보다 오래됐거나 비어 있으면 알립니다.
+- JSON의 `tenant_id`와 `mode`가 맞는지 봅니다. `status`가 `disabled`면 꺼져 있어 아무것도 보지 않은 것이며, 이때도 종료 코드는 0입니다.
+- 풀리지 않은 이상이 하나라도 있으면 매번 1입니다. 1마다 알리지 말고 `items`가 바뀌었을 때만 알립니다. `run_id`와 `evaluated_at`은 매번 바뀌므로 비교하지 않습니다.
+- 종료 코드 2는 따로 알립니다. 조회 API가 `no_known_problem`이어도 `heal`이 원장을 읽는다는 뜻은 아닙니다.
+
+| `errors` | 뜻과 할 일 |
+| --- | --- |
+| `probe_unavailable` | `probes`에서 `unavailable`인 것을 읽지 못함. 10-4 |
+| `ledger_unreadable` | 050을 적용하지 않았거나(10-1) 읽을 수 없는 행이 있음(10-7) |
+| `database_unavailable` | DB 접속 확인 |
+| `run_lock_busy` | 같은 테넌트의 다른 `heal`이 돌고 있음. 손으로 실행한 것과 겹치면 나옴 |
+| `run_lock_lost`, `ledger_write_failed` | 도중에 멈춤. 다시 실행해 상태를 확인 |
+| `time_limit_reached` | 30분이 지나 새 대상을 시작하지 않음. 다음 실행이 이어서 함 |
+| `apply_needs_heal_mode` | `observe`인데 `--apply`를 붙임 |
+| `invalid_tenant`, `not_postgres`, `plan_refused` | 앞의 둘은 테넌트 이름과 저장소 설정을 고침. `plan_refused`는 코드 결함이므로 `off`로 내리고 보고 |
+
+### 10-4. 결과 읽기
+
+`all`은 프로브(상태를 읽기만 하는 검사) 일곱 개를 돌립니다: `budget`, `ledger`, `room2_guards`, `embeddings`, `memory_publish`, `execution`, `improvement`.
+
+| 필드 | 읽는 법 |
+| --- | --- |
+| `probes[].status` | `ok` 이상 없음, `anomalous` 이상 있음, `unavailable` 읽지 못함(종료 코드 2) |
+| `probes[].examined` | 살펴본 건수. **0은 정상이 아니라 볼 것이 없었다는 뜻**. `budget`은 세지 않아 `null` |
+| `probes[].truncated` | 참이면 이상이 더 있음. 한 프로브는 100건까지, `ledger`는 500건까지 적음 |
+| `not_checked` | 그 기능이 꺼져 있어 보지 않은 프로브. 오류가 아니고 종료 코드도 바꾸지 않지만, 정상이라는 뜻도 아님 |
+| `items[].count` | 그 한 줄이 대표하는 건수. 묶어서 알리는 이상은 1보다 큼 |
+| `items[].detail_code` | 이상의 이유(10-6). 같은 `target_key`가 이유만 다른 두 줄로 나올 수 있으므로 `kind`, `target_key`, `detail_code`를 함께 봄 |
+| `items[].status` | `planned` 고칠 예정(미리 보기), `healed` 고침, `contained` 격리함, `failed` 실패, `skipped` 하지 않음. 까닭은 `reason_code` |
+| `chronic_actions` | 최근 7일 중 3일 이상 성공한 액션. 고쳐도 되풀이되므로 원인을 찾음. 이상이 없어진 뒤에도 며칠 남고 그동안 종료 코드 1 |
+
+`not_checked`와 `unavailable`이 갈리는 경우:
+
+- `ledger`: `KNOWGATE_METABOLISM_MODE=off`면 `all`에서는 `not_checked`입니다. `--scope ledger`로 직접 고르면 `unavailable`(2)입니다.
+- `memory_publish`: `KNOWGATE_MEMORY_GITHUB_REPOS`가 비면 `not_checked`입니다. 저장소 매핑은 있는데 토큰이 비었거나, 매핑의 항목이 하나라도 형식에 맞지 않으면 `unavailable`(2)입니다. 게시를 끄려면 토큰이 아니라 **매핑을 비웁니다**.
+- `execution`, `improvement`: `EXECUTION_MODE`와 `KNOWGATE_IMPROVEMENT_MODE`가 `off`면 `not_checked`입니다.
+
+`items[].reason_code`의 값:
+
+| `reason_code` | 뜻 |
+| --- | --- |
+| `no_automatic_action` | 스스로 고치지 않는 이상. 사람이 봄(10-6) |
+| `action_allowed` | 고칠 수 있음. 미리 보기의 `planned`에 나옴 |
+| `verified` | 고치거나 격리했고 다시 읽어 확인함 |
+| `blast_radius_exceeded` | 대상이 한 번에 고칠 수 있는 수를 넘거나 목록이 잘려 하나도 고치지 않음. `action`이 비어 있지만, 수가 줄면 다음 `--apply`가 고침 |
+| `metabolism_mode_not_propose` | 격리에 필요한 `propose`가 아니라 건너뜀 |
+| `cooldown_active`, `circuit_breaker_open` | 실패한 뒤 기다리는 중, 세 번 실패해 멈춤(10-7) |
+| `target_changed` | 그사이 대상이 바뀌어 건너뜀. 다음 실행이 다시 판단 |
+| `execute_failed`, `verify_failed` | 고치지 못함, 고친 뒤 확인하지 못함. 실패로 셈(10-7) |
+| `too_many_failures` | 그 액션이 이번 실행에서 연속 다섯 번 실패해 남은 대상을 건너뜀 |
+| `run_stopped`, `started_not_recorded` | 실행이 멈췄거나 시작 기록을 남기지 못해 이 대상은 손대지 않음. `errors`를 봄 |
+| `run_lock_lost` | 고치는 도중 잠금을 잃어 결과를 기록하지 못함. 실제로는 고쳐졌을 수 있으므로 다시 실행해 확인 |
+| `metabolism_mode_off`, `no_executor`, `duplicate_target` | 정상 실행에서는 나오지 않음. 나오면 코드 결함으로 보고 |
+
+### 10-5. `heal`로 바꾸기 (`observe` → `heal`)
+
+`all` 결과를 14일 모아 잘못 알린 것이 0건인지 봅니다. 아래 명령은 앞 실행과 견주어 새로 생긴 이상(`+`)과 사라진 이상(`-`)만 보여 줍니다. 묶어서 알리는 이상은 건수가 바뀌어도 나옵니다. 한 테넌트의 파일만 넣습니다.
+
+```bash
+python3 - /var/log/knowgate/heal/all-*.json <<'PY'
+import json, sys
+before = set()
+for path in sys.argv[1:]:
+    try:
+        run = json.load(open(path))
+    except ValueError:
+        print(path, "실행되지 않음")
+        continue
+    if run["status"] == "disabled":
+        print(path, "꺼져 있었음(off)")
+        continue
+    unseen = [p["probe"] for p in run["probes"] if p["status"] == "unavailable"] + [p["probe"] for p in run["not_checked"]]
+    empty = [p["probe"] for p in run["probes"] if p["examined"] == 0]
+    cut = [p["probe"] for p in run["probes"] if p["truncated"]]
+    print(path, run["tenant_id"], run["mode"], "종료 코드", run["exit_code"], *run["errors"], "보지 못함", unseen, "대상 0건", empty, "잘림", cut)
+    now = {(i["kind"], i["target_key"], i["detail_code"], i["count"]) for i in run["items"]}
+    for sign, keys in (("+", now - before), ("-", before - now)):
+        for key in sorted(keys):
+            print(" ", sign, *key[:3], f"{key[3]}건")
+    before = now
+PY
+```
+
+- 실행이 없던 날(파일이 없는 날도 포함), `꺼져 있었음`인 날, 종료 코드 2인 날은 세지 않습니다. `보지 못함`에 이름이 있는 날은 그 프로브를 세지 않습니다. `대상 0건`에 `ledger`나 `room2_guards`가 있으면 테넌트 이름과 접속한 DB를 확인할 때까지 세지 않습니다. 그런 날의 `-`도 고쳐졌다는 뜻이 아닙니다.
+- 명령이 오류로 멈추면 마지막으로 나온 파일의 다음 파일을 확인합니다.
+- 같은 명령을 `budget-*.json`에도 실행합니다. `+`로 나왔다가 스스로 사라진 예약이 있으면 `heal`에서는 먼저 격리됐을 것이므로 원인을 확인합니다.
+- 종료 코드가 아니라 항목을 셉니다. 풀리지 않는 이상이 하나만 있어도 매일 1입니다.
+- 같은 문서가 `ledger`와 `room2_guards`에 함께 나오면 한 건으로 셉니다. 둘은 같은 어긋남을 다른 쪽에서 본 것입니다.
+
+바꾸기 전에 확인합니다.
+
+1. `items` 가운데 `kind`가 `budget_pending_stale`, `ledger_document_unrecorded`, `ledger_state_behind`인 줄을 모두 직접 확인했고 틀린 것이 없습니다. **`action`이 비어 있는 줄도 확인합니다.** 한 번에 고칠 수 있는 수를 넘으면(`reason_code`가 `blast_radius_exceeded`) `action`이 비지만, 수가 줄면 다음 `--apply`가 자동으로 고칩니다. `ledger`가 `잘림`이면 목록이 다가 아니므로 `ledger-sync` 미리 보기로 확인합니다.
+2. **결정 대기:** 정해진 방법 밖에서(예: SQL로) 넓어진 문서 권한은 `access_is_wider`로 알리지만, 다음 폴더 동기화가 넓어진 권한을 원장에 그대로 적어 경보가 사라집니다. 알려진 한계이고 처리 방법은 아직 정하지 않았습니다. **`heal`로 바꾸기 전에 정해야 합니다.**
+3. 격리까지 쓰려면 `KNOWGATE_METABOLISM_MODE=propose`여야 합니다. 이 값은 승인함의 적용과 함께 **되돌릴 수 없는 소각(9-1)과 유료 퇴비화(9-3)도 허용합니다.** 격리만을 위해 켠다면 먼저 9장을 읽습니다. `propose`가 아니면 예약은 건너뛰고 원장 보정만 합니다. 나중에 `propose`로 올리면 그다음 `--apply`부터 확인 없이 격리하므로, 올리기 전에 1번을 다시 합니다.
+4. 10-8의 이벤트 건수 조회가 어떤 뜻인지 읽어 둡니다. 이 건수는 `heal`로 바꾼 뒤부터 늘어납니다.
+
+그다음 `KNOWGATE_HEALING_MODE=heal`로 바꾸고 `deploy/compose.sh up -d api`를 실행합니다. 먼저 미리 봅니다.
+
+```bash
+knowgate heal --once --scope all --tenant <테넌트> --json
+```
+
+`planned`인 줄이 지금 고칠 대상입니다. 1번에서 확인하지 않은 것이 있으면 멈추고 확인합니다. `blast_radius_exceeded`인 줄이 있으면 `planned`가 없어도 고칠 것이 없다는 뜻이 아닙니다. **원장에 적은 기록은 지울 수 없고, 격리한 예약은 `pending`으로 돌아가지 않습니다.** 모두 확인했으면 한 번 적용합니다.
+
+```bash
+knowgate heal --once --scope all --apply --tenant <테넌트> --json
+```
+
+결과가 맞으면 두 cron 줄의 `--json` 앞에 `--apply`를 넣습니다. 넣지 않으면 `heal`이어도 계속 미리 보기입니다. **넣은 뒤에는 새로 생긴 대상도 사람의 확인 없이 고칩니다.** `blast_radius_exceeded`가 남아 있으면 그 대상을 모두 확인할 때까지 넣지 않습니다.
+
+### 10-6. 이상 종류별 대응
+
+| `kind` | `detail_code` | 할 일 |
+| --- | --- | --- |
+| `budget_pending_stale` | `pending_too_long` | 자동 격리 대상. 6건 이상이면 아래 "예약이 6건 이상일 때" |
+| `budget_unsettled` | `cost_unknown` | 아래 "정산 전 확인"을 하고 9-3대로 `budget resolve` |
+| `ledger_document_unrecorded`, `ledger_state_behind` | `never_recorded`, `ledger_is_wider` | 자동 보정 대상. 50건을 넘으면 `ledger-sync` 미리 보기부터 확인 |
+| `ledger_drift_unsafe` | 아래 표 | 문서의 권한과 내용이 맞는지 **먼저** 확인. `ledger-sync --apply`는 넓어진 권한도 그대로 적음 |
+| `room2_guard_misaligned` | `guard_mismatch` | 문서와 청크(검색용 조각) 가운데 어느 권한이 맞는지 확인한 뒤 `rebuild` 미리 보기와 승인(9장). 맞추면 노출이 넓어질 수 있음 |
+| `embedding_gap` | `no_chunks` | 검색되지 않는 문서. 원본을 다시 저장하거나 업로드(유료 색인). 바뀌지 않은 파일은 폴더 동기화가 건너뜀 |
+| `embedding_gap` | `model_mismatch` | 두 임베딩 모델이 섞임. 모델 설정이 맞는지 본 뒤 비용을 확인하고 재색인([README](../README.ko.md#임베딩-공간과-재색인)). **알림이 사라져도 해결된 것이 아닐 수 있음.** 다른 모델이 막 저장한 뒤 하루는 꺼질 수 있으므로, 10-2의 마지막 표에 모델이 하나만 남았는지 확인 |
+| `memory_publish_deferred` | `publish_deferred` | `knowgate memory-publish`로 미리 보고 `--apply` |
+| `memory_publish_deferred` | `review_deferred` | `knowgate memory-publish --id <문서 ID>`로 본문을 읽은 뒤 `--apply`를 붙임 |
+| `memory_publish_deferred` | `no_repository` | 그 워크스페이스가 저장소 매핑에서 빠짐. 매핑을 일부러 뺐어도 옛 대기 메모는 계속 알리고, `memory-publish`만으로는 풀리지 않음. 셋 중 하나를 고름: 매핑을 되돌리고 게시, 그 메모를 `save_memory`로 다시 저장(GitHub에는 올라가지 않음), 그 메모를 보관(검색에서 빠짐) |
+| `execution_stuck` | `effect_unconfirmed` | 아래 조회로 과제를 찾아 5장 "`intended`에 머문 외부 효과"대로 |
+| `execution_stuck` | `retry_lease_expired` | 재시도하던 실행이 사라짐. 저절로 이어받지 않으므로 외부에 이미 일어난 일이 있는지 확인하고 사람이 후속을 정함. 실행 사이클(7장)이 꺼져 있으면 다음 실행이 이어받으므로 보통 알리지 않음 |
+| `execution_stuck` | `task_stopped` | 원인을 고치고 새 과제로 진행(7-4) |
+| `improve_stalled` | `loop_halted`, `rollback_unfinished` | 멈춘 이유를 확인하고 소유자가 모드를 바꿈(8-3) |
+| `improve_stalled` | `observation_overdue` | 관찰을 끝내는 명령이 아직 없음. 알려진 이상으로 적어 둠 |
+
+`ledger_drift_unsafe`의 이유:
+
+| `detail_code` | 뜻 |
+| --- | --- |
+| `access_is_wider` | 문서의 권한이 원장보다 넓음 |
+| `chunks_differ` | 청크의 권한이나 상태가 문서와 다름. `room2_guard_misaligned`와 같은 문서일 수 있음 |
+| `content_differs` | 문서 내용이 원장과 다름 |
+| `text_not_stored` | 원문이 없어 기록할 수 없는 문서들을 묶은 한 줄 |
+| `folder_file_not_recorded` | 하루가 지나도 폴더 동기화가 채우지 않은 문서들을 묶은 한 줄. 동기화가 도는지, 파일이 있는지 확인 |
+| `demotion_differs`, `active_again`, `changed_after_purge` | 강등·은퇴·삭제 예정으로 기록된 문서의 상태가 원장과 다름 |
+| `content_was_burned` | 소각한 내용이 문서에 남아 있음(9-1) |
+| `access_unreadable`, `time_unreadable` | 문서의 권한 값이나 시각이 원장에 적을 수 없는 값임 |
+
+**`execution_stuck`의 대상 찾기** — 과제 이름이 드러나지 않도록 `target_key`는 `lease_id`입니다.
+
+```bash
+pg psql -X <<'SQL'
+\set tenant '<테넌트>'
+\set lease '<target_key>'
+SELECT 'node' AS source, task_key, node_id FROM public.task_execution_nodes WHERE tenant_id = :'tenant' AND lease_id = :'lease'
+UNION ALL SELECT 'effect', task_key, node_id FROM public.task_execution_effects WHERE tenant_id = :'tenant' AND lease_id = :'lease'
+UNION ALL SELECT 'fault', task_key, node_id FROM public.task_execution_faults WHERE tenant_id = :'tenant' AND lease_id = :'lease';
+SQL
+```
+
+0행은 해결됐다는 뜻이 아닙니다. 테넌트와 ID를 확인하고, 맞으면 그사이 다른 실행이 이어받았을 수 있으므로 `heal`을 다시 실행합니다.
+
+**정산 전 확인** — 그 유료 호출을 한 프로세스가 끝났는지 먼저 봅니다. `compost --once`를 돌린 컨테이너나 셸이 남아 있으면 기다립니다. 먼저 정산하면 늦게 온 실제 금액을 기록할 수 없습니다.
+
+**예약이 6건 이상일 때** — 자동 격리는 0건입니다. 남은 것이 5건 이하가 되면 다음 `heal --apply`가 **나머지를 확인 없이 격리합니다.** 그래서 한 건이라도 손으로 격리하기 전에 **모든 예약**에 위의 "정산 전 확인"을 합니다. 그다음 5건이 남을 때까지 하나씩 격리합니다. 되돌릴 수 없습니다.
+
+```bash
+knowgate metabolism budget quarantine <예약 ID> --tenant <테넌트> --json
+```
+
+`propose`에서 1시간 넘게 `pending`인 예약만 받고, 나머지는 종료 코드 2(`not_quarantinable`)입니다. **누가 언제 격리했는지 DB에 남지 않으므로** 출력과 실행한 사람, 시각을 보관합니다.
+
+### 10-7. 실패와 멈춤
+
+같은 대상이 실패하면 1시간, 다시 실패하면 4시간을 기다립니다(`cooldown_active`). 세 번 연속 실패하면 차단기가 열려 그 대상을 더 시도하지 않습니다(`circuit_breaker_open`). 시작 기록만 있고 끝이 없는 시도도 실패로 셉니다. 한 실행에서 한 액션이 연속 다섯 번 실패하면 그 실행에서는 그 액션을 멈춥니다(`too_many_failures`, 종료 코드 1).
+
+원인을 고친 뒤 해제합니다. 해제하면 다음 `--apply`가 그 대상을 바로 다시 시도합니다. `heal` 모드에서만 되고, 다른 `heal`이 도는 중이면 `run_lock_busy`로 거부합니다.
+
+```bash
+knowgate heal reset backfill_ledger_documents <target_key> --tenant <테넌트> --reason '원인을 고침'
+```
+
+예약이면 액션이 `quarantine_stale_reservation`입니다. 사유는 한 줄이고 비밀값은 거부합니다. 사유는 `healing_events`의 `note`에만 남고 조회 API에는 나오지 않습니다. 해제할 실패가 없으면 `nothing_to_reset`(2)입니다.
+
+**읽을 수 없는 행** — 050을 적용했는데 한 테넌트만 늘 `ledger_unreadable`이면 `healing_events`에 앱이 읽지 못하는 행이 있을 수 있습니다. 줄바꿈이 든 `target_key`, 비밀값 모양의 글자가 든 `target_key`·`note`, `infinity` 같은 시각이 원인입니다. 앱은 이런 행을 쓰지 않으므로 누군가 SQL로 넣은 것입니다. `heal reset`으로는 풀리지 않습니다.
+
+1. cron 두 줄을 주석으로 바꾸고 백업합니다(3-2).
+2. 행을 찾습니다. 비밀값일 수 있으니 결과를 채팅이나 티켓에 붙이지 않습니다.
+
+   ```bash
+   pg psql -c "select event_id, attempt_id, event_kind, action_kind, occurred_at, to_json(target_key) as target_key, to_json(note) as note
+               from healing_events where tenant_id = '<테넌트>' and (target_key ~ '[^\x21-\x7e]'
+                 or (action_kind = 'backfill_ledger_documents' and not target_key ~ '^[0-9a-f-]{36}$')
+                 or occurred_at not between '2000-01-01' and '2100-01-01')"
+   ```
+
+   나온 행이 모두 원인은 아닙니다. 앱이 읽을 수 있는 정상 기록도 섞일 수 있습니다. 0행이거나, 줄바꿈·보이지 않는 글자·이상한 시각이 든 행이 없으면 비밀값 모양의 글자일 수 있습니다. `where` 조건을 테넌트만 남기고 `target_key`와 `note`를 눈으로 봅니다.
+3. 원인으로 보이는 시도를 하나 골라 그 행을 파일로 보관하고 지웁니다. 시작과 끝을 함께 지워야 끝나지 않은 시도로 세지 않습니다. 보관하지 못했거나 같은 이름의 파일이 이미 있으면 지우지 않습니다.
+
+   ```bash
+   f=healing-<attempt_id>.json
+   (umask 077; set -C; pg psql -X -At -v ON_ERROR_STOP=1 -c "select row_to_json(e) from healing_events e where tenant_id = '<테넌트>' and attempt_id = '<attempt_id>'" >"$f") && [ -s "$f" ] &&
+     pg psql -c "delete from healing_events where tenant_id = '<테넌트>' and attempt_id = '<attempt_id>'"
+   ```
+
+   `DELETE`가 나오지 않았으면 지우지 않은 것입니다. 빈 파일이 남았으면 그 파일을 지우고 다시 합니다. 파일에 내용이 있는데 행이 남아 있으면, 파일 이름을 바꿔 두고 다시 합니다.
+4. `knowgate heal --once --tenant <테넌트> --json`을 실행합니다. `errors`에 `ledger_unreadable`이 남아 있으면 3번을 다음 시도로 되풀이하고, 풀리면 멈춥니다. `mode`가 `off`이거나 다른 오류가 있으면 풀렸는지 알 수 없습니다.
+5. `--scope all`로 미리 보아 `planned`인 줄을 확인한 뒤 cron을 되돌립니다. cron에 `--apply`가 있으면 되돌린 다음 실행이 그 줄을 고칩니다.
+
+지운 행만큼 연속 실패 수가 달라집니다. 실패를 지우면 줄어 멈췄던 대상을 다시 시도할 수 있고, 성공이나 해제를 지우면 늘어날 수 있습니다.
+
+### 10-8. 조회 API
+
+소유자가 브라우저 로그인으로 읽는 경로 두 개입니다. GET만 있고 아무것도 바꾸지 않습니다.
+
+| 경로 | 내용 |
+| --- | --- |
+| `/api/v1/healing/summary` | 예약의 지금 상태, 실패가 남은 대상과 차단기, 되풀이되는 액션 |
+| `/api/v1/healing/events` | `healing_events`를 최근 것부터. `limit`(1~100, 기본 50)과 앞 응답의 `next_cursor`를 넣는 `cursor` |
+
+전제는 `KNOWGATE_HEALING_MODE`가 `off`가 아닌 것, 토큰 모드, 이메일 또는 OIDC 로그인, PostgreSQL, `APPROVAL_OWNER_EMAIL`, 공백 없는 ASCII인 `APPROVAL_OWNER_TENANT`입니다. **하나라도 없으면 404**입니다. 모드를 켰는데 다른 전제가 빠졌으면 기동 로그에 한 줄이 남습니다. 로그인을 켜지 않았다면 `heal --json` 파일로 봅니다.
+
+- `limits`는 이 응답에 **없는 것**의 목록입니다. `runs_not_recorded`: 정기 실행이 돌았는지는 알 수 없음. `findings_not_recorded`: 찾기만 한 이상은 DB에 남지 않아 `observe`에서는 `events`가 빈다. `other_probes_not_run`: `summary`는 예약만 살피고 나머지 프로브는 돌리지 않음.
+- 그래서 `no_known_problem`은 정상이라는 보장이 아닙니다(10-3).
+- `ledger.targets[].state`는 `open`(차단기가 열림), `waiting`(기다리는 중), `retry_allowed`(다음 실행이 다시 시도)입니다. `unfinished_attempts`는 끝 기록이 없는 시도의 수이고, 지금 돌고 있는 것도 셉니다.
+
+| 응답 | 뜻 |
+| --- | --- |
+| 401, 403 | 로그인하지 않음, 소유자가 아님 |
+| 422 | 모르는 매개변수나 잘못된 값. `summary`는 매개변수를 받지 않음 |
+| 429 | 이미 두 요청이 읽는 중. 5초 뒤 다시 |
+| 503 | 읽지 못한 것이 있음. `summary`는 `status: incomplete`와 `errors`에 이유가 있고, 읽은 부분은 함께 보여 줌 |
+
+**`summary`만 계속 503일 때** — `errors`가 `ledger_unreadable`인데 `heal`과 `events`는 정상이면, 실패한 적이 있는 대상의 이벤트가 합쳐 10,000건을 넘었을 수 있습니다. 일부만 읽으면 실패를 놓칠 수 있어 거부하는 것이고, 기다려도 풀리지 않습니다.
+
+```bash
+pg psql -c "select count(*) from healing_events where tenant_id = '<테넌트>' and (action_kind, target_key) in (
+              select action_kind, target_key from healing_events where tenant_id = '<테넌트>' group by action_kind, target_key, attempt_id
+              having bool_or(event_kind = 'failed') or (bool_or(event_kind = 'started')
+                     and not bool_or(event_kind in ('healed', 'contained', 'failed', 'skipped'))))"
+```
+
+- `observe`는 이벤트를 쓰지 않으므로 관찰 기간에는 0입니다. `heal`로 바꾼 뒤에는 한 달에 한 번 셉니다. 이때 0이면 실패가 없었거나 테넌트 이름이 틀린 것입니다.
+- 10,000을 넘으면 `heal --json`과 `events`로 봅니다. 기록을 줄이는 기능은 아직 없습니다. 503을 없애려고 행을 지우지 않습니다. 실패 기록이 사라지면 멈춘 대상을 다시 시도합니다.
+- 늘어나는 원인은 대개 같은 대상이 매일 다시 어긋나는 것입니다. `chronic_actions`와 `events`에서 되풀이되는 대상을 찾아 원인을 고칩니다.
+
+### 10-9. 되돌리기와 알려진 한계
+
+`KNOWGATE_HEALING_MODE=off`로 바꾸고 `deploy/compose.sh up -d api`를 실행한 뒤 cron 두 줄을 지웁니다. `off`에서는 cron이 남아 있어도 `disabled`, 종료 코드 0으로 끝납니다. `observe`로만 내리면 `--apply`가 붙은 실행이 2로 끝나므로 cron에서도 뺍니다. 050의 표와 기록은 그대로 둡니다. 격리한 예약은 9-3대로 정산합니다. 격리를 위해 `KNOWGATE_METABOLISM_MODE`를 `propose`로 올렸다면, 남은 예약을 정산한 뒤 이전 값으로 되돌립니다.
+
+- **푸는 기능이 없는 이상:** `task_stopped`와 `observation_overdue`는 푸는 명령이 없습니다. 하나라도 있으면 `--scope all`은 계속 종료 코드 1입니다.
+- **보지 않는 것:** 원장에는 있는데 문서가 사라진 경우. 원문을 저장하지 않는 문서의 내용이 바뀐 경우. `purge-archived`가 은퇴를 기록하지 못해 지우지 않은 문서(명령은 종료 코드 0이므로 로그의 `Ledger write failed`로 찾음).
+- **처음부터 저장소 매핑에 이름을 잘못 적은 워크스페이스**의 메모는 대기 표시가 남지 않아 알릴 수 없습니다.
+- **매일 덮어쓰는 메모만** 다른 임베딩 모델을 쓰면 `model_mismatch`로 알리지 못합니다. 하루가 지나야 알리기 때문입니다.
+- **같은 메모를 거의 동시에 두 번 저장하고** 뒤쪽의 GitHub 쓰기만 실패하면 게시 대기를 놓칠 수 있습니다. 그 메모의 다음 저장이 게시되면 풀립니다.
+- **게시를 기다리는 메모가 수천 건인데 DB 통계가 없으면** 조회가 10초 제한을 넘어 `memory_publish`가 `unavailable`이 될 수 있습니다. `pg psql -c "analyze documents"`로 통계를 만들면 풀립니다.
+- **연결이 응답 없이 끊기면** 잠금을 확인하는 데 오래 걸리고, 그사이 다른 실행이 겹칠 수 있습니다. 예약의 금액은 예산 잠금이 따로 지킵니다.
+- **api 로그:** DB 접속이 실패하면 연결 풀이 서버 주소와 역할 이름이 든 문구를 남깁니다. 회복 기능이 아니라 서버 전체의 동작이므로 로그를 밖에 붙일 때 확인합니다.
