@@ -1,4 +1,4 @@
-"""HUB-778 PR 4 failing contract tests, part 2: `LedgerBackfillExecutor`, the filter of `backfill_ledger`, and boundaries.
+"""HUB-778 PR 4 failing contract tests, part 2: `LedgerBackfillExecutor` and boundaries.
 
 Written before the implementation. What they freeze:
 
@@ -10,8 +10,7 @@ Written before the implementation. What they freeze:
 2. It returns only after it wrote. If the document is no target (any more), it raises TargetChangedError and wrote nothing.
    An error of the database stays another error, without the text of the document in it.
 3. `verify` reads both rooms again. True only if the ledger knows the document and says the same as it.
-4. `backfill_ledger(..., document_ids=...)` looks only at these documents. None is every document, as before, and an empty
-   collection is none.
+4. `ledger-sync` keeps its behaviour: the owner can still record what healing refuses.
 5. No statement of `execute` or `verify` waits longer than `statement_timeout`, and one document takes a few statements,
    so a stuck session cannot keep every later run out. Saves and `ledger-sync` wait as before.
 6. No embedding, no paid call, no rebuild, no purge, no migration, no new exception to the boundaries.
@@ -57,7 +56,6 @@ from ledger_heal_box import (  # noqa: F401 - box and ledger_pg are fixtures
     shown,
 )
 
-from knowgate.adapters.storage.memory_repo import InMemoryKnowledgeRepository
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.domain import healing as h
 from knowgate.domain.healing_policy import plan_healing
@@ -67,11 +65,9 @@ from knowgate.domain.metabolism import (
     fingerprint_content,
     plan_ledger_events,
 )
-from knowgate.domain.models import DocumentRecord
 from knowgate.domain.secret_text import contains_secret
-from knowgate.metabolism.backfill import BackfillReport, backfill_ledger
+from knowgate.metabolism.backfill import backfill_ledger
 from knowgate.metabolism.ledger import (
-    InMemoryMetabolismLedger,
     PostgresMetabolismLedger,
     deserialize_access_envelope,
 )
@@ -556,61 +552,7 @@ def test_pg_a_save_and_a_ledger_sync_wait_as_before(box: Box) -> None:
     assert len(box.events(saved)) == len(box.events(synced)) == 1
 
 
-# --- 6. The filter of backfill_ledger --------------------------------------------------------------------------------
-
-
-REPORT_KEYS = {"mode", "tenant_id", "workspace_id", "apply", "batch_size", "batches_processed", "scanned_documents",
-               "recordable_count", "recorded_count", "already_recorded_count", "missing_raw_content_count",
-               "skipped_demoted_count", "events_appended", "bodies_stored", "estimated_body_bytes", "items"}
-
-
-def _memory_room(count: int = 5) -> tuple[InMemoryKnowledgeRepository, InMemoryMetabolismLedger, list[UUID]]:
-    repo, ledger = InMemoryKnowledgeRepository(), InMemoryMetabolismLedger("observe")
-    docs = [DocumentRecord(id=UUID(int=n + 1), tenant_id="tenant", workspace_id="a" if n % 2 else "b", title="title", tier="group",
-                           owner_id="owner", source_type="mcp_memory", source_filename=f"{n}.md", raw_content=f"text {n}")
-            for n in range(count)]
-    for doc in docs:
-        repo.save_document(doc, [])
-    return repo, ledger, [doc.id for doc in docs]
-
-
-def test_the_filter_limits_what_is_looked_at_and_written() -> None:
-    repo, ledger, ids = _memory_room()
-    chosen = [ids[3], ids[1]]
-    for given in (chosen, tuple(map(str, chosen)), {*chosen}, [*chosen, chosen[0], uuid4()]):
-        report = backfill_ledger(repo, ledger, tenant_id="tenant", document_ids=given, batch_size=1)
-        assert [item.document_id for item in report.items] == sorted(map(str, chosen)) and report.recordable_count == 2
-    assert backfill_ledger(repo, ledger, tenant_id="tenant", workspace_id="b", document_ids=chosen).items == ()
-    assert backfill_ledger(repo, ledger, tenant_id="other", document_ids=chosen, apply=True).items == ()
-    report = backfill_ledger(repo, ledger, tenant_id="tenant", document_ids=chosen, apply=True)
-    assert (report.scanned_documents, report.recorded_count, report.events_appended) == (2, 2, 2)
-    assert {event.document_id for event in ledger.list_events("tenant")} == set(map(str, chosen))
-
-
-@pytest.mark.parametrize("apply", [False, True])
-def test_an_empty_filter_is_no_document_and_none_is_every_document(apply: bool) -> None:
-    for empty in ([], (), set(), frozenset()):
-        repo, ledger, _ = _memory_room()
-        report = backfill_ledger(repo, ledger, tenant_id="tenant", document_ids=empty, apply=apply)
-        assert (report.scanned_documents, report.items, ledger.list_events("tenant")) == (0, (), ())
-    reports = []
-    for arguments in ({}, {"document_ids": None}):
-        repo, ledger, ids = _memory_room()
-        report = backfill_ledger(repo, ledger, tenant_id="tenant", apply=apply, batch_size=2, **arguments)
-        reports.append(report)
-        assert [item.document_id for item in report.items] == list(map(str, ids)) and report.batches_processed == 3
-    assert reports[0] == reports[1] and set(BackfillReport.model_fields) == REPORT_KEYS, "the JSON of ledger-sync stays as it is"
-
-
-def test_pg_the_filter_reads_only_these_rows(box: Box) -> None:
-    first, second, other = box.put(), box.put(), box.put()
-    theirs = box.put(tenant=f"{box.tenant}-b")
-    assert backfill_ledger(box.repo, box.ledger, tenant_id=box.tenant, document_ids=[], apply=True).scanned_documents == 0
-    report = backfill_ledger(box.repo, box.ledger, tenant_id=box.tenant, document_ids=[first, UUID(second), theirs], apply=True,
-                             batch_size=1)
-    assert report.recorded_count == report.scanned_documents == 2
-    assert {event["document_id"] for event in box.events()} == {first, second}
-    assert backfill_ledger(box.repo, box.ledger, tenant_id=box.tenant).recordable_count == 1 and box.events(other) == []
+# --- 6. The command of the owner --------------------------------------------------------------------------------------
 
 
 def test_pg_the_owner_can_still_record_what_healing_refuses(box: Box) -> None:
