@@ -32,7 +32,7 @@
 
 ## 관련 문서
 
-- [AI-Native 실행 기반 운영 가이드](../docs/ai-native-operations-guide.md): 실행 러너(`EXECUTION_MODE`)와 rustsso NHI 읽기 경로(`AGENT_NHI_READ_ENABLED`)의 설정, `038_task_execution.sql` 배포, 단계적 활성화, 긴급 정지와 롤백. 둘 다 기본 꺼짐이라 이 문서의 절차만으로 배포하면 켜지지 않습니다.
+- [AI-Native 실행 기반 운영 가이드](../docs/ai-native-operations-guide.md): 실행 러너(`EXECUTION_MODE`)와 rustsso NHI 읽기 경로(`AGENT_NHI_READ_ENABLED`)의 설정, `038_task_execution.sql` 배포, 단계적 활성화, 긴급 정지와 롤백, 자가회복(`KNOWGATE_HEALING_MODE`, `knowgate heal`)의 정기 실행과 대응. 모두 기본 꺼짐이라 이 문서의 절차만으로 배포하면 켜지지 않습니다.
 
 ## 1. Supabase 준비
 

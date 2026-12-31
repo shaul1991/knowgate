@@ -222,7 +222,7 @@ def _items(found: Any, *names: str) -> list[tuple[Any, ...]]:
     return [tuple(item[name] for name in names) for item in found.json["items"]]
 
 
-def test_pg_production_today_observes_and_would_not_quarantine(box: SimpleNamespace) -> None:
+def test_pg_with_metabolism_on_observe_nothing_is_quarantined(box: SimpleNamespace) -> None:
     """KNOWGATE_METABOLISM_MODE=observe: the owner could not settle a quarantined call, so it stays as it is."""
     healthy = box.heal(box.cfg("observe", "observe"), "--once")
     assert (healthy.code, healthy.json["status"], healthy.json["items"], healthy.json["next_steps"]) == (0, "ok", [], [])
@@ -553,7 +553,7 @@ def test_the_new_modules_are_registered_and_the_boundary_check_passes() -> None:
     assert report["problems"] == [] and sum(report["known"].values()) == 0
 
 
-def test_the_probe_knows_its_own_block_and_core_and_only_the_command_knows_healing() -> None:
+def test_the_probe_knows_its_own_block_and_core_and_only_the_hosts_know_healing() -> None:
     probe = SRC / "improve" / "healing_probe.py"
     for name in _imports(probe):
         if name.startswith("knowgate"):
@@ -563,9 +563,8 @@ def test_the_probe_knows_its_own_block_and_core_and_only_the_command_knows_heali
     assert not calls & {"utcnow", "today", "time", "time_ns", "import_module", "__import__"}
     users = {path.relative_to(SRC).as_posix() for path in SRC.rglob("*.py") if path.parent.name != "healing" and any(
         f"{name}.".startswith("knowgate.healing.") for name in _imports(path))}
-    assert users == {"cli.py"}, "no route, no tool, no schedule"
-    for host in ("api/app.py", "mcp/server.py"):
-        assert "healing" not in (SRC / host).read_text(encoding="utf-8").lower(), host
+    assert users == {"cli.py", "api/app.py"}, "no tool, no schedule; the two routes of PR 6 only read"
+    assert "healing" not in (SRC / "mcp" / "server.py").read_text(encoding="utf-8").lower()
 
 
 def test_no_new_migration_and_001_to_050_are_unchanged() -> None:
