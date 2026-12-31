@@ -10,7 +10,7 @@ refused, because nothing then proves that its content is the one that was approv
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from copy import copy
 from datetime import UTC, datetime
@@ -191,6 +191,9 @@ class _Rows(Protocol):
     stamp: datetime  # the updated_at of every document written in this transaction
 
     def documents(self, ids: Sequence[UUID]) -> list[DocumentRecord]: ...
+    def documents_holding(
+        self, content_fingerprints: Collection[str], ids: Sequence[UUID], *, lock: bool) -> list[DocumentRecord]:
+        """The documents with one of these contents, and those with one of these ids."""
     def active_since(self, moment: datetime, filenames: list[str]) -> list[DocumentRecord]: ...
     def set_status(self, document_id: str, status: DocumentStatus, metabolism_status: Room2Status | None) -> None: ...
     def add_document(self, doc: DocumentRecord, chunks: list[ChunkRecord]) -> None: ...
@@ -538,6 +541,12 @@ class _MemoryRows:
     def documents(self, ids: Sequence[UUID]) -> list[DocumentRecord]:
         return [doc for doc in self._all() if doc.id in ids]
 
+    def documents_holding(
+        self, content_fingerprints: Collection[str], ids: Sequence[UUID], *, lock: bool,
+    ) -> list[DocumentRecord]:
+        return [doc for doc in self._all() if doc.id in ids or (
+            doc.raw_content is not None and fingerprint_content(doc.raw_content) in content_fingerprints)]
+
     def active_since(self, moment: datetime, filenames: list[str]) -> list[DocumentRecord]:
         return [doc for doc in self._all() if doc.status is DocumentStatus.ACTIVE and doc.created_at > moment
                 and doc.source_filename in filenames]
@@ -639,6 +648,16 @@ class _PostgresRows:
         return [DocumentRecord(**row) for row in self._cur.execute(
             "SELECT * FROM documents WHERE tenant_id = %s AND id = ANY(%s) ORDER BY id FOR UPDATE",
             (self._tenant_id, list(ids))).fetchall()]
+
+    def documents_holding(
+        self, content_fingerprints: Collection[str], ids: Sequence[UUID], *, lock: bool,
+    ) -> list[DocumentRecord]:
+        # The hash is that of fingerprint_content, made by the database so that it need not send every document.
+        return [DocumentRecord(**row) for row in self._cur.execute(
+            f"""SELECT * FROM documents WHERE tenant_id = %s AND (id = ANY(%s)
+                  OR 'sha256:' || encode(sha256(convert_to(raw_content, 'UTF8')), 'hex') = ANY(%s))
+                ORDER BY id{' FOR UPDATE' if lock else ''}""",
+            (self._tenant_id, list(ids), list(content_fingerprints))).fetchall()]
 
     def active_since(self, moment: datetime, filenames: list[str]) -> list[DocumentRecord]:
         return [DocumentRecord(**row) for row in self._cur.execute(

@@ -36,6 +36,7 @@ from knowgate.domain.metabolism import (
     BatchApproval,
     Digest,
     DistinctNames,
+    IncinerationApproval,
     MetabolismForbiddenTransition,
     Name,
     Text,
@@ -46,6 +47,7 @@ from knowgate.metabolism.apply import (
     MetabolismApplierPort,
 )
 from knowgate.metabolism.ledger import MetabolismMode
+from knowgate.metabolism.purge import MetabolismPurgerPort
 from knowgate.metabolism.rebuild import Room2RebuilderPort
 
 logger = logging.getLogger(__name__)
@@ -80,6 +82,18 @@ class RebuildInput(_Input):
     allow_create_document_ids: tuple[Name, ...] = ()
 
 
+class IncinerationRequestInput(_Input):
+    reason: Annotated[Text, Field(max_length=500)]
+
+
+class IncinerationExecuteInput(_Input):
+    """What the owner saw in the list of requests. All of it has to be true still."""
+
+    expected_content_fingerprint: Digest
+    expected_sibling_document_ids: DistinctNames
+    reason: Annotated[Text, Field(max_length=500)]
+
+
 def _cross_site(request: Request, origin: str | None) -> Response | None:
     """cross_site_rejection, and without an Origin the Referer, if there is one, has to be of this site too.
 
@@ -107,10 +121,10 @@ def _conflict(*reasons: str) -> Response:
 
 def register_metabolism_routes(
     app: FastAPI, *, auth: EmailAuthService, applier: MetabolismApplierPort, owner: tuple[str, str], public_url: str,
-    rebuilder: Room2RebuilderPort | None = None,
+    rebuilder: Room2RebuilderPort | None = None, purger: MetabolismPurgerPort | None = None,
 ) -> None:
     """owner is (tenant, normalized email). Below `propose` the owner can still look and roll back, but not apply.
-    Without a rebuilder there is no /rebuild."""
+    Without a rebuilder there is no /rebuild, and without a purger nothing about incineration."""
     tenant, email = owner
     origin = origin_of(public_url)
 
@@ -149,6 +163,28 @@ def register_metabolism_routes(
             tenant, dry_run=seen.dry_run, expected_plan_hash=seen.expected_plan_hash,
             allow_create_document_ids=seen.allow_create_document_ids))
 
+    def incinerations(_id: str, _body: None) -> Response:
+        return _reply(200, {"mode": purger.mode, "incinerations": purger.list_incinerations(tenant)})
+
+    def tombstones(_id: str, _body: None) -> Response:
+        return _reply(200, {"mode": purger.mode, "tombstones": purger.list_tombstones(tenant)})
+
+    def request_incineration(document_id: str, seen: IncinerationRequestInput) -> Response:
+        return _reply(200, purger.request_incineration(document_id, tenant_id=tenant, reason=seen.reason))
+
+    def execute_incineration(document_id: str, seen: IncinerationExecuteInput) -> Response:
+        if not document_id.strip():  # no approval can name it
+            raise MetabolismForbiddenTransition("document_not_in_ledger")
+        now = datetime.now(UTC)
+        approval = IncinerationApproval(
+            approval_id=uuid4().hex, owner_id=email, tenant_id=tenant, approved_at=now, expires_at=now + APPROVAL_TTL,
+            purpose="metabolism_incineration_approval", document_id=document_id,
+            content_fingerprint=seen.expected_content_fingerprint, reason=seen.reason)
+        return _reply(200, purger.execute_incineration(
+            document_id, approval, tenant_id=tenant, owner_id=email, now=now,
+            expected_content_fingerprint=seen.expected_content_fingerprint,
+            expected_sibling_document_ids=seen.expected_sibling_document_ids, expected_reason=seen.reason))
+
     def guarded(
         work: Callable[[str, Any], Response], model: type[_Input] | None = None, *, applies: bool = False,
     ) -> Callable[..., Any]:
@@ -172,7 +208,8 @@ def register_metabolism_routes(
                         pass
                     if body is None:
                         return json_error(422, f"the body takes only valid {', '.join(model.model_fields)}")
-                return await run_in_threadpool(work, request.path_params.get("batch_id", ""), body)
+                named = request.path_params.get("batch_id") or request.path_params.get("document_id", "")
+                return await run_in_threadpool(work, named, body)
             except (BatchConflictError, MetabolismForbiddenTransition, AclViolationError) as refused:
                 if "unknown_batch" in refused.reasons:
                     return json_error(404, "unknown batch")
@@ -189,5 +226,14 @@ def register_metabolism_routes(
     ]
     if rebuilder is not None:
         routes.append(("POST", "/rebuild", guarded(rebuild, RebuildInput)))
+    if purger is not None:
+        routes += [
+            ("GET", "/incinerations", guarded(incinerations)),
+            ("GET", "/tombstones", guarded(tombstones)),
+            ("POST", "/documents/{document_id}/incineration/request",
+             guarded(request_incineration, IncinerationRequestInput, applies=True)),
+            ("POST", "/documents/{document_id}/incineration/execute",
+             guarded(execute_incineration, IncinerationExecuteInput, applies=True)),
+        ]
     for method, path, route in routes:
         app.add_api_route(PREFIX + path, route, methods=[method], include_in_schema=False, response_model=None)

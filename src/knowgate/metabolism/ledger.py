@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -145,6 +145,8 @@ class _Rows(Protocol):
     def is_burned(self, content_fingerprint: str, document_id: str | None = None) -> bool: ...
     def add_body(self, body: KnowledgeBody) -> None: ...
     def body(self, document_id: str, content_fingerprint: str) -> KnowledgeBody | None: ...
+    def body_owners(self, content_fingerprints: Collection[str]) -> set[tuple[str, str]]:
+        """(document_id, content_fingerprint) of every stored body with one of these fingerprints."""
     def remove_body(self, document_id: str, content_fingerprint: str) -> bool: ...
 
 
@@ -300,6 +302,9 @@ class _MemoryRows:
     def body(self, document_id: str, content_fingerprint: str) -> KnowledgeBody | None:
         return self._bodies.get((document_id, content_fingerprint))
 
+    def body_owners(self, content_fingerprints: Collection[str]) -> set[tuple[str, str]]:
+        return {key for key in self._bodies if key[1] in content_fingerprints}
+
     def remove_body(self, document_id: str, content_fingerprint: str) -> bool:
         return self._bodies.pop((document_id, content_fingerprint), None) is not None
 
@@ -377,6 +382,12 @@ class _PostgresRows:
         row = self._cur.execute(f"SELECT {', '.join(_BODY_COLUMNS)} FROM public.knowledge_bodies {_THIS_BODY}",
                                 (self._tenant_id, document_id, content_fingerprint)).fetchone()
         return row and KnowledgeBody(**row)
+
+    def body_owners(self, content_fingerprints: Collection[str]) -> set[tuple[str, str]]:
+        return {(row["document_id"], row["content_fingerprint"]) for row in self._cur.execute(
+            """SELECT document_id, content_fingerprint FROM public.knowledge_bodies
+               WHERE tenant_id = %s AND content_fingerprint = ANY(%s)""",
+            (self._tenant_id, list(content_fingerprints))).fetchall()}
 
     def remove_body(self, document_id: str, content_fingerprint: str) -> bool:
         return self._cur.execute(f"DELETE FROM public.knowledge_bodies {_THIS_BODY}",
