@@ -7,6 +7,11 @@ The caller reserves the most a call can cost, makes the call only if `may_call` 
     guard.release(held.reservation_id)       # only when the call was never started
     guard.resolve_unsettled(reservation_id, cost, reason=...)  # the owner looked up what an unclear call cost
 
+If the process died in between, the reservation stays pending, and after an hour it blocks every call. Nobody but the
+owner knows the cost, so all that can be done without them is to mark it as unclear, which keeps the calls blocked:
+
+    guard.quarantine_stale_pending(reservation_id)
+
 The rules are in MonthlyBudgetGuard. A store only keeps rows and runs one transaction at a time for a tenant.
 Every caller of one API key has to use the same tenant and store, or each of them gets a limit of its own.
 An approval_id is only checked for presence, and a monthly approval only for whether it fits the request: the host has
@@ -18,7 +23,7 @@ refused. Without the columns of 046 only manual calls of the general scope are p
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
@@ -77,12 +82,18 @@ class BudgetLedger(Protocol):
     def by_request(self, request_id: str) -> BudgetReservation | None: ...
     def get(self, reservation_id: str) -> BudgetReservation | None: ...
     def totals(self, month_key: str, *, budget_scope: BudgetScope | None = None) -> BudgetTotals: ...
+    def blocking(self, stale_before: datetime, *, limit: int, with_unknown: bool) -> Sequence[BudgetReservation]:
+        """One read: what is pending since before that time, the oldest first, then what is unsettled_unknown."""
+
     def save(self, reservation: BudgetReservation) -> None: ...
 
 
 class BudgetStore(Protocol):
     def transaction(self, tenant_id: str) -> AbstractContextManager[BudgetLedger]:
         """Wait for all other transactions of the tenant, then commit on a normal exit and roll back on an error."""
+
+    def reading(self, tenant_id: str) -> AbstractContextManager[BudgetLedger]:
+        """Only to look. It does not wait for the transactions of the tenant and gives up after a short time."""
 
 
 def _cap_micro(name: str, cap: object, highest: Decimal) -> int:
@@ -121,9 +132,11 @@ class MonthlyBudgetGuard:
         self._pending_timeout = pending_timeout  # after this a pending call counts as unclear: its process is gone
 
     @contextmanager
-    def _transaction(self) -> Iterator[BudgetLedger]:
+    def _transaction(
+        self, begin: Callable[[str], AbstractContextManager[BudgetLedger]] | None = None,
+    ) -> Iterator[BudgetLedger]:
         try:
-            with self._store.transaction(self._tenant_id) as ledger:
+            with (begin or self._store.transaction)(self._tenant_id) as ledger:
                 yield ledger
         except BudgetError:
             raise
@@ -148,6 +161,24 @@ class MonthlyBudgetGuard:
     def snapshot(self) -> BudgetStatus:
         with self._transaction() as ledger:
             return self._snapshot(ledger, to_utc(ledger.now()))
+
+    def list_blocking(self, *, limit: int) -> tuple[Sequence[BudgetReservation], datetime]:
+        """The reservations for which reserve() refuses every call, and the time of the store when it looked.
+
+        What is pending for too long comes first, so that a limit never hides it behind what is unsettled_unknown.
+        """
+        return self._blocking(limit, with_unknown=True)
+
+    def list_stale_pending(self, *, limit: int) -> Sequence[BudgetReservation]:
+        """The oldest first."""
+        return self._blocking(limit, with_unknown=False)[0]
+
+    def _blocking(self, limit: int, *, with_unknown: bool) -> tuple[Sequence[BudgetReservation], datetime]:
+        if limit < 1:
+            raise ValueError("limit must be at least 1")
+        with self._transaction(self._store.reading) as ledger:
+            now = to_utc(ledger.now())
+            return ledger.blocking(now - self._pending_timeout, limit=limit, with_unknown=with_unknown), now
 
     def reserve(self, request: BudgetReservationRequest) -> BudgetReservation:
         automatic = getattr(request, "is_automatic", None)
@@ -214,14 +245,25 @@ class MonthlyBudgetGuard:
         amount, _ = checked_resolution(reservation_id, actual_krw, reason)
         return self._close(reservation_id, ReservationStatus.SETTLED, amount, only=ReservationStatus.UNSETTLED_UNKNOWN)
 
+    def quarantine_stale_pending(self, reservation_id: str) -> BudgetReservation:
+        """Mark a call as one of unknown cost, because its process is gone. No amount changes and calls stay refused.
+
+        Only from pending, and only when it is pending for too long at the time of the change. settle(id, None) would
+        also take a reservation that was released meanwhile, and block it again.
+        """
+        return self._close(reservation_id, ReservationStatus.UNSETTLED_UNKNOWN, None, only=ReservationStatus.PENDING,
+                           only_stale=True)
+
     def _close(self, reservation_id: str, status: ReservationStatus, amount: Decimal | None, *,
-               only: ReservationStatus | None = None) -> BudgetReservation:
+               only: ReservationStatus | None = None, only_stale: bool = False) -> BudgetReservation:
         with self._transaction() as ledger:
             current = ledger.get(reservation_id)
             if current is None:
                 raise ReservationStateError("unknown reservation")
             if only not in (None, current.status):
                 raise ReservationStateError(f"the reservation is {current.status}, not {only}")
+            if only_stale and to_utc(ledger.now()) - current.reserved_at <= self._pending_timeout:
+                raise ReservationStateError("the reservation is not stale yet")
             if (current.status, current.actual_krw) == (status, amount):
                 return current
             if status not in _NEXT[current.status]:
@@ -279,6 +321,12 @@ class MemoryBudgetStore:
             yield _MemoryLedger(tenant_id, draft, self._clock)
             self._rows = draft
 
+    @contextmanager
+    def reading(self, tenant_id: str) -> Iterator[BudgetLedger]:
+        with self._lock:
+            rows = dict(self._rows)
+        yield _MemoryLedger(tenant_id, rows, self._clock)
+
 
 class _MemoryLedger:
     def __init__(self, tenant_id: str, rows: dict[tuple[str, str], BudgetReservation], clock: Any) -> None:
@@ -303,6 +351,13 @@ class _MemoryLedger:
             held_krw=_krw(sum(_micro(row.max_estimated_krw) for row in pending + unknown)),
             unknown_count=len(unknown), oldest_pending_at=min((row.reserved_at for row in pending), default=None))
 
+    def blocking(self, stale_before: datetime, *, limit: int, with_unknown: bool) -> Sequence[BudgetReservation]:
+        found = [row for row in self._own()
+                 if (row.status is ReservationStatus.PENDING and row.reserved_at < stale_before)
+                 or (with_unknown and row.status is ReservationStatus.UNSETTLED_UNKNOWN)]
+        found.sort(key=lambda row: (row.status is not ReservationStatus.PENDING, row.reserved_at, row.reservation_id))
+        return found[:limit]
+
     def save(self, reservation: BudgetReservation) -> None:
         self._rows[self._tenant_id, reservation.reservation_id] = reservation
 
@@ -318,21 +373,39 @@ _TOTALS = """SELECT coalesce(sum(actual_krw) FILTER (WHERE status = 'settled' AN
 
 
 class PostgresBudgetStore:
-    """Shared by all processes. The time is the database's, read after the wait for the lock."""
+    """Shared by all processes. The time is the database's, read after the wait for the lock.
 
-    def __init__(self, repo: PostgresKnowledgeRepository) -> None:
-        self._repo = repo
+    `statement_timeout` limits every wait, also the one for the lock of the tenant: the transaction then rolls back.
+    Without it only reading() has a limit, because a paid call has to wait its turn.
+    """
+
+    def __init__(self, repo: PostgresKnowledgeRepository, *, statement_timeout: timedelta | None = None) -> None:
+        self._repo, self._timeout = repo, statement_timeout
 
     @contextmanager
     def transaction(self, tenant_id: str) -> Iterator[BudgetLedger]:
         with self._repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            if self._timeout is not None:
+                self._limit(cur, self._timeout)
             isolation = cur.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
             if isolation != "read committed":  # an older snapshot would hide what was reserved during the wait
                 raise RuntimeError(f"the budget needs read committed isolation, not {isolation}")
             # A lock on the tenant, not on rows: the first reservation has no row that FOR UPDATE could lock.
             cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"knowgate.paid_budget:{tenant_id}",))
             yield _PostgresLedger(cur, tenant_id)
+
+    @contextmanager
+    def reading(self, tenant_id: str) -> Iterator[BudgetLedger]:
+        with self._repo._connect() as conn, conn.cursor() as cur:
+            cur.execute("SET TRANSACTION READ ONLY")
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            self._limit(cur, self._timeout or timedelta(seconds=10))
+            yield _PostgresLedger(cur, tenant_id)
+
+    @staticmethod
+    def _limit(cur: Any, timeout: timedelta) -> None:
+        cur.execute("SELECT set_config('statement_timeout', %s, true)", (f"{timeout // timedelta(milliseconds=1)}ms",))
 
 
 class _PostgresLedger:
@@ -351,8 +424,9 @@ class _PostgresLedger:
         row = self._cur.execute(
             f"SELECT {', '.join(self._columns)} FROM public.paid_call_reservations WHERE tenant_id = %s AND {column} = %s",
             (self._tenant_id, value)).fetchone()
-        if row is None:
-            return None
+        return None if row is None else self._reservation(row)
+
+    def _reservation(self, row: dict[str, Any]) -> BudgetReservation:
         scope = BudgetScope(row.get("budget_scope", BudgetScope.GENERAL))
         month, cap = row.get("pre_approval_month_kst"), row.get("pre_approval_cap_krw")
         return BudgetReservation(
@@ -373,6 +447,13 @@ class _PostgresLedger:
             self._require_046()
             query, values = f"{_TOTALS} AND budget_scope = %s", (*values, budget_scope)
         return BudgetTotals(**self._cur.execute(query, values).fetchone())
+
+    def blocking(self, stale_before: datetime, *, limit: int, with_unknown: bool) -> Sequence[BudgetReservation]:
+        return [self._reservation(row) for row in self._cur.execute(
+            f"""SELECT {', '.join(self._columns)} FROM public.paid_call_reservations
+                WHERE tenant_id = %s AND ((status = 'pending' AND reserved_at < %s) OR (%s AND status = 'unsettled_unknown'))
+                ORDER BY status = 'pending' DESC, reserved_at, reservation_id LIMIT %s""",
+            (self._tenant_id, stale_before, with_unknown, limit)).fetchall()]
 
     def save(self, reservation: BudgetReservation) -> None:
         if reservation.is_automatic or reservation.budget_scope is not BudgetScope.GENERAL:
