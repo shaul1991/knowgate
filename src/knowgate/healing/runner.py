@@ -1,7 +1,8 @@
 """One run of self-healing: look, plan, act on each target, verify, record.
 
 The host passes the ledger, the probes and the executors; this module knows none of them. The report holds fixed codes
-and ids. The message of an exception goes nowhere, because it can hold the text of a row or a password.
+and ids. The message of an exception goes nowhere, because it can hold the text of a row or a password. What libraries
+log about the same errors is for the host to silence.
 
 Limits of the run lock. It is asked for before each `started` and before each end event, so a run that lost it starts
 no further target and records no success. Between such an answer and the write after it, and during an `execute` that has

@@ -373,15 +373,21 @@ _TOTALS = """SELECT coalesce(sum(actual_krw) FILTER (WHERE status = 'settled' AN
 
 
 class PostgresBudgetStore:
-    """Shared by all processes. The time is the database's, read after the wait for the lock."""
+    """Shared by all processes. The time is the database's, read after the wait for the lock.
 
-    def __init__(self, repo: PostgresKnowledgeRepository) -> None:
-        self._repo = repo
+    `statement_timeout` limits every wait, also the one for the lock of the tenant: the transaction then rolls back.
+    Without it only reading() has a limit, because a paid call has to wait its turn.
+    """
+
+    def __init__(self, repo: PostgresKnowledgeRepository, *, statement_timeout: timedelta | None = None) -> None:
+        self._repo, self._timeout = repo, statement_timeout
 
     @contextmanager
     def transaction(self, tenant_id: str) -> Iterator[BudgetLedger]:
         with self._repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            if self._timeout is not None:
+                self._limit(cur, self._timeout)
             isolation = cur.execute("SHOW transaction_isolation").fetchone()["transaction_isolation"]
             if isolation != "read committed":  # an older snapshot would hide what was reserved during the wait
                 raise RuntimeError(f"the budget needs read committed isolation, not {isolation}")
@@ -393,9 +399,13 @@ class PostgresBudgetStore:
     def reading(self, tenant_id: str) -> Iterator[BudgetLedger]:
         with self._repo._connect() as conn, conn.cursor() as cur:
             cur.execute("SET TRANSACTION READ ONLY")
-            cur.execute("SELECT set_config('app.tenant_id', %s, true), set_config('statement_timeout', '10s', true)",
-                        (tenant_id,))
+            cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
+            self._limit(cur, self._timeout or timedelta(seconds=10))
             yield _PostgresLedger(cur, tenant_id)
+
+    @staticmethod
+    def _limit(cur: Any, timeout: timedelta) -> None:
+        cur.execute("SELECT set_config('statement_timeout', %s, true)", (f"{timeout // timedelta(milliseconds=1)}ms",))
 
 
 class _PostgresLedger:

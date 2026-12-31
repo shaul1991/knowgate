@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shlex
 import sys
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -1150,6 +1152,29 @@ _HEAL_ERRORS = {
 }
 
 
+# 문장 하나의 제한. 실행 하나는 대상마다 문장 몇 개를 쓰고 대상은 5건까지라, 모두 시간 초과여도 매시간 실행 안에 끝난다
+_HEAL_STATEMENT_TIMEOUT = timedelta(seconds=10)
+
+
+@contextmanager
+def _without_logs() -> Iterator[None]:
+    """연결 풀은 DB 오류 원문을 다른 스레드에서 경고로 남긴다. heal은 고정 문구만 쓰기로 했으므로 그동안 로그를 끈다."""
+    before = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(before)
+
+
+def _is_valid(kind: Any, value: str) -> bool:
+    try:
+        TypeAdapter(kind).validate_python(value, strict=True)
+    except ValidationError:
+        return False
+    return True
+
+
 def _print_heal_errors(errors: Iterable[str]) -> None:
     """예외 문구에는 행 내용이나 접속 정보가 섞일 수 있어 고정 문구만 쓴다."""
     for code in errors:
@@ -1164,6 +1189,7 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
         BudgetHealthProbe,
         StaleReservationQuarantine,
     )
+    from knowgate.improve.types import Name
 
     mode = HealingMode(cfg.healing_mode)
 
@@ -1176,7 +1202,7 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
         return without_connection("apply_needs_heal_mode")
     if cfg.knowgate_storage_backend != "postgres":
         return without_connection("not_postgres")
-    if not args.tenant.strip():
+    if not _is_valid(Name, args.tenant):  # 예산과 같은 규칙. 예약이 있을 수 없는 이름은 늘 정상으로 보인다
         return without_connection("invalid_tenant")
     # 격리한 예약은 소유자가 budget resolve로 정산해야 풀리는데, 그 명령은 propose에서만 된다
     withheld = {} if cfg.metabolism_mode == "propose" else {
@@ -1184,9 +1210,9 @@ def _heal_once(args: argparse.Namespace, cfg: Settings) -> HealingRunReport:
     try:
         # 연결 하나는 실행이 끝날 때까지 잠금을 쥐고 있다
         with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=max(2, cfg.knowgate_db_pool_max)) as repo:
-            store = PostgresBudgetStore(repo)
+            store = PostgresBudgetStore(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
             return HealingRunner(
-                PostgresHealingLedger(repo), [BudgetHealthProbe(store)], [StaleReservationQuarantine(store)],
+                PostgresHealingLedger(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT), [BudgetHealthProbe(store)], [StaleReservationQuarantine(store)],
                 withheld=withheld).run_once(args.tenant, mode=mode, apply=args.apply)
     except Exception:  # noqa: BLE001 - 실행 중의 오류는 run_once가 보고에 담는다. 남는 것은 접속 오류다
         return without_connection("database_unavailable")
@@ -1221,42 +1247,45 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
     return report.exit_code
 
 
-def _heal_reset(args: argparse.Namespace, cfg: Settings, *, target_is_valid: bool) -> tuple[str | None, datetime | None]:
+def _heal_reset(args: argparse.Namespace, cfg: Settings) -> tuple[str | None, datetime | None]:
     """오류 코드 또는 기록된 시각."""
     from knowgate.healing.ledger import PostgresHealingLedger
-    from knowgate.improve.types import Reason
+    from knowgate.improve.types import Name, Reason
 
     if cfg.healing_mode != "heal":
         return "reset_needs_heal_mode", None
     if cfg.knowgate_storage_backend != "postgres":
         return "not_postgres", None
-    if not args.tenant.strip():
+    if not _is_valid(Name, args.tenant):
         return "invalid_tenant", None
-    try:
-        TypeAdapter(Reason).validate_python(args.reason, strict=True)
-    except ValidationError:
+    if not _is_valid(Reason, args.reason):
         return "invalid_reason", None
-    if not target_is_valid:
+    if not _is_valid(TargetKey, args.target):
         return "invalid_target", None
-    action, failed = HealingActionKind(args.action), "database_unavailable"
+    action, failed, occurred_at = HealingActionKind(args.action), "database_unavailable", None
     try:
-        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
-            ledger, failed = PostgresHealingLedger(repo), "ledger_unreadable"
-            breaker = ledger.breakers(args.tenant).get((action, args.target))
-            if breaker is None or not breaker.consecutive_failures:
-                return "nothing_to_reset", None
-            failed = "ledger_write_failed"
-            return None, ledger.reset_breaker(args.tenant, action, args.target, reason=args.reason).occurred_at
-    except Exception:  # noqa: BLE001 - 어느 단계였는지만 알린다
-        return failed, None
+        with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=2) as repo:
+            ledger = PostgresHealingLedger(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
+            with ledger.run_lock(args.tenant) as held:  # 진행 중인 시도는 실패로 보이므로, 끝난 뒤에만 읽고 해제한다
+                if not held:
+                    return "run_lock_busy", None
+                failed = "ledger_unreadable"
+                breaker = ledger.breakers(args.tenant).get((action, args.target))
+                if breaker is None or not breaker.consecutive_failures:
+                    return "nothing_to_reset", None
+                if not ledger.holds_run_lock(args.tenant):
+                    return "database_unavailable", None
+                failed = "ledger_write_failed"
+                occurred_at = ledger.reset_breaker(args.tenant, action, args.target, reason=args.reason).occurred_at
+    except Exception:  # noqa: BLE001 - 어느 단계였는지만 알린다. 해제를 기록한 뒤의 오류는 결과를 바꾸지 않는다
+        return (None if occurred_at else failed), occurred_at
+    return None, occurred_at
 
 
 def _run_heal_reset(args: argparse.Namespace, cfg: Settings) -> int:
-    try:
-        target = TypeAdapter(TargetKey).validate_python(args.target, strict=True)
-    except ValidationError:
-        target = None  # 비밀값일 수 있어 어떤 오류로 끝나든 되풀이하지 않는다
-    error, occurred_at = _heal_reset(args, cfg, target_is_valid=target is not None)
+    # 올바르지 않은 대상은 비밀값일 수 있어 어떤 오류로 끝나든 되풀이하지 않는다
+    target = args.target if _is_valid(TargetKey, args.target) else None
+    error, occurred_at = _heal_reset(args, cfg)
     errors = [] if error is None else [error]
     exit_code = 2 if errors else 0
     _print_heal_errors(errors)
@@ -1510,7 +1539,8 @@ def main(argv: list[str] | None = None, settings: Settings | None = None) -> int
     if args.command == "heal":
         if args.once is bool(args.heal_command) or (args.apply and args.heal_command):
             parser.error("heal에는 --once와 reset 중 하나만 필요하고, --apply는 --once와 함께 씁니다")
-        return _run_heal_reset(args, cfg) if args.heal_command else _run_heal(args, cfg)
+        with _without_logs():
+            return _run_heal_reset(args, cfg) if args.heal_command else _run_heal(args, cfg)
 
     if args.command == "members":
         return _run_members(args, cfg)

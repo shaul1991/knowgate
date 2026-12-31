@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -37,22 +37,26 @@ _COLUMNS = ", ".join(HealingEvent.model_fields)  # not *: a column that a later 
 
 
 class PostgresHealingLedger:
-    """A HealingLedgerPort. It needs two connections during a run: one holds the lock, one does the work."""
+    """A HealingLedgerPort. It needs two connections during a run: one holds the lock, one does the work.
 
-    def __init__(self, repo: PostgresKnowledgeRepository) -> None:
-        self._repo = repo
+    A statement that takes longer than `statement_timeout` fails and rolls back. Otherwise one locked table would keep
+    the run lock taken, and with it every later run out.
+    """
+
+    def __init__(self, repo: PostgresKnowledgeRepository, *, statement_timeout: timedelta = timedelta(seconds=10)) -> None:
+        self._repo, self._timeout_ms = repo, statement_timeout // timedelta(milliseconds=1)
         self._locks: dict[str, Cursor[Any]] = {}  # of the run locks that this object holds, by tenant
 
     @contextmanager
-    def _cursor(self, tenant_id: str) -> Iterator[Cursor[Any]]:
-        if not isinstance(tenant_id, str) or not tenant_id.strip():  # row security would answer with no events
-            raise ValueError("tenant_id is required")
+    def _cursor(self) -> Iterator[Cursor[Any]]:
         with self._repo._connect() as conn, conn.cursor() as cur:
+            cur.execute(f"SET LOCAL statement_timeout = {self._timeout_ms:d}")
             yield cur
 
     @contextmanager
     def _transaction(self, tenant_id: str) -> Iterator[Cursor[Any]]:
-        with self._cursor(tenant_id) as cur:
+        _require(tenant_id)
+        with self._cursor() as cur:
             cur.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant_id,))
             yield cur
 
@@ -64,7 +68,8 @@ class PostgresHealingLedger:
         Ask holds_run_lock before each step that needs it. What happens between that answer and the end of the step is
         not protected, so an executor has to be safe without this lock.
         """
-        with self._cursor(tenant_id) as cur:
+        _require(tenant_id)
+        with self._cursor() as cur:
             # The transaction is open for the whole run. A snapshot in it would keep VACUUM from removing dead rows, in
             # every table. Under repeatable read it would stay; under read committed it goes with the next statement.
             cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
@@ -93,8 +98,8 @@ class PostgresHealingLedger:
         return True
 
     def database_time(self) -> datetime:
-        with self._repo._connect() as conn:
-            return conn.execute("SELECT clock_timestamp() AS at").fetchone()["at"]
+        with self._cursor() as cur:
+            return cur.execute("SELECT clock_timestamp() AS at").fetchone()["at"]
 
     def breakers(self, tenant_id: str) -> Mapping[tuple[HealingActionKind, str], CircuitBreakerState]:
         """From every event of the tenant: a limit would forget failures. An event that cannot be read is an error.
@@ -147,6 +152,11 @@ class PostgresHealingLedger:
                    VALUES (%(tenant_id)s, %(event_id)s, %(run_id)s, %(attempt_id)s, %(event_kind)s, %(action_kind)s,
                        %(target_key)s, %(reason_code)s, %(actor)s, %(note)s)
                    RETURNING {_COLUMNS}""", event.model_dump()).fetchone())
+
+
+def _require(tenant_id: str) -> None:
+    if not isinstance(tenant_id, str) or not tenant_id.strip():  # row security would answer with no events
+        raise ValueError("tenant_id is required")
 
 
 def _event(row: dict[str, Any]) -> HealingEvent:
