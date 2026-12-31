@@ -44,7 +44,9 @@ $$;
 GRANT SELECT, INSERT ON TABLE public.healing_events TO knowgate_app;
 
 -- An unset or empty app.tenant_id compares as NULL, so it reads and writes nothing.
--- Reading and adding are the only policies: a later grant alone would not make the events changeable.
+-- Reading and adding are the only policies: a later grant of UPDATE or DELETE alone would not change or delete an event.
+-- Row security does not cover TRUNCATE: only the REVOKE above stops it, and a later grant of it would let the role
+-- remove the events of every tenant.
 ALTER TABLE public.healing_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.healing_events FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS healing_events_read ON public.healing_events;
