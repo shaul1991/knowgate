@@ -11,6 +11,7 @@ import asyncio
 import random
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from uuid import UUID, uuid4
 
 import httpx
+import psycopg
 import pytest
 from auth_helpers import last_code, make_service
 from fastapi import FastAPI
@@ -127,6 +129,16 @@ def test_pg_the_owner_gets_in_with_single_sign_on_alone(served: Any) -> None:
         assert [client.get(path).status_code for path in PATHS] == [code, code], "by the cookie of the callback"
 
 
+def test_pg_single_sign_on_does_not_open_the_routes_in_demo_mode(served: Any) -> None:
+    """In demo mode only an email login is ignored: single sign-on alone still builds the login service."""
+    sso = {"knowgate_auth_email_enabled": False, "knowgate_auth_oidc_enabled": True,
+           "knowgate_auth_oidc_issuer": "https://idp.example.com", "knowgate_auth_oidc_client_id": "client",
+           "knowgate_auth_oidc_client_secret": "synthetic-client-secret"}
+    for auth_mode, code in (("token", 401), ("demo", 404)):
+        _, client = served(knowgate_auth_mode=auth_mode, **sso)
+        assert [client.get(path).status_code for path in PATHS] == [code, code], auth_mode
+
+
 # --- The failed targets ----------------------------------------------------------------------------------------------
 
 
@@ -185,6 +197,37 @@ def test_pg_a_page_has_only_the_rows_of_its_tenant_for_a_role_without_row_securi
     with PostgresKnowledgeRepository(pg.admin_dsn, allow_privileged_role=True) as privileged:
         page = PostgresHealingHistory(privileged).events(tenant, limit=100, before=(at, UUID(int=4)))
     assert [(event.tenant_id, event.event_id.int) for event in page] == [(tenant, number) for number in (3, 2, 1, 0)]
+
+
+def test_pg_an_overview_is_of_one_moment(pg: SimpleNamespace, tenant: str) -> None:
+    """Another run writes between its first two statements. What the first could not see, the second must not show."""
+    late: list[str] = []
+
+    class Interrupted(psycopg.Cursor[Any]):
+        def execute(self, query: Any, *args: Any, **kwargs: Any) -> Any:
+            done = super().execute(query, *args, **kwargs)
+            if "healing_events" in query and not late:
+                late.append(tenant)
+                pg.admin.execute(
+                    """INSERT INTO public.healing_events (tenant_id, event_id, run_id, attempt_id, event_kind, action_kind,
+                           target_key, reason_code, actor)
+                       VALUES (%s, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), 'started',
+                           'backfill_ledger_documents', 'doc-1', 'some_reason', 'loop')""", (tenant,))
+            return done
+
+    @contextmanager
+    def connect() -> Iterator[Any]:
+        with pg.repo._connect() as conn:
+            usual, conn.cursor_factory = conn.cursor_factory, Interrupted
+            try:
+                yield conn
+            finally:
+                conn.cursor_factory = usual
+
+    seen = PostgresHealingHistory(SimpleNamespace(_connect=connect)).overview(tenant)
+    assert late and (seen.failed_targets, seen.last_event_at) == ((), None)
+    after = PostgresHealingHistory(pg.repo).overview(tenant)
+    assert len(after.failed_targets) == 1 and after.last_event_at is not None
 
 
 # --- What an error may say -------------------------------------------------------------------------------------------
