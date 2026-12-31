@@ -367,6 +367,7 @@ deploy/compose.sh up -d --build
 - env 파일에서 `EXECUTION_*`·`AGENT_NHI_*`를 지우거나 그대로 둬도 됩니다. 이전 버전은 모르는 키를 무시합니다(`extra="ignore"`).
 - **스키마는 되돌리지 않습니다.** `038_task_execution.sql`은 추가 전용이라 이전 버전은 새 테이블과 Nullable 열을 읽지 않고 그대로 동작합니다. `DROP TABLE`·`DROP COLUMN`을 실행하거나 기존 마이그레이션 파일을 고치지 않습니다. CI의 `migration-immutable` 검사와 `tools/check_new_migrations.py`가 이를 강제합니다.
 - 롤백 전에 미확정 외부 효과(아래)를 먼저 확인합니다. 이전 버전에는 그것을 이어받을 코드가 없습니다.
+- 이전 버전으로 되돌리기 전에 `access_is_wider`를 먼저 정리합니다(10-6). 넓어진 권한을 막는 기능이 없는 버전에서는 다음 폴더 동기화가 그 권한을 원장에 확정하고, 다시 올려도 경보가 돌아오지 않습니다.
 - 다시 올릴 때는 3-4부터 반복합니다. 마이그레이션은 이미 적용돼 있으므로 재실행해도 바뀌는 것이 없습니다.
 
 ### 정체 상태 복구
@@ -1033,11 +1034,12 @@ knowgate heal --once --scope all --apply --tenant <테넌트> --json
 | `content_was_burned` | 소각한 내용이 문서에 남아 있음(9-1) |
 | `access_unreadable`, `time_unreadable` | 문서의 권한 값이나 시각이 원장에 적을 수 없는 값임 |
 
-**`access_is_wider`가 나왔을 때** — 정해진 방법 밖에서 권한이 넓어졌거나, 정상 변경의 원장 기록이 실패한 것입니다. 보관된 옛 버전도 복원하면 다시 넓게 열리므로 알립니다. 문서의 등급, 역할, 조건이 맞는지 확인합니다.
+**`access_is_wider`가 나왔을 때** — 정해진 방법 밖에서 권한이 넓어졌거나, 정상 변경의 원장 기록이 실패한 것입니다. `KNOWGATE_METABOLISM_MODE`가 `off`였던 동안 정상으로 넓힌 권한도 다시 켜면 나옵니다. 한꺼번에 많이 나와도 하나씩 확인한 뒤 확정합니다. 보관된 옛 버전도 복원하면 다시 넓게 열리므로 알립니다. 문서의 등급, 역할, 조건이 맞는지 확인합니다.
 
 - **틀리면** `PATCH /api/v1/documents/<문서 ID>`로 `tier`, `allowed_roles`, `scope_labels`를 되돌립니다. 원장과 같아지면 경보가 사라집니다.
 - **맞고 그 문서만 확정하려면** 같은 API로 지금의 권한 값을 다시 보냅니다. 보낸 항목만 확정하므로 넓어진 항목을 모두 넣습니다. 워크스페이스나 소유자가 바뀐 문서는 이 방법으로 확정할 수 없습니다.
 - **여러 문서를 확정하려면** `ledger-sync`를 씁니다. **`--apply`는 하나만 고를 수 없고, 지정한 워크스페이스 안의 넓은 문서를 모두 확정합니다.** `--workspace`를 빼면 테넌트 전체입니다. 미리 보기에서 `access_is_wider`가 붙은 문서를 모두 확인하고, 틀린 문서는 먼저 되돌립니다. 확정한 기록은 지울 수 없습니다.
+- **정리됐는지는 바로 `heal`로 판단하지 않습니다.** `heal`은 바뀐 지 10분이 안 된 문서를 건너뛰므로 넓은 항목이 남아 있어도 경보가 잠시 사라집니다. 고친 뒤 10분이 지나 `heal`을 다시 실행하거나, 기다릴 필요가 없는 `ledger-sync` 미리 보기로 확인합니다.
 
 ```bash
 knowgate metabolism ledger-sync --tenant <테넌트> --workspace <워크스페이스>           # 미리 보기
@@ -1147,7 +1149,7 @@ pg psql -c "select count(*) from healing_events where tenant_id = '<테넌트>' 
 `KNOWGATE_HEALING_MODE=off`로 바꾸고 `deploy/compose.sh up -d api`를 실행한 뒤 cron 두 줄을 지웁니다. `off`에서는 cron이 남아 있어도 `disabled`, 종료 코드 0으로 끝납니다. `observe`로만 내리면 `--apply`가 붙은 실행이 2로 끝나므로 cron에서도 뺍니다. 050의 표와 기록은 그대로 둡니다. 격리한 예약은 9-3대로 정산합니다. 격리를 위해 `KNOWGATE_METABOLISM_MODE`를 `propose`로 올렸다면, 남은 예약을 정산한 뒤 이전 값으로 되돌립니다.
 
 - **푸는 기능이 없는 이상:** `task_stopped`와 `observation_overdue`는 푸는 명령이 없습니다. 하나라도 있으면 `--scope all`은 계속 종료 코드 1입니다.
-- **지금 보는 사람이 늘지 않는 권한 변경은 `access_is_wider`로 알리지 않습니다.** 예를 들어 개인용(`personal`) 문서의 역할만 SQL로 바뀌면 원장에도 그대로 기록되고, 나중에 등급을 `group`으로 바꾸면 그 역할에 열립니다. 개인용 문서의 등급을 바꿀 때는 `allowed_roles`도 함께 보냅니다.
+- **지금 보는 사람이 늘지 않는 권한 변경은 `access_is_wider`로 알리지 않습니다.** 예를 들어 개인용(`personal`) 문서의 역할만 SQL로 바뀌면 자동 기록뿐 아니라 `heal`의 자동 보정(`ledger_is_wider`)도 그 값을 원장에 적고, 나중에 등급을 `group`으로 바꾸면 그 역할에 열립니다. 개인용 문서의 등급을 바꿀 때는 `allowed_roles`도 함께 보냅니다.
 - **보지 않는 것:** 원장에는 있는데 문서가 사라진 경우. 원문을 저장하지 않는 문서의 내용이 바뀐 경우. `purge-archived`가 은퇴를 기록하지 못해 지우지 않은 문서(명령은 종료 코드 0이므로 로그의 `Ledger write failed`로 찾음).
 - **처음부터 저장소 매핑에 이름을 잘못 적은 워크스페이스**의 메모는 대기 표시가 남지 않아 알릴 수 없습니다.
 - **매일 덮어쓰는 메모만** 다른 임베딩 모델을 쓰면 `model_mismatch`로 알리지 못합니다. 하루가 지나야 알리기 때문입니다.
