@@ -6,6 +6,9 @@ ledger and the batch, and holds the ledger's lock on the tenant, so a batch happ
 A demoted document is `archived`, which hides it from search, and its metabolism_status says why. Nothing is ever
 deleted here: burning needs its own approval and is not a batch action. A document that the ledger does not know is
 refused, because nothing then proves that its content is the one that was approved.
+
+An approval is about the status of a document, not about who can read it: an access that is wider than the recorded one
+is not recorded here, and no summary may be shown to more people than the ledger lets read its sources.
 """
 
 from __future__ import annotations
@@ -38,9 +41,11 @@ from knowgate.domain.metabolism import (
     RollbackRateReport,
     Room2Status,
     Text,
+    access_is_wider,
     authorize_batch_apply,
     compute_rollback_rate,
     fingerprint_content,
+    recordable_access,
     validate_compost_access,
 )
 from knowgate.domain.models import ChunkRecord, DocumentRecord, DocumentStatus
@@ -51,6 +56,7 @@ from knowgate.metabolism.ledger import (
     MetabolismMode,
     PostgresMetabolismLedger,
     resolve_metabolism_mode,
+    warn_access_held_back,
 )
 
 if TYPE_CHECKING:
@@ -332,11 +338,15 @@ class _Applier:
         with self._transaction(tenant_id, write=True) as rows:
             promotions, documents, contents = self._check(
                 rows, proposals, promotions, decision.approval_id, batch_id)
-            return self._apply(
+            result = self._apply(
                 rows, proposals, promotions, documents, contents, prepared, BatchApplyResult(
                     batch_id=batch_id, tenant_id=tenant_id, approval_id=decision.approval_id, owner_id=owner_id,
                     policy_version=decision.policy_version, applied_count=len(proposals),
                     applied_at=decision.authorized_at, items=()))
+        for document_id, doc in documents.items():
+            if access_is_wider(contents[document_id].access, _access_of(doc)):
+                warn_access_held_back(document_id)
+        return result
 
     def _check(
         self, rows: _Rows, proposals: Sequence[MetabolismProposal], promotions: Promotions, approval_id: str,
@@ -373,8 +383,11 @@ class _Applier:
             labels = spec.summary.access.scope_labels
             if len(dict(labels)) != len(labels):  # a document keeps one value for a key, so it would lose a condition
                 raise AclViolationError("target_repeats_scope_label")
-            validate_compost_access(
-                [_access_of(documents[source]) for source in spec.summary.source_document_ids], spec.summary.access)
+            sources = spec.summary.source_document_ids
+            validate_compost_access([_access_of(documents[source]) for source in sources], spec.summary.access)
+            validate_compost_access(  # as the ledger will have them, which is what a rebuild compares the summary with
+                [recordable_access(contents[source].access, _access_of(documents[source])) for source in sources],
+                spec.summary.access)
         if any(rows.ledger.is_burned(fingerprint) for fingerprint in (
                 *(proposal.content_fingerprint for proposal in proposals),
                 *(fingerprint_content("\n".join(spec.summary.summary_lines)) for spec in promotions.values()))):
@@ -398,7 +411,8 @@ class _Applier:
     ) -> BatchApplyResult:
         now, events, promoted = batch.applied_at, {}, {}
         for proposal in proposals:
-            content, access = contents[proposal.document_id], _access_of(documents[proposal.document_id])
+            content = contents[proposal.document_id]
+            access = recordable_access(content.access, _access_of(documents[proposal.document_id]))
             if content.access != access:  # changed since it was recorded; replaying the ledger needs the current one
                 content = _append(rows, content, LedgerEventKind.RECORDED, now, access=access)
             rows.set_status(proposal.document_id, DocumentStatus.ARCHIVED, proposal.target_status)

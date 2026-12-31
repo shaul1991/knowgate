@@ -31,13 +31,14 @@ from knowgate.domain.healing import (
     TargetChangedError,
 )
 from knowgate.domain.metabolism import (
+    ACCESS_IS_WIDER,
     AccessEnvelope,
     LedgerEvent,
     LedgerEventKind,
     Room2Record,
     Room2Status,
+    access_is_wider,
     access_of,
-    access_widens,
     plan_ledger_events,
     rebuild_room2_state,
 )
@@ -131,9 +132,8 @@ def _judge(row: Mapping[str, Any], room1: _Room1) -> tuple[AnomalyKind, str] | N
         return (_UNSAFE, "changed_after_purge") if active or access != record.access else None
     if active and record.retired:
         return _UNSAFE, "active_again"
-    # access_widens does not compare the tenants.
-    if access.tenant_id != record.access.tenant_id or access_widens(record.access, access):
-        return _UNSAFE, "access_is_wider"
+    if access_is_wider(record.access, access):
+        return _UNSAFE, ACCESS_IS_WIDER
     if access != record.access or (not active and not record.retired):
         return (_BEHIND, "ledger_is_wider") if row["has_a_time"] else (_UNSAFE, "time_unreadable")
     return None
@@ -176,7 +176,8 @@ class _LedgerHealth:
 class LedgerHealthProbe(_LedgerHealth):
     """A HealthProbePort. It lists the documents that the ledger does not know or describes otherwise.
 
-    A wider access stays an alarm only until the next folder sync or `ledger-sync --apply`: both record it as it is.
+    A wider access stays an alarm until a person decides: `ledger-sync --apply` or the same change of access once more
+    records it, and taking it back needs no record. Nothing else records it.
     """
 
     name = "ledger"

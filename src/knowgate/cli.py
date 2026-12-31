@@ -930,9 +930,13 @@ def _run_metabolism_ledger(args: argparse.Namespace, cfg: Settings) -> int:
         print(f"  기록 대상 {result.recordable_count}, 이미 기록됨 {result.already_recorded_count}, "
               f"원문 없음 {result.missing_raw_content_count}, 강등·소각 {result.skipped_demoted_count}, "
               f"본문 {result.estimated_body_bytes} bytes")
+        if result.access_is_wider_count:
+            print(f"  원장보다 권한이 넓은 문서 {result.access_is_wider_count}건(access_is_wider): "
+                  f"{'넓은 권한을 원장에 확정했습니다.' if result.apply else '--apply는 넓은 권한을 원장에 확정합니다.'}")
         for item in result.items:
             if item.status is not BackfillStatus.ALREADY_RECORDED:
-                print(f"  {item.document_id} [{item.source_type}]: {item.status}{f' ({item.reason})' if item.reason else ''}")
+                print(f"  {item.document_id} [{item.source_type}]: {item.status}{f' ({item.reason})' if item.reason else ''}"
+                      f"{' access_is_wider' if item.access_is_wider else ''}")
     return 0
 
 

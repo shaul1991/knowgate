@@ -11,6 +11,7 @@ not stored again in the tenant. An approval_id is only checked for presence: the
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -25,6 +26,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from knowgate.domain.metabolism import (
+    ACCESS_IS_WIDER,
     SOURCES_WITH_BODY,
     AccessEnvelope,
     Digest,
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
     from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 
 METABOLISM_MODE_ENV = "KNOWGATE_METABOLISM_MODE"
+logger = logging.getLogger(__name__)
 
 
 class MetabolismMode(StrEnum):
@@ -70,6 +73,10 @@ def serialize_access_envelope(access: AccessEnvelope) -> dict[str, Any]:
 
 def deserialize_access_envelope(payload: Mapping[str, Any]) -> AccessEnvelope:
     return AccessEnvelope.model_validate_json(json.dumps(dict(payload)))
+
+
+def warn_access_held_back(document_id: str) -> None:
+    logger.warning("The ledger keeps the access it had for document %s (%s)", document_id, ACCESS_IS_WIDER)
 
 
 def should_persist_body(source_type: str) -> bool:
@@ -129,17 +136,22 @@ class MetabolismLedgerPort(Protocol):
         knowledge_kind to default_knowledge_kind(doc)."""
 
     def append_planned(
-        self, doc: DocumentRecord, plan: Callable[[tuple[LedgerEvent, ...], int], Sequence[LedgerEvent]], *,
-        raw_content: str | None = None,
+        self, doc: DocumentRecord, plan: Callable[..., Sequence[LedgerEvent]], *, raw_content: str | None = None,
+        reread: bool = False,
     ) -> tuple[LedgerEvent, ...]:
         """Append what plan(events of doc, next sequence of the tenant) returns, and store the body of a `recorded`
-        event, all or nothing. No other write of the tenant comes between the reading and the appending."""
+        event, all or nothing. No other write of the tenant comes between the reading and the appending.
+
+        With reread, plan also gets the document as it is now, or None if it is gone. doc was read before the wait for
+        the other writes, and one of them may have recorded a later change of the document."""
 
 
 class _Rows(Protocol):
     """The rows of one tenant inside one transaction."""
 
     def last_sequence(self) -> int: ...
+    def current(self, doc: DocumentRecord) -> DocumentRecord | None:
+        """The document as it is stored now. A ledger without documents gives back doc."""
     def add_event(self, event: LedgerEvent) -> None: ...
     def events(self, document_id: str | None) -> tuple[LedgerEvent, ...]: ...
     def is_burned(self, content_fingerprint: str, document_id: str | None = None) -> bool: ...
@@ -235,14 +247,20 @@ class _Ledger:
         return event
 
     def append_planned(
-        self, doc: DocumentRecord, plan: Callable[[tuple[LedgerEvent, ...], int], Sequence[LedgerEvent]], *,
-        raw_content: str | None = None,
+        self, doc: DocumentRecord, plan: Callable[..., Sequence[LedgerEvent]], *, raw_content: str | None = None,
+        reread: bool = False,
     ) -> tuple[LedgerEvent, ...]:
         if self._off:
             return ()
-        content, now = doc.raw_content if raw_content is None else raw_content, datetime.now(UTC)
+        now = datetime.now(UTC)
         with self._transaction(doc.tenant_id, write=True) as rows:
-            return add_planned(rows, doc, plan(rows.events(str(doc.id)), rows.last_sequence() + 1), content, now)
+            known = rows.events(str(doc.id)), rows.last_sequence() + 1
+            if reread:
+                current = rows.current(doc)
+                planned, doc = plan(*known, current), current or doc
+            else:
+                planned = plan(*known)
+            return add_planned(rows, doc, planned, doc.raw_content if raw_content is None else raw_content, now)
 
 
 def add_planned(
@@ -290,6 +308,9 @@ class _MemoryRows:
 
     def last_sequence(self) -> int:
         return self._events[-1].sequence if self._events else 0
+
+    def current(self, doc: DocumentRecord) -> DocumentRecord | None:
+        return doc
 
     def add_event(self, event: LedgerEvent) -> None:
         if any(earlier.event_id == event.event_id for earlier in self._events):
@@ -366,6 +387,12 @@ class _PostgresRows:
         return self._cur.execute(
             "SELECT coalesce(max(sequence), 0) AS last FROM public.knowledge_events WHERE tenant_id = %s",
             (self._tenant_id,)).fetchone()["last"]
+
+    def current(self, doc: DocumentRecord) -> DocumentRecord | None:
+        # Not locked: who changes it next records it next, and has to wait for this transaction.
+        row = self._cur.execute("SELECT * FROM public.documents WHERE tenant_id = %s AND id = %s",
+                                (self._tenant_id, doc.id)).fetchone()
+        return DocumentRecord(**row) if row else None
 
     def add_event(self, event: LedgerEvent) -> None:
         values = {field: getattr(event, field) for field in _EVENT_COLUMNS} | {
