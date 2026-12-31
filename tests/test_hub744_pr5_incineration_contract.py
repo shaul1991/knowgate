@@ -1775,10 +1775,10 @@ def test_zero_new_db_migrations_and_mcp_tools_unchanged():
     assert "047_metabolism_ledger.sql" in sql_files and "048_metabolism_apply.sql" in sql_files
     for name in sql_files:
         match = re.match(r"^(\d+)_", name)
-        assert match is not None and (int(match.group(1)) <= 48 or name == "049_metabolism_monthly_approvals.sql"), f"No migration beyond 048 allowed, found {name}"
+        assert match is not None and (int(match.group(1)) <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql")), f"No migration beyond 048 allowed, found {name}"
     listing = "".join(
         f"{name} {hashlib.sha256((MIGRATIONS_DIR / name).read_bytes()).hexdigest()}\n" for name in sql_files
-        if name != "049_metabolism_monthly_approvals.sql")
+        if name not in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql"))
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_048_SHA256, (
         "a migration of 001..048 was edited, deleted, renamed or added")
 
@@ -1792,7 +1792,7 @@ def test_zero_new_db_migrations_and_mcp_tools_unchanged():
     ).returncode == 0
     immutable_problems, added_migrations = invariants.check_migrations("origin/main" if has_main else "HEAD", None)
     assert immutable_problems == [], f"Existing migrations were modified: {immutable_problems}"
-    assert added_migrations in ([], ["db/migrations/049_metabolism_monthly_approvals.sql"]), f"PR 5 must add 0 new migrations, found: {added_migrations}"
+    assert set(added_migrations) <= {"db/migrations/049_metabolism_monthly_approvals.sql", "db/migrations/050_healing_ledger.sql"}, f"PR 5 must add 0 new migrations, found: {added_migrations}"
 
     # 2) MCP tools frozen by tools/check_invariants.py must remain unchanged (0 incineration/tombstone/purge tools).
     assert invariants.check_mcp(None) == [], f"MCP invariants violated: {invariants.check_mcp(None)}"

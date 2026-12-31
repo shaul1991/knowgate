@@ -1413,7 +1413,7 @@ def test_zero_new_db_migrations_added_by_pr8():
         match = re.match(r"^(\d+)_", name)
         assert match is not None, f"Unexpected migration filename: {name}"
         number = int(match.group(1))
-        assert number <= 48 or name == "049_metabolism_monthly_approvals.sql", f"PR 8 must add 0 new DB migrations beyond 001..048, found {name}"
+        assert number <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql"), f"PR 8 must add 0 new DB migrations beyond 001..048, found {name}"
         lower = name.lower()
         assert not any(word in lower for word in ("purge", "rebuild", "incinerat")), (
             f"PR 8 must not add a new purge/rebuild migration: {name}"

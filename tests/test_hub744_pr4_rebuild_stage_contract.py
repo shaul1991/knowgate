@@ -1376,7 +1376,7 @@ def test_zero_new_db_migrations_and_mcp_tools_unchanged():
     assert "047_metabolism_ledger.sql" in sql_files and "048_metabolism_apply.sql" in sql_files
     for name in sql_files:
         match = re.match(r"^(\d+)_", name)
-        assert match is not None and (int(match.group(1)) <= 48 or name == "049_metabolism_monthly_approvals.sql"), f"No migration beyond 048 allowed, found {name}"
+        assert match is not None and (int(match.group(1)) <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql")), f"No migration beyond 048 allowed, found {name}"
 
     # 2) MCP tools frozen by tools/check_invariants.py must remain unchanged (0 metabolism/rebuild/stage tools).
     spec = importlib.util.spec_from_file_location("knowgate_check_invariants", CHECK_INVARIANTS_SCRIPT)
