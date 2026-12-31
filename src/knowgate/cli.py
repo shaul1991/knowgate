@@ -1264,9 +1264,13 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
         return report.exit_code
     print(f"heal ({report.mode}): {report.status}, {'적용' if report.apply else '미리 보기 (쓰기 없음)'}")
     for probe in report.probes:
-        print(f"  {probe.probe}: {probe.status}, 이상 {probe.anomaly_count}건{' (더 있음)' if probe.truncated else ''}")
+        print(f"  {probe.probe}: {probe.status}, 이상 {probe.anomaly_count}건{' (더 있음)' if probe.truncated else ''}"
+              f"{'' if probe.examined is None else f', 살펴봄 {probe.examined}건'}")
+        if probe.examined == 0:
+            print("    살펴본 문서가 0건입니다. 문서가 있어야 하는 테넌트라면 이름과 접속한 DB를 확인하세요.")
     for item in report.items:
-        print(f"  {item.target_key} [{item.kind}]: {item.verdict} -> {item.status} ({item.reason_code})")
+        many = f" 등 {item.count}건" if item.count > 1 else ""
+        print(f"  {item.target_key}{many} [{item.kind}, {item.detail_code}]: {item.verdict} -> {item.status} ({item.reason_code})")
     for action in report.chronic_actions:
         print(f"  {action}: 최근 7일 중 3일 이상 반복됐습니다. 근본 원인을 확인하세요.")
     if "set_metabolism_propose" in next_steps:

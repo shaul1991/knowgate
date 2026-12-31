@@ -77,12 +77,14 @@ class ProbeSummary(_Report):
     status: ProbeStatus
     anomaly_count: int
     truncated: bool
+    examined: int | None
 
 
 class HealingItem(_Report):
     kind: AnomalyKind
     target_key: str
     detail_code: str
+    count: int
     verdict: HealingVerdict
     action: HealingActionKind | None
     status: HealingOutcomeStatus
@@ -176,7 +178,7 @@ class HealingRunner:
         return HealingRunReport(
             run_id=run.run_id, tenant_id=tenant_id, mode=mode, apply=apply, evaluated_at=run.now, errors=tuple(run.errors),
             probes=tuple(ProbeSummary(probe=found.probe, status=found.status, anomaly_count=len(found.anomalies),
-                                      truncated=found.truncated) for found in run.probes),
+                                      truncated=found.truncated, examined=found.examined) for found in run.probes),
             items=tuple(run.items), chronic_actions=tuple(sorted(run.chronic)))
 
     def _run_locked(self, run: _Run) -> None:
@@ -221,7 +223,8 @@ class HealingRunner:
         def item(status: HealingOutcomeStatus, reason_code: str) -> None:
             anomaly = decision.anomaly
             run.items.append(HealingItem(
-                kind=anomaly.kind, target_key=anomaly.target_key, detail_code=anomaly.detail_code, verdict=decision.verdict,
+                kind=anomaly.kind, target_key=anomaly.target_key, detail_code=anomaly.detail_code,
+                count=anomaly.count, verdict=decision.verdict,
                 action=action, status=status, reason_code=reason_code, verified=status in _SUCCESS.values()))
 
         if decision.verdict is not HealingVerdict.HEAL or action is None:

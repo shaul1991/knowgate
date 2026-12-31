@@ -226,7 +226,8 @@ def test_pg_production_today_observes_and_would_not_quarantine(box: SimpleNamesp
     """KNOWGATE_METABOLISM_MODE=observe: the owner could not settle a quarantined call, so it stays as it is."""
     healthy = box.heal(box.cfg("observe", "observe"), "--once")
     assert (healthy.code, healthy.json["status"], healthy.json["items"], healthy.json["next_steps"]) == (0, "ok", [], [])
-    assert healthy.json["probes"] == [{"probe": "budget", "status": "ok", "anomaly_count": 0, "truncated": False}]
+    assert healthy.json["probes"] == [{"probe": "budget", "status": "ok", "anomaly_count": 0, "truncated": False,
+                                         "examined": None}]
     assert (healthy.json["scope"], healthy.json["metabolism_mode"], healthy.json["apply"]) == ("budget", "observe", False)
     assert UUID(healthy.json["run_id"]) and healthy.json["evaluated_at"]
 

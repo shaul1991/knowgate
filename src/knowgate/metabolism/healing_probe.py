@@ -1,8 +1,9 @@
 """What self-healing sees of the metabolism ledger, and the one thing it may do there.
 
 The ledger can only be added to, and a rebuild shows documents to whom the ledger says. So a document is repaired without
-a person only if its text is stored and was never recorded, or if the ledger is wider than the document. Everything else
-that differs is for a person. `_judge` decides that, once for the probe and again in the transaction that writes.
+a person only if its text is stored and was never recorded, or if the ledger is wider than the document, and only if its
+chunks say the same as it does: a rebuild would give them the recorded access. Everything else that differs is for a
+person. `_judge` and `_differing_chunks` decide that, once for the probe and again in the transaction that writes.
 
 Both replay the whole ledger of the tenant. The events of one document do not say that it was composted, nor that its
 content was burned as another document.
@@ -10,6 +11,7 @@ content was burned as another document.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -48,18 +50,27 @@ _UNRECORDED, _BEHIND, _UNSAFE = (
 _AUTOMATIC = (_UNRECORDED, _BEHIND)
 # Nobody can repair these one by one, so all of them are one anomaly, which names the newest.
 _NO_TEXT, _NO_SYNC = "text_not_stored", "folder_file_not_recorded"
+_CHUNKS = "chunks_differ"
 
 # A save writes the document first and the ledger after it, so what changed a moment ago is no failure yet. The next sync
-# records an unchanged file, so that gets a day.
-_FACTS = """'sha256:' || encode(sha256(convert_to(raw_content, 'UTF8')), 'hex') AS fingerprint,
-    greatest(created_at, updated_at) < statement_timestamp() - interval '10 minutes' AS settled,
-    greatest(created_at, updated_at) < statement_timestamp() - interval '24 hours' AS missed_by_sync,
-    statement_timestamp() AS read_at"""
+# records an unchanged file, so that gets a day. A time that lies ahead by more than clocks differ is no reason to wait.
+_CHANGED, _AHEAD = "greatest(created_at, updated_at)", "greatest(created_at, updated_at) >= statement_timestamp() + interval '10 minutes'"
 _ACCESS = ("tenant_id", "workspace_id", "tier", "owner_id", "allowed_roles", "scope_labels")
 # Neither the text nor the title is loaded. `documents` has no row level security, so the statements name the tenant.
-_ALL_DOCUMENTS = f"""SELECT id, status, metabolism_status, source_type, {', '.join(_ACCESS)}, {_FACTS}
-    FROM public.documents WHERE tenant_id = %s ORDER BY greatest(created_at, updated_at) DESC, id"""
-_ONE_DOCUMENT = f"SELECT *, {_FACTS} FROM public.documents WHERE tenant_id = %s AND id = %s"
+_FACTS = f"""SELECT id, status, metabolism_status, source_type, {', '.join(_ACCESS)},
+        'sha256:' || encode(sha256(convert_to(raw_content, 'UTF8')), 'hex') AS fingerprint,
+        {_CHANGED} < statement_timestamp() - interval '10 minutes' OR {_AHEAD} AS settled,
+        {_CHANGED} < statement_timestamp() - interval '24 hours' OR {_AHEAD} AS missed_by_sync,
+        least(created_at, updated_at) > '0001-01-03' AND {_CHANGED} < '9999-12-30' AS has_a_time,
+        statement_timestamp() AS read_at
+    FROM public.documents WHERE tenant_id = %s"""
+_ALL_DOCUMENTS = f"{_FACTS} ORDER BY {_CHANGED} DESC, id"
+_ONE_DOCUMENT = f"{_FACTS} AND id = %s"
+_GUARDS = _ACCESS[1:]
+_DIFFERING_CHUNKS = f"""SELECT d.id FROM public.documents d WHERE d.tenant_id = %s AND d.id = ANY(%s) AND EXISTS (
+    SELECT FROM public.document_chunks c WHERE c.tenant_id = d.tenant_id AND c.document_id = d.id
+        AND (c.doc_status, {', '.join(f'c.{name}' for name in _GUARDS)})
+            IS DISTINCT FROM (d.status, {', '.join(f'd.{name}' for name in _GUARDS)}))"""
 
 
 @dataclass(frozen=True)
@@ -109,7 +120,8 @@ def _judge(row: Mapping[str, Any], room1: _Room1) -> tuple[AnomalyKind, str] | N
         return _UNSAFE, "access_unreadable"
     if record is None:
         if fingerprint is not None:
-            return _UNRECORDED, "never_recorded"
+            # Its event would need the time of the document.
+            return (_UNRECORDED, "never_recorded") if row["has_a_time"] else (_UNSAFE, "time_unreadable")
         if row["status"] == "archived":  # an old version: search does not find it, and nothing can repair it
             return None
         return _UNSAFE, _NO_SYNC if row["source_type"] == "local_sync" else _NO_TEXT
@@ -123,8 +135,20 @@ def _judge(row: Mapping[str, Any], room1: _Room1) -> tuple[AnomalyKind, str] | N
     if access.tenant_id != record.access.tenant_id or access_widens(record.access, access):
         return _UNSAFE, "access_is_wider"
     if access != record.access or (not active and not record.retired):
-        return _BEHIND, "ledger_is_wider"
+        return (_BEHIND, "ledger_is_wider") if row["has_a_time"] else (_UNSAFE, "time_unreadable")
     return None
+
+
+def _differing_chunks(cur: Any, tenant_id: str, document_ids: list[UUID]) -> set[UUID]:
+    """The documents of which a chunk has another access or status. Search asks the chunks, not the document.
+
+    Row security would hide exactly those chunks, so this turns it off until the transaction ends. Every path of the app
+    that writes chunks takes the row of their document first, so a caller that holds it sees what stays.
+    """
+    if not document_ids:
+        return set()
+    cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
+    return {row["id"] for row in cur.execute(_DIFFERING_CHUNKS, (tenant_id, document_ids)).fetchall()}
 
 
 class _LedgerHealth:
@@ -159,32 +183,43 @@ class LedgerHealthProbe(_LedgerHealth):
 
     def probe(self, tenant_id: str) -> HealthProbeResult:
         try:
-            automatic, grouped, others = self._look(tenant_id)
+            anomalies, examined = self._look(tenant_id)
         except Exception:  # noqa: BLE001 - it could not look, and the message may show a row
             return HealthProbeResult(probe=self.name, status=ProbeStatus.UNAVAILABLE, anomalies=())
-        # What may be healed comes first. If the list is cut, `truncated` keeps all of it from being healed.
-        anomalies = (*automatic, *grouped, *others)
         return HealthProbeResult(
             probe=self.name, status=ProbeStatus.ANOMALOUS if anomalies else ProbeStatus.OK,
-            anomalies=anomalies[:_MAX_ANOMALIES], truncated=len(anomalies) > _MAX_ANOMALIES)
+            anomalies=tuple(anomalies[:_MAX_ANOMALIES]), truncated=len(anomalies) > _MAX_ANOMALIES, examined=examined)
 
-    def _look(self, tenant_id: str) -> tuple[list[Anomaly], list[Anomaly], list[Anomaly]]:
-        automatic: list[Anomaly] = []
-        grouped: dict[str, Anomaly] = {}
-        others: list[Anomaly] = []
+    def _look(self, tenant_id: str) -> tuple[list[Anomaly], int]:
+        candidates: list[tuple[Any, AnomalyKind, str]] = []
+        others: list[tuple[Any, AnomalyKind, str]] = []
+        newest: dict[str, Any] = {}
+        grouped: Counter[str] = Counter()
+        examined = 0
         with self._rooms(tenant_id) as (cur, ledger):
+            if cur.execute("SELECT relrowsecurity AS on FROM pg_class WHERE oid = 'public.documents'::regclass").fetchone()["on"]:
+                raise RuntimeError("documents has row security, so some may be left out without a word")
             room1 = _replay(ledger.events(None))
             for row in cur.execute(_ALL_DOCUMENTS, (tenant_id,)):  # the newest first
+                examined += 1
                 found = _judge(row, room1) if row["settled"] else None
                 if found is None or (found[1] == _NO_SYNC and not row["missed_by_sync"]):
                     continue
-                kind, detail_code = found
-                anomaly = Anomaly(kind=kind, target_key=str(row["id"]), detail_code=detail_code, observed_at=row["read_at"])
-                if detail_code in (_NO_TEXT, _NO_SYNC):
-                    grouped.setdefault(detail_code, anomaly)
+                if found[1] in (_NO_TEXT, _NO_SYNC):
+                    newest.setdefault(found[1], row)
+                    grouped[found[1]] += 1
                 else:
-                    (automatic if kind in _AUTOMATIC else others).append(anomaly)
-        return automatic, list(grouped.values()), others
+                    (candidates if found[0] in _AUTOMATIC else others).append((row, *found))
+            differing = _differing_chunks(cur, tenant_id, [row["id"] for row, *_ in candidates])
+
+        def anomaly(row: Any, kind: AnomalyKind, detail_code: str, count: int = 1) -> Anomaly:
+            return Anomaly(kind=kind, target_key=str(row["id"]), detail_code=detail_code, observed_at=row["read_at"], count=count)
+
+        # What may be healed comes first. If the list is cut, `truncated` keeps all of it from being healed.
+        return [*(anomaly(*found) for found in candidates if found[0]["id"] not in differing),
+                *(anomaly(row, _UNSAFE, code, grouped[code]) for code, row in newest.items()),
+                *(anomaly(row, _UNSAFE, _CHUNKS) for row, *_ in candidates if row["id"] in differing),
+                *(anomaly(*found) for found in others)], examined
 
 
 class LedgerBackfillExecutor(_LedgerHealth):
@@ -202,7 +237,10 @@ class LedgerBackfillExecutor(_LedgerHealth):
             found = _judge(row, _replay(events))
             if found is None or found[0] not in _AUTOMATIC:
                 raise TargetChangedError("the ledger may not be repaired without a person, or needs no repair")
-            doc = DocumentRecord(**row)
+            if _differing_chunks(cur, tenant_id, [document_id]):
+                raise TargetChangedError("a chunk differs from its document")
+            doc = DocumentRecord(**cur.execute(
+                "SELECT * FROM public.documents WHERE tenant_id = %s AND id = %s", (tenant_id, document_id)).fetchone())
             planned = plan_ledger_events(
                 doc, [event for event in events if event.document_id == str(doc.id)],
                 next_sequence=events[-1].sequence + 1 if events else 1)

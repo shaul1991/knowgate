@@ -17,6 +17,7 @@ from pydantic import (
     AfterValidator,
     BaseModel,
     ConfigDict,
+    Field,
     StringConstraints,
     model_validator,
 )
@@ -65,6 +66,14 @@ class HealingActionKind(StrEnum):
     BACKFILL_LEDGER_DOCUMENTS = "backfill_ledger_documents"
 
 
+# What may be done about a kind without a person. A kind that is missing here always goes to one.
+AUTOMATIC_ACTIONS: Mapping[AnomalyKind, HealingActionKind] = {
+    AnomalyKind.BUDGET_PENDING_STALE: HealingActionKind.QUARANTINE_STALE_RESERVATION,
+    AnomalyKind.LEDGER_DOCUMENT_UNRECORDED: HealingActionKind.BACKFILL_LEDGER_DOCUMENTS,
+    AnomalyKind.LEDGER_STATE_BEHIND: HealingActionKind.BACKFILL_LEDGER_DOCUMENTS,
+}
+
+
 class HealingEventKind(StrEnum):
     STARTED = "started"
     HEALED = "healed"
@@ -111,6 +120,13 @@ class Anomaly(_Frozen):
     target_key: TargetKey
     detail_code: Code
     observed_at: Moment
+    count: Annotated[int, Field(ge=1)] = 1  # how many it stands for, if one alarm is enough for all of them
+
+    @model_validator(mode="after")
+    def _what_may_be_healed_stands_for_itself(self) -> Self:
+        if self.count > 1 and self.kind in AUTOMATIC_ACTIONS:  # it would count as one towards the limit of the action
+            raise ValueError("only an anomaly that goes to a person may stand for more than one")
+        return self
 
 
 class HealthProbeResult(_Frozen):
@@ -118,6 +134,7 @@ class HealthProbeResult(_Frozen):
     status: ProbeStatus
     anomalies: tuple[Anomaly, ...]
     truncated: bool = False  # there are more anomalies than listed
+    examined: Count | None = None  # how many it looked at, also without a finding; None if it does not say
 
     @model_validator(mode="after")
     def _status_agrees_with_anomalies(self) -> Self:
