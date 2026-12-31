@@ -84,6 +84,9 @@ class MetabolismLedgerRecorder:
                     not existing and content is None and current.raw_content is None):
                 return ()
             access, asked = access_of(current), access_of(doc)
+            if not existing and access_is_wider(asked, access):  # nothing to compare with but what the caller saved
+                current = current.model_copy(update={name: getattr(doc, name) for name in (
+                    "workspace_id", "tier", "owner_id", "allowed_roles", "scope_labels")})
             planned = plan_ledger_events(
                 current, existing, raw_content=content, next_sequence=next_sequence,
                 # Another value than the one that was asked for is a later change, which has to be asked for itself.

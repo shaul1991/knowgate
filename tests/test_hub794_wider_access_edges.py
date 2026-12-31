@@ -27,6 +27,7 @@ from test_hub794_wider_access_contract import (  # noqa: F401 - stage is a fixtu
     WARNING,
     Stage,
     _batch,
+    _Later,
     stage,
 )
 from test_wave6_pr7_apply_contract import NOW, _make_approval, _make_proposal
@@ -141,6 +142,47 @@ def test_pg_a_value_that_nobody_asked_for_is_not_taken_for_the_request(stage: St
     stage.held_back(document_id)
 
 
+def _record_later(stage: Stage, later: _Later, number: int) -> None:
+    name, args, options = later.calls[number]
+    getattr(stage.box.recorder, name)(*args, **options)
+
+
+@pytest.mark.parametrize("source", ["mcp_memory", "upload"])
+def test_pg_the_first_record_does_not_take_what_got_wider_since_the_save(stage: Stage, source: str) -> None:
+    """The ledger has nothing to compare it with, but the caller knows what it saved."""
+    later = _Later()
+    document_id = stage.memo(stage.service(later), source_type=source)
+    saved = stage.access(document_id)
+    stage.out_of_band(document_id, tier="company")
+    _record_later(stage, later, 0)
+    assert stage.record(document_id).access == saved
+    stage.held_back(document_id)
+    assert stage.alarms() == {document_id: WARNING}
+
+
+def test_pg_the_first_record_takes_what_got_narrower_since_the_save(stage: Stage) -> None:
+    later = _Later()
+    document_id = stage.memo(stage.service(later))
+    stage.out_of_band(document_id, allowed_roles=["dev"])
+    _record_later(stage, later, 0)
+    assert stage.record(document_id).access == stage.access(document_id)
+    assert stage.warnings() == [] and stage.alarms() == {}
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["save first", "request first"])
+@pytest.mark.parametrize("asked", [{"tier": "company"}, {"tier": "personal"}, {"allowed_roles": MORE_ROLES, "scope_labels": {}}], ids=str)
+def test_pg_a_request_between_a_save_and_its_first_record_leaves_no_alarm(
+    stage: Stage, asked: dict[str, Any], order: tuple[int, int],
+) -> None:
+    later = _Later()
+    document_id = stage.memo(stage.service(later))
+    stage.patch(document_id, stage.service(later), **asked)
+    for number in order:
+        _record_later(stage, later, number)
+    assert stage.record(document_id).access == stage.access(document_id)
+    assert stage.alarms() == {}
+
+
 def test_pg_a_document_that_is_gone_is_not_brought_back(stage: Stage) -> None:
     document_id = stage.memo()
     read_before = stage.box.doc(document_id)
@@ -203,6 +245,14 @@ def test_pg_a_broken_ledger_does_not_stop_a_save(stage: Stage, monkeypatch: pyte
 
 
 # --- An approved batch -------------------------------------------------------------------------------------------------
+
+
+def test_pg_a_batch_warns_about_the_access_that_it_did_not_record(stage: Stage) -> None:
+    wider, same = stage.memo(), stage.memo()
+    stage.out_of_band(wider, tier="company")
+    for document_id in (wider, same):
+        _batch(stage, document_id, MetabolismAction.DEMOTE_QUARANTINE)()
+    stage.held_back(wider)
 
 
 def test_pg_one_source_that_got_wider_stops_the_summary_of_all(stage: Stage) -> None:
