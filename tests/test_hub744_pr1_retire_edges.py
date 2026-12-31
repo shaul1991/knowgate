@@ -160,10 +160,12 @@ def add_retired(box, tenant, text="retired note", status=DocumentStatus.ARCHIVED
 def test_rebuild_keeps_a_retired_document_deprecated_and_still_narrows_its_access(backend, request):  # noqa: F811
     box, tenant = _open_stack(backend, request), _fresh_tenant()
     doc, _ = add_retired(box, tenant, status=DocumentStatus.DEPRECATED)
-    item, = box.rebuilder.rebuild(tenant, dry_run=False, now=NOW).items
+    item, = box.rebuilder.rebuild(
+        tenant, dry_run=False, now=NOW, expected_plan_hash=box.rebuilder.rebuild(tenant).plan_hash).items
     assert item.action is RebuildActionKind.UNCHANGED
     box.svc.patch_document(doc.id, DocumentPatchRequest(allowed_roles=["ops", "dev"]))
-    assert box.rebuilder.rebuild(tenant, dry_run=False, now=NOW).updated_count == 1
+    assert box.rebuilder.rebuild(
+        tenant, dry_run=False, now=NOW, expected_plan_hash=box.rebuilder.rebuild(tenant).plan_hash).updated_count == 1
     kept = box.repo.get_document(doc.id)
     assert (kept.status, kept.metabolism_status, kept.allowed_roles) == (DocumentStatus.DEPRECATED, None, ["ops"])
 

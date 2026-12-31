@@ -1033,7 +1033,9 @@ def test_rebuild_does_not_resurrect_retired_and_purged_document(backend, request
     assert stack.repo.get_document(doc.id) is None
 
     # Rebuild MUST NOT resurrect the retired & purged document (CREATE 0).
-    report = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW)
+    report = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, expected_plan_hash=stack.rebuilder.rebuild(tenant_id).plan_hash
+    )
     assert report.created_count == 0
     assert report.writes_performed == 0
     assert stack.repo.get_document(doc.id) is None
@@ -1041,7 +1043,8 @@ def test_rebuild_does_not_resurrect_retired_and_purged_document(backend, request
 
     # Even if a caller passes the retired doc ID in allow_create_document_ids, retired docs NEVER resurrect!
     report_explicit = stack.rebuilder.rebuild(
-        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(str(doc.id),)
+        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(str(doc.id),),
+        expected_plan_hash=stack.rebuilder.rebuild(tenant_id, allow_create_document_ids=(str(doc.id),)).plan_hash,
     )
     assert report_explicit.created_count == 0
     assert report_explicit.writes_performed == 0
@@ -1086,7 +1089,9 @@ def test_rebuild_leaves_retired_room2_document_without_metabolism_status_and_dis
     _demote_via_approval(stack, doc_c, fp_c, dom.MetabolismAction.DEMOTE_COLD_ARCHIVE, now=NOW - 15 * DAY)
     _corrupt_room2_status_to_active(stack, doc_c.id)
 
-    report = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW)
+    report = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, expected_plan_hash=stack.rebuilder.rebuild(tenant_id).plan_hash
+    )
     actions = {item.document_id: item.action for item in report.items}
 
     # Doc A stays ARCHIVED with metabolism_status=None and 0 writes.
@@ -1138,7 +1143,9 @@ def test_rebuild_restores_reinstated_document_cleanly(backend, request):
         occurred_at=NOW - 5 * DAY,
     )
 
-    report = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW)
+    report = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, expected_plan_hash=stack.rebuilder.rebuild(tenant_id).plan_hash
+    )
     assert report.writes_performed == 0
     after = stack.repo.get_document(doc.id)
     assert after is not None
@@ -1149,7 +1156,8 @@ def test_rebuild_restores_reinstated_document_cleanly(backend, request):
     # If the reinstated doc is later wiped from Room 2, explicit allow_create_document_ids restores it as ACTIVE.
     _delete_from_room2(stack, doc.id)
     restored = stack.rebuilder.rebuild(
-        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(str(doc.id),)
+        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(str(doc.id),),
+        expected_plan_hash=stack.rebuilder.rebuild(tenant_id, allow_create_document_ids=(str(doc.id),)).plan_hash,
     )
     assert restored.created_count == 1
     rebuilt_doc = stack.repo.get_document(doc.id)
@@ -1179,14 +1187,19 @@ def test_rebuild_explicit_allow_create_document_ids_blocks_unlisted_resurrection
     assert dry_default.created_count == 0
     assert all(item.action is not RebuildActionKind.CREATE for item in dry_default.items)
 
-    apply_default = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW)
+    apply_default = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, expected_plan_hash=stack.rebuilder.rebuild(tenant_id).plan_hash
+    )
     assert apply_default.created_count == 0
     assert apply_default.writes_performed == 0
     assert stack.repo.get_document(doc_allowed.id) is None
     assert stack.repo.get_document(doc_unlisted.id) is None
 
     # 2) Empty allow_create_document_ids=() -> still CREATE 0.
-    apply_empty = stack.rebuilder.rebuild(tenant_id, dry_run=False, now=NOW, allow_create_document_ids=())
+    apply_empty = stack.rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(),
+        expected_plan_hash=stack.rebuilder.rebuild(tenant_id, allow_create_document_ids=()).plan_hash,
+    )
     assert apply_empty.created_count == 0
     assert stack.repo.get_document(doc_allowed.id) is None
     assert stack.repo.get_document(doc_unlisted.id) is None
@@ -1200,7 +1213,8 @@ def test_rebuild_explicit_allow_create_document_ids_blocks_unlisted_resurrection
     assert stack.repo.get_document(doc_allowed.id) is None
 
     apply_selected = stack.rebuilder.rebuild(
-        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(str(doc_allowed.id),)
+        tenant_id, dry_run=False, now=NOW, allow_create_document_ids=(str(doc_allowed.id),),
+        expected_plan_hash=stack.rebuilder.rebuild(tenant_id, allow_create_document_ids=(str(doc_allowed.id),)).plan_hash,
     )
     assert apply_selected.created_count == 1
     assert apply_selected.writes_performed == 1
@@ -1247,7 +1261,9 @@ def test_plan_ledger_events_end_to_end_with_purge_archived_and_rebuild():
 
     # Purge ordinary archived document, then rebuild -> 0 resurrections!
     assert repo.purge_archived_documents(tenant_id, "ws-core", older_than_days=None, dry_run=False)["documents"] == 1
-    report = rebuilder.rebuild(tenant_id, dry_run=False, now=NOW)
+    report = rebuilder.rebuild(
+        tenant_id, dry_run=False, now=NOW, expected_plan_hash=rebuilder.rebuild(tenant_id).plan_hash
+    )
     assert report.created_count == 0
     assert repo.get_document(doc.id) is None
 
