@@ -175,6 +175,7 @@ MONTH_KST = "2026-12"
 OTHER_MONTH_KST = "2027-01"
 DAY = timedelta(days=1)
 D = Decimal
+_REAL_HTTPX_CLIENT = httpx.Client
 
 
 def _fresh_tenant(prefix: str = "hub744-pr7b") -> str:
@@ -414,7 +415,7 @@ def _patch_gemini_transport(
 ) -> list[httpx.Request]:
     """Intercept GeminiJsonAdapter's httpx.Client so 0 real network requests can ever leave the process."""
     captured: list[httpx.Request] = []
-    real_client_cls = httpx.Client
+    real_client_cls = _REAL_HTTPX_CLIENT
 
     def _wrapped_handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
