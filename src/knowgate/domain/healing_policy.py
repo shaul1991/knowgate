@@ -41,7 +41,6 @@ _CHRONIC_WINDOW = timedelta(days=7)
 _CHRONIC_DAYS = 3
 _SUCCESSES = frozenset({HealingEventKind.HEALED, HealingEventKind.CONTAINED})
 _ENDS = _SUCCESSES | {HealingEventKind.FAILED, HealingEventKind.SKIPPED}
-_CLEARS = _SUCCESSES | {HealingEventKind.BREAKER_RESET}
 
 
 def compute_circuit_breaker_states(
@@ -51,27 +50,38 @@ def compute_circuit_breaker_states(
 
     An attempt that started and never ended counts as a failure, so call this while holding the run lock: otherwise
     an attempt that is still running counts too. A retry_after in the past stays; plan_healing compares it.
+    Events of more than one tenant are refused, because one tenant's reset would hide the failures of another.
     """
-    to_utc(now)  # no rule here depends on it, but a time without a zone is a mistake of the caller
+    now = to_utc(now)
+    if len({event.tenant_id for event in events}) > 1:
+        raise ValueError("the events must belong to one tenant")
     by_target: defaultdict[tuple[HealingActionKind, str], list[HealingEvent]] = defaultdict(list)
     for event in events:
         by_target[event.action_kind, event.target_key].append(event)
-    return {key: _breaker_state(*key, own) for key, own in by_target.items()}
+    return {key: _breaker_state(*key, own, now) for key, own in by_target.items()}
 
 
-def _breaker_state(action: HealingActionKind, target_key: str, events: list[HealingEvent]) -> CircuitBreakerState:
+def _breaker_state(
+    action: HealingActionKind, target_key: str, events: list[HealingEvent], now: datetime,
+) -> CircuitBreakerState:
     ended = {event.attempt_id for event in events if event.event_kind in _ENDS}
 
     def failed(event: HealingEvent) -> bool:
         return event.event_kind is HealingEventKind.FAILED or (
             event.event_kind is HealingEventKind.STARTED and event.attempt_id not in ended)
 
+    def clears(event: HealingEvent, failures: int) -> bool:
+        if event.occurred_at > now:  # a clock that ran ahead must not hide failures; those count at any time
+            return False
+        return event.event_kind is HealingEventKind.BREAKER_RESET or (
+            event.event_kind in _SUCCESSES and failures < _FAILURES_TO_OPEN)  # only the owner closes an open breaker
+
     failures, last_failure = 0, None
     # At the same time a failure comes last, so that the order of the input cannot hide it.
     for event in sorted(events, key=lambda event: (event.occurred_at, failed(event))):
         if failed(event):
             failures, last_failure = failures + 1, event.occurred_at
-        elif event.event_kind in _CLEARS:
+        elif clears(event, failures):
             failures, last_failure = 0, None
     wait = _COOLDOWNS.get(failures)
     return CircuitBreakerState(

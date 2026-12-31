@@ -84,7 +84,9 @@ class HealingOutcomeStatus(StrEnum):
 
 
 class _Frozen(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, revalidate_instances="always")
+    # hide_input_in_errors: what a field refuses may be a secret or the text of a document
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", strict=True, revalidate_instances="always", hide_input_in_errors=True)
 
 
 class Anomaly(_Frozen):
@@ -149,8 +151,6 @@ class CircuitBreakerState(_Frozen):
 
 
 class HealingEvent(_Frozen):
-    model_config = ConfigDict(hide_input_in_errors=True)  # a refused note may hold a secret
-
     tenant_id: Name
     event_id: UUID
     run_id: UUID
