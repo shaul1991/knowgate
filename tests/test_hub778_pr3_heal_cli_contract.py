@@ -60,7 +60,7 @@ MINUTE = timedelta(minutes=1)
 CANARY = "canary-of-a-row"
 SECRET = "sk" + "-proj-" + "hub778canary0123456789abcdef"  # assembled, so that this file holds no secret
 RUN_KEYS = {"schema_version", "scope", "metabolism_mode", "next_steps", "run_id", "tenant_id", "mode", "apply",
-            "evaluated_at", "status", "exit_code", "errors", "probes", "items", "chronic_actions"}
+            "evaluated_at", "status", "exit_code", "errors", "probes", "not_checked", "items", "chronic_actions"}
 RESET_KEYS = {"schema_version", "tenant_id", "action", "target_key", "status", "exit_code", "errors", "occurred_at"}
 
 
