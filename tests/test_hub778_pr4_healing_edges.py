@@ -174,7 +174,7 @@ def test_pg_the_ledger_of_a_healed_document_goes_on_with_the_next_save(box: Box)
 
 
 GUARDS = [{"tier": "personal"}, {"tier": "company"}, {"allowed_roles": ["dev", "hr"]}, {"scope_labels": {"env": "prod"}},
-          {"owner_id": "another"}, {"workspace_id": "another"}, {"doc_status": "archived"}]
+          {"tenant_id": "another"}, {"owner_id": "another"}, {"workspace_id": "another"}, {"doc_status": "archived"}]
 
 
 def _chunks(box: Box, document_id: str, count: int = 2, **last: Any) -> None:
