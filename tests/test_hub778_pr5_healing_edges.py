@@ -7,14 +7,19 @@ a pooled connection after an error, and the probes together with the ledger of P
 # ruff: noqa: F811 - the fixtures
 from __future__ import annotations
 
+import json
+import random
+import threading
 import time
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
-from detect_box import DAY, HOUR, PROBES, Box
+from detect_box import CANARY, DAY, HOUR, PROBES, Box, build
 from healing_pg import pg  # noqa: F401 - a fixture
 from ledger_heal_box import Box as LedgerBox
 from ledger_heal_box import ledger_pg  # noqa: F401 - a fixture
@@ -33,10 +38,21 @@ from knowgate.adapters.connectors.file_connector import MarkdownFileConnector
 from knowgate.adapters.freshness.git_signal import GitHashFreshnessAdapter
 from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.domain import healing as h
-from knowgate.domain.models import DocumentCreateRequest, DocumentPatchRequest
+from knowgate.domain.models import (
+    DocumentCreateRequest,
+    DocumentPatchRequest,
+    DocumentRecord,
+    Principal,
+)
 from knowgate.improve import budget as b
 from knowgate.services.folder_sync import sync_markdown_folder
 from knowgate.services.knowledge_service import KnowledgeService
+from knowgate.services.memory_writer import (
+    GitHubContentsMemorySink,
+    PersonalMemoryWriter,
+    SaveMemoryInput,
+    _pending_marker,
+)
 
 CHUNK_PROBES = ("room2_guards", "embeddings")
 
@@ -177,7 +193,7 @@ def test_pg_a_probe_says_how_many_it_looked_at(box: Box) -> None:
     box.doc(), box.doc(chunks=0, age=HOUR / 2), box.doc(status="archived", source_type="local_sync"), box.memo(waits=False, workspace_id="x")
     box.fault(box.node("failed", expired=None), "P0"), box.running(), box.node("pending", node="@plan")
     box.switch("propose"), box.candidate(over=-DAY), box.candidate("kept")
-    assert seen() == {"room2_guards": 4, "embeddings": 3, "memory_publish": 2, "execution": 2, "improvement": 2}
+    assert seen() == {"room2_guards": 4, "embeddings": 3, "memory_publish": 3, "execution": 2, "improvement": 2}
     assert box.probe("memory_publish", workspaces=None).examined is None
 
 
@@ -268,18 +284,18 @@ def test_pg_a_cut_list_of_findings_does_not_stop_the_repair_of_the_ledger(
     assert {item["target_key"]: item["status"] for item in answer.json["items"]}[target] == "healed" and answer.code == 1
 
 
-def test_pg_chunks_that_carry_another_tenant_are_reported_although_the_repair_does_not_see_them(
+def test_pg_a_document_whose_chunks_carry_another_tenant_is_left_to_a_person_by_both_probes(
         budget: SimpleNamespace, docs: Box, cfg: Any) -> None:
-    """The repair of the ledger asks for the chunks of the tenant only (PR 4)."""
-    recorder, docs.recorder = docs.recorder, None  # it is not in the ledger, so it is repaired
+    """The ledger does not record it (PR 4), and this probe says why."""
+    recorder, docs.recorder = docs.recorder, None  # it is not in the ledger
     wrong = docs.doc()
     docs.recorder = recorder
     docs.set_chunks(wrong, tenant_id="another")
-    before = docs.sql("SELECT * FROM public.document_chunks WHERE document_id = %s ORDER BY chunk_index", wrong)
+    before = docs.everything()
     answer = budget.heal(cfg(), *ALL, "--apply")
     assert {(item["target_key"], item["detail_code"], item["status"]) for item in answer.json["items"]} == {
-        (wrong, "guard_mismatch", "skipped"), (wrong, "never_recorded", "healed")}
-    assert answer.code == 1 and docs.sql("SELECT * FROM public.document_chunks WHERE document_id = %s ORDER BY chunk_index", wrong) == before
+        (wrong, "guard_mismatch", "skipped"), (wrong, "chunks_differ", "skipped")}
+    assert answer.code == 1 and docs.everything() == before
 
 
 def test_pg_a_person_reads_the_cause_the_number_and_what_was_looked_at(budget: SimpleNamespace, docs: Box, cfg: Any) -> None:
@@ -316,3 +332,223 @@ def test_pg_a_publication_in_another_tenant_does_not_end_a_wait(box: Box) -> Non
     waits = box.memo("diary", age=25 * HOUR)
     other.memo("diary", waits=False, age=HOUR)
     assert box.found("memory_publish") == {waits: "publish_deferred"}
+
+
+# --- 6. After the audit ----------------------------------------------------------------------------------------------
+
+
+def _service(box: Box, model: str) -> KnowledgeService:
+    embedder = DeterministicEmbeddingAdapter(model_name=model)
+    return KnowledgeService(box.repo, MarkdownFileConnector(), embedder, GitHashFreshnessAdapter())
+
+
+def _upload(box: Box, service: KnowledgeService, name: str) -> None:
+    service.ingest_document(DocumentCreateRequest(
+        tenant_id=box.tenant, workspace_id="w", title="t", owner_id="ann", tier="group", allowed_roles=["dev"],
+        source_filename=name, content="text"))
+
+
+def _pass(box: Box, by: timedelta) -> None:
+    box.sql("UPDATE public.documents SET created_at = created_at - %s, updated_at = updated_at - %s WHERE tenant_id = %s", by, by, box.tenant)
+
+
+def test_pg_two_processes_with_different_models_are_found_after_a_day(box: Box) -> None:
+    """Each saves once a day, so the last use of either model is never a day old."""
+    old, new = _service(box, "model-a"), _service(box, "model-b")
+    for day in range(4):
+        for service in (old, new):
+            _upload(box, service, f"{service.embedder.model_id}-{day}.md")
+            found = set(box.found("embeddings").values())
+            assert found == ({"model_mismatch"} if day > 1 or (day, service) == (1, new) else set()), day
+            _pass(box, 12 * HOUR + timedelta(minutes=1))
+
+
+def test_pg_a_reindexing_within_a_day_is_in_order_at_every_step(box: Box, tmp_path: Path) -> None:
+    """A changed document is a new row, in the order of the folder and not of its age. The process with the earlier model
+    still saves at first, and memos come in between."""
+    names = [f"{number}.md" for number in range(6)]
+    for name in names:
+        (tmp_path / name).write_text(f"# {name}\n\ntext", encoding="utf-8")
+        sync_markdown_folder(_service(box, "model-a"), tmp_path, tenant_id=box.tenant, workspace_id="w")
+        _pass(box, 3 * DAY)
+    old, new = _service(box, "model-a"), _service(box, "model-b")
+    steps, save = [], box.repo.save_document
+
+    def one_more(doc: Any, chunks: Any) -> Any:
+        saved = save(doc, chunks)
+        steps.append(box.found("embeddings"))
+        _pass(box, HOUR)
+        return saved
+
+    box.repo.save_document = one_more
+    try:
+        for service, name in ((new, "first.md"), (old, "late.md"), (new, "second.md"), (old, "later.md"), (new, "third.md")):
+            _upload(box, service, name)
+        sync_markdown_folder(new, tmp_path, tenant_id=box.tenant, workspace_id="w", prune=True)
+    finally:
+        del box.repo.save_document
+    assert len(steps) > 10 and not any(steps)
+
+
+def test_pg_an_order_of_reindexing_changes_nothing(box: Box) -> None:
+    ages = [timedelta(days=days) for days in range(2, 12)]
+    before = [box.doc(age=age, model="model-a") for age in ages]
+    random.Random(778).shuffle(before)
+    for number, document_id in enumerate(before):
+        box.doc(age=23 * HOUR - number * HOUR, model="model-b")
+        assert box.found("embeddings") == {}
+        box.sql("UPDATE public.documents SET status = 'archived' WHERE id = %s", document_id)
+        assert box.found("embeddings") == {}
+
+
+BROKEN = [{"w": f"{CANARY}/repo", "x": f"https://github.com/{CANARY}/repo"}, {"w": f"{CANARY}/repo", "x": None}, {"w": f"{CANARY}/repo", " ": "o/r"},
+          {"w": f"{CANARY}/repo", " w": "o/r"}]
+
+
+@pytest.mark.parametrize("repos", BROKEN, ids=str)
+def test_pg_one_repository_that_is_dropped_makes_the_setting_unreadable(budget: SimpleNamespace, docs: Box, cfg: Any, repos: dict[str, Any]) -> None:
+    docs.memo(workspace_id="x")
+    answer = budget.heal(cfg(knowgate_memory_github_repos=json.dumps(repos)), *ALL)
+    assert (answer.code, answer.json["errors"], answer.json["not_checked"], answer.json["items"]) == (2, ["probe_unavailable"], [], [])
+    assert {probe["probe"] for probe in answer.json["probes"] if probe["status"] == "unavailable"} == {"memory_publish"}
+
+
+@pytest.mark.parametrize("token", ["", " "], ids=ascii)
+@pytest.mark.parametrize("repos", [json.dumps({"w": f"{CANARY}/repo"}), "{"], ids=["mapping", "broken"])
+def test_pg_a_lost_token_is_not_a_feature_that_is_off(budget: SimpleNamespace, docs: Box, cfg: Any, token: str, repos: str) -> None:
+    """Without it a memo is not even marked, so nothing else would tell."""
+    answer = budget.heal(cfg(knowgate_memory_github_token=token, knowgate_memory_github_repos=repos), *ALL)
+    assert (answer.code, answer.json["errors"], answer.json["not_checked"]) == (2, ["probe_unavailable"], [])
+
+
+@pytest.mark.parametrize("repos", ["", " ", "{}"], ids=ascii)
+def test_pg_without_a_repository_the_feature_is_off_with_or_without_a_token(budget: SimpleNamespace, docs: Box, cfg: Any, repos: str) -> None:
+    docs.memo()
+    for changes in ({}, {"knowgate_memory_github_token": ""}):
+        answer = budget.heal(cfg(knowgate_memory_github_repos=repos, **changes), *ALL)
+        assert (answer.code, answer.json["not_checked"]) == (0, [{"probe": "memory_publish", "reason_code": "feature_off"}])
+
+
+def test_pg_a_memo_waits_for_a_repository_that_is_not_connected_any_more(budget: SimpleNamespace, docs: Box, cfg: Any) -> None:
+    """Only a workspace with a repository leaves the mark. A plain save in another one does not."""
+    lost, held = docs.memo("a", workspace_id="x"), docs.memo("b", workspace_id="x", classifier=True)
+    docs.memo("c", workspace_id="x", age=23 * HOUR), docs.memo("d", workspace_id="y", waits=False)
+    answer = budget.heal(cfg(), *ALL)
+    assert (answer.code, answer.json["errors"]) == (1, [])
+    assert {item["target_key"]: item["detail_code"] for item in answer.json["items"]} == dict.fromkeys((lost, held), "no_repository")
+
+
+@pytest.mark.parametrize("failing", [None, "read", "write"])
+def test_pg_only_a_connected_workspace_leaves_the_mark(box: Box, monkeypatch: pytest.MonkeyPatch, failing: str | None) -> None:
+    """The real writer and the real sink, with GitHub out of reach."""
+    sink = GitHubContentsMemorySink("t" * 8, {"main": "o/r"})
+    monkeypatch.setattr(httpx.Client, "get", lambda *_, **__: _answer(404) if failing != "read" else _refuse())
+    monkeypatch.setattr(httpx.Client, "put", lambda *_, **__: _answer(201) if failing != "write" else _refuse())
+    writer = PersonalMemoryWriter(_service(box, "model-a"), allowed_workspaces=["main", "ops"], sink=sink)
+    who = Principal(user_id="ann", tenant_id=box.tenant, workspace_id="main", roles=["dev"])
+    for workspace in ("main", "ops"):
+        writer.save_memory(who, SaveMemoryInput(title="t", content="text", workspace_id=workspace, memory_type="ssot", memory_key="diary"))
+    _pass(box, 2 * DAY)
+    waits = {row["workspace_id"] for row in box.sql(
+        "SELECT workspace_id FROM public.documents WHERE tenant_id = %s AND latest_code_sha LIKE 'github-pending:%%'", box.tenant)}
+    assert waits == ({"main"} if failing else set())
+    assert set(box.found("memory_publish", workspaces=("family",)).values()) == ({"no_repository"} if failing else set())
+
+
+def _answer(status: int) -> httpx.Response:
+    return httpx.Response(status, json={}, request=httpx.Request("GET", "https://example.invalid"))
+
+
+def _refuse() -> httpx.Response:
+    raise httpx.ConnectError("out of reach")
+
+
+def test_pg_without_the_cycle_a_lease_that_ran_out_is_taken_over_without_a_person(box: Box) -> None:
+    retry, first = box.running(attempt=2), box.running(attempt=1)
+    box.fault(first)
+    lost, endless = box.effect(box.node("failed", expired=None)), box.running(attempt=1, expired=-2 * HOUR)
+    always = {lost: "effect_unconfirmed", str(endless["lease_id"]): "retry_lease_expired"}
+    assert box.found("execution", cycle=False) == always
+    assert box.found("execution", cycle=True) == box.found("execution") == always | {
+        str(node["lease_id"]): "retry_lease_expired" for node in (retry, first)}
+
+
+def test_pg_the_host_says_whether_the_cycle_is_on(budget: SimpleNamespace, docs: Box, cfg: Any) -> None:
+    stuck = str(docs.running(attempt=2)["lease_id"])
+    enforce = {"execution_mode": "enforce", "execution_signing_key": "k" * 32}
+    assert budget.heal(cfg(**enforce), *ALL).json["items"] == []
+    answer = budget.heal(cfg(**enforce, execution_cycle_enabled=True), *ALL)
+    assert [(item["target_key"], item["detail_code"]) for item in answer.json["items"]] == [(stuck, "retry_lease_expired")]
+
+
+def test_pg_a_stop_does_not_hide_an_effect_that_nobody_confirmed(box: Box) -> None:
+    """The product gives the fault and the effect the lease of the same run, so one id has two findings here."""
+    node = box.running(attempt=2)
+    lease = box.effect(node)
+    stop = box.fault(node, "P0")
+    box.sql("UPDATE public.task_execution_faults SET lease_id = %s WHERE lease_id = %s", lease, stop)
+    recent, alive = box.node("failed", expired=None), box.running(attempt=1, expired=-HOUR / 2)
+    box.effect(recent, age=59 * HOUR / 60), box.effect(alive)
+    newest = [box.fault(other, "P0") for other in (recent, alive, box.running(attempt=2))][-1]
+    for cycle in (True, False):
+        found = build("execution", box.repo, cycle=cycle).probe(box.tenant)
+        assert [(item.target_key, item.detail_code, item.count) for item in found.anomalies] == [
+            (newest, "task_stopped", 4), (lease, "effect_unconfirmed", 1)]
+
+
+def test_pg_a_version_that_was_replaced_by_an_earlier_save_does_not_wait(box: Box) -> None:
+    """A save began first and got the lock second, so it is older than the version that it replaced."""
+    def save(name: str, began: timedelta, replaced: timedelta | None, waits: bool) -> str:
+        made = box.memo(name, waits=waits, age=began, status="active" if replaced is None else "archived")
+        if replaced is not None:
+            box.sql("UPDATE public.documents SET updated_at = now() - %s WHERE id = %s", replaced, made)
+        return made
+
+    minute = timedelta(minutes=1)
+    save("a", 3 * DAY - minute, 3 * DAY, True), save("a", 3 * DAY, HOUR, False), save("a", HOUR, None, True)
+    assert box.found("memory_publish") == {}, "the earlier save was published"
+    save("b", 3 * DAY - minute, 3 * DAY, False)
+    lost = save("b", 3 * DAY, None, True)
+    assert box.found("memory_publish") == {lost: "publish_deferred"}, "and here it was not"
+
+
+def test_pg_two_saves_of_one_memo_in_the_wrong_order_are_in_order(box: Box) -> None:
+    """The same with the statement of the product: it takes the times and the lock itself."""
+    began, go_on, real = threading.Event(), threading.Event(), box.repo._connect
+
+    @contextmanager
+    def slow() -> Any:
+        with real() as conn:
+            if threading.current_thread().name == "first":
+                conn.execute("SELECT 1")
+                began.set()
+                assert go_on.wait(10)
+            yield conn
+
+    def save(waits: bool) -> None:
+        doc = DocumentRecord(tenant_id=box.tenant, workspace_id="w", title="t", tier="group", owner_id="ann", source_type="mcp_memory",
+                             source_filename="same.md", raw_content="text",
+                             latest_code_sha=_pending_marker(set(), held_by_classifier=False) if waits else "mcp-sha256:0")
+        box.repo.atomic_upsert_memory(tenant_id=box.tenant, workspace_id="w", owner_id="ann", source_filename="same.md",
+                                      archive_previous=True, builder=lambda *_: (doc, [box.chunk(doc)]))
+
+    box.repo._connect = slow
+    try:
+        first = threading.Thread(target=save, args=(False,), name="first")
+        first.start()
+        assert began.wait(10)
+        save(True)
+        go_on.set()
+        first.join()
+    finally:
+        del box.repo._connect
+    _pass(box, 3 * DAY)
+    save(True)
+    assert box.found("memory_publish") == {}
+
+
+def test_pg_a_third_model_in_between_does_not_begin_the_day_again(box: Box) -> None:
+    box.doc(age=30 * DAY, model="model-a"), box.doc(age=3 * DAY, model="model-b")
+    newest = box.doc(age=2 * DAY, model="model-c")
+    box.doc(age=HOUR, model="model-b")
+    assert box.found("embeddings") == {newest: "model_mismatch"}, "model-a and model-b are both there for three days"

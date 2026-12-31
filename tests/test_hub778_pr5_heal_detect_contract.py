@@ -177,7 +177,7 @@ def test_pg_a_feature_that_is_off_is_named_and_is_no_error(budget: SimpleNamespa
     """Also if its tables are not there, or hold what was left over when it was switched off."""
     for name in SWITCHED:
         docs.break_one(name)
-    off = {"execution_mode": "off", "improvement_mode": "off", "knowgate_memory_github_token": ""}
+    off = {"execution_mode": "off", "improvement_mode": "off", "knowgate_memory_github_repos": "{}"}
     docs.sql("ALTER TABLE public.task_execution_nodes RENAME TO moved_away")
     try:
         answer = budget.heal(cfg(**off), *ALL)
@@ -191,7 +191,7 @@ def test_pg_a_feature_that_is_off_is_named_and_is_no_error(budget: SimpleNamespa
 
 @pytest.mark.parametrize("changes, off", [
     ({"execution_mode": "off"}, "execution"), ({"improvement_mode": "off"}, "improvement"),
-    ({"knowgate_memory_github_token": " "}, "memory_publish"), ({"knowgate_memory_github_repos": "{}"}, "memory_publish"),
+    ({"knowgate_memory_github_repos": "{}"}, "memory_publish"),
     ({"knowgate_memory_github_repos": ""}, "memory_publish")], ids=str)
 def test_pg_each_feature_has_its_own_switch(budget: SimpleNamespace, docs: Box, cfg: Any, changes: dict[str, Any], off: str) -> None:
     targets = {name: docs.break_one(name) for name in PROBES}

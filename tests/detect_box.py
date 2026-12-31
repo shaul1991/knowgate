@@ -178,7 +178,7 @@ class Box:
         if name == "memory_publish":
             return self.memo(uuid4().hex)
         if name == "execution":
-            return str(self.running()["lease_id"])
+            return str(self.running(expired=-2 * HOUR)["lease_id"])  # with and without the execution cycle
         self.switch(reason="loop_off:1")
         return "improve-loop"
 

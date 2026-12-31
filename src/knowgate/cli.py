@@ -1206,12 +1206,18 @@ def _is_heal_tenant(tenant_id: str, *, budget: bool) -> bool:
 
 
 def _memory_workspaces(cfg: Settings) -> tuple[str, ...] | None:
-    """저장소가 연결된 워크스페이스. 비어 있으면 게시 기능이 꺼진 것이고, None이면 설정이 깨져 알 수 없다."""
+    """저장소가 연결된 워크스페이스. 매핑이 비어 있으면 게시 기능이 꺼진 것이다. None이면 설정이 깨져 알 수 없다.
+
+    저장 경로는 형식이 틀린 항목을 말없이 버리고, 토큰이 없으면 대기 표시도 남기지 않는다. 둘 다 여기서만 드러난다.
+    """
     try:
+        repos = json.loads(cfg.knowgate_memory_github_repos.strip() or "{}")
+        if repos == {}:
+            return ()
         sink = build_github_sink(cfg)
     except (RuntimeError, ValueError):
         return None
-    return () if sink is None else tuple(sink.workspace_repos) or None
+    return None if sink is None or len(sink.workspace_repos) != len(repos) else tuple(sink.workspace_repos)
 
 
 def _heal_not_checked(scope: str, cfg: Settings) -> list[str]:
@@ -1235,7 +1241,8 @@ def _detect_only_probes(repo: PostgresKnowledgeRepository, cfg: Settings) -> lis
     return [
         GuardHealthProbe(repo, statement_timeout=limit), EmbeddingHealthProbe(repo, statement_timeout=limit),
         MemoryPublishHealthProbe(repo, workspaces=_memory_workspaces(cfg), statement_timeout=limit),
-        ExecutionHealthProbe(repo, statement_timeout=limit), ImprovementHealthProbe(repo, statement_timeout=limit)]
+        ExecutionHealthProbe(repo, cycle=cfg.execution_cycle_enabled, statement_timeout=limit),
+        ImprovementHealthProbe(repo, statement_timeout=limit)]
 
 
 def _heal_once(args: argparse.Namespace, cfg: Settings, not_checked: Collection[str]) -> HealingRunReport:

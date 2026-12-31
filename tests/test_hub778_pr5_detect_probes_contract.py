@@ -182,7 +182,7 @@ def test_pg_an_old_version_that_waited_does_not_count_after_a_publication(box: B
 
 
 @pytest.mark.parametrize("fields", [
-    {"status": "archived"}, {"status": "deprecated"}, {"source_type": "local_sync"}, {"workspace_id": "without-a-repository"}], ids=str)
+    {"status": "archived"}, {"status": "deprecated"}, {"source_type": "local_sync"}], ids=str)
 def test_pg_what_nobody_would_publish_does_not_wait(box: Box, fields: dict[str, Any]) -> None:
     box.memo(age=9 * DAY, **fields)
     assert box.found("memory_publish") == {}
@@ -236,7 +236,7 @@ def test_pg_all_stops_are_one_finding_and_point_at_the_newest(box: Box) -> None:
     for seq in (1, 2, 3):
         box.fault(going, seq=seq)
     lost = box.effect(unsafe), box.effect(box.node("done"))
-    assert box.found("execution") == {last: "task_stopped", lost[1]: "effect_unconfirmed"}, "a stopped node has no second finding"
+    assert box.found("execution") == {last: "task_stopped"} | dict.fromkeys(lost, "effect_unconfirmed"), "a stop does not hide an effect"
 
 
 def test_pg_one_node_with_three_problems_is_one_finding(box: Box) -> None:
@@ -245,7 +245,7 @@ def test_pg_one_node_with_three_problems_is_one_finding(box: Box) -> None:
     first = box.found("execution")
     assert list(first.values()) == ["effect_unconfirmed"] and first == box.found("execution"), "the same one each time"
     stop = box.fault(node, "P0")
-    assert box.found("execution") == {stop: "task_stopped"}
+    assert box.found("execution") == first | {stop: "task_stopped"}
 
 
 # --- 5. The improvement loop (E4, E5) --------------------------------------------------------------------------------
