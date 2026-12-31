@@ -54,6 +54,7 @@ from __future__ import annotations
 import argparse
 import ast
 import asyncio
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -99,6 +100,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
 MIGRATION_049_NAME = "049_metabolism_monthly_approvals.sql"
 MIGRATION_049_PATH = MIGRATIONS_DIR / MIGRATION_049_NAME
+# Of the lines "<name> <sha256 of the file>"; the same value as in the contract test of PR 5.
+MIGRATIONS_001_048_SHA256 = "1995c3bf52d348266d80325e5963ecd6083b91a495910c263f865b25b9ec761f"
 DOMAIN_BUDGET_PATH = ROOT / "src" / "knowgate" / "domain" / "budget.py"
 MONTHLY_APPROVAL_MODULE = "knowgate.improve.monthly_approval"
 MONTHLY_APPROVAL_PATH = ROOT / "src" / "knowgate" / "improve" / "monthly_approval.py"
@@ -349,9 +352,20 @@ def test_migration_049_exists_additive_forced_rls_append_only_and_passes_checker
 
     # 1) 001..048 untouched and 049 is the sole added migration; passes check_invariants RLS rules.
     invariants = _load_script("knowgate_check_invariants_pr7a", CHECK_INVARIANTS_SCRIPT)
-    immutable_problems, added_migrations = invariants.check_migrations("origin/main", None)
+    # Needs no ref: the shallow checkout of a pull request has no origin/main, and after the merge main has 049 too.
+    listing = "".join(
+        f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name != MIGRATION_049_NAME)
+    assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_048_SHA256, (
+        "a migration of 001..048 was edited, deleted or renamed, or one other than 049 was added")
+    has_main = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "origin/main^{commit}"], cwd=ROOT, capture_output=True, check=False,
+    ).returncode == 0
+    base = "origin/main" if has_main else "HEAD"
+    path_049 = f"db/migrations/{MIGRATION_049_NAME}"
+    immutable_problems, added_migrations = invariants.check_migrations(base, None)
     assert immutable_problems == [], f"Existing migrations 001..048 must not be modified: {immutable_problems}"
-    assert added_migrations == [f"db/migrations/{MIGRATION_049_NAME}"], (
+    assert added_migrations == ([] if path_049 in invariants.migrations(base) else [path_049]), (
         f"PR 7A must add strictly {MIGRATION_049_NAME}, found: {added_migrations}"
     )
 
