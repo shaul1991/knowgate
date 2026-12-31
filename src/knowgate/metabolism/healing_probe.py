@@ -68,9 +68,9 @@ _ALL_DOCUMENTS = f"{_FACTS} ORDER BY {_CHANGED} DESC, id"
 _ONE_DOCUMENT = f"{_FACTS} AND id = %s"
 _GUARDS = _ACCESS[1:]
 _DIFFERING_CHUNKS = f"""SELECT d.id FROM public.documents d WHERE d.tenant_id = %s AND d.id = ANY(%s) AND EXISTS (
-    SELECT FROM public.document_chunks c WHERE c.tenant_id = d.tenant_id AND c.document_id = d.id
-        AND (c.doc_status, {', '.join(f'c.{name}' for name in _GUARDS)})
-            IS DISTINCT FROM (d.status, {', '.join(f'd.{name}' for name in _GUARDS)}))"""
+    SELECT FROM public.document_chunks c WHERE c.document_id = d.id
+        AND (c.tenant_id, c.doc_status, {', '.join(f'c.{name}' for name in _GUARDS)})
+            IS DISTINCT FROM (d.tenant_id, d.status, {', '.join(f'd.{name}' for name in _GUARDS)}))"""
 
 
 @dataclass(frozen=True)
