@@ -11,6 +11,7 @@ from datetime import date, datetime, timedelta
 from uuid import UUID
 
 from knowgate.domain.healing import (
+    AUTOMATIC_ACTIONS,
     Anomaly,
     AnomalyKind,
     CircuitBreakerState,
@@ -29,12 +30,6 @@ DEFAULT_BLAST_RADIUS_LIMITS: Mapping[HealingActionKind, int] = {
     HealingActionKind.QUARANTINE_STALE_RESERVATION: 5,
     HealingActionKind.BACKFILL_LEDGER_DOCUMENTS: 50,
 }
-# A kind that is missing here always goes to a person.
-_AUTOMATIC_ACTIONS = {
-    AnomalyKind.BUDGET_PENDING_STALE: HealingActionKind.QUARANTINE_STALE_RESERVATION,
-    AnomalyKind.LEDGER_DOCUMENT_UNRECORDED: HealingActionKind.BACKFILL_LEDGER_DOCUMENTS,
-    AnomalyKind.LEDGER_STATE_BEHIND: HealingActionKind.BACKFILL_LEDGER_DOCUMENTS,
-}
 _COOLDOWNS = {1: timedelta(hours=1), 2: timedelta(hours=4)}  # by consecutive failures
 _FAILURES_TO_OPEN = 3
 CHRONIC_WINDOW = timedelta(days=7)
@@ -45,7 +40,7 @@ _ENDS = _SUCCESSES | {HealingEventKind.FAILED, HealingEventKind.SKIPPED}
 
 def automatic_action(kind: AnomalyKind) -> HealingActionKind | None:
     """What may be done about it without a person; None if nothing may."""
-    return _AUTOMATIC_ACTIONS.get(kind)
+    return AUTOMATIC_ACTIONS.get(kind)
 
 
 def compute_circuit_breaker_states(
@@ -120,7 +115,7 @@ def plan_healing(
     counts: Counter[HealingActionKind] = Counter()
     truncated: set[HealingActionKind] = set()
     for probe in probes:
-        actions = [_AUTOMATIC_ACTIONS[anomaly.kind] for anomaly in probe.anomalies if anomaly.kind in _AUTOMATIC_ACTIONS]
+        actions = [AUTOMATIC_ACTIONS[anomaly.kind] for anomaly in probe.anomalies if anomaly.kind in AUTOMATIC_ACTIONS]
         counts.update(actions)
         if probe.truncated:
             truncated.update(actions)

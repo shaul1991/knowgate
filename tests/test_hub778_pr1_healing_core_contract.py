@@ -257,8 +257,8 @@ def test_enum_members_are_exactly_these(name: str) -> None:
 
 
 @pytest.mark.parametrize(("name", "fields"), [
-    ("Anomaly", {"kind", "target_key", "detail_code", "observed_at"}),
-    ("HealthProbeResult", {"probe", "status", "anomalies", "truncated"}),
+    ("Anomaly", {"kind", "target_key", "detail_code", "observed_at", "count"}),
+    ("HealthProbeResult", {"probe", "status", "anomalies", "truncated", "examined"}),
     ("HealingDecision", {"anomaly", "verdict", "action", "reason_code"}),
     ("HealingPlan", {"run_id", "tenant_id", "decisions"}),
     ("HealingOutcome", {"decision", "status", "verified"}),

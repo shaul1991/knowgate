@@ -45,7 +45,7 @@ OBSERVE, HEAL, OFF = h.HealingMode.OBSERVE, h.HealingMode.HEAL, h.HealingMode.OF
 CANARY = "canary-of-an-exception"
 RUN_KEYS = {"run_id", "tenant_id", "mode", "apply", "evaluated_at", "status", "exit_code", "errors", "probes", "items",
             "chronic_actions"}
-ITEM_KEYS = {"kind", "target_key", "detail_code", "verdict", "action", "status", "reason_code", "verified"}
+ITEM_KEYS = {"kind", "target_key", "detail_code", "count", "verdict", "action", "status", "reason_code", "verified"}
 
 
 def _boom(*_: Any) -> Any:
@@ -183,7 +183,7 @@ def test_the_order_of_a_run_and_what_it_records() -> None:
     assert (report["exit_code"], report["errors"], report["evaluated_at"]) == (1, [], "2001-02-03T12:00:00Z")
     assert _items(report, "target_key", "verdict", "action", "status", "verified") == [
         (target, "heal", QUARANTINE.value, "contained", True) for target in ("res-1", "res-2")]
-    assert report["probes"] == [{"probe": "budget", "status": "anomalous", "anomaly_count": 2, "truncated": False}]
+    assert report["probes"] == [{"probe": "budget", "status": "anomalous", "anomaly_count": 2, "truncated": False, "examined": None}]
 
     first, first_end, second, second_end = world.events
     assert first.attempt_id == first_end.attempt_id != second.attempt_id == second_end.attempt_id
@@ -439,7 +439,8 @@ def test_a_probe_that_could_not_look_is_never_healthy_and_does_not_stop_the_othe
     report = world.run()
     assert (report["exit_code"], report["errors"], _items(report, "target_key", "status")) == (
         2, ["probe_unavailable"], [("doc-1", "healed")])
-    assert report["probes"][1] == {"probe": "other", "status": "unavailable", "anomaly_count": 0, "truncated": False}
+    assert report["probes"][1] == {"probe": "other", "status": "unavailable", "anomaly_count": 0, "truncated": False,
+                                   "examined": None}
     world.found = []
     assert world.run()["exit_code"] == 2, "nothing found by the others is not nothing wrong"
 

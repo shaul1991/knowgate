@@ -3,7 +3,7 @@
 Written before the implementation. What they freeze:
 
 1. `KNOWGATE_HEALING_MODE` = off (default) | observe | heal. An unknown value is refused when the settings load.
-2. `knowgate heal --once [--scope budget] [--tenant T] [--apply] [--json]` and
+2. `knowgate heal --once [--scope budget|ledger|all] [--tenant T] [--apply] [--json]` and
    `knowgate heal reset <action> <target> --reason R [--tenant T] [--json]`: exit codes, JSON, and no connection at all
    when the answer is known without one.
 3. The quarantine runs only while KNOWGATE_METABOLISM_MODE=propose, because only then the owner can settle it afterwards.
@@ -171,7 +171,7 @@ def test_what_is_refused_beforehand_does_not_connect(
     ("reset", QUARANTINE.value, "res-1"), ("reset", QUARANTINE.value, "--reason", "checked"),
     ("reset", "purge", "res-1", "--reason", "checked"), ("reset", QUARANTINE.value, "res-1", "--reason", "checked", "--apply"),
     ("--once", "--mode", "heal"), ("--once", "--force"),
-    ("--once", "--scope", "ledger"), ("--once", "--scope", "all"),  # nothing looks at the ledger yet
+    ("--once", "--scope", "rebuild"), ("--once", "--scope", ""),
 ], ids=" ".join)
 def test_the_command_line_is_refused(heal: Any, no_connection: None, argv: tuple[str, ...]) -> None:
     found = heal(_settings(healing_mode="heal"), *argv)
@@ -226,7 +226,8 @@ def test_pg_production_today_observes_and_would_not_quarantine(box: SimpleNamesp
     """KNOWGATE_METABOLISM_MODE=observe: the owner could not settle a quarantined call, so it stays as it is."""
     healthy = box.heal(box.cfg("observe", "observe"), "--once")
     assert (healthy.code, healthy.json["status"], healthy.json["items"], healthy.json["next_steps"]) == (0, "ok", [], [])
-    assert healthy.json["probes"] == [{"probe": "budget", "status": "ok", "anomaly_count": 0, "truncated": False}]
+    assert healthy.json["probes"] == [{"probe": "budget", "status": "ok", "anomaly_count": 0, "truncated": False,
+                                         "examined": None}]
     assert (healthy.json["scope"], healthy.json["metabolism_mode"], healthy.json["apply"]) == ("budget", "observe", False)
     assert UUID(healthy.json["run_id"]) and healthy.json["evaluated_at"]
 
