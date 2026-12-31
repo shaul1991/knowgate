@@ -1138,7 +1138,7 @@ _HEAL_ERRORS = {
     "apply_needs_heal_mode": "--apply는 KNOWGATE_HEALING_MODE=heal에서만 동작합니다.",
     "reset_needs_heal_mode": "reset은 KNOWGATE_HEALING_MODE=heal에서만 동작합니다.",
     "not_postgres": "heal은 KNOWGATE_STORAGE_BACKEND=postgres에서만 동작합니다.",
-    "invalid_tenant": "테넌트 ID가 비어 있습니다.",
+    "invalid_tenant": "테넌트 ID는 공백 없는 ASCII 1~200자여야 합니다.",
     "invalid_reason": "사유는 비밀값이 없는, 눈에 보이는 1~500자 한 줄이어야 합니다.",
     "invalid_target": "대상 ID가 올바르지 않습니다.",
     "nothing_to_reset": "그 액션과 대상에는 해제할 실패가 없습니다. 액션, 대상, 테넌트를 확인하세요.",
