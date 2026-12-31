@@ -37,10 +37,15 @@ _AUTOMATIC_ACTIONS = {
 }
 _COOLDOWNS = {1: timedelta(hours=1), 2: timedelta(hours=4)}  # by consecutive failures
 _FAILURES_TO_OPEN = 3
-_CHRONIC_WINDOW = timedelta(days=7)
+CHRONIC_WINDOW = timedelta(days=7)
 _CHRONIC_DAYS = 3
 _SUCCESSES = frozenset({HealingEventKind.HEALED, HealingEventKind.CONTAINED})
 _ENDS = _SUCCESSES | {HealingEventKind.FAILED, HealingEventKind.SKIPPED}
+
+
+def automatic_action(kind: AnomalyKind) -> HealingActionKind | None:
+    """What may be done about it without a person; None if nothing may."""
+    return _AUTOMATIC_ACTIONS.get(kind)
 
 
 def compute_circuit_breaker_states(
@@ -94,7 +99,7 @@ def detect_chronic_recurrence(events: Sequence[HealingEvent], *, now: datetime) 
     now = to_utc(now)
     days: defaultdict[HealingActionKind, set[date]] = defaultdict(set)
     for event in events:
-        if event.event_kind in _SUCCESSES and now - _CHRONIC_WINDOW <= event.occurred_at <= now:
+        if event.event_kind in _SUCCESSES and now - CHRONIC_WINDOW <= event.occurred_at <= now:
             days[event.action_kind].add(event.occurred_at.date())
     return frozenset(action for action, found in days.items() if len(found) >= _CHRONIC_DAYS)
 
@@ -131,7 +136,7 @@ def _decide(
     def decision(verdict: HealingVerdict, reason_code: str, action: HealingActionKind | None = None) -> HealingDecision:
         return HealingDecision(anomaly=anomaly, verdict=verdict, action=action, reason_code=reason_code)
 
-    action = _AUTOMATIC_ACTIONS.get(anomaly.kind)
+    action = automatic_action(anomaly.kind)
     if action is None:
         return decision(HealingVerdict.ESCALATE, "no_automatic_action")
     if action in exceeded:

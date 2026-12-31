@@ -377,6 +377,12 @@ class Settings(BaseSettings):
         default="off", validation_alias=AliasChoices("metabolism_mode", "knowgate_metabolism_mode"),
     )
 
+    # Opt-in 자가회복(`knowgate heal`, 기본 off: DB에 접속하지 않는다). observe는 읽기만 하고,
+    # heal은 --apply를 준 실행에서만 고친다. 예약 격리는 metabolism_mode=propose일 때만 한다.
+    healing_mode: Literal["off", "observe", "heal"] = Field(
+        default="off", validation_alias=AliasChoices("healing_mode", "knowgate_healing_mode"),
+    )
+
     # Opt-in 격리 rustsso NHI 읽기 실험(api/agent_read.py — 기본 꺼짐: 켜지 않으면 경로가 없고 기존 동작 그대로)
     # 켜면 POST /api/v1/agent-read/list_tasks 하나가 열리고, 아래 값이 하나라도 빠지거나 틀리면 기동을 거부한다.
     agent_nhi_read_enabled: bool = Field(default=False, validation_alias=_nhi_alias("agent_nhi_read_enabled"))
@@ -427,9 +433,9 @@ class Settings(BaseSettings):
             raise ValueError("KNOWGATE_KRW_PER_USD must be a number")  # noqa: TRY004 - pydantic은 ValueError만 검증 오류로 바꾼다
         return v
 
-    @field_validator("metabolism_mode", mode="before")
+    @field_validator("metabolism_mode", "healing_mode", mode="before")
     @classmethod
-    def _normalize_metabolism_mode(cls, v: object) -> object:
+    def _normalize_mode(cls, v: object) -> object:
         # metabolism/ledger.py의 resolve_metabolism_mode와 같은 규칙: 빈 값은 off, 모르는 값은 거부
         return (v.strip().lower() or "off") if isinstance(v, str) else v
 

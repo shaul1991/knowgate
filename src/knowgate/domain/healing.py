@@ -27,8 +27,8 @@ from knowgate.domain.secret_text import has_any_secret
 
 def _one_line_without_secret(value: str) -> str:
     """Logs and the ledger show it as it is. The errors must not repeat it."""
-    if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in value):
-        raise ValueError("it holds a control character or a line break")
+    if any(unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") for char in value):
+        raise ValueError("it holds a line break or a character that does not show")
     if has_any_secret(value):
         raise ValueError("it holds a secret")
     return value
@@ -193,6 +193,10 @@ class HealingEvent(_Frozen):
         return self
 
 
+class TargetChangedError(Exception):
+    """The target no longer needs the action, or is gone. Nothing was changed, and it is no failure of the action."""
+
+
 @runtime_checkable
 class HealthProbePort(Protocol):
     name: str
@@ -205,7 +209,10 @@ class HealingExecutorPort(Protocol):
     action: HealingActionKind
 
     def execute(self, tenant_id: str, target_key: str) -> None:
-        """Check again, in the transaction that writes, that the target still needs the action."""
+        """Check again, in the transaction that writes, that the target still needs the action.
+
+        TargetChangedError if it does not. Any other error means that the action failed.
+        """
 
     def verify(self, tenant_id: str, target_key: str) -> bool:
         """Read the target anew and say whether the action worked."""

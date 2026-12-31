@@ -52,7 +52,7 @@ SRC = ROOT / "src" / "knowgate"
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
 # SHA-256 over sorted "<name> <file-sha256>\n" lines for db/migrations/001..050*.sql. The one value of the contract that
 # the implementer fills in, after the rebase onto the commit that edits the comments of 050 and before anything else.
-MIGRATIONS_001_050_SHA256: str | None = None
+MIGRATIONS_001_050_SHA256: str | None = "738a75929ed39da773b315f69b586275ec6f10f1c38602fa488bb3fdadeccc86"
 
 QUARANTINE = h.HealingActionKind.QUARANTINE_STALE_RESERVATION
 BACKFILL = h.HealingActionKind.BACKFILL_LEDGER_DOCUMENTS

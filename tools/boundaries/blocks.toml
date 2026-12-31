@@ -243,6 +243,7 @@ modules = [
     "knowgate.improve.apply_rules",
     "knowgate.improve.budget",
     "knowgate.improve.gates",
+    "knowgate.improve.healing_probe",
     "knowgate.improve.loop",
     "knowgate.improve.monthly_approval",
     "knowgate.improve.store",
@@ -272,6 +273,7 @@ layer = "ops"
 modules = [
     "knowgate.healing",
     "knowgate.healing.ledger",
+    "knowgate.healing.runner",
 ]
 
 [blocks.company-types]  # types that evaluation and skills share.
