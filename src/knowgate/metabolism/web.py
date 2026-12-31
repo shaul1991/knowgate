@@ -81,13 +81,19 @@ class RebuildInput(_Input):
 
 
 def _cross_site(request: Request, origin: str | None) -> Response | None:
-    """cross_site_rejection, and without an Origin the Referer, if there is one, has to be of this site too."""
-    rejected, referer = cross_site_rejection(request, origin), request.headers.get("referer")
-    if rejected is not None or "origin" in request.headers or referer is None:
+    """cross_site_rejection, and without an Origin the Referer, if there is one, has to be of this site too.
+
+    This site is `origin`, scheme included. The Host header, which the caller writes, only counts if that is not set.
+    """
+    if (rejected := cross_site_rejection(request, origin)) is not None:
         return rejected
-    sent_from, host = origin_of(referer), request.headers.get("host", "").strip().lower()
-    if sent_from and (sent_from == origin or sent_from.partition("://")[2] == host):
-        return None
+    origins, referers = request.headers.getlist("origin"), request.headers.getlist("referer")
+    if len(origins) <= 1 and len(referers) <= 1:  # of a repeated header only the first was looked at
+        if origins or not referers:
+            return None
+        site = origin or f"{request.url.scheme}://{request.headers.get('host', '').strip()}".lower()
+        if site.startswith(("http://", "https://")) and origin_of(referers[0]) == site:
+            return None
     return json_error(403, "cross-site request rejected")
 
 

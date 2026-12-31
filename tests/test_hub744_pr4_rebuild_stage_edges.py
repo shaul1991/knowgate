@@ -8,9 +8,13 @@ from datetime import UTC, datetime
 
 import httpx
 import pytest
+from auth_helpers import make_service
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from test_hub744_pr4_rebuild_stage_contract import (
     DAY,
     NOW,
+    OWNER,
     PROPOSALS_PATH,
     REBUILD_PATH,
     URL,
@@ -48,6 +52,7 @@ from knowgate.metabolism.signals import (
     DocumentCandidateInput,
     InMemoryMetabolismSignalReader,
 )
+from knowgate.metabolism.web import register_metabolism_routes
 
 CANARY = "CANARY_744_PR4_BODY"
 FP1, FP2 = "sha256:" + "1" * 64, "sha256:" + "2" * 64
@@ -196,6 +201,8 @@ def test_an_applied_plan_cannot_be_applied_again_but_its_successor_writes_nothin
     (URL + "/metabolism?tab=1", True), (URL, True), ("HTTPS://KG.EXAMPLE.COM/x", True),
     ("https://evil.example/attack", False), (URL + ".evil.example/", False), (URL + "@evil.example/", False),
     ("https://evil.example/?next=" + URL, False), ("http://[bad", False), ("about:blank", False), ("", False),
+    ("http://kg.example.com/a", False), (URL + ":8443/a", False), ("ftp://kg.example.com/a", False),
+    ("javascript://kg.example.com/%0aalert(1)", False), ("file://kg.example.com/etc/passwd", False),
 ])
 def test_referer_of_another_site_is_refused_on_every_post(no_database, referer, allowed):  # noqa: F811
     opened = _build_inbox_app(metabolism_mode="propose")
@@ -204,6 +211,36 @@ def test_referer_of_another_site_is_refused_on_every_post(no_database, referer, 
         answer = opened.send("POST", path, {"unknown": 1}, headers={"Referer": referer})
         assert answer.status_code == (422 if allowed else 403), path
     assert no_database == []
+
+
+@pytest.mark.parametrize("headers", [
+    [("Host", "evil.example"), ("Referer", "https://evil.example/attack")],
+    [("Referer", URL + "/ok"), ("Referer", "https://evil.example/attack")],
+    [("Referer", "https://evil.example/attack"), ("Referer", URL + "/ok")],
+    [("Referer", URL + "/ok"), ("Referer", URL + "/ok")],
+    [("Origin", URL), ("Origin", "https://evil.example")],
+    [("Origin", URL), ("Referer", URL + "/ok"), ("Referer", "https://evil.example/attack")],
+], ids=["host_and_referer", "referer_good_bad", "referer_bad_good", "referer_twice", "origin_twice", "origin_referers"])
+def test_a_forged_host_or_a_repeated_header_is_refused_on_every_post(no_database, headers):  # noqa: F811
+    opened = _build_inbox_app(metabolism_mode="propose")
+    session = ("Authorization", f"Bearer {opened.auth.open_manage_session(OWNER).session}")
+    for path in (REBUILD_PATH, "/api/v1/metabolism/batches/apply", "/api/v1/metabolism/batches/b1/rollback"):
+        assert opened.client.post(path, json={"unknown": 1}, headers=[session, *headers]).status_code == 403, path
+    assert no_database == []
+
+
+@pytest.mark.parametrize("base", ["http://kg.local.test:8000", URL])
+def test_without_a_public_url_the_referer_has_to_match_scheme_and_host_of_the_request(request, base):
+    box, (auth, *_) = _open_stack("memory", request), make_service(tenant_id="acme")
+    app = FastAPI()
+    register_metabolism_routes(
+        app, auth=auth, applier=box.applier, rebuilder=box.rebuilder, owner=("acme", OWNER), public_url="")
+    client, scheme = TestClient(app, base_url=base), base.partition("://")[0]
+    session = {"Authorization": f"Bearer {auth.open_manage_session(OWNER).session}"}
+    other = base.replace(scheme, "https" if scheme == "http" else "http", 1)
+    for referer, status in ((base + "/a", 200), (other + "/a", 403), (base.replace(scheme, "ftp", 1), 403),
+                            ("https://evil.example/", 403)):
+        assert client.post(REBUILD_PATH, json={}, headers={**session, "Referer": referer}).status_code == status, referer
 
 
 def test_the_origin_decides_when_there_is_one(no_database):  # noqa: F811
