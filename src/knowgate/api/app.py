@@ -1737,6 +1737,7 @@ def create_app(
             and all(metabolism_owner)
         ):
             from knowgate.metabolism.apply import PostgresMetabolismApplier
+            from knowgate.metabolism.purge import PostgresMetabolismPurger
             from knowgate.metabolism.rebuild import PostgresRoom2Rebuilder
             from knowgate.metabolism.web import register_metabolism_routes
 
@@ -1746,6 +1747,7 @@ def create_app(
                     repo, mode=cfg.metabolism_mode, connector=connector, embedder=embedder),
                 rebuilder=PostgresRoom2Rebuilder(
                     repo, mode=cfg.metabolism_mode, connector=connector, embedder=embedder),
+                purger=PostgresMetabolismPurger(repo, mode=cfg.metabolism_mode),
             )
         else:
             logger.warning(

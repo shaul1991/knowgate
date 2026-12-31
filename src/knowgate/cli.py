@@ -321,7 +321,7 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
     p_mode.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
 
     p_metabolism = sub.add_parser(
-        "metabolism", help="지식 가지치기 후보, 원장 채우기, 검색 문서 재조립 (postgres 전용. "
+        "metabolism", help="지식 가지치기 후보, 원장 채우기, 검색 문서 재조립, 소각 기록 조회 (postgres 전용. "
                            "rebuild --apply --allow-create만 임베딩 모델을 호출)")
     metabolism_sub = p_metabolism.add_subparsers(dest="metabolism_command", required=True)
     p_prune = metabolism_sub.add_parser("prune", help="설정된 모드로 실행. propose면 승인용 제안 묶음도 출력 (성공 0, 오류 2)")
@@ -354,7 +354,9 @@ def _build_parser(cfg: Settings) -> argparse.ArgumentParser:
                            help="미리 보기의 plan_hash. 그 뒤에 계획이 달라졌으면 아무것도 바꾸지 않고 거부한다")
     p_rebuild.add_argument("--allow-create", action="append", dest="allow_create_document_ids", default=None,
                            metavar="DOC_ID", help="없어진 문서 중 다시 만들 문서 UUID (반복 가능. 지정하지 않으면 만들지 않음)")
-    for command in (p_ledger_sync, p_complete, p_rebuild):
+    p_tombstones = metabolism_sub.add_parser(
+        "tombstones", help="소각된 문서의 지문·사유·시각 조회 (읽기 전용. 소각은 소유자 승인함에서만 한다)")
+    for command in (p_ledger_sync, p_complete, p_rebuild, p_tombstones):
         command.add_argument("--tenant-id", "--tenant", dest="tenant", default=tenant,
                              help=f"테넌트 ID (기본: {tenant_h}, KNOWGATE_DEFAULT_TENANT)")
         command.add_argument("--json", action="store_true", dest="as_json", help="JSON 형식으로 출력")
@@ -827,11 +829,14 @@ def _run_metabolism_ledger(args: argparse.Namespace, cfg: Settings) -> int:
         complete_document,
     )
     from knowgate.metabolism.ledger import PostgresMetabolismLedger
+    from knowgate.metabolism.purge import PostgresMetabolismPurger
 
     try:
         with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
             ledger = PostgresMetabolismLedger(repo, mode=cfg.metabolism_mode)
-            if args.metabolism_command == "complete":
+            if args.metabolism_command == "tombstones":
+                result = PostgresMetabolismPurger(repo, ledger, mode=cfg.metabolism_mode).list_tombstones(args.tenant)
+            elif args.metabolism_command == "complete":
                 result = complete_document(
                     repo, ledger, tenant_id=args.tenant, document_id=args.doc_id, completed_at=args.completed_at)
             else:
@@ -841,7 +846,17 @@ def _run_metabolism_ledger(args: argparse.Namespace, cfg: Settings) -> int:
     except (OSError, RuntimeError, ValueError, psycopg.Error) as exc:
         print(f"ERROR: {_without_row_values(exc)}", file=sys.stderr)
         return 2
-    if args.as_json:
+    if args.metabolism_command == "tombstones":
+        if args.as_json:
+            print(json.dumps({
+                "mode": cfg.metabolism_mode, "tenant_id": args.tenant,
+                "tombstones": [tombstone.model_dump(mode="json") for tombstone in result]}, ensure_ascii=False, indent=2))
+            return 0
+        print(f"tombstones ({cfg.metabolism_mode}): 소각 기록 {len(result)}건")
+        for tombstone in result:
+            print(f"  {tombstone.document_id}: {tombstone.incinerated_at.isoformat()} {tombstone.content_fingerprint} "
+                  f"({tombstone.reason})")
+    elif args.as_json:
         print(result.model_dump_json(indent=2))
     elif args.metabolism_command == "complete":
         print(f"{result.document_id}: 완료 시각 {result.completed_at.isoformat()} "
@@ -901,7 +916,7 @@ def _run_metabolism_rebuild(args: argparse.Namespace, cfg: Settings) -> int:
 
 
 def _run_metabolism(args: argparse.Namespace, cfg: Settings) -> int:
-    if args.metabolism_command in ("ledger-sync", "complete"):
+    if args.metabolism_command in ("ledger-sync", "complete", "tombstones"):
         return _run_metabolism_ledger(args, cfg)
     if args.metabolism_command == "rebuild":
         return _run_metabolism_rebuild(args, cfg)

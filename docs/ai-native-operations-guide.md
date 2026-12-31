@@ -674,8 +674,8 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 | 값 | 승인함 `/api/v1/metabolism/*` |
 | --- | --- |
 | `off`(기본) | 404. DB를 읽지 않음 |
-| `observe` | 조회, 되돌리기, 재조립 미리 보기만. 적용은 409 `observe_only` |
-| `propose` | 소유자가 승인한 묶음과 재조립 적용까지 |
+| `observe` | 조회, 되돌리기, 재조립 미리 보기만. 적용과 소각 요청·실행은 409 `observe_only` |
+| `propose` | 소유자가 승인한 묶음과 재조립 적용, 소각까지 |
 
 `observe`와 `propose`에서는 문서를 저장·수정·보관·복원·재검증할 때마다 원장에도 기록합니다. 승인함 전제가 없어도 PostgreSQL이면 기록하며, `off`에서는 원장에 접속하지 않습니다.
 
@@ -694,7 +694,19 @@ pg psql -c "select status, count(*), sum(coalesce(actual_krw, max_estimated_krw)
 - 원장(`knowledge_events`)에 기록되지 않은 문서는 승인한 내용과 같은지 확인할 수 없어 `document_not_in_ledger`로 거부합니다.
 - 강등된 문서는 `status=archived`이고 `metabolism_status`에 이유가 남습니다. 파일이 그대로면 폴더 동기화가 `skipped_demoted`로 건너뜁니다.
 - `purge-archived`는 강등된 문서를 나이나 `--all-ages`와 상관없이 지우지 않습니다. 모드가 켜져 있으면 지우기 전에 은퇴를 기록하고, 기록에 실패한 문서는 남깁니다.
-- 소각(`knowgate.metabolism.purge`)은 강등된 문서만, 요청 후 30일이 지나고 그 문서의 소각 승인이 있을 때 합니다. 원문과 검색 문서는 지워지고 지문·사유·시각·승인 ID만 남습니다. 되돌릴 수 없고, 그 문서가 든 묶음도 되돌릴 수 없습니다. 아직 API나 CLI는 없습니다.
 - 재조립은 `knowgate metabolism rebuild`나 `POST /rebuild`로 합니다. 기본은 계획만 보여주는 미리 보기이고 `observe`에서도 됩니다. 계획의 `create`와 `remove_incinerated`를 확인한 뒤, `propose`에서 그 `plan_hash`를 `--apply --expected-plan <plan_hash>`(API는 `dry_run=false`와 `expected_plan_hash`)로 넘겨 적용합니다. 그 사이 계획이 달라졌으면 `plan_hash_mismatch`(API는 409)로 거부하고 아무것도 바꾸지 않으므로 다시 미리 봅니다.
 - 원장에 은퇴로 기록된 문서는 다시 만들지 않습니다. 모드가 꺼진 동안의 교체·보관·삭제는 원장이 모르므로, 새로 만들 문서는 `--allow-create <문서 ID>`(API는 `allow_create_document_ids`)로 지정한 것만 허용됩니다. 미리 보기와 적용에 같은 ID를 넣어야 하고, 적용할 때 임베딩 모델을 호출합니다.
 - 제목과 파일명은 원장에 없어, 다시 만든 문서는 원문 첫 줄을 제목으로 씁니다. 원장의 접근 범위가 지금보다 넓으면 넓히지 않고 항목의 `reason`에 남깁니다.
+
+### 9-1. 소각
+
+활성이 아닌(강등·은퇴) 문서의 원문을 영구히 지웁니다. **되돌릴 수 없고, 그 문서가 든 묶음도 되돌릴 수 없습니다.** 요청과 실행은 소유자의 승인함에서만 하며 CLI와 MCP 도구는 없습니다.
+
+1. `POST /documents/{document_id}/incineration/request`에 `reason`을 넣으면 30일 유예가 시작됩니다.
+2. `GET /incinerations`에서 대기 중인 요청의 `sibling_document_ids`(내용이 같은 문서 전체), `eligible_at`, `scope_notice`를 봅니다.
+3. 유예가 끝나면 `POST /documents/{document_id}/incineration/execute`에 본 그대로의 `expected_content_fingerprint`, `expected_sibling_document_ids`와 요청 때의 `reason`을 넣습니다. 하나라도 달라졌으면 409이고 아무것도 지우지 않습니다.
+4. `GET /tombstones`나 `knowgate metabolism tombstones [--tenant-id <ID>] [--json]`로 남은 지문·사유·시각·승인 ID를 봅니다. 둘 다 읽기 전용이고 `observe`에서도 됩니다.
+
+- 내용이 같은 문서는 함께 지웁니다. 그중 하나라도 원장이나 검색에서 활성이면 요청과 실행을 모두 거부합니다(`sibling_still_active`). 다른 테넌트의 문서는 보지 않습니다.
+- 지우는 범위는 **지문이 정확히 같은 원장 원문과 검색 문서**뿐입니다. 이어쓰기로 다른 메모에 포함된 문구, GitHub 기록, DB 백업, 질의 기록은 지우지 않습니다.
+- 이미 소각한 내용이 다른 문서에 남아 있으면, 소각된 문서의 ID로 3번을 다시 호출해 나머지를 지웁니다. `expected_sibling_document_ids`에는 소각된 문서와 남은 문서를 모두 넣습니다. 남은 것이 없으면 `content_incinerated`로 거부합니다.
