@@ -6,19 +6,36 @@ and the message of an exception do not belong in any field.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from enum import StrEnum
 from typing import Annotated, Protocol, Self, runtime_checkable
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    StringConstraints,
+    model_validator,
+)
 
 from knowgate.domain.metabolism import Count, Moment, Name
 from knowgate.domain.secret_text import has_any_secret
 
+
+def _one_line_without_secret(value: str) -> str:
+    """Logs and the ledger show it as it is. The errors must not repeat it."""
+    if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in value):
+        raise ValueError("it holds a control character or a line break")
+    if has_any_secret(value):
+        raise ValueError("it holds a secret")
+    return value
+
+
 Code = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
-TargetKey = Annotated[str, StringConstraints(pattern=r"\S", max_length=200)]
+TargetKey = Annotated[str, StringConstraints(pattern=r"\S", max_length=200), AfterValidator(_one_line_without_secret)]
 Note = Annotated[str, StringConstraints(max_length=500)]
 
 

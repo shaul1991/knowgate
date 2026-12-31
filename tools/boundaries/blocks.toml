@@ -267,6 +267,13 @@ modules = [
     "knowgate.metabolism.web",
 ]
 
+[blocks.healing]  # self-healing beyond its core contracts. It knows no other ops block.
+layer = "ops"
+modules = [
+    "knowgate.healing",
+    "knowgate.healing.ledger",
+]
+
 [blocks.company-types]  # types that evaluation and skills share.
 layer = "ops"
 shared = true

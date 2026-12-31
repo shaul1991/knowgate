@@ -174,9 +174,13 @@ def _verdicts(plan: Any) -> dict[tuple[str, str], tuple[str, str]]:
 
 
 def test_no_new_migration_and_001_to_049_are_unchanged() -> None:
-    """The digest needs no git ref, so this also works in a shallow checkout and after the merge."""
+    """The digest needs no git ref, so this also works in a shallow checkout and after the merge.
+
+    050 belongs to PR 2, whose own contract tests check it.
+    """
     listing = "".join(
-        f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n" for path in sorted(MIGRATIONS_DIR.glob("*.sql")))
+        f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name != "050_healing_ledger.sql")
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_049_SHA256, (
         "PR 1 adds no migration and leaves 001..049 byte for byte unchanged")
 
