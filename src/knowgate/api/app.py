@@ -213,6 +213,37 @@ def _route_path(scope: Mapping[str, Any]) -> str:
 logger = logging.getLogger(__name__)
 
 
+# psycopg_pool은 이 문구 뒤에 libpq 오류나 연결 객체를 붙인다.
+_POOL_DETAIL_PREFIXES = (
+    "error connecting", "connection failed check", "error resetting connection", "rollback failed",
+    "discarding broken connection", "discarding closed connection", "discarding expired connection",
+    "rolling back returned connection", "closing returned connection",
+)
+
+
+def _redact_pool_log(record: logging.LogRecord) -> bool:
+    """접속 정보가 든 이벤트는 고정 문구만 남긴다. 포매터가 저장한 예외도 다시 출력되지 않게 한다."""
+    message = record.msg if isinstance(record.msg, str) else ""
+    # 완성된 한 줄을 그대로 넘긴 경우만 인자를 검사한다. 다른 객체는 미리 포맷하지 않는다.
+    match message, record.args:
+        case "%s", (str() as line,):
+            message = line
+        case "%(line)s", {"line": str() as line}:
+            message = line
+    event = next((prefix for prefix in _POOL_DETAIL_PREFIXES if message.startswith(prefix)), None)
+    if event is None or message == event:
+        args = record.args.values() if isinstance(record.args, Mapping) else record.args or ()
+        task_failed = message.startswith("task run ") and " failed:" in message
+        has_exception = record.exc_info or record.exc_text or any(isinstance(arg, BaseException) for arg in args)
+        if isinstance(record.msg, str) and not task_failed and not has_exception:
+            return True
+        event = "connection pool error"
+    record.msg = record.message = f"{event} (details redacted)"
+    record.args = ()
+    record.exc_info = record.exc_text = record.stack_info = None
+    return True
+
+
 def verify_repository_on_startup(repo: object) -> None:
     """server 모드 HTTP 기동 때 DB 접속 롤을 미리 확인한다.
 
@@ -301,6 +332,9 @@ def create_app(
     mcp_allowed_origins = frozenset(cfg.mcp_allowed_origins_list())
 
     if cfg.knowgate_storage_backend == "postgres":
+        if serve_http:
+            # 풀 워커의 로그가 root나 lastResort에 도달하기 전에 가린다.
+            logging.getLogger("psycopg.pool").addFilter(_redact_pool_log)
         repo = _build_postgres_repo(cfg.knowgate_database_url, cfg.knowgate_db_pool_max)
     else:
         repo = InMemoryKnowledgeRepository()
