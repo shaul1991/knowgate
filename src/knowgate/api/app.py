@@ -224,6 +224,12 @@ _POOL_DETAIL_PREFIXES = (
 def _redact_pool_log(record: logging.LogRecord) -> bool:
     """접속 정보가 든 이벤트는 고정 문구만 남긴다. 포매터가 저장한 예외도 다시 출력되지 않게 한다."""
     message = record.msg if isinstance(record.msg, str) else ""
+    # 완성된 한 줄을 그대로 넘긴 경우만 인자를 검사한다. 다른 객체는 미리 포맷하지 않는다.
+    match message, record.args:
+        case "%s", (str() as line,):
+            message = line
+        case "%(line)s", {"line": str() as line}:
+            message = line
     event = next((prefix for prefix in _POOL_DETAIL_PREFIXES if message.startswith(prefix)), None)
     if event is None or message == event:
         args = record.args.values() if isinstance(record.args, Mapping) else record.args or ()
