@@ -680,7 +680,8 @@ class _PostgresRows:
 
     def set_status(self, document_id: str, status: DocumentStatus, metabolism_status: Room2Status | None) -> None:
         self._cur.execute(
-            """UPDATE documents SET status = %s, metabolism_status = %s, updated_at = now()
+            f"""UPDATE documents SET {self._repo.restoration_sql(self._cur, status)}
+               status = %s, metabolism_status = %s, updated_at = now()
                WHERE tenant_id = %s AND id = %s""", (status, metabolism_status, self._tenant_id, document_id))
         self._cur.execute("UPDATE document_chunks SET doc_status = %s WHERE tenant_id = %s AND document_id = %s",
                           (status, self._tenant_id, document_id))
@@ -705,7 +706,8 @@ class _PostgresRows:
             "scope_labels": Jsonb(doc.scope_labels)}
         access = ", ".join(f"{name} = %({name})s" for name in _ACCESS_COLUMNS)
         self._cur.execute(
-            f"""UPDATE documents SET {access}, status = %(status)s, metabolism_status = %(metabolism_status)s,
+            f"""UPDATE documents SET {self._repo.restoration_sql(self._cur, doc.status)}
+                {access}, status = %(status)s, metabolism_status = %(metabolism_status)s,
                 updated_at = now() WHERE tenant_id = %(tenant_id)s AND id = %(id)s""", values)
         self._cur.execute(f"""UPDATE document_chunks SET {access}, doc_status = %(status)s
                               WHERE tenant_id = %(tenant_id)s AND document_id = %(id)s""", values)

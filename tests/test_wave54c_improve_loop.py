@@ -1,6 +1,6 @@
 """One pass of the improvement loop and the change of a real rule, on PostgreSQL 16 through the unprivileged app role.
 
-Needs KNOWGATE_LIVE_PG_ADMIN_URL like tests/hub_pg.py. All migrations are applied in order, and 043 once more.
+Needs KNOWGATE_LIVE_PG_ADMIN_URL like tests/hub_pg.py. All migrations are applied in order, then 043 and 051 are replayed.
 """
 
 from __future__ import annotations
@@ -55,6 +55,7 @@ from knowgate.status.rules import PostgresOperatingRulesStore
 from knowgate.tasks.retrospective import TEMPLATES
 
 MIGRATION, SCOPE_MIGRATION = "043_paid_call_reservations.sql", "046_paid_call_automatic_scope.sql"
+QUARANTINE_MIGRATION = "051_paid_call_owner_quarantine.sql"
 NOW = datetime(2027, 1, 15, 12, tzinfo=UTC)
 KEY = "rule:learned-timeout"
 INCIDENT = ObservedSignals(same_signal_recurrence=0, safety_gate_failed=False, p0_incident=True, owner_rejected=False,
@@ -160,10 +161,13 @@ def test_043_is_repeatable_and_equals_the_table_the_budget_was_tested_with(pg):
     before = schema(pg.admin)
     apply_migrations(pg.admin_url, pg.dsn, MIGRATION, MIGRATION)
     assert schema(pg.admin) == before and before[0][0][:2] == (True, True)
+    apply_migrations(pg.admin_url, pg.dsn, QUARANTINE_MIGRATION, QUARANTINE_MIGRATION)
+    assert schema(pg.admin) == before
     with pg.admin.transaction(force_rollback=True):
         pg.admin.execute(f"DROP TABLE {RESERVATIONS}")
         pg.admin.execute(TABLE)
         pg.admin.execute((hub_pg.MIGRATIONS / SCOPE_MIGRATION).read_text(encoding="utf-8"))
+        pg.admin.execute(f"ALTER TABLE {RESERVATIONS} ADD COLUMN owner_quarantined_at timestamptz")
         assert schema(pg.admin) == before
 
 

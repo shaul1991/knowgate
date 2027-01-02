@@ -163,18 +163,18 @@ def test_pg_a_memo_that_waits_for_more_than_a_day_is_found(box: Box) -> None:
 
 def test_pg_a_memo_that_is_saved_every_day_has_waited_since_the_first_version_that_was_not_published(box: Box) -> None:
     """Every save is a new document, so the age of the newest version alone would never reach a day."""
-    box.memo("diary", waits=False, status="archived", age=9 * DAY)
-    for days in (3, 2, 1):
-        box.memo("diary", status="archived", age=days * DAY)
+    published = box.memo("diary", waits=False, status="archived", age=9 * DAY)
+    daily = [box.memo("diary", status="archived", age=days * DAY) for days in (3, 2, 1)]
     newest = box.memo("diary", age=HOUR)
+    box.replaced(published, *daily, newest)
     assert box.found("memory_publish") == {newest: "publish_deferred"}
 
 
 def test_pg_an_old_version_that_waited_does_not_count_after_a_publication(box: Box) -> None:
     """An archived version keeps its mark when a later one is published."""
-    box.memo("diary", status="archived", age=9 * DAY)
-    box.memo("diary", waits=False, status="archived", age=2 * DAY)
-    box.memo("diary", age=HOUR)
+    box.replaced(box.memo("diary", status="archived", age=9 * DAY),
+                 box.memo("diary", waits=False, status="archived", age=2 * DAY),
+                 box.memo("diary", age=HOUR))
     for other in ({"owner_id": "bob"}, {"workspace_id": "x"}):  # the same name, another memo
         box.memo("other", status="archived", age=9 * DAY, **other)
     box.memo("other", age=HOUR)

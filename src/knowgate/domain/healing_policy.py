@@ -31,7 +31,7 @@ DEFAULT_BLAST_RADIUS_LIMITS: Mapping[HealingActionKind, int] = {
     HealingActionKind.BACKFILL_LEDGER_DOCUMENTS: 50,
 }
 _COOLDOWNS = {1: timedelta(hours=1), 2: timedelta(hours=4)}  # by consecutive failures
-_FAILURES_TO_OPEN = 3
+FAILURES_TO_OPEN = 3
 CHRONIC_WINDOW = timedelta(days=7)
 _CHRONIC_DAYS = 3
 _SUCCESSES = frozenset({HealingEventKind.HEALED, HealingEventKind.CONTAINED})
@@ -74,7 +74,7 @@ def _breaker_state(
         if event.occurred_at > now:  # a clock that ran ahead must not hide failures; those count at any time
             return False
         return event.event_kind is HealingEventKind.BREAKER_RESET or (
-            event.event_kind in _SUCCESSES and failures < _FAILURES_TO_OPEN)  # only the owner closes an open breaker
+            event.event_kind in _SUCCESSES and failures < FAILURES_TO_OPEN)  # only the owner closes an open breaker
 
     failures, last_failure = 0, None
     # At the same time a failure comes last, so that the order of the input cannot hide it.
@@ -83,10 +83,17 @@ def _breaker_state(
             failures, last_failure = failures + 1, event.occurred_at
         elif clears(event, failures):
             failures, last_failure = 0, None
+    return breaker_from_failures(action, target_key, failures, last_failure)
+
+
+def breaker_from_failures(
+    action: HealingActionKind, target_key: str, failures: int, last_failure: datetime | None,
+) -> CircuitBreakerState:
+    """Use the same cooldown for a replayed history and for a streak counted by the database."""
     wait = _COOLDOWNS.get(failures)
     return CircuitBreakerState(
-        action=action, target_key=target_key, consecutive_failures=failures, open=failures >= _FAILURES_TO_OPEN,
-        retry_after=last_failure + wait if last_failure and wait else None)
+        action=action, target_key=target_key, consecutive_failures=failures, open=failures >= FAILURES_TO_OPEN,
+        retry_after=to_utc(last_failure) + wait if last_failure and wait else None)
 
 
 def detect_chronic_recurrence(events: Sequence[HealingEvent], *, now: datetime) -> frozenset[HealingActionKind]:

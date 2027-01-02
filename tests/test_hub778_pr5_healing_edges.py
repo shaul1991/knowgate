@@ -505,7 +505,7 @@ def test_pg_a_version_that_was_replaced_by_an_earlier_save_does_not_wait(box: Bo
         return made
 
     minute = timedelta(minutes=1)
-    save("a", 3 * DAY - minute, 3 * DAY, True), save("a", 3 * DAY, HOUR, False), save("a", HOUR, None, True)
+    box.replaced(save("a", 3 * DAY - minute, 3 * DAY, True), save("a", 3 * DAY, HOUR, False), save("a", HOUR, None, True))
     assert box.found("memory_publish") == {}, "the earlier save was published"
     save("b", 3 * DAY - minute, 3 * DAY, False)
     lost = save("b", 3 * DAY, None, True)

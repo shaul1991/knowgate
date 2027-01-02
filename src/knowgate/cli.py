@@ -1322,6 +1322,12 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
         next_steps.append("resolve_budget")
     if any(item.kind in _LEDGER_ANOMALIES and item.verdict is not HealingVerdict.HEAL for item in report.items):
         next_steps.append("review_ledger_sync")
+    if any(item.kind is AnomalyKind.MEMORY_PUBLISH_DEFERRED and item.detail_code == "no_repository" for item in report.items):
+        next_steps.append("resolve_memory_repository")
+    reviews = sum(item.kind is AnomalyKind.MEMORY_PUBLISH_DEFERRED and item.detail_code == "order_unknown"
+                  for item in report.items)
+    if reviews:
+        next_steps.append("review_memory_order")
     _print_heal_errors(report.errors)
     if args.as_json:
         print(json.dumps({
@@ -1332,7 +1338,10 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
         return report.exit_code
     print(f"heal ({report.mode}): {report.status}, {'적용' if report.apply else '미리 보기 (쓰기 없음)'}")
     for probe in report.probes:
-        print(f"  {probe.probe}: {probe.status}, 이상 {probe.anomaly_count}건{' (더 있음)' if probe.truncated else ''}"
+        counts = f"이상 {probe.anomaly_count}건"
+        if probe.probe == "memory_publish" and reviews:
+            counts = f"장기 대기 {probe.anomaly_count - reviews}건, 확인 필요 {reviews}건"
+        print(f"  {probe.probe}: {probe.status}, {counts}{' (더 있음)' if probe.truncated else ''}"
               f"{'' if probe.examined is None else f', 살펴봄 {probe.examined}건'}")
     if any(probe.examined == 0 and probe.probe in ("ledger", "room2_guards") for probe in report.probes):
         print("  살펴본 문서가 0건입니다. 문서가 있어야 하는 테넌트라면 이름과 접속한 DB를 확인하세요.")
@@ -1340,7 +1349,8 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
         print(f"  {name}: 확인하지 않음 (기능이 꺼져 있음)")
     for item in report.items:
         many = f" 등 {item.count}건" if item.count > 1 else ""
-        print(f"  {item.target_key}{many} [{item.kind}, {item.detail_code}]: {item.verdict} -> {item.status} ({item.reason_code})")
+        label = "확인 필요 " if item.detail_code == "order_unknown" else ""
+        print(f"  {label}{item.target_key}{many} [{item.kind}, {item.detail_code}]: {item.verdict} -> {item.status} ({item.reason_code})")
     for action in report.chronic_actions:
         print(f"  {action}: 최근 7일 중 3일 이상 반복됐습니다. 근본 원인을 확인하세요.")
     if "set_metabolism_propose" in next_steps:
@@ -1353,6 +1363,11 @@ def _run_heal(args: argparse.Namespace, cfg: Settings) -> int:
     if "review_ledger_sync" in next_steps:
         print(f"  다음: `knowgate metabolism ledger-sync --tenant-id {shlex.quote(report.tenant_id)}` 미리 보기로 원장과 문서의 차이를 확인하세요. "
               "그 명령의 적용은 넓어진 권한도 그대로 기록하므로, 문서의 권한이 맞는지 먼저 확인해야 합니다.")
+    if "review_memory_order" in next_steps:
+        print("  메모의 교체 순서를 알 수 없어 24시간 초과 여부를 판단하지 못했습니다. 마지막 게시와 이후 저장 이력을 확인하세요.")
+    if "resolve_memory_repository" in next_steps:
+        print("  no_repository 메모는 저장소 매핑을 복구한 뒤 확인하고 게시하거나, "
+              "매핑 없이 `save_memory`로 다시 저장해 GitHub 게시를 생략하거나, 보관해 검색에서 제외하세요.")
     return report.exit_code
 
 
@@ -1383,7 +1398,8 @@ def _budget_quarantine(args: argparse.Namespace, cfg: Settings) -> str | None:
     try:
         with PostgresKnowledgeRepository(cfg.knowgate_database_url, pool_max_size=1) as repo:
             store = PostgresBudgetStore(repo, statement_timeout=_HEAL_STATEMENT_TIMEOUT)
-            MonthlyBudgetGuard(store, args.tenant).quarantine_stale_pending(args.reservation_id)
+            guard = MonthlyBudgetGuard(store, args.tenant, record_owner_quarantine=True)
+            guard.quarantine_stale_pending(args.reservation_id)
             failed = None
     except ReservationStateError:
         return "not_quarantinable"

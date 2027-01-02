@@ -280,11 +280,16 @@ def test_pg_six_stuck_reservations_have_a_way_out(budget: SimpleNamespace, cfg: 
     text = budget.heal(cfg(), "--once", "--apply", text=True).out
     assert f"knowgate metabolism budget quarantine <예약 ID> --tenant {budget.tenant}" in text and "프로세스" in text
 
+    assert before[stuck[0]]["owner_quarantined_at"] is None
+    start = budget.ledger.database_time()
     done = quarantine(cfg(healing), stuck[0])
     assert (done.code, done.json["tenant_id"], done.json["reservation_id"], done.json["next_steps"]) == (
         0, budget.tenant, stuck[0], ["resolve_budget"])
     after = {row["reservation_id"]: row for row in budget.reservations()}
-    assert after == before | {stuck[0]: before[stuck[0]] | {"status": "unsettled_unknown"}}, "one status, no amount, no other row"
+    marked = after[stuck[0]]["owner_quarantined_at"]
+    assert start <= marked <= budget.ledger.database_time()
+    assert after == before | {stuck[0]: before[stuck[0]] | {
+        "status": "unsettled_unknown", "owner_quarantined_at": marked}}, "one status and time, no amount, no other row"
     assert budget.events() == []
     with pytest.raises(UnsettledReservationError):
         _reserve(budget)

@@ -59,36 +59,181 @@ LEFT JOIN (
     ORDER BY rank, target_key LIMIT %(limit)s) found ON true
 ORDER BY found.rank, found.target_key"""
 
-# Every save of a memo is a new version, so its wait began with the first version after the last one that was published.
-# An archived version keeps its mark when a later one is published. created_at is when a save began. One that began first
-# and got the lock second archives a version that is newer than itself: that one was changed before it was created, and
-# comes first. Only a workspace with a repository leaves the mark, so one without a repository has lost it.
+# New saves name their immediate predecessor. For old data accept a timestamp link
+# only when one archive points at one save. The archive's own start can be tied.
+# Walk backwards from each end to a publication or an interrupted history.
+# Only the last step can be shared. ID maps avoid repeated table scans.
 _MEMOS = """
-WITH versions AS MATERIALIZED (
-    SELECT id, workspace_id, owner_id, source_filename, status, created_at, latest_code_sha, waits,
-           row_number() OVER (PARTITION BY workspace_id, owner_id, source_filename
-                              ORDER BY LEAST(created_at, updated_at), updated_at >= created_at, waits, id) AS place
-    FROM public.documents, LATERAL (SELECT starts_with(COALESCE(latest_code_sha, ''), %(pending)s) AS waits) mark
+WITH saves AS MATERIALIZED (
+    SELECT id, status, created_at, updated_at, {predecessor} AS prior,
+           starts_with(COALESCE(latest_code_sha, ''), %(pending)s) AS waits,
+           latest_code_sha IN (%(pending)s || '-:', %(pending)s || 'classifier:') AS empty_history,
+           -- Replacing a nonempty memo adds its digest to the pending set. The
+           -- converse is unsafe: recovery can add a digest without a replacement.
+           bool_and(coalesce(verified_commit_sha ~ '^mcp-sha256:[0-9a-f]{{16}}$'
+               AND verified_commit_sha <> 'mcp-sha256:' || left(encode(sha256(''::bytea), 'hex'), 16), false))
+               OVER (PARTITION BY workspace_id, owner_id, source_filename) AS nonempty_versions,
+           -- Every save of the writer stores a digest. Only rows without one cannot tell.
+           verified_commit_sha IS NOT NULL AS digested,
+           -- One save adds two digests at most: the body it found and one accepted
+           -- remote body. A third one came from a memo that still waited. With no
+           -- earlier waiting save left, that memo is gone, or it was confirmed after
+           -- this save replaced it, or it did not start before this save. An old wait
+           -- can leave the same rows in each case, so the save needs review.
+           {predecessor} IS NULL AND split_part(latest_code_sha, ',', 3) <> ''
+               AND created_at = min(created_at) FILTER (WHERE starts_with(latest_code_sha, %(pending)s))
+                   OVER (PARTITION BY workspace_id, owner_id, source_filename) AS lost,
+           CASE WHEN workspace_id <> ALL(%(workspaces)s::text[]) THEN 'no_repository'
+                WHEN starts_with(latest_code_sha, %(pending)s || 'classifier:') THEN 'review_deferred'
+                ELSE 'publish_deferred' END AS detail,
+           dense_rank() OVER (ORDER BY workspace_id, owner_id, source_filename) AS memo,
+           count(*) OVER (PARTITION BY workspace_id, owner_id, source_filename) AS versions_count,
+           count(*) OVER (PARTITION BY workspace_id, owner_id, source_filename, created_at) AS starts,
+           count(*) FILTER (WHERE status = 'archived')
+               OVER (PARTITION BY workspace_id, owner_id, source_filename, updated_at) AS ends
+    FROM public.documents
     WHERE tenant_id = %(tenant)s AND source_type = 'mcp_memory' AND cardinality(%(workspaces)s::text[]) > 0),
-published AS (
-    SELECT workspace_id, owner_id, source_filename, max(place) AS place FROM versions
-    WHERE NOT waits AND created_at <= statement_timestamp() + interval '24 hours' GROUP BY 1, 2, 3),
-waiting AS (
-    SELECT workspace_id, owner_id, source_filename, min(v.created_at) AS since
-    FROM versions v LEFT JOIN published p USING (workspace_id, owner_id, source_filename)
-    WHERE v.waits AND (p.place IS NULL OR v.place > p.place) GROUP BY 1, 2, 3)
+memos AS (
+    SELECT memo, count(*) FILTER (WHERE status = 'active') = 1 AS single_active,
+           CASE WHEN count(*) FILTER (WHERE status = 'active') = 1 THEN
+               max(prior[1]::text) FILTER (WHERE status = 'active') END AS active_parent,
+           jsonb_object_agg(id, jsonb_build_object(
+               'since', CASE WHEN waits THEN created_at END,
+               'published', NOT waits AND created_at <= statement_timestamp() + interval '24 hours',
+               'inactive', status IN ('archived', 'deprecated'),
+               'signal', CASE WHEN status = 'active' AND waits THEN detail END,
+               'independent', empty_history AND nonempty_versions,
+               'lost', waits AND lost,
+               -- Hashes alone do not say which memo a save replaced, or that it
+               -- replaced one. This counts only where no parent was found.
+               'may_start', waits AND digested,
+               'restorable', waits AND digested AND (status <> 'active' OR updated_at <> created_at),
+               'parent', CASE WHEN prior IS NULL THEN NULL WHEN cardinality(prior) = 0 THEN 'first'
+                              ELSE coalesce(prior[1]::text, 'gap') END,
+               'stamp', CASE WHEN starts = 1 THEN extract(epoch FROM created_at)::text END)) AS versions,
+           jsonb_object_agg(extract(epoch FROM updated_at), id) FILTER (
+               WHERE status = 'archived' AND ends = 1 AND updated_at <> created_at) AS hints
+    FROM saves WHERE versions_count > 1 GROUP BY memo HAVING bool_or(status = 'active' AND waits)),
+bounds AS (
+    SELECT history.* FROM memos CROSS JOIN LATERAL (
+        WITH RECURSIVE candidates AS (
+            -- An archived timestamp cannot move the recorded last replacement to a different save.
+            SELECT key, hints->>(value->>'stamp') AS stamped,
+                   coalesce(value->>'parent', nullif(hints->>(value->>'stamp'), active_parent),
+                            CASE WHEN (value->>'independent')::boolean THEN 'first'
+                                 WHEN (value->>'lost')::boolean THEN 'missing' END) AS parent
+            FROM jsonb_each(versions)),
+        links AS (
+            SELECT key, CASE WHEN parent IS NULL OR parent IN ('first', 'gap') THEN parent
+                             WHEN NOT (versions ? parent) THEN 'missing'
+                             WHEN NOT coalesce((versions->parent->>'inactive')::boolean, false) THEN 'gap'
+                             WHEN count(*) OVER claims = 1 THEN parent
+                             -- A unique archive time may be the last replacement of an already used parent.
+                             -- A restored version cannot have replaced itself or its own successors.
+                             WHEN single_active AND bool_or(key IN (parent, versions->parent->>'parent'))
+                                  OVER claims IS NOT TRUE THEN parent
+                             ELSE 'gap' END AS parent,
+                   stamped, count(*) OVER claims > 1 AS shared,
+                   bool_or(stamped = parent) OVER claims AS last_use_known
+            FROM candidates WINDOW claims AS (PARTITION BY parent)),
+        -- A legacy restore can leave an obsolete link on a version replaced more
+        -- than once. Cut it before finding the ends so the older run still gets
+        -- a walk of its own when the active save has no known predecessor.
+        -- A cut by itself is not evidence of a missing row or an interrupted pointer.
+        segments AS (
+            SELECT key, last_use_known, CASE WHEN stamped = parent THEN parent END AS pinned,
+                   -- Restoration cannot attach another history before a recorded
+                   -- first save or turn a published predecessor into a wait.
+                   CASE WHEN parent IN ('first', 'gap', 'missing')
+                          OR (versions->parent->>'published')::boolean THEN parent
+                        WHEN restored ? key THEN 'cut'
+                        ELSE parent END AS parent
+            FROM links CROSS JOIN (
+                SELECT jsonb_object_agg(parent, true) FILTER (WHERE shared AND parent IS NOT NULL) AS restored
+                FROM links) forks),
+        graph AS (
+            SELECT jsonb_object_agg(key, parent) AS parents,
+                   jsonb_object_agg(parent, true) FILTER (WHERE parent IS NOT NULL) AS children,
+                   jsonb_object_agg(key, pinned) FILTER (WHERE pinned IS NOT NULL) AS last_uses,
+                   jsonb_object_agg(pinned, true) FILTER (WHERE pinned IS NOT NULL) AS used_up,
+                   -- The last use rules out a later replacement, not an earlier
+                   -- one. A restored run can have started at an earlier use of
+                   -- any root or publication, even one with a pinned last use.
+                   min((versions->key->>'since')::timestamptz) AS oldest_version,
+                   max(CASE WHEN (versions->key->>'published')::boolean THEN 'infinity'::timestamptz
+                            WHEN parent = 'first' THEN (versions->key->>'since')::timestamptz END) AS newest_start,
+                   bool_or((versions->parent->>'since') IS NOT NULL AND last_use_known IS NOT TRUE) AS possible_reuse
+            FROM segments),
+        -- A publication rules out later reuse of a pinned run as a separate
+        -- origin. It cannot cancel a parent's wait on a sibling's own path.
+        settled(id) AS (
+            SELECT pinned FROM segments WHERE pinned IS NOT NULL AND (versions->key->>'published')::boolean
+            UNION
+            SELECT last_uses->>id FROM settled, graph WHERE last_uses ? id),
+        walk(tail, id, parent, depth) AS (
+            SELECT key, key, parent, 0 FROM segments, graph
+            WHERE NOT coalesce(children ? key, false) AND key NOT IN (SELECT id FROM settled)
+            UNION ALL
+            SELECT tail, parent, parents->>parent, depth + 1 FROM walk, graph
+            WHERE versions ? parent AND NOT (versions->id->>'published')::boolean),
+        -- At each version the inherited wait includes every earlier pending save
+        -- on that path. Restoring an interior version excludes its later children.
+        waits AS (
+            SELECT tail, id, parent, coalesce(min((versions->id->>'since')::timestamptz)
+                OVER (PARTITION BY tail ORDER BY depth DESC), 'infinity') AS since
+            FROM walk),
+        runs AS (
+            SELECT tail, versions->tail->>'signal' AS signal,
+                   min(since) AS since,
+                   max(since) FILTER (WHERE NOT coalesce(used_up ? id, false)) AS available_since,
+                   bool_or((versions->id->>'published')::boolean OR parent = 'first') AS closed,
+                   bool_or(parent IN ('gap', 'missing') AND NOT (versions->id->>'published')::boolean) AS broken,
+                   bool_or(parent = 'missing' AND NOT (versions->id->>'published')::boolean) AS missing,
+                   bool_or(parent IS NULL AND (versions->id->>'may_start')::boolean) AS may_start,
+                   bool_or(parent IS NULL AND (versions->id->>'restorable')::boolean) AS earlier_use,
+                   bool_or(parent = 'cut') AS cut
+            FROM waits CROSS JOIN graph GROUP BY tail),
+        -- A final legacy save may itself replace a restored run. Bound both
+        -- ends by the starts that run could inherit before its last use.
+        possibilities AS (
+            -- While the start or the last use of any save is open, an earlier app can have
+            -- put that save back. This save may have replaced it and inherited the oldest wait.
+            SELECT runs.*, least(min(since) OVER (), CASE WHEN possible_reuse OR bool_or(earlier_use OR cut OR broken)
+                                                          OVER () THEN oldest_version END) AS earliest,
+                   -- A dangling ID or an unexplained third digest counts even in another waiting run.
+                   bool_or(missing) OVER () AS possible_loss,
+                   -- An independent start is an alternative to inheritance,
+                   -- not evidence against earlier use of the same version.
+                   max(greatest(CASE WHEN may_start THEN since END,
+                                CASE WHEN earlier_use THEN least(available_since, newest_start)
+                                     WHEN signal IS NULL THEN available_since
+                                     WHEN cut THEN since END)) OVER () AS latest,
+                   bool_or(since BETWEEN statement_timestamp() - interval '24 hours'
+                                     AND statement_timestamp() + interval '24 hours') OVER () AS any_recent
+            FROM runs CROSS JOIN graph)
+        SELECT tail::uuid AS target_key, signal, since, closed, broken, possible_loss, earliest, any_recent,
+               least(since, coalesce(latest, earliest)) AS latest
+        FROM possibilities WHERE signal IS NOT NULL) history
+    UNION ALL
+    -- A single save needs no traversal. A nonempty parent here means an interrupted history.
+    SELECT id, detail, created_at, coalesce(cardinality(prior), 0) = 0 AND NOT lost, cardinality(prior) = 1 OR lost,
+           false, created_at, true, created_at
+    FROM saves WHERE versions_count = 1 AND status = 'active' AND waits),
+findings AS (
+    SELECT target_key, CASE WHEN closed OR broken THEN since ELSE latest END AS since,
+           CASE WHEN since < statement_timestamp() - interval '24 hours' THEN signal
+                WHEN closed THEN CASE WHEN since > statement_timestamp() + interval '24 hours' THEN signal END
+                WHEN broken THEN 'order_unknown'
+                WHEN latest < statement_timestamp() - interval '24 hours' OR NOT any_recent THEN signal
+                WHEN possible_loss OR earliest < statement_timestamp() - interval '24 hours'
+                  OR latest > statement_timestamp() + interval '24 hours' THEN 'order_unknown' END AS detail_code
+    FROM bounds)
 SELECT looked.*, found.target_key, found.detail_code, 1 AS count FROM (
-    SELECT count(*) AS examined, statement_timestamp() AS read_at FROM versions WHERE status = 'active') looked
+    SELECT count(*) AS examined, statement_timestamp() AS read_at FROM saves WHERE status = 'active') looked
 LEFT JOIN (
-    SELECT v.id AS target_key, w.since,
-           CASE WHEN v.workspace_id <> ALL(%(workspaces)s::text[]) THEN 'no_repository'
-                WHEN starts_with(v.latest_code_sha, %(pending)s || 'classifier:') THEN 'review_deferred' ELSE 'publish_deferred' END
-           AS detail_code
-    FROM versions v JOIN waiting w USING (workspace_id, owner_id, source_filename)
-    WHERE v.waits AND v.status = 'active'
-      AND w.since NOT BETWEEN statement_timestamp() - interval '24 hours' AND statement_timestamp() + interval '24 hours'
-    ORDER BY w.since, v.id LIMIT %(limit)s) found ON true
-ORDER BY found.since, found.target_key"""
+    SELECT * FROM findings WHERE detail_code IS NOT NULL
+    ORDER BY detail_code = 'order_unknown', since, target_key LIMIT %(limit)s) found ON true
+ORDER BY found.detail_code = 'order_unknown', found.since, found.target_key"""
 
 # A node is reported once, for the first of these that fits, but a stop does not hide an unconfirmed effect: whether
 # something happened outside is still to be found out. Nothing lifts a stop, so all of them are one finding, which names
@@ -158,6 +303,9 @@ class _DetectOnlyProbe:
         """What the statement needs besides the tenant and the limit."""
         return {}
 
+    def _query(self, cur: Any) -> str:
+        return self._statement
+
     def _rows(self, tenant_id: str) -> list[dict[str, Any]]:
         if not tenant_id.strip():  # row security would answer with no rows
             raise ValueError("tenant_id is required")
@@ -172,7 +320,7 @@ class _DetectOnlyProbe:
             if self._reads_documents and cur.execute(
                     "SELECT relrowsecurity AS on FROM pg_class WHERE oid = 'public.documents'::regclass").fetchone()["on"]:
                 raise RuntimeError("documents has row security, so some may be left out without a word")
-            return cur.execute(self._statement, {"tenant": tenant_id, "limit": _MAX_ANOMALIES + 1, **self._values()}).fetchall()
+            return cur.execute(self._query(cur), {"tenant": tenant_id, "limit": _MAX_ANOMALIES + 1, **self._values()}).fetchall()
 
 
 class EmbeddingHealthProbe(_DetectOnlyProbe):
@@ -189,7 +337,13 @@ class MemoryPublishHealthProbe(_DetectOnlyProbe):
     """A HealthProbePort. It lists the memos that GitHub has been missing for more than a day (S3). It does not ask GitHub."""
 
     name = "memory_publish"
-    _kind, _statement = AnomalyKind.MEMORY_PUBLISH_DEFERRED, _MEMOS
+    _kind = AnomalyKind.MEMORY_PUBLISH_DEFERRED
+    _statement = _MEMOS.format(predecessor="memory_predecessor")
+
+    def _query(self, cur: Any) -> str:
+        if PostgresKnowledgeRepository.has_memory_order(cur):
+            return self._statement
+        return _MEMOS.format(predecessor="NULL::uuid[]")
 
     def __init__(self, repo: PostgresKnowledgeRepository, *, workspaces: Collection[str] | None,
                  statement_timeout: timedelta = timedelta(seconds=10)) -> None:

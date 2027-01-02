@@ -1063,7 +1063,7 @@ def test_zero_new_db_migrations_and_public_oss_hygiene():
     assert "047_metabolism_ledger.sql" in sql_files and "048_metabolism_apply.sql" in sql_files
     for name in sql_files:
         match = re.match(r"^(\d+)_", name)
-        assert match is not None and (int(match.group(1)) <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql")), f"No migrations beyond 001..048 allowed, found {name}"
+        assert match is not None and (int(match.group(1)) <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql")), f"No migrations beyond 001..048 allowed, found {name}"
 
     local_home_re = re.compile(r"(?:/Us" + r"ers/|/ho" + r"me/|[A-Za-z]:\\\\Us" + r"ers\\\\)")
     email_re = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
