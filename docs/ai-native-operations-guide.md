@@ -798,6 +798,8 @@ pg psql -c "select grantee::regrole, string_agg(privilege_type, ', ' order by pr
 
 3-3의 명령은 폴더의 마이그레이션을 모두 적용하므로 `052_memory_predecessor.sql`도 함께 적용됩니다. 적용하는 동안 `documents`의 저장과 조회가 멈출 수 있으니 한가할 때 하고, 10-6의 확인 조회도 실행합니다.
 
+같은 명령으로 `053_project_log.sql`도 적용됩니다. 새 표 `project_log`만 더하며, 프로젝트별 요구와 결정 기록을 켜지 않으면 쓰이지 않습니다.
+
 ### 10-2. 관찰 시작 (`off` → `observe`)
 
 **1. 이미 있는 이상을 셉니다.** 아래는 읽기 전용입니다. 큰 표를 훑으므로 한가할 때 실행합니다.

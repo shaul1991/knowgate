@@ -41,17 +41,20 @@ CREATE INDEX IF NOT EXISTS project_log_changes
 
 REVOKE ALL ON TABLE public.project_log FROM PUBLIC, knowgate_app;
 
--- Supabase grants new public tables to its API roles by default. They must not reach this one.
+-- Supabase grants new public tables and sequences to its API roles by default. They must not reach these.
 DO $$
 BEGIN
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'anon') THEN
         REVOKE ALL ON TABLE public.project_log FROM anon;
+        REVOKE ALL ON SEQUENCE public.project_log_id_seq FROM anon;
     END IF;
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'authenticated') THEN
         REVOKE ALL ON TABLE public.project_log FROM authenticated;
+        REVOKE ALL ON SEQUENCE public.project_log_id_seq FROM authenticated;
     END IF;
     IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'service_role') THEN
         REVOKE ALL ON TABLE public.project_log FROM service_role;
+        REVOKE ALL ON SEQUENCE public.project_log_id_seq FROM service_role;
     END IF;
 END
 $$;

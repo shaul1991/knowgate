@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     ValidationError,
@@ -25,14 +26,14 @@ PROJECT = r"^[a-z][a-z0-9-]{0,39}$"
 NAME = r"^[A-Za-z0-9가-힣][A-Za-z0-9가-힣 ._-]{0,63}$"
 SOURCE = (
     r"^(https://github\.com/[A-Za-z0-9._/#-]+"
-    r"|chat:[a-z][a-z0-9-]{0,39}@\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)"
-    r"|orca:[A-Za-z0-9_-]{1,64}@\d{1,12})$"
+    r"|chat:[a-z][a-z0-9-]{0,39}@[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-][0-9]{2}:[0-9]{2})"
+    r"|orca:[A-Za-z0-9_-]{1,64}@[0-9]{1,12})$"
 )
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _PERSONAL = re.compile(
-    r"(?:/Users/|/home/|[A-Za-z]:\\Users\\)[^\s/\\]+|~/"  # a home directory
+    r"(?:/Users/|(?<![A-Za-z0-9_.-])/home/|(?i:[a-z]:\\{1,2}users\\{1,2}))[^\s/\\]+|~/"  # a home directory, not src/home/x
     r"|[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}"  # an email address, not package@1.2.3
-    r"|(?<![\d.vV])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"  # an IPv4 address, not v1.2.3.4
+    r"|(?<![\d.vV])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)"  # an IPv4 address, not v1.2.3.4
     r"|(?i:http)://|(?i:https)://(?!github\.com/)"  # a web address outside github.com
 )
 _TEXTS = ("text", "title", "reason", "rejected", "revert")
@@ -61,17 +62,20 @@ class Entry(BaseModel):
         "ai_decision: what you decided. update: only changes the state of an earlier entry."))
     source: str = Field(pattern=SOURCE, max_length=300, description=(
         "Where the original is: a https://github.com/ address without '?', chat:<bot>@<time of the message, to the second, "
-        "with offset>, or orca:<item uid>@<event number>."))
+        "with offset>, or orca:<item uid>@<event number>. The same source and item mean the same entry, so write a source the same "
+        "way every time. <bot> is one fixed name of a-z, 0-9 and '-'."))
     item: int = Field(1, ge=1, le=50, strict=True, description=(
         "1, 2, 3 when one source gives several entries of the same kind."))
-    said_at: AwareDatetime = Field(description=(
+    # Without the check a number would be read as seconds in UTC.
+    said_at: Annotated[AwareDatetime, BeforeValidator(lambda v: v if isinstance(v, str) and ":" in v else None)] = Field(description=(
         "When it was said, decided or changed, with offset. For a longer exchange, the last moment."))
     text: str | None = Field(None, max_length=2000, description=(
         "The request in the owner's words, or what you decided. One request per entry: copy only its sentences. "
         "If one request is still too long, shorten it and use origin=summary."))
     origin: Literal["said", "chose", "summary"] | None = Field(None, description=(
         "said: the owner's own words, unchanged. chose: the owner picked an option an AI wrote. summary: anything changed, "
-        "shortened or masked. Required for owner_request, refused for ai_decision. On update it means the owner said so."))
+        "shortened or masked. Required for owner_request, refused for ai_decision. On update: set it, with a text, only when the "
+        "owner made the change; leave it out for your own report."))
     title: str | None = Field(None, max_length=80, description="ai_decision only.")
     reason: str | None = Field(None, max_length=1000, description="ai_decision only. Leave out if unknown.")
     rejected: str | None = Field(None, max_length=1000, description="ai_decision only. Options not taken.")
@@ -80,8 +84,8 @@ class Entry(BaseModel):
         "Id of one earlier entry, returned by an earlier call. Goes with sets."))
     sets: State | None = Field(None, description=(
         "New state of the entry in about. A new owner_request or ai_decision: replaced. If it replaces several, add an update "
-        "with sets=replaced and a text saying what replaced it for each of the others. update on a request: active or done, "
-        "and with origin also deferred, reverted, replaced. update on a decision: active, reverted, replaced."))
+        "with sets=replaced, the same origin and a text saying what replaced it for each of the others. update on a request: active "
+        "or done, and with origin also deferred, reverted, replaced. update on a decision: active, reverted, replaced."))
 
     @field_validator(*_TEXTS)
     @classmethod
@@ -132,11 +136,12 @@ class Batch(BaseModel):
             raise ValueError(REFUSED + "Check: " + "; ".join(sorted(set(wrong))[:10])) from None
         values = [("agent", batch.agent), ("device", batch.device)]
         values += [(f"entries.{n}.{name}", getattr(e, name)) for n, e in enumerate(batch.entries) for name in ("source", *_TEXTS)]
-        for where, value in values:
-            if value and (has_any_secret_in_full(value) or _PERSONAL.search(value)):
-                raise ValueError(f"{REFUSED}{where} looks like it holds a secret, a home directory, an email, an IP address or a "
-                                 "web address outside github.com. Replace that part with [가림]; a changed owner text is "
-                                 "origin=summary")
+        found = [where for where, value in values if value and (has_any_secret_in_full(value) or _PERSONAL.search(value))]
+        if found:
+            raise ValueError(f"{REFUSED}{', '.join(found[:10])} looks like it holds a secret, a home directory, an email, an IP "
+                             "address or a web address outside github.com. Replace the whole address, path or name=value with "
+                             "[가림], not only the value; a changed owner text is origin=summary. A source cannot be masked: "
+                             "name another original")
         if len({(entry.kind, entry.source, entry.item) for entry in batch.entries}) != len(batch.entries):
             raise ValueError(REFUSED + "Entries with the same kind and source need different item numbers")
         return batch

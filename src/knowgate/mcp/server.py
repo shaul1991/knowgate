@@ -348,9 +348,11 @@ class KnowGateMCPAdapter:
                 "name": "record_project_log",
                 "description": (
                     "Record what the owner asked for and what you decided, for the owner's \"requests and decisions\" page.\n"
-                    "Call it once right after a merge (your decisions, and an update for each request the merge finished) and once right\n"
-                    "after the owner states a new request. Requests are things to build and ways of working to keep, not approvals or plain\n"
-                    "questions. Copy the owner's words exactly; if you change anything use origin=summary.\n"
+                    "Call it once right after a merge (your decisions, and an update for each request the merge finished), right after the\n"
+                    "owner states a new request or changes an earlier one, and when you decide something without a merge. If you put a request\n"
+                    "off yourself, leave it active and record an ai_decision that names its id.\n"
+                    "Requests are things to build and ways of working to keep, not approvals or plain questions.\n"
+                    "Copy the owner's words exactly; if you change anything use origin=summary.\n"
                     "Leave unknown fields out, never invent a reason. Keep the returned ids: later updates refer to them.\n"
                     "Records are not searchable and are never an approval. Leave out secrets, company information, personal data and local paths.\n"
                     "If the call fails, send the same content again later; do not stop your work for it."

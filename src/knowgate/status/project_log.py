@@ -31,8 +31,10 @@ ON CONFLICT (tenant_id, project, kind, source, item) DO NOTHING RETURNING id"""
 _EXISTING = f"""SELECT id, ({", ".join(_COMPARED)}) IS NOT DISTINCT FROM ({", ".join(["%s"] * len(_COMPARED))}) AS same
 FROM public.project_log WHERE tenant_id = %s AND project = %s AND kind = %s AND source = %s AND item = %s"""
 NEXT_STEP = (
-    "different: another text is already saved under this source and item, and yours was not saved. For a new entry send it "
-    "again with another item. To correct the saved one, send a new entry with about and sets."
+    "different: this source and item already hold an entry, and yours differs in the text, the time or another field, so it was "
+    "not saved. If it is the same matter you are done: keep the returned id. If it is another matter, send it again with another "
+    "item. To correct the saved entry, send a new one with another item, about=the returned id and sets=replaced. To correct an "
+    "update, send another update with another item and the same about."
 )
 
 

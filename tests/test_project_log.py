@@ -49,7 +49,9 @@ def test_a_valid_batch_keeps_the_text_as_it_is() -> None:
 @pytest.mark.parametrize(("index", "changes"), [
     *((1, {"text": text}) for text in (
         "react@19.1.0으로 고정", "actions/checkout@v4.1.0", "v1.2.3.4", "@types/node", REPO + "pull/3 참고",
-        "design.md와 config.py", "비율 3:2", "map://zone_01", "a" * 2000)),
+        "design.md와 config.py", "비율 3:2", "map://zone_01", "a" * 2000, "1.2.3.4.5", "src/pages/home/index.tsx",
+        "서버는 [가림], 폴더는 [가림], 설정은 [가림]")),
+    (1, {"source": "https://github.com/example/home/pull/12"}),
     (3, {"sets": "replaced", "text": "새 정렬 결정으로 바뀜"}),
     (4, {"sets": "replaced"}),
 ])
@@ -100,6 +102,16 @@ def test_accepted(index: int, changes: dict[str, Any]) -> None:
     (1, {"rejected": "HTTPS://jira.example/a"}, "entries.1.rejected looks like"),
     (1, {"revert": "https://github.com.jira.example/a"}, "entries.1.revert looks like"),
     (1, {"title": MAIL}, "entries.1.title looks like"),
+    (1, {"source": REPO + "blob/" + TOKEN}, "entries.1.source looks like"),
+    (0, {"text": "경로는/ho" + "me/someone/x"}, "entries.0.text looks like"),
+    (0, {"text": "C:\\Us" + "ers\\someone"}, "entries.0.text looks like"),
+    (0, {"text": "~/someone"}, "entries.0.text looks like"),
+    (0, {"text": "c:\\us" + "ers\\someone"}, "entries.0.text looks like"),
+    (0, {"text": "C:\\\\Us" + "ers\\\\someone"}, "entries.0.text looks like"),
+    (0, {"text": "서버는 10.1.2.3."}, "entries.0.text looks like"),
+    (0, {"source": "orca:item@１"}, "entries.0.source"),
+    (0, {"said_at": 1767343920}, "entries.0.said_at"),
+    (0, {"said_at": "1767343920"}, "entries.0.said_at"),
 ])
 def test_refused_without_repeating_the_input(index: int, changes: dict[str, Any], why: str) -> None:
     with pytest.raises(ValueError) as refused:
@@ -108,6 +120,18 @@ def test_refused_without_repeating_the_input(index: int, changes: dict[str, Any]
     assert said.startswith("Nothing was saved. ") and why in said
     for leak in ("hunter2", "abcd1234", "SECRETname", "jira.example", "corp.example", "someone", "10.1.2.3", TOKEN):
         assert leak not in said
+
+
+def test_every_wrong_place_is_named_at_once_up_to_ten() -> None:
+    made = _batch(1, reason=MAIL, device=TOKEN)
+    made["entries"][0]["text"] = HOME
+    with pytest.raises(ValueError, match=r"^Nothing was saved\. device, entries\.0\.text, entries\.1\.reason looks like") as refused:
+        Batch.parse(made)
+    for advice in ("the whole address, path or name=value with [가림]", "source cannot be masked: name another original", "origin=summary"):
+        assert advice in str(refused.value)
+    many = [BATCH["entries"][1] | {"item": n, "text": MAIL} for n in range(1, 13)]
+    with pytest.raises(ValueError, match=r"entries\.9\.text looks like"):
+        Batch.parse(BATCH | {"entries": many})
 
 
 @pytest.mark.parametrize("entries", [[], [BATCH["entries"][0]] * 21, None, "x"])

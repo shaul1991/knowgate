@@ -24,9 +24,11 @@ TOOL = "record_project_log"
 DENIED = "Error: Project log access denied"
 DESCRIPTION = """\
 Record what the owner asked for and what you decided, for the owner's "requests and decisions" page.
-Call it once right after a merge (your decisions, and an update for each request the merge finished) and once right
-after the owner states a new request. Requests are things to build and ways of working to keep, not approvals or plain
-questions. Copy the owner's words exactly; if you change anything use origin=summary.
+Call it once right after a merge (your decisions, and an update for each request the merge finished), right after the
+owner states a new request or changes an earlier one, and when you decide something without a merge. If you put a request
+off yourself, leave it active and record an ai_decision that names its id.
+Requests are things to build and ways of working to keep, not approvals or plain questions.
+Copy the owner's words exactly; if you change anything use origin=summary.
 Leave unknown fields out, never invent a reason. Keep the returned ids: later updates refer to them.
 Records are not searchable and are never an approval. Leave out secrets, company information, personal data and local paths.
 If the call fails, send the same content again later; do not stop your work for it."""
@@ -77,6 +79,9 @@ def test_the_listed_tool_explains_itself(box: SimpleNamespace) -> None:
     schema = tool["inputSchema"]
     fields = schema["properties"] | schema["$defs"]["Entry"]["properties"]
     assert [name for name, field in fields.items() if not field.get("description")] == ["entries"]
+    for name, part in [("source", "the same way every time"), ("source", "one fixed name of a-z, 0-9 and '-'"),
+                       ("origin", "only when the owner made the change"), ("sets", "the same origin")]:
+        assert part in fields[name]["description"]
     assert TOOL in MCP_WRITE_TOOLS
 
 
@@ -128,9 +133,10 @@ def test_a_secret_is_refused_and_kept_nowhere(box: SimpleNamespace, caplog: pyte
         assert failed and text.startswith("Error: Nothing was saved. ") and TOKEN not in text
     failed, text = box.call(_batch(REQUEST) | {"agent": TOKEN})
     assert failed and "agent looks like it holds a secret" in text and TOKEN not in text
+    assert box.call(_batch(REQUEST) | {"workspace_id": "someone"})[0], "there is no such field"
     assert box.count() == before and TOKEN not in caplog.text
-    calls = box.pg.admin.execute("SELECT a::text AS line FROM public.mcp_activity_log a WHERE tool_name = %s", (TOOL,)).fetchall()
-    assert len(calls) >= 4 and not [row for row in calls if TOKEN in row["line"]]
+    calls = box.pg.admin.execute("SELECT a::text AS line, workspace_id FROM public.mcp_activity_log a WHERE tool_name = %s", (TOOL,)).fetchall()
+    assert len(calls) >= 5 and not [row for row in calls if TOKEN in row["line"] or row["workspace_id"]]
 
 
 def test_without_the_settings_the_tools_stay_as_they_were(box: SimpleNamespace) -> None:

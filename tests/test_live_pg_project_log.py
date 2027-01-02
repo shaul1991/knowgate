@@ -3,17 +3,23 @@
 
 from __future__ import annotations
 
+import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import hub_pg
 import psycopg
 import pytest
 from cycle_pg import apply_migrations
 from healing_pg import pg  # noqa: F401 - fixture
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from knowgate.adapters.storage.postgres_repo import PostgresKnowledgeRepository
 from knowgate.status.project_log import ProjectLog
 
 MIGRATION = "053_project_log.sql"
@@ -88,6 +94,27 @@ def test_applying_it_again_changes_nothing(pg: SimpleNamespace) -> None:
         "SELECT has_table_privilege('knowgate_app', 'public.project_log', %s) AS held", (name,)).fetchone()["held"]] == ["SELECT", "INSERT"]
 
 
+def test_053_takes_back_the_default_privileges_of_api_roles_and_public(pg: SimpleNamespace) -> None:
+    """Supabase grants every new table and sequence to its API roles. Only 001 is applied before."""
+    admin_url, roles = os.environ[hub_pg.ADMIN_ENV], ("anon", "authenticated", "service_role")
+    made = [role for role in roles if not pg.admin.execute("SELECT FROM pg_roles WHERE rolname = %s", (role,)).fetchall()]
+    try:
+        for role in made:
+            pg.admin.execute(sql.SQL("CREATE ROLE {}").format(sql.Identifier(role)))
+        with hub_pg.provisioned_dsn(admin_url) as dsn, psycopg.connect(
+                make_conninfo(admin_url, dbname=conninfo_to_dict(dsn)["dbname"]), autocommit=True) as admin:
+            admin.execute(f"""ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO PUBLIC, knowgate_app, {", ".join(roles)};
+                              ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO {", ".join(roles)}""")
+            apply_migrations(admin_url, dsn, MIGRATION)
+            assert admin.execute(
+                """SELECT relname, grantee::regrole::text, string_agg(privilege_type, ', ' ORDER BY privilege_type)
+                   FROM pg_class, aclexplode(relacl) WHERE relname IN ('project_log', 'project_log_id_seq') AND grantee <> relowner
+                   GROUP BY 1, 2""").fetchall() == [("project_log", "knowgate_app", "INSERT, SELECT")]
+    finally:
+        for role in made:
+            pg.admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+
 def test_the_app_role_reads_and_adds_only_rows_of_its_tenant(pg: SimpleNamespace) -> None:
     mine, theirs = _log(pg), _log(pg)
     for log in (mine, theirs):
@@ -148,12 +175,50 @@ def test_the_same_batch_again_saves_nothing_and_returns_the_ids(pg: SimpleNamesp
 
 def test_the_same_place_with_another_text_keeps_the_first_and_saves_the_rest(pg: SimpleNamespace) -> None:
     log = _log(pg)
-    (first,) = _ids(log, _decision(1))
-    for change in ({"text": "다른 글"}, {"said_at": _at(8)}, {"title": "제목"}, {"reason": "이유"}):
-        assert _send(log, _decision(1, **change))["entries"] == [{"id": first, "result": "different"}]
+    _ids(log, _decision(1))
     answer = _send(log, _decision(1, text="다른 글"), _decision(2))
     assert [entry["result"] for entry in answer["entries"]] == ["different", "saved"] and "item" in answer["next_step"]
     assert {entry["text"] for entry in _page(log, "ai_decision")["entries"]} == {"결정 1", "결정 2"}
+
+
+def test_one_field_is_enough_to_be_different(pg: SimpleNamespace) -> None:
+    log = _log(pg)
+    first, second = _ids(log, _request(1), _request(2))
+    decision, request, update = _decision(1), _request(3), _update(1, first, "done")
+    ids = _ids(log, decision, request, update)
+    for place, sent, change in [
+        *((0, decision, change) for change in (
+            {"text": "다른 글"}, {"said_at": _at(8)}, {"title": "제목"}, {"reason": "이유"}, {"rejected": "버린 안"}, {"revert": "되돌리기"})),
+        (1, request, {"origin": "summary"}), (2, update, {"about": second}), (2, update, {"sets": "active"}),
+    ]:
+        assert _send(log, sent | change)["entries"] == [{"id": ids[place], "result": "different"}], change
+
+
+def test_the_answer_to_different_tells_how_to_correct_it(pg: SimpleNamespace) -> None:
+    log = _log(pg)
+    (request,) = _ids(log, _request(1))
+    decision, _ = _ids(log, _decision(1), _update(1, request, "done"))
+    advice = _send(log, _decision(1, said_at=_at(8)))["next_step"]
+    for part in ("the text, the time or another field", "keep the returned id", "another item, about=the returned id and sets=replaced",
+                 "another update with another item and the same about"):
+        assert part in advice
+    _ids(log, _decision(1, item=2, text="고친 결정", about=decision, sets="replaced"), _update(1, request, "active", item=2))
+    assert _states(log, "ai_decision")[decision] == "replaced" and _states(log) == {request: "active"}
+
+
+def test_a_batch_that_waited_for_the_same_one_is_answered_with_already(pg: SimpleNamespace) -> None:
+    log = _log(pg)
+    with psycopg.connect(pg.admin_dsn) as other, ThreadPoolExecutor(1) as pool:
+        number = other.execute(
+            """INSERT INTO public.project_log (tenant_id, project, kind, source, item, said_at, text, origin, agent, device)
+               VALUES (%s, 'demo', 'owner_request', 'orca:item@1', 1, %s, '요구 1', 'said', 'a', 'd') RETURNING id""",
+            (log.tenant, _at(9))).fetchone()[0]
+        answer, until = pool.submit(_send, log, _request(1)), time.monotonic() + 4  # less than the time limit of the statement
+        while not pg.admin.execute("SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").fetchall():
+            assert not answer.done() and time.monotonic() < until, "the second one never waited"
+            time.sleep(0.02)
+        other.commit()
+        assert answer.result(timeout=10)["entries"] == [{"id": number, "result": "already"}]
 
 
 def test_sent_at_the_same_time_it_is_saved_once(pg: SimpleNamespace) -> None:
@@ -182,14 +247,37 @@ def test_one_refused_entry_saves_nothing(pg: SimpleNamespace) -> None:
         _update(9, decision, "done"), _update(9, request, "reverted"), _update(9, request, "replaced", text="x"),
         _update(9, request, "deferred"), _decision(9, about=request, sets="replaced"),
     ]:
-        with pytest.raises(ValueError, match=r"^Nothing was saved\. entries\.1\.about") as refused:
-            _send(log, _decision(8), entry)
-        said.add(str(refused.value))
+        for place, batch in enumerate([[entry], [_decision(8), entry]]):
+            with pytest.raises(ValueError, match=rf"^Nothing was saved\. entries\.{place}\.about") as refused:
+                _send(log, *batch)
+            said.add(str(refused.value).replace(f"entries.{place}.", ""))
     assert len(said) == 1, "a missing id and a change that is not allowed read the same"
     with pytest.raises(ValueError, match=r"^Nothing was saved\. .*demo, other") as refused:
         _send(log, _decision(8), project="unlisted")
     assert "unlisted" not in str(refused.value)
     assert _count(pg, log) == before
+
+
+def test_a_failure_of_the_database_in_the_middle_saves_nothing(pg: SimpleNamespace) -> None:
+    log = _log(pg)
+    pg.admin.execute("ALTER TABLE public.project_log ADD CONSTRAINT boom CHECK (source <> 'orca:item@666')")
+    try:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            _send(log, _request(1), _request(666))
+    finally:
+        pg.admin.execute("ALTER TABLE public.project_log DROP CONSTRAINT boom")
+    assert _count(pg, log) == 0
+
+
+def test_the_time_limit_and_the_tenant_do_not_stay_on_the_connection(pg: SimpleNamespace) -> None:
+    now = "SELECT current_setting('app.tenant_id', true) AS tenant, current_setting('statement_timeout') AS time_limit"
+    with PostgresKnowledgeRepository(pg.dsn, pool_max_size=1) as repo:  # so that the next user gets the same connection
+        log = ProjectLog(repo=repo, tenant="t-1", owner="owner@example.com", projects={"demo": "Demo"})
+        with log._cursor() as cur:
+            assert cur.execute(now).fetchone() == {"tenant": "t-1", "time_limit": "5s"}
+        with repo._connect() as conn:
+            left = conn.execute(now).fetchone()
+    assert not left["tenant"] and left["time_limit"] == "0"
 
 
 # --- The state of an entry ---
