@@ -85,6 +85,7 @@ MCP_WRITE_TOOLS = frozenset(
         "complete_task",
         "save_memory",
         "manage_learned_rule",
+        "record_project_log",
     }
 )
 

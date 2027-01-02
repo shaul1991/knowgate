@@ -76,7 +76,8 @@ def parse_mcp_payload_metadata(payload: Mapping[str, Any]) -> tuple[str, str, st
         tool_name = sanitize_summary(str(params.get("name") or ""), max_len=64)
         args = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
         ws_val = args.get("workspace_id")
-        if isinstance(ws_val, str) and ws_val.strip():
+        # record_project_log에는 이 칸이 없다. 거절한 값을 남기지 않는다.
+        if tool_name != "record_project_log" and isinstance(ws_val, str) and ws_val.strip():
             workspace_id = sanitize_client_label(ws_val)[:40]
         if tool_name == "ask_knowgate":
             summary = sanitize_summary(str(args.get("query") or ""), max_len=90)

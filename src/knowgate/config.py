@@ -237,6 +237,9 @@ class Settings(BaseSettings):
     knowgate_ai_rules_enabled: bool = False
     knowgate_ai_rules_devices: str = ""  # 기기명 → 별도 보고 키의 SHA-256 (JSON)
     knowgate_ai_rules_publishers: str = ""  # 여러 기기를 대조할 수 있는 보고자 이름 (쉼표 구분)
+    # 선택적 요구와 결정 기록. 둘 다 문자열로 받아 잘못된 값이 서버 기동을 막지 않게 한다.
+    knowgate_project_log_owner: str = ""  # 볼 수 있는 이메일 하나
+    knowgate_project_log_projects: str = ""  # 프로젝트 이름 → 화면에 보일 이름 (JSON)
     knowgate_deployed_commit: str = ""
     knowgate_deployed_commit_file: str = "/app/DEPLOYED_COMMIT"
 

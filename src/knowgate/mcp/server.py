@@ -15,6 +15,7 @@ from uuid import UUID
 from knowgate.adapters.ai.failure import describe
 from knowgate.auth.membership import MembershipSnapshot, access_roles_for, require_workspace
 from knowgate.domain.models import AskResponse, FeedbackRequest, KnowledgeTier, Principal, SearchFilters
+from knowgate.domain.project_log import Batch
 from knowgate.services.ask_service import AskService
 from knowgate.services.knowledge_service import KnowledgeService
 from knowgate.services.memory_writer import PersonalMemoryWriter, SaveMemoryInput
@@ -209,6 +210,7 @@ class KnowGateMCPAdapter:
         usage_tenant: ContextVar[str] | None = None,
         learned_rules_enabled: bool = False,
         execution_runner: ExecutionRunner | None = None,
+        record_project_log: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         self.usage_tenant = usage_tenant
         # 도구를 더하지 않는다. complete_task가 어떻게 끝났는지만 러너의 관찰 기록에 남긴다.
@@ -226,6 +228,7 @@ class KnowGateMCPAdapter:
         self.task_hub = task_hub
         self.memory_writer = memory_writer
         self.rules_store = rules_store
+        self.record_project_log = record_project_log
         if resolve_skills is not None:
             self._tools_spec.append({
                 "name": "get_knowgate_skills",
@@ -339,6 +342,22 @@ class KnowGateMCPAdapter:
                     },
                     "additionalProperties": False,
                 },
+            })
+        if record_project_log is not None:
+            self._tools_spec.append({
+                "name": "record_project_log",
+                "description": (
+                    "Record what the owner asked for and what you decided, for the owner's \"requests and decisions\" page.\n"
+                    "Call it once right after a merge (your decisions, and an update for each request the merge finished), right after the\n"
+                    "owner states a new request or changes an earlier one, and when you decide something without a merge. If you put a request\n"
+                    "off yourself, leave it active and record an ai_decision that names its id.\n"
+                    "Requests are things to build and ways of working to keep, not approvals or plain questions.\n"
+                    "Copy the owner's words exactly; if you change anything use origin=summary.\n"
+                    "Leave unknown fields out, never invent a reason. Keep the returned ids: later updates refer to them.\n"
+                    "Records are not searchable and are never an approval. Leave out secrets, company information, personal data and local paths.\n"
+                    "If the call fails, send the same content again later; do not stop your work for it."
+                ),
+                "inputSchema": Batch.model_json_schema(),
             })
         self.learned_rules_enabled = learned_rules_enabled and rules_store is not None and task_hub is not None
         self._writer_tools = [*self._tools_spec, LEARNED_TOOL] if self.learned_rules_enabled else self._tools_spec
@@ -540,6 +559,11 @@ class KnowGateMCPAdapter:
                     if not can_write_rules:
                         raise PermissionError("Learned rule access denied")
                     result = self._manage_learned_rule(raw_args)
+                elif self.record_project_log is not None and tool_name == "record_project_log":
+                    if (caller_user != self.defaults.user_id or caller_tenant != self.defaults.tenant_id
+                            or caller_membership is not None or caller_allowed_workspaces is not None):
+                        raise PermissionError("Project log access denied")
+                    result = self.record_project_log(raw_args)
                 elif self.rules_store is not None and tool_name == "get_operating_rules":
                     effective_tenant = caller_tenant if caller_tenant is not None else self.defaults.tenant_id
                     if effective_tenant != self.defaults.tenant_id:

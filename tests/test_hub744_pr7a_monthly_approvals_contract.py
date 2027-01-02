@@ -103,6 +103,7 @@ MIGRATION_049_PATH = MIGRATIONS_DIR / MIGRATION_049_NAME
 MIGRATION_050_NAME = "050_healing_ledger.sql"  # added by HUB-778 PR 2
 MIGRATION_051_NAME = "051_paid_call_owner_quarantine.sql"
 MIGRATION_052_NAME = "052_memory_predecessor.sql"
+MIGRATION_053_NAME = "053_project_log.sql"
 # Of the lines "<name> <sha256 of the file>"; the same value as in the contract test of PR 5.
 MIGRATIONS_001_048_SHA256 = "1995c3bf52d348266d80325e5963ecd6083b91a495910c263f865b25b9ec761f"
 DOMAIN_BUDGET_PATH = ROOT / "src" / "knowgate" / "domain" / "budget.py"
@@ -358,9 +359,9 @@ def test_migration_049_exists_additive_forced_rls_append_only_and_passes_checker
     # Needs no ref: the shallow checkout of a pull request has no origin/main, and after the merge main has 049 too.
     listing = "".join(
         f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
-        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name not in (MIGRATION_049_NAME, MIGRATION_050_NAME, MIGRATION_051_NAME, MIGRATION_052_NAME))
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name not in (MIGRATION_049_NAME, MIGRATION_050_NAME, MIGRATION_051_NAME, MIGRATION_052_NAME, MIGRATION_053_NAME))
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_048_SHA256, (
-        "a migration of 001..048 was edited, deleted or renamed, or one other than 049, 050, 051 and 052 was added")
+        "a migration of 001..048 was edited, deleted or renamed, or one other than 049 to 053 was added")
     has_main = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", "origin/main^{commit}"], cwd=ROOT, capture_output=True, check=False,
     ).returncode == 0
@@ -369,7 +370,7 @@ def test_migration_049_exists_additive_forced_rls_append_only_and_passes_checker
     immutable_problems, added_migrations = invariants.check_migrations(base, None)
     assert immutable_problems == [], f"Existing migrations 001..048 must not be modified: {immutable_problems}"
     added_migrations = [path for path in added_migrations if path not in (
-        f"db/migrations/{MIGRATION_050_NAME}", f"db/migrations/{MIGRATION_051_NAME}", f"db/migrations/{MIGRATION_052_NAME}")]
+        f"db/migrations/{MIGRATION_050_NAME}", f"db/migrations/{MIGRATION_051_NAME}", f"db/migrations/{MIGRATION_052_NAME}", f"db/migrations/{MIGRATION_053_NAME}")]
     assert added_migrations == ([] if path_049 in invariants.migrations(base) else [path_049]), (
         f"PR 7A must add strictly {MIGRATION_049_NAME}, found: {added_migrations}"
     )

@@ -73,6 +73,7 @@ REGISTERED_TOOLS = {
     **dict.fromkeys(TASK_TOOLS, "task_hub is not None"),
     "save_memory": "memory_writer is not None",
     "get_operating_rules": "rules_store is not None",
+    "record_project_log": "record_project_log is not None",
 }
 WRITER_TOOL = "manage_learned_rule"  # LEARNED_TOOL, listed and called only as WIRING and WRITER_BRANCH allow
 WRITER_SWITCHES = ("learned_rules_enabled", "allow_learned_rules")  # parameters; both must default to False

@@ -1364,7 +1364,7 @@ def test_zero_new_db_migrations_added_beyond_047():
         match = re.match(r"^(\d+)_", name)
         assert match is not None, f"Unexpected migration filename: {name}"
         number = int(match.group(1))
-        assert number <= 47 or name in ("048_metabolism_apply.sql", "049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql"), f"PR 5 must add 0 DB migrations beyond 047, found {name}"
+        assert number <= 47 or name in ("048_metabolism_apply.sql", "049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql", "053_project_log.sql"), f"PR 5 must add 0 DB migrations beyond 047, found {name}"
         assert "ablation" not in name.lower(), f"PR 5 must not add an ablation migration: {name}"
 
 
