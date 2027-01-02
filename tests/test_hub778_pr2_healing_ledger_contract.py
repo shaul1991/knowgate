@@ -128,9 +128,9 @@ def test_050_is_the_only_new_migration_and_001_to_049_are_unchanged() -> None:
     """The digest needs no git ref, so this also works in a shallow checkout and after the merge."""
     listing = "".join(
         f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
-        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name != MIGRATION_050)
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name not in (MIGRATION_050, "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql"))
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_049_SHA256, (
-        "001..049 stay byte for byte unchanged and nothing but 050 is added")
+        "001..049 stay byte for byte unchanged and only the expected 050, 051 and 052 are added")
     assert MIGRATION_050_PATH.is_file(), f"missing {MIGRATION_050}"
 
 

@@ -138,6 +138,8 @@ ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
 MIGRATION_049_NAME = "049_metabolism_monthly_approvals.sql"
 MIGRATION_050_NAME = "050_healing_ledger.sql"  # added by HUB-778 PR 2
+MIGRATION_051_NAME = "051_paid_call_owner_quarantine.sql"
+MIGRATION_052_NAME = "052_memory_predecessor.sql"
 # SHA-256 over sorted "<name> <file-sha256>\n" lines for db/migrations/001..049*.sql.
 MIGRATIONS_001_049_SHA256 = "0f207b90043c9833b032e9badc32a17c00e2690526f5b4b24f1896904df32e1f"
 
@@ -615,7 +617,7 @@ def test_pr7b_zero_new_migrations_001_049_untouched_and_shallow_checkout_compati
     # Needs no git ref: works on shallow PR checkouts (no origin/main) and after merge to main.
     listing = "".join(
         f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
-        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name != MIGRATION_050_NAME
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name not in (MIGRATION_050_NAME, MIGRATION_051_NAME, MIGRATION_052_NAME)
     )
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_049_SHA256, (
         "PR 7B must add 0 new migrations and leave db/migrations/001..049*.sql byte-for-byte untouched"
@@ -632,7 +634,8 @@ def test_pr7b_zero_new_migrations_001_049_untouched_and_shallow_checkout_compati
     path_049 = f"db/migrations/{MIGRATION_049_NAME}"
     immutable_problems, added_migrations = invariants.check_migrations(base, None)
     assert immutable_problems == [], f"Existing migrations must not be modified: {immutable_problems}"
-    added_migrations = [path for path in added_migrations if path != f"db/migrations/{MIGRATION_050_NAME}"]
+    added_migrations = [path for path in added_migrations if path not in (
+        f"db/migrations/{MIGRATION_050_NAME}", f"db/migrations/{MIGRATION_051_NAME}", f"db/migrations/{MIGRATION_052_NAME}")]
     assert added_migrations == ([] if path_049 in invariants.migrations(base) else [path_049]), (
         f"PR 7B must add 0 migrations beyond 049, found: {added_migrations}"
     )

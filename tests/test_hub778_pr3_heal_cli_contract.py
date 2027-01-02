@@ -569,7 +569,19 @@ def test_the_probe_knows_its_own_block_and_core_and_only_the_hosts_know_healing(
 
 def test_no_new_migration_and_001_to_050_are_unchanged() -> None:
     files = sorted(MIGRATIONS_DIR.glob("*.sql"))
-    assert files[-1].name == "050_healing_ledger.sql", "PR 3 adds no migration"
+    order = files.pop()
+    assert order.name == "052_memory_predecessor.sql"
+    order_sql = re.sub(r"--[^\n]*", "", order.read_text(encoding="utf-8"))
+    assert " ".join(order_sql.split()) == (
+        "ALTER TABLE public.documents ADD COLUMN IF NOT EXISTS memory_predecessor uuid[] "
+        "CHECK (cardinality(memory_predecessor) = 0 OR (array_ndims(memory_predecessor) = 1 "
+        "AND array_lower(memory_predecessor, 1) = 1 AND cardinality(memory_predecessor) = 1));")
+    latest = files.pop()
+    assert latest.name == "051_paid_call_owner_quarantine.sql"
+    sql = re.sub(r"--[^\n]*", "", latest.read_text(encoding="utf-8"))
+    assert " ".join(sql.split()) == (
+        "ALTER TABLE public.paid_call_reservations ADD COLUMN IF NOT EXISTS owner_quarantined_at timestamptz;")
+    assert files[-1].name == "050_healing_ledger.sql"
     listing = "".join(f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n" for path in files)
     assert MIGRATIONS_001_050_SHA256 is not None, "fill in MIGRATIONS_001_050_SHA256 after the rebase"
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_050_SHA256

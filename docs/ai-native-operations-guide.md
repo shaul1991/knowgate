@@ -774,9 +774,9 @@ knowgate metabolism budget resolve <예약 ID> --actual-krw 0 --reason '청구�
 
 이 장의 `knowgate …`는 서버에서 `deploy/compose.sh run --rm --no-deps -T api` 뒤에 붙여 실행합니다. `pg`는 3-3에서 만든 함수입니다.
 
-### 10-1. 준비: 마이그레이션 `050_healing_ledger.sql`
+### 10-1. 조회·자동 회복용 050과 수동 격리용 051
 
-050은 회복 기록 표 `healing_events` 하나를 더합니다. **새 버전 앱보다 먼저**, 백업(3-2) 뒤에 3-3과 같은 명령으로 두 번 적용합니다. 오래 걸리는 조회가 있으면 적용이 그 조회를 기다리므로 한가할 때 합니다. 050이 없으면 `observe`에서도 늘 종료 코드 2(`ledger_unreadable`)입니다.
+`050_healing_ledger.sql`은 회복 기록 표 `healing_events` 하나를 더합니다. **새 버전 앱보다 먼저**, 백업(3-2) 뒤에 3-3과 같은 명령으로 두 번 적용합니다. 오래 걸리는 조회가 있으면 적용이 그 조회를 기다리므로 한가할 때 합니다. 050이 없으면 `observe`에서도 늘 종료 코드 2(`ledger_unreadable`)입니다.
 
 적용한 뒤 확인합니다.
 
@@ -793,6 +793,10 @@ pg psql -c "select grantee::regrole, string_agg(privilege_type, ', ' order by pr
 
 - **정책이 잘못되면 행이 보이지 않고, 빈 답은 정상처럼 보입니다.** 조회 API는 이때 `no_known_problem`이라고 답합니다. 그래서 6장의 매주 권한 조회를 할 때 2)와 3)도 함께 봅니다.
 - 050을 다시 적용해도 이름이 다른 정책과 다른 역할에 준 권한은 남습니다. 테넌트 격리가 깨졌을 때의 복구 수단이 아닙니다. 2)와 3)에 없어야 할 행이 보이면 누가 만들었는지 확인하고 관리자가 직접 지웁니다.
+
+**수동 격리 명령을 배포하려면** 050과 별도로 `051_paid_call_owner_quarantine.sql`을 먼저 적용합니다. 3-2의 백업 후 3-3대로 두 번 적용하고 `paid_call_reservations.owner_quarantined_at`이 기본값 없이 NULL을 허용하는 `timestamptz` 열인지 확인합니다. 050까지만 적용한 DB에서 새 명령으로 수동 격리를 시도하면 `database_unavailable`(종료 코드 2)로 끝나고 예약은 그대로입니다. 기존 앱은 051을 적용해도 이 시각을 기록하지 않으므로 전환 중에는 구버전 명령으로 수동 격리하지 않습니다.
+
+3-3의 명령은 폴더의 마이그레이션을 모두 적용하므로 `052_memory_predecessor.sql`도 함께 적용됩니다. 적용하는 동안 `documents`의 저장과 조회가 멈출 수 있으니 한가할 때 하고, 10-6의 확인 조회도 실행합니다.
 
 ### 10-2. 관찰 시작 (`off` → `observe`)
 
@@ -985,7 +989,7 @@ PY
 1. `items` 가운데 `kind`가 `budget_pending_stale`, `ledger_document_unrecorded`, `ledger_state_behind`인 줄을 모두 직접 확인했고 틀린 것이 없습니다. **`action`이 비어 있는 줄도 확인합니다.** 한 번에 고칠 수 있는 수를 넘으면(`reason_code`가 `blast_radius_exceeded`) `action`이 비지만, 수가 줄면 다음 `--apply`가 자동으로 고칩니다. `ledger`가 `잘림`이면 목록이 다가 아니므로 `ledger-sync` 미리 보기로 확인합니다.
 2. `access_is_wider`인 줄을 10-6의 "`access_is_wider`가 나왔을 때"대로 정리했습니다. 정해진 방법 밖에서(예: SQL로) 넓어진 문서 권한은 폴더 동기화, 검증, 태그 변경이 원장에 적지 않으므로, 사람이 정리할 때까지 경보가 남습니다. `heal`도 이 권한은 고치지 않습니다.
 3. 격리까지 쓰려면 `KNOWGATE_METABOLISM_MODE=propose`여야 합니다. 이 값은 승인함의 적용과 함께 **되돌릴 수 없는 소각(9-1)과 유료 퇴비화(9-3)도 허용합니다.** 격리만을 위해 켠다면 먼저 9장을 읽습니다. `propose`가 아니면 예약은 건너뛰고 원장 보정만 합니다. 나중에 `propose`로 올리면 그다음 `--apply`부터 확인 없이 격리하므로, 올리기 전에 1번을 다시 합니다.
-4. 10-8의 이벤트 건수 조회가 어떤 뜻인지 읽어 둡니다. 이 건수는 `heal`로 바꾼 뒤부터 늘어납니다.
+4. 10-8에서 차단기 상태와 조회 상한을 확인합니다.
 
 그다음 `KNOWGATE_HEALING_MODE=heal`로 바꾸고 `deploy/compose.sh up -d api`를 실행합니다. 먼저 미리 봅니다.
 
@@ -1003,6 +1007,19 @@ knowgate heal --once --scope all --apply --tenant <테넌트> --json
 
 ### 10-6. 이상 종류별 대응
 
+메모 교체 순서를 기록하려면 `052_memory_predecessor.sql`을 백업(3-2) 뒤에 3-3과 같은 명령으로 두 번 적용하고, 그다음 메모를 저장·복원·재활성화하는 앱과 도구를 모두 갱신합니다. 오래 걸리는 조회가 있으면 적용이 그 조회를 기다리고, 그동안 `documents`의 저장과 조회도 함께 멈추므로 한가할 때 합니다. 새 저장은 같은 메모의 직전 문서 ID만 남깁니다. 태그 수정과 뒤늦은 게시 확인은 교체 순서를 바꾸지 않습니다. 직전 문서가 `deprecated`로 바뀌어도 그 문서의 게시·대기 기록을 확인합니다.
+
+적용한 뒤 확인합니다.
+
+```bash
+# 한 행, uuid[] | f | f (NULL을 허용하고 기본값이 없음)
+pg psql -c "select format_type(atttypid, atttypmod), attnotnull, atthasdef from pg_attribute where attrelid = 'public.documents'::regclass and attname = 'memory_predecessor'"
+```
+
+구버전으로 복원하면 복원 전 연결이 그대로 남을 수 있습니다. 도구를 갱신해도 과거 연결은 바뀌지 않습니다. 여러 저장이 같은 직전 문서를 교체한 기록이 있고 활성본이 하나라면, 그 직전 문서의 게시·대기까지 확인하고 더 이전 연결은 따라가지 않습니다. 복원 흔적이 없거나 보관본이 삭제된 경우에는 이력이 끊긴 지점을 알아내지 못할 수 있습니다.
+
+051까지의 DB 또는 구버전 앱이 남긴 행에는 순서를 소급해 쓰지 않습니다. 신구 버전을 함께 쓰면 새 앱이 직전 문서 없이 저장한 기록도 그때 교체할 활성본이 없었다는 뜻입니다. 그보다 앞서 보관된 이력이 있을 수 있습니다. 구버전의 교체 시각이 편집으로 덮였거나 과거 행이 사라지면 실제 순서를 복원하지 못할 수 있습니다. 남은 근거로 가능한 순서마다 24시간 초과 여부가 달라지면 `order_unknown`으로 표시합니다. 장기 대기는 저장 시각, 기록된 직전 문서, 한 곳만 가리키는 교체 시각으로 확인될 때만 확정합니다. 대기 표시에 남은 본문 해시의 수나 복구 파일의 유무로는 어느 메모를 교체했는지 알 수 없어 확인 필요로 알립니다. `purge-archived --all-ages --yes`로 보관한 메모를 모두 지우면 앞선 대기를 알아내지 못해 확인 필요로 나오거나 경보가 없을 수 있습니다. 이때는 남은 저장 가운데 가장 오래된 것이 24시간을 넘어야 장기 대기로 표시됩니다. 모두 지우기 전에 `knowgate memory-publish`로 대기 메모를 먼저 확인하세요. `--older-than-days`로 하는 정기 정리는 장기 대기를 숨기지 않습니다.
+
 | `kind` | `detail_code` | 할 일 |
 | --- | --- | --- |
 | `budget_pending_stale` | `pending_too_long` | 자동 격리 대상. 6건 이상이면 아래 "예약이 6건 이상일 때" |
@@ -1012,9 +1029,10 @@ knowgate heal --once --scope all --apply --tenant <테넌트> --json
 | `room2_guard_misaligned` | `guard_mismatch` | 문서와 청크(검색용 조각) 가운데 어느 권한이 맞는지 확인한 뒤 `rebuild` 미리 보기와 승인(9장). 맞추면 노출이 넓어질 수 있음 |
 | `embedding_gap` | `no_chunks` | 검색되지 않는 문서. 원본을 다시 저장하거나 업로드(유료 색인). 바뀌지 않은 파일은 폴더 동기화가 건너뜀 |
 | `embedding_gap` | `model_mismatch` | 두 임베딩 모델이 섞임. 모델 설정이 맞는지 본 뒤 비용을 확인하고 재색인([README](../README.ko.md#임베딩-공간과-재색인)). **알림이 사라져도 해결된 것이 아닐 수 있음.** 다른 모델이 막 저장한 뒤 하루는 꺼질 수 있으므로, 10-2의 마지막 표에 모델이 하나만 남았는지 확인 |
+| `memory_publish_deferred` | `order_unknown` | **확인 필요**. 마지막 게시 이후 24시간 초과 여부가 가능한 순서에 따라 달라집니다. `next_steps`의 `review_memory_order`에 따라 저장과 게시 이력을 확인합니다. 장기 대기 확정 건수에서 제외하며 자동으로 게시하지 않습니다. JSON의 `probes[].anomaly_count`에는 포함되므로 `items[].detail_code`로 나눠 셉니다. 워크스페이스가 저장소 매핑에서 빠진 메모도 이 코드로 나올 수 있으므로 매핑도 확인합니다. |
 | `memory_publish_deferred` | `publish_deferred` | `knowgate memory-publish`로 미리 보고 `--apply` |
 | `memory_publish_deferred` | `review_deferred` | `knowgate memory-publish --id <문서 ID>`로 본문을 읽은 뒤 `--apply`를 붙임 |
-| `memory_publish_deferred` | `no_repository` | 그 워크스페이스가 저장소 매핑에서 빠짐. 매핑을 일부러 뺐어도 옛 대기 메모는 계속 알리고, `memory-publish`만으로는 풀리지 않음. 셋 중 하나를 고름: 매핑을 되돌리고 게시, 그 메모를 `save_memory`로 다시 저장(GitHub에는 올라가지 않음), 그 메모를 보관(검색에서 빠짐) |
+| `memory_publish_deferred` | `no_repository` | `next_steps`에 `resolve_memory_repository`가 표시됨. 그 워크스페이스가 저장소 매핑에서 빠짐. 매핑을 일부러 뺐어도 옛 대기 메모는 계속 알리고, `memory-publish`만으로는 풀리지 않음. 셋 중 하나를 고름: 매핑을 되돌리고 게시, 그 메모를 `save_memory`로 다시 저장(GitHub에는 올라가지 않음), 그 메모를 보관(검색에서 빠짐) |
 | `execution_stuck` | `effect_unconfirmed` | 아래 조회로 과제를 찾아 5장 "`intended`에 머문 외부 효과"대로 |
 | `execution_stuck` | `retry_lease_expired` | 재시도하던 실행이 사라짐. 저절로 이어받지 않으므로 외부에 이미 일어난 일이 있는지 확인하고 사람이 후속을 정함. 실행 사이클(7장)이 꺼져 있으면 다음 실행이 이어받으므로 보통 알리지 않음 |
 | `execution_stuck` | `task_stopped` | 원인을 고치고 새 과제로 진행(7-4) |
@@ -1068,7 +1086,7 @@ SQL
 knowgate metabolism budget quarantine <예약 ID> --tenant <테넌트> --json
 ```
 
-`propose`에서 1시간 넘게 `pending`인 예약만 받고, 나머지는 종료 코드 2(`not_quarantinable`)입니다. **누가 언제 격리했는지 DB에 남지 않으므로** 출력과 실행한 사람, 시각을 보관합니다.
+`propose`에서 1시간 넘게 `pending`인 예약만 받고, 나머지는 종료 코드 2(`not_quarantinable`)입니다. 수동 격리에 성공하면 해당 테넌트의 예약 행에 DB 시각(`owner_quarantined_at`)이 한 번 기록됩니다. 재시도나 정산 후에도 예약 행이 남아 있는 동안 유지됩니다. 실행자 이름과 사유는 저장하지 않습니다. 자동 격리와 비용 미확정은 이 열을 채우지 않으며, 구버전에서 격리한 시각도 소급해 채우지 않습니다.
 
 ### 10-7. 실패와 멈춤
 
@@ -1131,18 +1149,9 @@ knowgate heal reset backfill_ledger_documents <target_key> --tenant <테넌트> 
 | 429 | 이미 두 요청이 읽는 중. 5초 뒤 다시 |
 | 503 | 읽지 못한 것이 있음. `summary`는 `status: incomplete`와 `errors`에 이유가 있고, 읽은 부분은 함께 보여 줌 |
 
-**`summary`만 계속 503일 때** — `errors`가 `ledger_unreadable`인데 `heal`과 `events`는 정상이면, 실패한 적이 있는 대상의 이벤트가 합쳐 10,000건을 넘었을 수 있습니다. 일부만 읽으면 실패를 놓칠 수 있어 거부하는 것이고, 기다려도 풀리지 않습니다.
+**조회 상한** — 같은 대상에 이벤트가 10,000건 넘게 쌓여도 모든 이력으로 차단기를 계산합니다. 실패가 남은 대상은 액션과 대상 키의 조합으로 셉니다. `ledger.targets`는 최대 100개를 보여 주며, `ledger.truncated`가 참이어도 세 상태별 건수는 표시하지 않은 대상까지 포함합니다.
 
-```bash
-pg psql -c "select count(*) from healing_events where tenant_id = '<테넌트>' and (action_kind, target_key) in (
-              select action_kind, target_key from healing_events where tenant_id = '<테넌트>' group by action_kind, target_key, attempt_id
-              having bool_or(event_kind = 'failed') or (bool_or(event_kind = 'started')
-                     and not bool_or(event_kind in ('healed', 'contained', 'failed', 'skipped'))))"
-```
-
-- `observe`는 이벤트를 쓰지 않으므로 관찰 기간에는 0입니다. `heal`로 바꾼 뒤에는 한 달에 한 번 셉니다. 이때 0이면 실패가 없었거나 테넌트 이름이 틀린 것입니다.
-- 10,000을 넘으면 `heal --json`과 `events`로 봅니다. 기록을 줄이는 기능은 아직 없습니다. 503을 없애려고 행을 지우지 않습니다. 실패 기록이 사라지면 멈춘 대상을 다시 시도합니다.
-- 늘어나는 원인은 대개 같은 대상이 매일 다시 어긋나는 것입니다. `chronic_actions`와 `events`에서 되풀이되는 대상을 찾아 원인을 고칩니다.
+실패가 남은 대상이 10,000개를 넘으면 일부만 읽어 실패를 놓치지 않도록 `summary`가 503과 `ledger_unreadable`을 반환합니다. 읽기 시간 초과나 원장 오류도 같은 응답을 낼 수 있습니다. `heal --json`과 `events`로 원인을 확인하세요. **503을 없애려고 기록을 지우지 마세요.** 실패 기록이 사라지면 멈춘 대상을 다시 시도할 수 있습니다.
 
 ### 10-9. 되돌리기와 알려진 한계
 
@@ -1153,7 +1162,5 @@ pg psql -c "select count(*) from healing_events where tenant_id = '<테넌트>' 
 - **보지 않는 것:** 원장에는 있는데 문서가 사라진 경우. 원문을 저장하지 않는 문서의 내용이 바뀐 경우. `purge-archived`가 은퇴를 기록하지 못해 지우지 않은 문서(명령은 종료 코드 0이므로 로그의 `Ledger write failed`로 찾음).
 - **처음부터 저장소 매핑에 이름을 잘못 적은 워크스페이스**의 메모는 대기 표시가 남지 않아 알릴 수 없습니다.
 - **매일 덮어쓰는 메모만** 다른 임베딩 모델을 쓰면 `model_mismatch`로 알리지 못합니다. 하루가 지나야 알리기 때문입니다.
-- **같은 메모를 거의 동시에 두 번 저장하고** 뒤쪽의 GitHub 쓰기만 실패하면 게시 대기를 놓칠 수 있습니다. 그 메모의 다음 저장이 게시되면 풀립니다.
-- **게시를 기다리는 메모가 수천 건인데 DB 통계가 없으면** 조회가 10초 제한을 넘어 `memory_publish`가 `unavailable`이 될 수 있습니다. `pg psql -c "analyze documents"`로 통계를 만들면 풀립니다.
 - **연결이 응답 없이 끊기면** 잠금을 확인하는 데 오래 걸리고, 그사이 다른 실행이 겹칠 수 있습니다. 예약의 금액은 예산 잠금이 따로 지킵니다.
 - **API 서버의 연결 풀**(`psycopg.pool`)은 연결 실패 경고에서 접속 정보를 가리지만, 앱 기동 시 풀을 열기 전의 DB 점검 로그에는 서버 주소·포트·역할 이름이 남을 수 있으니 외부에 공유하기 전에 확인합니다.

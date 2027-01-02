@@ -7,6 +7,7 @@ import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
+from itertools import pairwise
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -108,6 +109,11 @@ class Box:
         """One saved version of a memo. `waits`: GitHub does not have it yet."""
         marker = _pending_marker({"0123456789abcdef"}, held_by_classifier=classifier) if waits else "mcp-sha256:0123456789abcdef"
         return self.doc(chunks=1, source_filename=f"{CANARY}/{name}.md", latest_code_sha=marker, **fields)
+
+    def replaced(self, *versions: str) -> None:
+        """A legacy save archived its predecessor in the same transaction that created the next version."""
+        for old, new in pairwise(versions):
+            self.sql("UPDATE documents SET updated_at = (SELECT created_at FROM documents WHERE id = %s) WHERE id = %s", new, old)
 
     # the execution ledger
 

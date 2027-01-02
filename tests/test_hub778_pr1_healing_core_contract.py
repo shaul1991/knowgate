@@ -180,7 +180,8 @@ def test_no_new_migration_and_001_to_049_are_unchanged() -> None:
     """
     listing = "".join(
         f"{path.name} {hashlib.sha256(path.read_bytes()).hexdigest()}\n"
-        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name != "050_healing_ledger.sql")
+        for path in sorted(MIGRATIONS_DIR.glob("*.sql")) if path.name not in (
+            "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql"))
     assert hashlib.sha256(listing.encode()).hexdigest() == MIGRATIONS_001_049_SHA256, (
         "PR 1 adds no migration and leaves 001..049 byte for byte unchanged")
 

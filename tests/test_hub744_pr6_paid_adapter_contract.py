@@ -1434,7 +1434,7 @@ def test_zero_new_db_migrations_added_by_hub744_pr6():
     for name in sql_files:
         match = re.match(r"^(\d+)_", name)
         assert match is not None, f"Unexpected migration filename: {name}"
-        assert int(match.group(1)) <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql"), f"HUB-744 PR 6 must add 0 new DB migrations (found {name})"
+        assert int(match.group(1)) <= 48 or name in ("049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql"), f"HUB-744 PR 6 must add 0 new DB migrations (found {name})"
 
 
 def test_hub744_pr6_files_pass_public_oss_hygiene():

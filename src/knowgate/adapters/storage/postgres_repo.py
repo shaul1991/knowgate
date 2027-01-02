@@ -252,6 +252,22 @@ class PostgresKnowledgeRepository:
         )
 
     @staticmethod
+    def has_memory_order(cur: psycopg.Cursor[Any]) -> bool:
+        """Do not cache a negative result across a rolling upgrade from 051."""
+        return cur.execute(
+            """SELECT 1 FROM pg_attribute WHERE attrelid = 'public.documents'::regclass
+               AND attname = 'memory_predecessor' AND NOT attisdropped"""
+        ).fetchone() is not None
+
+    @staticmethod
+    def restoration_sql(cur: psycopg.Cursor[Any], status: DocumentStatus) -> str:
+        """Part of SET, evaluated against the locked row. Editing an active memo keeps its link."""
+        if status != DocumentStatus.ACTIVE or not PostgresKnowledgeRepository.has_memory_order(cur):
+            return ""
+        return """memory_predecessor = CASE WHEN source_type = 'mcp_memory' AND status <> 'active'
+                      THEN ARRAY[NULL::uuid] ELSE memory_predecessor END,"""
+
+    @staticmethod
     def insert_document(cur: psycopg.Cursor[Any], doc: DocumentRecord, chunks: list[ChunkRecord]) -> None:
         """호출한 쪽의 트랜잭션에서 문서와 청크를 추가한다. 커밋하지 않는다."""
         cur.execute(
@@ -343,6 +359,14 @@ class PostgresKnowledgeRepository:
                 self.insert_document(cur, new_doc, new_chunks)
 
                 prev_ids = [r["id"] for r in prev_rows] if archive_previous else []
+                if self.has_memory_order(cur):
+                    # The lock serializes saves, but timestamps can predate the lock. Never choose
+                    # an arbitrary parent when several versions were active or none was replaced.
+                    prior = prev_ids if len(prev_ids) == 1 or not prev_rows else [None]
+                    cur.execute(
+                        "UPDATE documents SET memory_predecessor = %s::uuid[] WHERE tenant_id = %s AND id = %s",
+                        (prior, tenant_id, new_doc.id),
+                    )
                 if prev_ids:
                     cur.execute(
                         "UPDATE documents SET status = 'archived', updated_at = now() WHERE id = ANY(%s)",
@@ -386,9 +410,9 @@ class PostgresKnowledgeRepository:
                 # 트랜잭션 로컬(is_local=true) 관리자 동기화 플래그: deprecated/group 청크의 UPDATE WHERE 절이 SELECT RLS에 막히지 않도록 허용
                 cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
                 cur.execute(
-                    """
+                    f"""
                     UPDATE documents
-                    SET title=%s, tier=%s, allowed_roles=%s, scope_labels=%s::jsonb, tags=%s, status=%s, doc_version=%s,
+                    SET {self.restoration_sql(cur, merged.status)} title=%s, tier=%s, allowed_roles=%s, scope_labels=%s::jsonb, tags=%s, status=%s, doc_version=%s,
                         valid_until=%s, linked_repo=%s, linked_paths=%s, drift_status=%s,
                         updated_at=now()
                     WHERE id=%s
@@ -443,9 +467,9 @@ class PostgresKnowledgeRepository:
         with self._connect() as conn, conn.cursor() as cur:
             cur.execute("SELECT set_config('app.admin_sync', 'on', true)")
             cur.execute(
-                """
+                f"""
                 UPDATE documents d
-                SET status = 'active', updated_at = now()
+                SET {self.restoration_sql(cur, DocumentStatus.ACTIVE)} status = 'active', updated_at = now()
                 WHERE d.id = ANY(%s) AND d.tenant_id = %s AND d.workspace_id = %s AND d.status = 'archived'
                   AND NOT EXISTS (
                       SELECT 1 FROM documents a

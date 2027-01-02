@@ -87,6 +87,9 @@ class BudgetLedger(Protocol):
 
     def save(self, reservation: BudgetReservation) -> None: ...
 
+    def quarantine_by_owner(self, pending: BudgetReservation) -> None:
+        """Change the pending row and record the time together, or fail the transaction."""
+
 
 class BudgetStore(Protocol):
     def transaction(self, tenant_id: str) -> AbstractContextManager[BudgetLedger]:
@@ -123,13 +126,15 @@ class MonthlyBudgetGuard:
     """Decides on every paid call of one tenant. Another tenant is refused, as it would have a limit of its own."""
 
     def __init__(self, store: BudgetStore, tenant_id: str, *, monthly_cap_krw: Decimal = MONTHLY_CAP_KRW,
-                 metabolism_cap_krw: Decimal | None = None, pending_timeout: timedelta = timedelta(hours=1)) -> None:
+                 metabolism_cap_krw: Decimal | None = None, pending_timeout: timedelta = timedelta(hours=1),
+                 record_owner_quarantine: bool = False) -> None:
         self._store, self._tenant_id = store, tenant_id
         self._cap = _cap_micro("monthly_cap_krw", monthly_cap_krw, MONTHLY_CAP_KRW)
         if metabolism_cap_krw is None:
             metabolism_cap_krw = min(monthly_cap_krw, METABOLISM_DEFAULT_MONTHLY_CAP_KRW)
         self._metabolism_cap = _cap_micro("metabolism_cap_krw", metabolism_cap_krw, monthly_cap_krw)
         self._pending_timeout = pending_timeout  # after this a pending call counts as unclear: its process is gone
+        self._record_owner_quarantine = record_owner_quarantine
 
     @contextmanager
     def _transaction(
@@ -269,7 +274,10 @@ class MonthlyBudgetGuard:
             if status not in _NEXT[current.status]:
                 raise ReservationStateError(f"a reservation cannot go from {current.status} to {status}")
             closed = current.model_copy(update={"status": status, "actual_krw": amount})
-            ledger.save(closed)
+            if only_stale and self._record_owner_quarantine:
+                ledger.quarantine_by_owner(current)
+            else:
+                ledger.save(closed)
         return closed
 
 
@@ -360,6 +368,9 @@ class _MemoryLedger:
 
     def save(self, reservation: BudgetReservation) -> None:
         self._rows[self._tenant_id, reservation.reservation_id] = reservation
+
+    def quarantine_by_owner(self, pending: BudgetReservation) -> None:
+        raise BudgetUnavailableError("owner quarantine requires persistent storage")
 
 
 _COLUMNS_046 = ("is_automatic", "budget_scope", "pre_approval_month_kst", "pre_approval_cap_krw")
@@ -472,3 +483,16 @@ class _PostgresLedger:
     def _require_046(self) -> None:
         if not self._has_046:
             raise BudgetUnavailableError("the table has no budget scope; apply db/migrations/046_paid_call_automatic_scope.sql")
+
+    def quarantine_by_owner(self, pending: BudgetReservation) -> None:
+        # Only this command requires 051. A database still at 050 must reject the entire change.
+        row = self._cur.execute(
+            """UPDATE public.paid_call_reservations
+               SET status = 'unsettled_unknown', owner_quarantined_at = clock_timestamp()
+               WHERE tenant_id = %s AND reservation_id = %s AND reserved_at = %s
+                 AND status = 'pending' AND owner_quarantined_at IS NULL
+               RETURNING status, owner_quarantined_at""",
+            (self._tenant_id, pending.reservation_id, pending.reserved_at)).fetchone()
+        marked = row and row["owner_quarantined_at"]
+        if not isinstance(marked, datetime) or marked.utcoffset() is None or row["status"] != ReservationStatus.UNSETTLED_UNKNOWN:
+            raise BudgetUnavailableError("could not record the owner quarantine")
