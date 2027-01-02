@@ -200,7 +200,7 @@ def test_the_answer_to_different_tells_how_to_correct_it(pg: SimpleNamespace) ->
     decision, _ = _ids(log, _decision(1), _update(1, request, "done"))
     advice = _send(log, _decision(1, said_at=_at(8)))["next_step"]
     for part in ("the text, the time or another field", "keep the returned id", "another item, about=the returned id and sets=replaced",
-                 "another update with another item and the same about"):
+                 "another update with another item, the same about and a said_at that is not earlier"):
         assert part in advice
     _ids(log, _decision(1, item=2, text="고친 결정", about=decision, sets="replaced"), _update(1, request, "active", item=2))
     assert _states(log, "ai_decision")[decision] == "replaced" and _states(log) == {request: "active"}

@@ -34,7 +34,7 @@ NEXT_STEP = (
     "different: this source and item already hold an entry, and yours differs in the text, the time or another field, so it was "
     "not saved. If it is the same matter you are done: keep the returned id. If it is another matter, send it again with another "
     "item. To correct the saved entry, send a new one with another item, about=the returned id and sets=replaced. To correct an "
-    "update, send another update with another item and the same about."
+    "update, send another update with another item, the same about and a said_at that is not earlier."
 )
 
 

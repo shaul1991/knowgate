@@ -19,6 +19,7 @@ from test_status_page import _base_settings
 from knowgate.api.app import create_app
 from knowgate.auth.mcp_oauth import MCP_WRITE_TOOLS
 from knowgate.auth.membership import MembershipSnapshot
+from knowgate.status.activity import parse_mcp_payload_metadata
 
 TOOL = "record_project_log"
 DENIED = "Error: Project log access denied"
@@ -80,7 +81,8 @@ def test_the_listed_tool_explains_itself(box: SimpleNamespace) -> None:
     fields = schema["properties"] | schema["$defs"]["Entry"]["properties"]
     assert [name for name, field in fields.items() if not field.get("description")] == ["entries"]
     for name, part in [("source", "the same way every time"), ("source", "one fixed name of a-z, 0-9 and '-'"),
-                       ("origin", "only when the owner made the change"), ("sets", "the same origin")]:
+                       ("origin", "only when the owner made the change"), ("sets", "the same origin"),
+                       ("origin", "which may still have a text"), ("sets", "A replaced entry stays visible as replaced.")]:
         assert part in fields[name]["description"]
     assert TOOL in MCP_WRITE_TOOLS
 
@@ -137,6 +139,8 @@ def test_a_secret_is_refused_and_kept_nowhere(box: SimpleNamespace, caplog: pyte
     assert box.count() == before and TOKEN not in caplog.text
     calls = box.pg.admin.execute("SELECT a::text AS line, workspace_id FROM public.mcp_activity_log a WHERE tool_name = %s", (TOOL,)).fetchall()
     assert len(calls) >= 5 and not [row for row in calls if TOKEN in row["line"] or row["workspace_id"]]
+    other = {"method": "tools/call", "params": {"name": "ask_knowgate", "arguments": {"workspace_id": "main"}}}
+    assert parse_mcp_payload_metadata(other)[2] == "main", "other tools have the field, and it is still kept"
 
 
 def test_without_the_settings_the_tools_stay_as_they_were(box: SimpleNamespace) -> None:

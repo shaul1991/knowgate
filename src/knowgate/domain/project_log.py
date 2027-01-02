@@ -31,7 +31,8 @@ SOURCE = (
 )
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _PERSONAL = re.compile(
-    r"(?:/Users/|(?<![A-Za-z0-9_.-])/home/|(?i:[a-z]:\\{1,2}users\\{1,2}))[^\s/\\]+|~/"  # a home directory, not src/home/x
+    # A home directory, also right after an option of one letter (-I, -L, -v), not a home folder inside a project.
+    r"(?:/Users/|(?:(?<![A-Za-z0-9_.-])|(?<=(?<![A-Za-z0-9])-[A-Za-z]))/home/|(?i:[a-z]:\\{1,2}users\\{1,2}))[^\s/\\]+|~/"
     r"|[\w.+-]+@(?:[\w-]+\.)+[A-Za-z]{2,}"  # an email address, not package@1.2.3
     r"|(?<![\d.vV])(?:\d{1,3}\.){3}\d{1,3}(?!\.?\d)"  # an IPv4 address, not v1.2.3.4
     r"|(?i:http)://|(?i:https)://(?!github\.com/)"  # a web address outside github.com
@@ -75,7 +76,7 @@ class Entry(BaseModel):
     origin: Literal["said", "chose", "summary"] | None = Field(None, description=(
         "said: the owner's own words, unchanged. chose: the owner picked an option an AI wrote. summary: anything changed, "
         "shortened or masked. Required for owner_request, refused for ai_decision. On update: set it, with a text, only when the "
-        "owner made the change; leave it out for your own report."))
+        "owner made the change; leave it out for your own report, which may still have a text."))
     title: str | None = Field(None, max_length=80, description="ai_decision only.")
     reason: str | None = Field(None, max_length=1000, description="ai_decision only. Leave out if unknown.")
     rejected: str | None = Field(None, max_length=1000, description="ai_decision only. Options not taken.")
@@ -85,7 +86,8 @@ class Entry(BaseModel):
     sets: State | None = Field(None, description=(
         "New state of the entry in about. A new owner_request or ai_decision: replaced. If it replaces several, add an update "
         "with sets=replaced, the same origin and a text saying what replaced it for each of the others. update on a request: active "
-        "or done, and with origin also deferred, reverted, replaced. update on a decision: active, reverted, replaced."))
+        "or done, and with origin also deferred, reverted, replaced. update on a decision: active, reverted, replaced. "
+        "A replaced entry stays visible as replaced."))
 
     @field_validator(*_TEXTS)
     @classmethod
@@ -140,8 +142,9 @@ class Batch(BaseModel):
         if found:
             raise ValueError(f"{REFUSED}{', '.join(found[:10])} looks like it holds a secret, a home directory, an email, an IP "
                              "address or a web address outside github.com. Replace the whole address, path or name=value with "
-                             "[가림], not only the value; a changed owner text is origin=summary. A source cannot be masked: "
-                             "name another original")
+                             "[가림], not only the value. A name=value that is no secret can be said in words, without ':' or '='. "
+                             "A changed owner text is origin=summary. A source, agent or device cannot be masked: name another "
+                             "original, or use a plain name")
         if len({(entry.kind, entry.source, entry.item) for entry in batch.entries}) != len(batch.entries):
             raise ValueError(REFUSED + "Entries with the same kind and source need different item numbers")
         return batch
