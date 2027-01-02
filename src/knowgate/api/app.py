@@ -521,6 +521,7 @@ def create_app(
         learned_rules_enabled=bool(rule_writers),
         execution_runner=execution_runner,
         memory_writer=memory_writer_svc,
+        record_project_log=project_log.record if project_log is not None else None,
         rules_store=(
             rules_store
             if (cfg.knowgate_status_page_enabled or cfg.knowgate_task_hub_enabled or cfg.knowgate_memory_write_enabled)

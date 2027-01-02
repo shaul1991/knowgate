@@ -391,6 +391,8 @@ KNOWGATE_MCP_OAUTH_SCOPES="mcp:read mcp:write"
 - **Approval**: On `/oauth/authorize`, owners can approve via an existing KnowGate OIDC/email browser session (`__Host-knowgate-session`) or their existing KnowGate Bearer token (with HMAC-signed CSRF cookie protection).
 - **Scopes & Compatibility**: Static `KNOWGATE_API_TOKENS` and issued `kg_...` tokens keep working unchanged; OAuth access tokens enforce `aud=https://knowgate.example.com/mcp` and `mcp:read` / `mcp:write` scopes.
 
+**Requests and decisions log (opt-in)**: set `KNOWGATE_PROJECT_LOG_OWNER` and `KNOWGATE_PROJECT_LOG_PROJECTS` to add the tool `record_project_log`. Agents record what the owner asked for and what they decided, per project. It needs PostgreSQL, the personal profile, token authentication and the `/status` page. Records are append-only, not searchable and never an approval.
+
 ### 7. Opt-in Slack & Microsoft Teams Chatbot Adapters
 
 Both adapters are **disabled by default (HTTP 404 fail-closed)** and enforce a 256 KB webhook body cap plus mixed-context (`context_layers_seen`) side-channel isolation:
