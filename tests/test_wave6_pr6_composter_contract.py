@@ -1158,7 +1158,7 @@ def test_zero_new_db_migrations_added_by_pr6():
         match = re.match(r"^(\d+)_", name)
         assert match is not None, f"Unexpected migration filename: {name}"
         number = int(match.group(1))
-        assert number <= 47 or name in ("048_metabolism_apply.sql", "049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql"), f"PR 6 must add 0 new DB migrations beyond existing 046/047, found {name}"
+        assert number <= 47 or name in ("048_metabolism_apply.sql", "049_metabolism_monthly_approvals.sql", "050_healing_ledger.sql", "051_paid_call_owner_quarantine.sql", "052_memory_predecessor.sql", "053_project_log.sql"), f"PR 6 must add 0 new DB migrations beyond existing 046/047, found {name}"
         assert "compost" not in name.lower(), f"PR 6 must not add a composter migration: {name}"
 
 

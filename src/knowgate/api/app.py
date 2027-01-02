@@ -121,6 +121,7 @@ from knowgate.status.activity import (
     sanitize_client_label,
 )
 from knowgate.status.cf_access import parse_allowed_emails
+from knowgate.status.project_log import build_project_log
 from knowgate.status.service import _read_deployed_commit
 from knowgate.status.usage import UsageStore
 from knowgate.tasks import (
@@ -508,6 +509,7 @@ def create_app(
         and binding.get("tenant_id", default_tenant) == default_tenant
         and binding.get("allowed_workspaces") is None
     }
+    project_log = build_project_log(cfg, repo)
     mcp_adapter = KnowGateMCPAdapter(
         usage_tenant=usage_store.tenant if recorder is not None else None,
         ask_service=ask_svc,
@@ -578,6 +580,7 @@ def create_app(
     app.state.knowledge_service = knowledge_svc
     app.state.ask_service = ask_svc
     app.state.mcp_adapter = mcp_adapter
+    app.state.project_log = project_log
     app.state.execution_runner = execution_runner
     if execution_cycle is not None:  # 상태 화면과 승인함은 라우트를 등록할 때 이 읽기 포트를 찾는다
         app.state.execution_cycle = execution_cycle.port

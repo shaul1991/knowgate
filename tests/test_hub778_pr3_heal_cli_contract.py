@@ -569,6 +569,7 @@ def test_the_probe_knows_its_own_block_and_core_and_only_the_hosts_know_healing(
 
 def test_no_new_migration_and_001_to_050_are_unchanged() -> None:
     files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    assert files.pop().name == "053_project_log.sql"  # has its own tests
     order = files.pop()
     assert order.name == "052_memory_predecessor.sql"
     order_sql = re.sub(r"--[^\n]*", "", order.read_text(encoding="utf-8"))
